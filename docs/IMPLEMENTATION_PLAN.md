@@ -14,7 +14,7 @@
 ## 2. 仓库目录结构规划
 
 ```text
-yplongto/
+jiren-shiguang/
 ├── docs/
 │   ├── ARCHITECTURE.md           # 整体系统架构、双端兼容与合规设计
 │   ├── ROADMAP.md                # Phase 1 (MVP) ~ Phase 4 完整需求储备池
