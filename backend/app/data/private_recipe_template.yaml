@@ -1,0 +1,50 @@
+# 私域独家菜谱标准录入模板 (支持 scripts/etl_recipes.py 一键清洗入库)
+id: priv_custom_dish_01
+name: 外婆秘制油焖春笋
+cuisine: 江浙菜
+category: veg  # 可选: meat | mixed | veg | soup
+source_type: private
+base_servings: 2
+taste_score: 4.9
+prep_complexity: 2
+cook_complexity: 2
+flavor_tags:
+  - 咸甜鲜香
+  - 时令春菜
+  - 下饭
+calories_per_base_serving: 165
+ingredients:
+  - ingredient_id: spring_bamboo_shoot
+    name: 鲜春笋
+    category: 新鲜蔬菜
+    amount: 400
+    unit: g
+    scaling_type: linear
+    is_optional: false
+    is_pantry_staple: false
+    substitutes: ["雷笋", "茭白"]
+    ref_price_per_unit: 0.028
+  - ingredient_id: light_soy
+    name: 生抽
+    category: 厨房常备调料
+    amount: 20
+    unit: ml
+    scaling_type: log
+    is_optional: false
+    is_pantry_staple: true
+    substitutes: []
+    ref_price_per_unit: 0.015
+steps:
+  - step_no: 1
+    phase: prep
+    instruction: 春笋剥壳拍扁切段，沸水加少许盐焯水 3 分钟去除草酸涩味。
+    duration_minutes: 5
+    is_marinate: false
+    timer_seconds: 180
+  - step_no: 2
+    phase: active_fry
+    instruction: 锅中油略宽，下春笋中火煸炒至表面微焦，加生抽、少许冰糖与半碗水盖盖焖 4 分钟收浓汤汁。
+    duration_minutes: 6
+    is_marinate: false
+    timer_seconds: 240
+tips: 春笋用刀背拍裂比切片更容易吸收浓郁酱汁。

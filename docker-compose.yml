@@ -1,0 +1,39 @@
+services:
+  postgres:
+    image: pgvector/pgvector:pg16
+    container_name: jiren_shiguang_pg
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: jiren_shiguang
+      POSTGRES_PASSWORD: jiren_shiguang_dev_pwd
+      POSTGRES_DB: jiren_shiguang
+    ports:
+      - "5432:5432"
+    volumes:
+      - pg_data:/var/lib/postgresql/data
+
+  redis:
+    image: redis:7-alpine
+    container_name: jiren_shiguang_redis
+    restart: unless-stopped
+    ports:
+      - "6379:6379"
+
+  backend:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    container_name: jiren_shiguang_api
+    restart: unless-stopped
+    environment:
+      APP_ENV: development
+      DATABASE_URL: postgresql+psycopg://jiren_shiguang:jiren_shiguang_dev_pwd@postgres:5432/jiren_shiguang
+      REDIS_URL: redis://redis:6379/0
+    ports:
+      - "8000:8000"
+    depends_on:
+      - postgres
+      - redis
+
+volumes:
+  pg_data:

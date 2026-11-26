@@ -1,0 +1,58 @@
+{
+  "pages": [
+    {
+      "path": "pages/index/index",
+      "style": {
+        "navigationBarTitleText": "几人食光 · 智能排菜"
+      }
+    },
+    {
+      "path": "pages/cooking/index",
+      "style": {
+        "navigationBarTitleText": "多菜统筹跟做"
+      }
+    },
+    {
+      "path": "pages/grocery/index",
+      "style": {
+        "navigationBarTitleText": "智能买菜清单"
+      }
+    }
+  ],
+  "subPackages": [
+    {
+      "root": "subpackages/journal",
+      "pages": []
+    },
+    {
+      "root": "subpackages/analytics",
+      "pages": []
+    }
+  ],
+  "globalStyle": {
+    "navigationBarTextStyle": "black",
+    "navigationBarTitleText": "几人食光",
+    "navigationBarBackgroundColor": "#FAF8F5",
+    "backgroundColor": "#FAF8F5"
+  },
+  "tabBar": {
+    "color": "#78716C",
+    "selectedColor": "#D95D39",
+    "backgroundColor": "#FFFFFF",
+    "borderStyle": "black",
+    "list": [
+      {
+        "pagePath": "pages/index/index",
+        "text": "智能排菜"
+      },
+      {
+        "pagePath": "pages/cooking/index",
+        "text": "统筹做菜"
+      },
+      {
+        "pagePath": "pages/grocery/index",
+        "text": "买菜清单"
+      }
+    ]
+  }
+}

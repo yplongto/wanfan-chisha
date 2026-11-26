@@ -1,0 +1,24 @@
+{
+  "name": "几人食光",
+  "appid": "",
+  "description": "几人食光 — 每日/每周智能排菜、多菜统筹跟做与买菜比价清单微信小程序",
+  "versionName": "0.1.0",
+  "versionCode": "100",
+  "transformPx": false,
+  "mp-weixin": {
+    "appid": "wx_replace_with_your_miniprogram_appid",
+    "setting": {
+      "urlCheck": false,
+      "es6": true,
+      "minified": true
+    },
+    "usingComponents": true,
+    "lazyCodeLoading": "requiredComponents",
+    "permission": {
+      "scope.userLocation": {
+        "desc": "用于根据您所在城市商圈校准生鲜参考菜价与就近买菜优惠"
+      }
+    },
+    "requiredPrivateInfos": ["getLocation"]
+  }
+}

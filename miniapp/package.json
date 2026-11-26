@@ -1,0 +1,28 @@
+{
+  "name": "jiren-shiguang-miniapp",
+  "version": "0.1.0",
+  "private": true,
+  "description": "几人食光 — 智能菜单与买菜清单微信小程序 (uni-app + Vue 3 + TypeScript，兼容 iOS & Android)",
+  "scripts": {
+    "dev:mp-weixin": "uni -p mp-weixin",
+    "build:mp-weixin": "uni build -p mp-weixin",
+    "dev:h5": "uni",
+    "gen:api": "openapi-typescript http://127.0.0.1:8000/openapi.json -o src/types/openapi.d.ts",
+    "type-check": "vue-tsc --noEmit"
+  },
+  "dependencies": {
+    "@dcloudio/uni-app": "3.0.0-4020920240930001",
+    "@dcloudio/uni-mp-weixin": "3.0.0-4020920240930001",
+    "dayjs": "^1.11.13",
+    "pinia": "^2.2.4",
+    "vue": "^3.4.38"
+  },
+  "devDependencies": {
+    "@dcloudio/types": "^3.4.8",
+    "@dcloudio/vite-plugin-uni": "3.0.0-4020920240930001",
+    "openapi-typescript": "^7.4.2",
+    "typescript": "^5.6.2",
+    "vite": "^5.4.8",
+    "vue-tsc": "^2.1.6"
+  }
+}
