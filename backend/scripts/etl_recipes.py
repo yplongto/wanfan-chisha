@@ -22,7 +22,7 @@ ROOT_DIR = Path(__file__).resolve().parents[1]
 if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
 
-from app.models.schemas import (
+from app.schemas import (
     CookingStep,
     DishCategory,
     IngredientItem,
@@ -166,6 +166,14 @@ def main() -> None:
     elif args.oss_md:
         recipe = parse_howtocook_markdown(args.oss_md)
         merge_into_seed_db(recipe, args.target, dry_run=args.dry_run)
+    elif args.dry_run:
+        seed_items = json.loads(args.target.read_text(encoding="utf-8"))
+        validated = [Recipe.model_validate(item) for item in seed_items]
+        tpl_path = ROOT_DIR / "app" / "data" / "private_recipe_template.yaml"
+        if tpl_path.is_file():
+            tpl_recipe = load_private_yaml(tpl_path)
+            merge_into_seed_db(tpl_recipe, args.target, dry_run=True)
+        print(f"[ETL OK] 种子菜谱库共 {len(validated)} 道标准菜谱全部通过 Pydantic V2 强校验！")
     else:
         parser.print_help()
 

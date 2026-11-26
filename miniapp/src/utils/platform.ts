@@ -1,44 +1,82 @@
 /**
- * 兼容 iOS 与 Android 微信小程序双端差异及合规授权接力工具类
+ * 双端兼容（iOS & Android）与合规授权接力工具库
+ * - iOS 虚拟支付红线守卫
+ * - 厨房防息屏常亮锁
+ * - 地理位置授权校准 (/api/v1/location/factor)
+ * - 剪贴板关键词写入 + 小象超市/叮咚买菜小程序唤起接力
  */
 
-export interface PlatformRelayTarget {
-  platform_id: 'xiaoxiang' | 'dingdong' | 'hema'
-  platform_name: string
-  jump_mode: 'wx_miniprogram' | 'app_scheme_or_clipboard'
-  wx_app_id?: string | null
-  wx_path?: string | null
-  relay_instruction: string
+import type { LocationFactorResponse, PlatformRelayConfig } from '@/types/api'
+import { apiRequest } from '@/utils/request'
+
+export interface CalibratedLocation {
+  lat: number
+  lng: number
+  city_name: string
+  city_tier_factor: number
 }
 
 /**
- * 识别当前是否为 iOS 平台（用于遵守微信小程序 iOS 虚拟支付限制规范）
+ * 识别当前运行端是否为 iOS（用于严格遵守微信小程序 iOS 虚拟商品规范）
  */
 export function isIOSPlatform(): boolean {
-  const sys = uni.getSystemInfoSync()
-  return (sys.platform || '').toLowerCase() === 'ios'
+  try {
+    const sys = uni.getSystemInfoSync()
+    return (sys.platform || '').toLowerCase() === 'ios'
+  } catch {
+    return false
+  }
 }
 
 /**
- * 厨房跟做模式：开启/关闭屏幕常亮，避免用户手湿手油触碰手机屏幕
+ * 厨房跟做模式：开启/关闭屏幕常亮，避免双手沾水沾油触碰屏幕
  */
 export function toggleCookingWakeLock(keepOn: boolean): void {
-  uni.setKeepScreenOn({
-    keepScreenOn: keepOn,
-    fail: () => {
-      // H5 预览环境降级静默忽略
-    },
-  })
+  try {
+    uni.setKeepScreenOn({
+      keepScreenOn: keepOn,
+      fail: () => {
+        // H5 桌面浏览器预览环境静默降级
+      },
+    })
+  } catch {
+    // 忽略非小程序环境异常
+  }
 }
 
 /**
- * 合规方案授权 1：请求用户授权地理位置，用于校准所在城市生鲜参考菜价与后续周边联盟领券
+ * 请求地理位置授权并向后端换取城市物价校准系数 (/api/v1/location/factor)
  */
-export function requestAuthorizedLocation(): Promise<{ lat: number; lng: number } | null> {
+export function requestAuthorizedLocation(): Promise<CalibratedLocation | null> {
   return new Promise((resolve) => {
     uni.getLocation({
       type: 'gcj02',
-      success: (res) => resolve({ lat: res.latitude, lng: res.longitude }),
+      success: async (loc) => {
+        try {
+          const factorRes = await apiRequest<LocationFactorResponse>(
+            `/api/v1/location/factor?lat=${loc.latitude}&lng=${loc.longitude}`,
+            'GET',
+          )
+          const factor = factorRes.city_tier_factor ?? factorRes.city_factor ?? 1.0
+          resolve({
+            lat: loc.latitude,
+            lng: loc.longitude,
+            city_name: factorRes.city_name || '已校准城市商圈',
+            city_tier_factor: factor,
+          })
+        } catch {
+          uni.showToast({
+            title: '定位成功，暂用标准城市参考价',
+            icon: 'none',
+          })
+          resolve({
+            lat: loc.latitude,
+            lng: loc.longitude,
+            city_name: '本地城市商圈',
+            city_tier_factor: 1.0,
+          })
+        }
+      },
       fail: () => {
         uni.showToast({
           title: '未开启定位，已使用标准城市参考菜价',
@@ -51,10 +89,10 @@ export function requestAuthorizedLocation(): Promise<{ lat: number; lng: number 
 }
 
 /**
- * 合规方案授权 2：剪贴板精准关键词写入 + 一键唤起小象超市/叮咚买菜小程序（盒马引导复制清单去 App）
+ * 合规剪贴板精准清单写入 + 一键唤起小象超市/叮咚买菜小程序（盒马引导复制清单去 App）
  */
 export function relayToGroceryPlatform(
-  target: PlatformRelayTarget,
+  target: PlatformRelayConfig,
   clipboardText: string,
 ): void {
   uni.setClipboardData({
@@ -74,7 +112,7 @@ export function relayToGroceryPlatform(
                 path: target.wx_path || undefined,
                 fail: () => {
                   uni.showToast({
-                    title: '搜索词已复制，请在微信搜索对应小程序粘贴加购',
+                    title: '采购词已复制，请在微信搜索对应小程序粘贴加购',
                     icon: 'none',
                   })
                 },
@@ -84,7 +122,7 @@ export function relayToGroceryPlatform(
         })
       } else {
         uni.showModal({
-          title: '采购清单已复制',
+          title: `「${target.platform_name}」清单已复制`,
           content: target.relay_instruction,
           confirmText: '我知道了',
           showCancel: false,

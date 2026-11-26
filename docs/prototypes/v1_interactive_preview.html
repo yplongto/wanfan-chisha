@@ -1,0 +1,3263 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="light">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>几人食光 V1.0 — 家庭智能排菜 · 多菜并行统筹 · 买菜比价全栈工作台</title>
+  <meta name="description" content="几人食光 (jiren-shiguang) V1.0：支持 1~8 人非线性调料算量、AI 一句话灵感点菜、清冰箱新菜创编、多灶并行跟做秒表、三大生鲜平台比价接力与多厂商大模型统一调度。" />
+  <style>
+    /* ==================== 1. Curated Culinary Design System Tokens ==================== */
+    :root {
+      /* Warm Alabaster, Terracotta Flame, Sage Herb, Amber Grain, Warm Ink */
+      --bg-canvas: #FAF8F4;
+      --bg-subtle: #F3EFE6;
+      --bg-surface: #FFFFFF;
+      --bg-elevated: #FFFDF9;
+      --bg-well: #F7F4EC;
+
+      --border-subtle: #E7E1D5;
+      --border-strong: #D5CDBE;
+
+      --text-primary: #1C1917;
+      --text-secondary: #57534E;
+      --text-muted: #78716C;
+      --text-inverse: #FAF8F4;
+
+      --terracotta: #D65A31;
+      --terracotta-hover: #BD4922;
+      --terracotta-soft: #FFF2EC;
+      --terracotta-border: #F4CBB8;
+
+      --sage: #2D6A4F;
+      --sage-hover: #21523C;
+      --sage-soft: #EAF5EF;
+      --sage-border: #BFE0CE;
+
+      --amber: #B45309;
+      --amber-soft: #FEF5E6;
+      --amber-border: #F5D69F;
+
+      --danger: #BE123C;
+      --danger-soft: #FFE4E6;
+
+      --shadow-sm: 0 2px 8px rgba(28, 25, 23, 0.04);
+      --shadow-md: 0 10px 30px -10px rgba(28, 25, 23, 0.08);
+      --shadow-lg: 0 20px 44px -14px rgba(28, 25, 23, 0.14);
+
+      --radius-sm: 10px;
+      --radius-md: 16px;
+      --radius-lg: 22px;
+      --radius-pill: 999px;
+
+      --font-sans: -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Noto Sans SC", "Microsoft YaHei", sans-serif;
+      --font-serif: "Songti SC", "STSong", "Noto Serif SC", Georgia, serif;
+      --font-mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    }
+
+    /* Crisp Cast-Iron Dark Theme — strictly warm stoneware & terracotta/sage/amber, ZERO purple */
+    html[data-theme="dark"] {
+      --bg-canvas: #151311;
+      --bg-subtle: #1D1A17;
+      --bg-surface: #221F1B;
+      --bg-elevated: #2A2621;
+      --bg-well: #1A1714;
+
+      --border-subtle: #35302A;
+      --border-strong: #4A433B;
+
+      --text-primary: #F5F2EB;
+      --text-secondary: #C7C1B8;
+      --text-muted: #938C82;
+      --text-inverse: #151311;
+
+      --terracotta: #E46B43;
+      --terracotta-hover: #F07B54;
+      --terracotta-soft: #332019;
+      --terracotta-border: #663828;
+
+      --sage: #52B788;
+      --sage-hover: #68C89B;
+      --sage-soft: #182B22;
+      --sage-border: #2A523F;
+
+      --amber: #F59E0B;
+      --amber-soft: #2E2312;
+      --amber-border: #5E4316;
+
+      --danger: #FB7185;
+      --danger-soft: #36181E;
+
+      --shadow-sm: 0 2px 10px rgba(0, 0, 0, 0.25);
+      --shadow-md: 0 12px 32px -10px rgba(0, 0, 0, 0.45);
+      --shadow-lg: 0 24px 50px -12px rgba(0, 0, 0, 0.6);
+    }
+
+    /* ==================== 2. Base Reset & Typography ==================== */
+    *, *::before, *::after {
+      box-sizing: border-box;
+    }
+
+    html {
+      scroll-behavior: smooth;
+    }
+
+    body {
+      margin: 0;
+      padding: 0;
+      background-color: var(--bg-canvas);
+      background-image: radial-gradient(ellipse 80% 45% at 50% -10%, rgba(214, 90, 49, 0.06), transparent 70%);
+      color: var(--text-primary);
+      font-family: var(--font-sans);
+      font-size: 15px;
+      line-height: 1.6;
+      font-variant-numeric: tabular-nums;
+      -webkit-font-smoothing: antialiased;
+      transition: background-color 0.22s ease, color 0.22s ease;
+    }
+
+    h1, h2, h3, h4, p {
+      margin: 0;
+    }
+
+    button, input, select, textarea {
+      font: inherit;
+      color: inherit;
+    }
+
+    button {
+      cursor: pointer;
+      border: none;
+      background: none;
+    }
+
+    /* ==================== 3. Header & Navigation Shell ==================== */
+    .app-header {
+      position: sticky;
+      top: 0;
+      z-index: 40;
+      background: color-mix(in srgb, var(--bg-canvas) 88%, transparent);
+      backdrop-filter: blur(14px);
+      -webkit-backdrop-filter: blur(14px);
+      border-bottom: 1px solid var(--border-subtle);
+    }
+
+    .header-inner {
+      max-width: 1240px;
+      margin: 0 auto;
+      padding: 14px 24px;
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 14px;
+    }
+
+    .brand-group {
+      display: flex;
+      align-items: center;
+      gap: 14px;
+    }
+
+    .brand-emblem {
+      width: 42px;
+      height: 42px;
+      border-radius: 13px;
+      background: var(--terracotta);
+      color: #FFFFFF;
+      display: grid;
+      place-items: center;
+      font-family: var(--font-serif);
+      font-size: 20px;
+      font-weight: 700;
+      box-shadow: var(--shadow-sm);
+      flex-shrink: 0;
+    }
+
+    .brand-titles h1 {
+      font-size: 20px;
+      font-weight: 800;
+      letter-spacing: -0.02em;
+      line-height: 1.2;
+    }
+
+    .brand-subtitle {
+      font-size: 12.5px;
+      color: var(--text-muted);
+    }
+
+    .header-controls {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 10px;
+    }
+
+    .status-badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 7px;
+      padding: 6px 14px;
+      border-radius: var(--radius-pill);
+      font-size: 12.5px;
+      font-weight: 600;
+      border: 1px solid var(--sage-border);
+      background: var(--sage-soft);
+      color: var(--sage);
+      transition: transform 0.15s ease, opacity 0.15s ease;
+    }
+
+    .status-badge.offline {
+      border-color: var(--amber-border);
+      background: var(--amber-soft);
+      color: var(--amber);
+    }
+
+    .status-badge:hover {
+      transform: translateY(-1px);
+    }
+
+    .theme-btn {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 7px 14px;
+      border-radius: var(--radius-pill);
+      border: 1px solid var(--border-subtle);
+      background: var(--bg-surface);
+      font-size: 13px;
+      font-weight: 600;
+      color: var(--text-secondary);
+      transition: border-color 0.18s ease, background-color 0.18s ease;
+    }
+
+    .theme-btn:hover {
+      border-color: var(--border-strong);
+      background: var(--bg-subtle);
+    }
+
+    .nav-bar {
+      max-width: 1240px;
+      margin: 0 auto;
+      padding: 0 24px 12px;
+      display: flex;
+      gap: 8px;
+      overflow-x: auto;
+    }
+
+    .nav-tab {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      padding: 9px 18px;
+      border-radius: var(--radius-pill);
+      font-size: 14px;
+      font-weight: 600;
+      color: var(--text-secondary);
+      background: transparent;
+      border: 1px solid transparent;
+      white-space: nowrap;
+      transition: all 0.18s ease;
+    }
+
+    .nav-tab:hover {
+      background: var(--bg-subtle);
+      color: var(--text-primary);
+    }
+
+    .nav-tab.active {
+      background: var(--terracotta);
+      color: #FFFFFF;
+      box-shadow: var(--shadow-sm);
+    }
+
+    .nav-count {
+      font-size: 11.5px;
+      padding: 1px 8px;
+      border-radius: var(--radius-pill);
+      background: rgba(255, 255, 255, 0.22);
+      color: inherit;
+    }
+
+    .nav-tab:not(.active) .nav-count {
+      background: var(--bg-subtle);
+      color: var(--text-muted);
+    }
+
+    /* ==================== 4. Main Layout & Surfaces ==================== */
+    .main-container {
+      max-width: 1240px;
+      margin: 0 auto;
+      padding: 24px;
+    }
+
+    .tab-panel {
+      display: none;
+      animation: fadeSlide 0.22s ease-out;
+    }
+
+    .tab-panel.active {
+      display: block;
+    }
+
+    @keyframes fadeSlide {
+      from { opacity: 0; transform: translateY(6px); }
+      to { opacity: 1; transform: translateY(0); }
+    }
+
+    .split-grid {
+      display: grid;
+      grid-template-columns: 390px minmax(0, 1fr);
+      gap: 24px;
+      align-items: start;
+    }
+
+    .two-col-grid {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 24px;
+      align-items: start;
+    }
+
+    .surface {
+      background: var(--bg-surface);
+      border: 1px solid var(--border-subtle);
+      border-radius: var(--radius-lg);
+      padding: 22px;
+      box-shadow: var(--shadow-md);
+      margin-bottom: 20px;
+    }
+
+    .surface-header {
+      display: flex;
+      align-items: baseline;
+      justify-content: space-between;
+      gap: 12px;
+      margin-bottom: 14px;
+    }
+
+    .surface-title {
+      font-size: 17px;
+      font-weight: 700;
+      letter-spacing: -0.01em;
+    }
+
+    .surface-sub {
+      font-size: 13px;
+      color: var(--text-muted);
+    }
+
+    /* ==================== 5. Controls, Inputs, Buttons & Chips ==================== */
+    .input-row {
+      display: flex;
+      gap: 10px;
+    }
+
+    .text-input, .select-input {
+      width: 100%;
+      padding: 10px 14px;
+      border-radius: var(--radius-sm);
+      border: 1px solid var(--border-subtle);
+      background: var(--bg-well);
+      color: var(--text-primary);
+      font-size: 14px;
+      transition: border-color 0.16s ease, background-color 0.16s ease;
+    }
+
+    .text-input:focus, .select-input:focus {
+      outline: none;
+      border-color: var(--terracotta);
+      background: var(--bg-surface);
+    }
+
+    .btn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 6px;
+      padding: 10px 18px;
+      border-radius: var(--radius-sm);
+      font-size: 14px;
+      font-weight: 600;
+      white-space: nowrap;
+      transition: transform 0.14s ease, background-color 0.16s ease, border-color 0.16s ease;
+    }
+
+    .btn:active {
+      transform: scale(0.98);
+    }
+
+    .btn-primary {
+      background: var(--terracotta);
+      color: #FFFFFF;
+    }
+
+    .btn-primary:hover {
+      background: var(--terracotta-hover);
+    }
+
+    .btn-sage {
+      background: var(--sage);
+      color: #FFFFFF;
+    }
+
+    .btn-sage:hover {
+      background: var(--sage-hover);
+    }
+
+    .btn-soft {
+      background: var(--bg-subtle);
+      color: var(--text-primary);
+      border: 1px solid var(--border-subtle);
+    }
+
+    .btn-soft:hover {
+      border-color: var(--border-strong);
+    }
+
+    .btn-outline-terra {
+      background: var(--terracotta-soft);
+      color: var(--terracotta);
+      border: 1px solid var(--terracotta-border);
+    }
+
+    .btn-block {
+      width: 100%;
+    }
+
+    .chip-wrap {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      margin-top: 10px;
+    }
+
+    .chip {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      padding: 5px 12px;
+      border-radius: var(--radius-pill);
+      font-size: 12.5px;
+      background: var(--bg-subtle);
+      color: var(--text-secondary);
+      border: 1px solid transparent;
+      transition: all 0.15s ease;
+    }
+
+    .chip:hover {
+      border-color: var(--border-strong);
+      color: var(--text-primary);
+    }
+
+    .chip.active {
+      background: var(--terracotta-soft);
+      color: var(--terracotta);
+      border-color: var(--terracotta-border);
+      font-weight: 600;
+    }
+
+    .chip.sage-active {
+      background: var(--sage-soft);
+      color: var(--sage);
+      border-color: var(--sage-border);
+      font-weight: 600;
+    }
+
+    .chip.danger-active {
+      background: var(--danger-soft);
+      color: var(--danger);
+      font-weight: 600;
+    }
+
+    /* ==================== 6. Preset Cards & Parameter Sliders ==================== */
+    .preset-list {
+      display: grid;
+      grid-template-columns: 1fr;
+      gap: 9px;
+    }
+
+    .preset-item {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      text-align: left;
+      padding: 12px 14px;
+      border-radius: var(--radius-md);
+      background: var(--bg-well);
+      border: 1px solid var(--border-subtle);
+      transition: all 0.16s ease;
+    }
+
+    .preset-item:hover {
+      border-color: var(--border-strong);
+      transform: translateX(2px);
+    }
+
+    .preset-item.active {
+      background: var(--terracotta-soft);
+      border-color: var(--terracotta);
+    }
+
+    .preset-name {
+      font-size: 14.5px;
+      font-weight: 700;
+      display: block;
+    }
+
+    .preset-tagline {
+      font-size: 12px;
+      color: var(--text-muted);
+      display: block;
+      margin-top: 2px;
+    }
+
+    .preset-meta-pill {
+      font-size: 11.5px;
+      font-weight: 600;
+      padding: 3px 9px;
+      border-radius: var(--radius-pill);
+      background: var(--bg-surface);
+      color: var(--text-secondary);
+      border: 1px solid var(--border-subtle);
+      flex-shrink: 0;
+    }
+
+    .slider-group {
+      margin-top: 14px;
+    }
+
+    .slider-label-row {
+      display: flex;
+      justify-content: space-between;
+      font-size: 13.5px;
+      margin-bottom: 5px;
+    }
+
+    .slider-val {
+      font-weight: 700;
+      color: var(--terracotta);
+    }
+
+    input[type="range"] {
+      width: 100%;
+      accent-color: var(--terracotta);
+      cursor: pointer;
+    }
+
+    .segmented {
+      display: inline-flex;
+      background: var(--bg-well);
+      padding: 3px;
+      border-radius: var(--radius-pill);
+      border: 1px solid var(--border-subtle);
+    }
+
+    .seg-btn {
+      padding: 5px 14px;
+      border-radius: var(--radius-pill);
+      font-size: 12.5px;
+      font-weight: 600;
+      color: var(--text-secondary);
+    }
+
+    .seg-btn.active {
+      background: var(--terracotta);
+      color: #FFFFFF;
+    }
+
+    /* ==================== 7. AI Chef Banner & Dish Stream ==================== */
+    .chef-message-box {
+      margin-top: 14px;
+      padding: 14px 16px;
+      border-radius: var(--radius-md);
+      background: var(--amber-soft);
+      border: 1px solid var(--amber-border);
+      color: var(--text-primary);
+      font-size: 13.5px;
+    }
+
+    .chef-meta-line {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      font-size: 11.5px;
+      color: var(--amber);
+      font-weight: 600;
+      margin-bottom: 4px;
+    }
+
+    .day-summary-banner {
+      display: grid;
+      grid-template-columns: repeat(4, minmax(0, 1fr));
+      gap: 12px;
+      padding: 16px;
+      border-radius: var(--radius-md);
+      background: var(--bg-well);
+      border: 1px solid var(--border-subtle);
+      margin-bottom: 18px;
+    }
+
+    .summary-stat-val {
+      font-size: 20px;
+      font-weight: 800;
+      color: var(--terracotta);
+      display: block;
+      line-height: 1.25;
+    }
+
+    .summary-stat-val.sage {
+      color: var(--sage);
+    }
+
+    .summary-stat-lbl {
+      font-size: 12px;
+      color: var(--text-muted);
+    }
+
+    .dish-item {
+      padding: 20px 0;
+      border-bottom: 1px solid var(--border-subtle);
+    }
+
+    .dish-item:last-child {
+      border-bottom: none;
+      padding-bottom: 2px;
+    }
+
+    .dish-head {
+      display: flex;
+      justify-content: space-between;
+      align-items: flex-start;
+      gap: 12px;
+    }
+
+    .dish-title-row {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 8px;
+    }
+
+    .dish-title {
+      font-size: 18px;
+      font-weight: 700;
+    }
+
+    .tag-badge {
+      font-size: 11.5px;
+      font-weight: 600;
+      padding: 2px 9px;
+      border-radius: 6px;
+    }
+
+    .tag-private {
+      background: var(--amber-soft);
+      color: var(--amber);
+      border: 1px solid var(--amber-border);
+    }
+
+    .tag-lunchbox {
+      background: var(--sage-soft);
+      color: var(--sage);
+      border: 1px solid var(--sage-border);
+    }
+
+    .tag-cat {
+      background: var(--bg-subtle);
+      color: var(--text-secondary);
+    }
+
+    .dish-actions {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-shrink: 0;
+    }
+
+    .dish-submeta {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 16px;
+      font-size: 13px;
+      color: var(--text-secondary);
+      margin-top: 8px;
+    }
+
+    .callout-note {
+      margin-top: 10px;
+      padding: 9px 13px;
+      border-radius: var(--radius-sm);
+      font-size: 13px;
+      background: var(--amber-soft);
+      color: var(--amber);
+    }
+
+    .callout-note.warn {
+      background: var(--danger-soft);
+      color: var(--danger);
+    }
+
+    .rtc-bar {
+      margin-top: 12px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      padding: 10px 14px;
+      border-radius: var(--radius-sm);
+      background: var(--bg-well);
+      border: 1px solid var(--border-subtle);
+      font-size: 13px;
+      cursor: pointer;
+      transition: all 0.15s ease;
+    }
+
+    .rtc-bar.enabled {
+      background: var(--sage-soft);
+      border-color: var(--sage-border);
+      color: var(--sage);
+      font-weight: 600;
+    }
+
+    .ingredients-drawer {
+      margin-top: 12px;
+    }
+
+    .drawer-toggle {
+      font-size: 13px;
+      font-weight: 600;
+      color: var(--terracotta);
+      padding: 4px 0;
+    }
+
+    .ing-table {
+      width: 100%;
+      border-collapse: collapse;
+      margin-top: 8px;
+      font-size: 13px;
+      background: var(--bg-well);
+      border-radius: var(--radius-sm);
+      overflow: hidden;
+    }
+
+    .ing-table th, .ing-table td {
+      padding: 8px 12px;
+      text-align: left;
+      border-bottom: 1px solid var(--border-subtle);
+    }
+
+    .ing-table th {
+      font-size: 12px;
+      color: var(--text-muted);
+      font-weight: 600;
+    }
+
+    .ing-table tr:last-child td {
+      border-bottom: none;
+    }
+
+    /* ==================== 8. Cooking Timeline & Stopwatch ==================== */
+    .time-compare-track {
+      margin-top: 14px;
+      display: grid;
+      gap: 10px;
+    }
+
+    .t-bar-row {
+      display: grid;
+      grid-template-columns: 92px 1fr 64px;
+      align-items: center;
+      gap: 12px;
+      font-size: 13px;
+    }
+
+    .t-bar-bg {
+      height: 12px;
+      background: var(--bg-subtle);
+      border-radius: var(--radius-pill);
+      overflow: hidden;
+    }
+
+    .t-bar-fill {
+      height: 100%;
+      border-radius: var(--radius-pill);
+      transition: width 0.35s ease;
+    }
+
+    .focus-cook-stage {
+      background: var(--bg-elevated);
+      border: 1px solid var(--terracotta-border);
+      border-radius: var(--radius-lg);
+      padding: 26px;
+      box-shadow: var(--shadow-md);
+      margin-bottom: 20px;
+    }
+
+    .stage-instruction {
+      font-size: 24px;
+      font-weight: 700;
+      line-height: 1.45;
+      margin: 14px 0;
+      letter-spacing: -0.01em;
+    }
+
+    .stopwatch-box {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 16px;
+      padding: 18px 22px;
+      border-radius: var(--radius-md);
+      background: var(--text-primary);
+      color: var(--text-inverse);
+      margin-top: 18px;
+    }
+
+    .stopwatch-digits {
+      font-family: var(--font-mono);
+      font-size: 38px;
+      font-weight: 800;
+      letter-spacing: 0.04em;
+      line-height: 1;
+    }
+
+    .timeline-row {
+      display: flex;
+      justify-content: space-between;
+      align-items: flex-start;
+      gap: 14px;
+      padding: 13px 14px;
+      border-radius: var(--radius-sm);
+      border-bottom: 1px solid var(--border-subtle);
+      cursor: pointer;
+      transition: background-color 0.14s ease;
+    }
+
+    .timeline-row:hover {
+      background: var(--bg-well);
+    }
+
+    .timeline-row.active {
+      background: var(--terracotta-soft);
+    }
+
+    .timeline-row.done {
+      opacity: 0.55;
+    }
+
+    /* ==================== 9. Grocery Platform Comparison & Checklist ==================== */
+    .platform-grid {
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: 14px;
+      margin-top: 14px;
+    }
+
+    .platform-card {
+      padding: 18px;
+      border-radius: var(--radius-md);
+      background: var(--bg-well);
+      border: 1px solid var(--border-subtle);
+      display: flex;
+      flex-direction: column;
+      justify-content: space-between;
+      gap: 12px;
+      transition: transform 0.16s ease, border-color 0.16s ease;
+    }
+
+    .platform-card:hover {
+      transform: translateY(-2px);
+      border-color: var(--border-strong);
+    }
+
+    .platform-card.best {
+      background: var(--terracotta-soft);
+      border-color: var(--terracotta);
+    }
+
+    .pf-price-big {
+      font-size: 26px;
+      font-weight: 800;
+      color: var(--terracotta);
+    }
+
+    .grocery-item-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 14px;
+      padding: 13px 8px;
+      border-bottom: 1px solid var(--border-subtle);
+    }
+
+    .grocery-item-row.checked {
+      opacity: 0.5;
+      text-decoration: line-through;
+    }
+
+    /* ==================== 10. Profile Stats, LLM Gateway & Metrics ==================== */
+    .kpi-grid {
+      display: grid;
+      grid-template-columns: repeat(4, minmax(0, 1fr));
+      gap: 14px;
+      margin-bottom: 22px;
+    }
+
+    .kpi-box {
+      background: var(--bg-surface);
+      border: 1px solid var(--border-subtle);
+      border-radius: var(--radius-md);
+      padding: 18px 20px;
+      box-shadow: var(--shadow-sm);
+    }
+
+    .kpi-num {
+      font-size: 26px;
+      font-weight: 800;
+      color: var(--terracotta);
+      display: block;
+    }
+
+    .kpi-num.sage {
+      color: var(--sage);
+    }
+
+    .provider-cards {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 10px;
+      margin: 12px 0 16px;
+    }
+
+    .provider-option {
+      padding: 12px 14px;
+      border-radius: var(--radius-sm);
+      background: var(--bg-well);
+      border: 1px solid var(--border-subtle);
+      text-align: left;
+      transition: all 0.15s ease;
+    }
+
+    .provider-option.selected {
+      background: var(--sage-soft);
+      border-color: var(--sage);
+    }
+
+    .metrics-kv-grid {
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: 10px;
+      margin-top: 12px;
+    }
+
+    .metric-tile {
+      padding: 12px;
+      border-radius: var(--radius-sm);
+      background: var(--bg-well);
+      border: 1px solid var(--border-subtle);
+    }
+
+    .metric-tile strong {
+      display: block;
+      font-family: var(--font-mono);
+      font-size: 17px;
+      margin-top: 2px;
+    }
+
+    /* ==================== 11. Modal & Toast ==================== */
+    .modal-backdrop {
+      position: fixed;
+      inset: 0;
+      z-index: 90;
+      background: rgba(15, 13, 11, 0.55);
+      backdrop-filter: blur(4px);
+      display: none;
+      place-items: center;
+      padding: 20px;
+    }
+
+    .modal-backdrop.open {
+      display: grid;
+    }
+
+    .modal-dialog {
+      width: 100%;
+      max-width: 500px;
+      background: var(--bg-surface);
+      border: 1px solid var(--border-subtle);
+      border-radius: var(--radius-lg);
+      padding: 24px;
+      box-shadow: var(--shadow-lg);
+    }
+
+    .clipboard-preview {
+      margin: 14px 0;
+      padding: 14px;
+      border-radius: var(--radius-sm);
+      background: var(--bg-well);
+      border: 1px solid var(--border-subtle);
+      font-family: var(--font-mono);
+      font-size: 12.5px;
+      white-space: pre-wrap;
+      max-height: 220px;
+      overflow-y: auto;
+    }
+
+    .toast-layer {
+      position: fixed;
+      bottom: 26px;
+      right: 26px;
+      z-index: 100;
+      padding: 12px 20px;
+      border-radius: var(--radius-pill);
+      background: var(--text-primary);
+      color: var(--text-inverse);
+      font-size: 13.5px;
+      font-weight: 600;
+      box-shadow: var(--shadow-lg);
+      opacity: 0;
+      pointer-events: none;
+      transform: translateY(10px);
+      transition: opacity 0.2s ease, transform 0.2s ease;
+    }
+
+    .toast-layer.visible {
+      opacity: 1;
+      transform: translateY(0);
+    }
+
+    /* ==================== 12. Responsive Breakpoints ==================== */
+    @media (max-width: 980px) {
+      .split-grid, .two-col-grid {
+        grid-template-columns: 1fr;
+      }
+      .platform-grid {
+        grid-template-columns: 1fr;
+      }
+      .day-summary-banner, .kpi-grid {
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+      }
+    }
+
+    @media (max-width: 600px) {
+      .header-inner, .nav-bar, .main-container {
+        padding-left: 16px;
+        padding-right: 16px;
+      }
+      .stage-instruction {
+        font-size: 19px;
+      }
+      .provider-cards, .metrics-kv-grid {
+        grid-template-columns: 1fr;
+      }
+    }
+  </style>
+</head>
+<body>
+  <!-- ==================== Top Sticky Header ==================== -->
+  <header class="app-header">
+    <div class="header-inner">
+      <div class="brand-group">
+        <div class="brand-emblem" aria-hidden="true">食</div>
+        <div class="brand-titles">
+          <h1>几人食光</h1>
+          <p class="brand-subtitle">家庭几人食非线性排菜 · 多灶并行统筹 · 生鲜三平台比价工作台 V1.0</p>
+        </div>
+      </div>
+
+      <div class="header-controls">
+        <button id="conn-status-badge" class="status-badge" type="button" title="点击重新探测后端连接">
+          <span id="conn-status-text">⏳ 正在探测后端服务...</span>
+        </button>
+        <button id="btn-theme-toggle" class="theme-btn" type="button" aria-label="切换明暗主题">
+          <span id="theme-toggle-label">🌙 铸铁夜间</span>
+        </button>
+      </div>
+    </div>
+
+    <nav class="nav-bar" aria-label="主功能导航">
+      <button id="tab-btn-plan" class="nav-tab active" type="button" data-tab="plan">
+        🥘 智能排菜 <span id="badge-plan-count" class="nav-count">3道</span>
+      </button>
+      <button id="tab-btn-cooking" class="nav-tab" type="button" data-tab="cooking">
+        ⏱️ 统筹跟做 <span id="badge-cook-time" class="nav-count">--m</span>
+      </button>
+      <button id="tab-btn-grocery" class="nav-tab" type="button" data-tab="grocery">
+        🛒 买菜比价 <span id="badge-grocery-count" class="nav-count">0项</span>
+      </button>
+      <button id="tab-btn-profile" class="nav-tab" type="button" data-tab="profile">
+        📖 我的食光 &amp; 调度网关
+      </button>
+    </nav>
+  </header>
+
+  <!-- ==================== Main Content Panels ==================== -->
+  <main class="main-container">
+    <!-- ==================== TAB 1: 智能排菜 ==================== -->
+    <section id="panel-plan" class="tab-panel active" aria-labelledby="tab-btn-plan">
+      <div class="split-grid">
+        <!-- Left Sidebar: Presets, Fridge & Sliders -->
+        <aside>
+          <!-- 5 Major Scene Presets -->
+          <div class="surface">
+            <div class="surface-header">
+              <h2 class="surface-title">一键生活场景预设</h2>
+              <span class="surface-sub">自动匹配人数与火候</span>
+            </div>
+            <div id="preset-list-container" class="preset-list"></div>
+          </div>
+
+          <!-- Two-way Fridge Stock + AI Fridge Recipe Composer -->
+          <div class="surface">
+            <div class="surface-header">
+              <h2 class="surface-title">🧊 冰箱现有食材仓</h2>
+              <span id="fridge-count-label" class="surface-sub">已录 0 样</span>
+            </div>
+            <p class="surface-sub" style="margin-bottom: 10px;">排菜优先消耗，买菜清单自动免买抵扣（两端同步）</p>
+
+            <div class="input-row">
+              <input id="fridge-input" class="text-input" type="text" placeholder="输入食材如：番茄、牛腩、豆腐" />
+              <button id="btn-fridge-add" class="btn btn-sage" type="button">+ 添加</button>
+            </div>
+
+            <div id="quick-fridge-chips" class="chip-wrap"></div>
+            <div id="active-fridge-chips" class="chip-wrap" style="margin-top: 12px;"></div>
+
+            <div style="margin-top: 14px; padding-top: 14px; border-top: 1px solid var(--border-subtle); display: flex; gap: 8px;">
+              <select id="select-fridge-taste" class="select-input" style="width: 132px; flex-shrink: 0;" aria-label="清冰箱创编风味">
+                <option value="家常快手">家常快手</option>
+                <option value="酸甜开胃">酸甜开胃</option>
+                <option value="暖胃鲜汤煲">暖胃鲜汤煲</option>
+                <option value="香辣下饭">香辣下饭</option>
+              </select>
+              <button id="btn-ai-fridge-recipe" class="btn btn-outline-terra btn-block" type="button">
+                ✨ AI 清冰箱创编新菜
+              </button>
+            </div>
+          </div>
+
+          <!-- Fine-grained Parameter Sliders -->
+          <div class="surface">
+            <div class="surface-header">
+              <h2 class="surface-title">精细化算量与排菜参数</h2>
+              <div class="segmented" role="group" aria-label="排菜周期">
+                <button id="btn-mode-daily" class="seg-btn active" type="button">今日一餐</button>
+                <button id="btn-mode-weekly" class="seg-btn" type="button">5日周计划</button>
+              </div>
+            </div>
+
+            <div class="slider-group">
+              <div class="slider-label-row">
+                <label for="slider-servings">用餐人数（调料对数降权缩放）</label>
+                <span id="lbl-servings" class="slider-val">2 人食</span>
+              </div>
+              <input id="slider-servings" type="range" min="1" max="8" step="1" value="2" />
+            </div>
+
+            <div class="slider-group">
+              <div class="slider-label-row">
+                <label for="slider-meat-ratio">荤素配比偏重</label>
+                <span id="lbl-meat-ratio" class="slider-val">50% 荤菜</span>
+              </div>
+              <input id="slider-meat-ratio" type="range" min="0" max="100" step="25" value="50" />
+            </div>
+
+            <div class="slider-group">
+              <div class="slider-label-row">
+                <label for="slider-complexity">最高烹饪复杂度</label>
+                <span id="lbl-complexity" class="slider-val">3 星上限</span>
+              </div>
+              <input id="slider-complexity" type="range" min="1" max="5" step="1" value="3" />
+            </div>
+
+            <div class="slider-group">
+              <div class="slider-label-row">
+                <label for="slider-budget">单餐预算上限</label>
+                <span id="lbl-budget" class="slider-val">¥65</span>
+              </div>
+              <input id="slider-budget" type="range" min="20" max="200" step="5" value="65" />
+            </div>
+
+            <label style="display: flex; align-items: center; justify-content: space-between; margin-top: 14px; font-size: 13.5px; cursor: pointer;">
+              <span>🍱 仅推荐耐微波复热便当菜（过滤绿叶菜/蒸鱼）</span>
+              <input id="chk-lunchbox" type="checkbox" style="width: 18px; height: 18px; accent-color: var(--terracotta);" />
+            </label>
+
+            <button id="btn-generate-plan" class="btn btn-primary btn-block" type="button" style="margin-top: 16px;">
+              重新智能编排菜单
+            </button>
+          </div>
+        </aside>
+
+        <!-- Right Main Area: AI Inspire Prompt + Generated Meal Plan Cards -->
+        <div>
+          <div class="surface">
+            <div class="surface-header">
+              <div>
+                <h2 class="surface-title">👨‍🍳 AI 灵感主厨 · 一句话自然语言点菜</h2>
+                <p class="surface-sub">直接描述人数、预算、忌口、生理期暖胃或冰箱剩菜，自动解析并排菜</p>
+              </div>
+            </div>
+
+            <div class="input-row">
+              <input
+                id="ai-inspire-input"
+                class="text-input"
+                type="text"
+                placeholder="例如：今晚两人吃，冰箱有番茄和鸡蛋，想吃暖胃快手菜，预算50元以内，不吃香菜"
+              />
+              <button id="btn-ai-inspire" class="btn btn-primary" type="button">AI 灵感排菜</button>
+            </div>
+
+            <div id="inspire-sample-chips" class="chip-wrap"></div>
+
+            <div id="ai-chef-feedback" class="chef-message-box" style="display: none;">
+              <div class="chef-meta-line">
+                <span id="ai-chef-provider">主厨调度反馈</span>
+                <span id="ai-chef-latency"></span>
+              </div>
+              <p id="ai-chef-text"></p>
+            </div>
+          </div>
+
+          <!-- Generated Days Container -->
+          <div id="meal-days-container"></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ==================== TAB 2: 统筹跟做 ==================== -->
+    <section id="panel-cooking" class="tab-panel" aria-labelledby="tab-btn-cooking">
+      <div class="split-grid">
+        <!-- Left Column: Serial vs Parallel Banner + Emergency AI Chef + Meal Check-in -->
+        <aside>
+          <div class="surface">
+            <div class="surface-header">
+              <h2 class="surface-title">⚡ 多灶并行省时效率对比</h2>
+              <label style="display: inline-flex; align-items: center; gap: 6px; font-size: 12.5px; cursor: pointer;">
+                <input id="chk-wake-lock" type="checkbox" checked style="accent-color: var(--terracotta);" />
+                <span>防息屏常亮</span>
+              </label>
+            </div>
+            <p id="cook-save-headline" class="surface-sub">正在计算串并行时间差...</p>
+
+            <div class="time-compare-track">
+              <div class="t-bar-row">
+                <span>传统串行做菜</span>
+                <div class="t-bar-bg">
+                  <div class="t-bar-fill" style="width: 100%; background: var(--border-strong);"></div>
+                </div>
+                <span id="lbl-serial-min">--m</span>
+              </div>
+              <div class="t-bar-row">
+                <strong style="color: var(--sage);">多线程统筹</strong>
+                <div class="t-bar-bg">
+                  <div id="bar-parallel-fill" class="t-bar-fill" style="width: 65%; background: var(--sage);"></div>
+                </div>
+                <strong id="lbl-parallel-min" style="color: var(--sage);">--m</strong>
+              </div>
+            </div>
+          </div>
+
+          <!-- AI Kitchen Emergency Q&A -->
+          <div class="surface">
+            <div class="surface-header">
+              <h2 class="surface-title">🆘 AI 厨房急救问答台</h2>
+              <span class="surface-sub">结合当前在做菜品解答</span>
+            </div>
+            <div class="input-row">
+              <input id="ai-ask-input" class="text-input" type="text" placeholder="如：汤放咸了怎么补救？没蚝油用啥代替？" />
+              <button id="btn-ai-ask" class="btn btn-sage" type="button">秒回</button>
+            </div>
+            <div id="ask-quick-chips" class="chip-wrap"></div>
+            <div id="ai-ask-answer-box" class="chef-message-box" style="display: none; background: var(--sage-soft); border-color: var(--sage-border);">
+              <p id="ai-ask-answer-text" style="font-weight: 500;"></p>
+              <ul id="ai-ask-tips-list" style="margin: 8px 0 0; padding-left: 18px; font-size: 12.5px; color: var(--sage);"></ul>
+            </div>
+          </div>
+
+          <!-- Check-in Log Card -->
+          <div class="surface">
+            <div class="surface-header">
+              <h2 class="surface-title">🍚 今日开饭打卡</h2>
+              <div id="checkin-stars" style="color: var(--terracotta); font-size: 20px; cursor: pointer;" title="点击评分">
+                ★★★★★
+              </div>
+            </div>
+            <input id="checkin-note-input" class="text-input" type="text" placeholder="写一句美味小记（如：番茄牛腩汤汁拌饭绝了！）" style="margin-bottom: 12px;" />
+            <button id="btn-checkin-log" class="btn btn-primary btn-block" type="button">
+              🎉 今日开饭打卡（计入食光省钱账本）
+            </button>
+          </div>
+        </aside>
+
+        <!-- Right Column: Active Large-Font Step Card + Stopwatch + Full Sequence -->
+        <div>
+          <article id="active-step-stage" class="focus-cook-stage">
+            <div style="display: flex; justify-content: space-between; align-items: center; gap: 10px;">
+              <span id="stage-step-badge" class="tag-badge tag-private">第 1 步 · 集中备菜</span>
+              <span id="stage-time-window" style="font-family: var(--font-mono); font-size: 13px; color: var(--text-muted);">0.0m ~ 5.0m</span>
+            </div>
+            <h2 id="stage-dish-name" style="font-size: 19px; color: var(--terracotta); margin-top: 12px;">【待生成菜品】</h2>
+            <p id="stage-action-text" class="stage-instruction">请先在「智能排菜」生成今日菜单</p>
+            <div id="stage-parallel-hint" class="callout-note" style="display: none;"></div>
+
+            <div class="stopwatch-box">
+              <div>
+                <div id="timer-display" class="stopwatch-digits">03:00</div>
+                <span id="timer-status-text" style="font-size: 12px; opacity: 0.78;">当前步骤建议倒计时</span>
+              </div>
+              <div style="display: flex; gap: 8px; flex-wrap: wrap;">
+                <button id="btn-timer-toggle" class="btn btn-primary" type="button">▶ 开始计时</button>
+                <button id="btn-timer-plus30" class="btn btn-soft" type="button" style="color: var(--text-primary);">+30秒</button>
+                <button id="btn-timer-reset" class="btn btn-soft" type="button" style="color: var(--text-primary);">↺ 重置</button>
+              </div>
+            </div>
+
+            <div style="display: flex; gap: 12px; margin-top: 18px;">
+              <button id="btn-step-prev" class="btn btn-soft btn-block" type="button">← 上一步</button>
+              <button id="btn-step-next" class="btn btn-primary btn-block" type="button">下一步 →</button>
+            </div>
+          </article>
+
+          <div class="surface">
+            <div class="surface-header">
+              <h3 class="surface-title">全流程统筹时间轴（点击任意节点直接切入跟做）</h3>
+              <span id="timeline-total-steps" class="surface-sub">0 个步骤节点</span>
+            </div>
+            <div id="timeline-nodes-list"></div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ==================== TAB 3: 买菜比价 ==================== -->
+    <section id="panel-grocery" class="tab-panel" aria-labelledby="tab-btn-grocery">
+      <!-- City Price Factor & Fridge Deduction Row -->
+      <div class="two-col-grid" style="margin-bottom: 4px;">
+        <div class="surface">
+          <div class="surface-header">
+            <h2 id="city-factor-title" class="surface-title">📍 标准城市生活圈 (×1.00)</h2>
+            <button id="btn-geo-calibrate" class="btn btn-outline-terra" type="button">📡 浏览器定位校准</button>
+          </div>
+          <div class="input-row" style="align-items: center;">
+            <label for="select-city" class="surface-sub" style="white-space: nowrap;">手动切换城市菜价锚点：</label>
+            <select id="select-city" class="select-input">
+              <option value="标准">标准城市参考价 (×1.00)</option>
+              <option value="上海">上海核心生活圈 (×1.18)</option>
+              <option value="北京">北京市生活圈 (×1.16)</option>
+              <option value="深圳">深圳核心生活圈 (×1.18)</option>
+              <option value="杭州">杭州生活圈 (×1.10)</option>
+              <option value="广州">广州生活圈 (×1.10)</option>
+              <option value="成都">成都/重庆生活圈 (×0.92)</option>
+            </select>
+          </div>
+        </div>
+
+        <div class="surface" style="background: var(--sage-soft); border-color: var(--sage-border);">
+          <div class="surface-header">
+            <h2 class="surface-title" style="color: var(--sage);">🧊 冰箱库存自动省钱抵扣</h2>
+            <strong id="grocery-fridge-saved" style="color: var(--sage); font-size: 16px;">已省 ¥0.00</strong>
+          </div>
+          <div class="input-row">
+            <input id="grocery-fridge-input" class="text-input" type="text" placeholder="在此补充家中已有食材，立即划除免买..." style="background: var(--bg-surface);" />
+            <button id="btn-grocery-fridge-add" class="btn btn-sage" type="button">+ 免买抵扣</button>
+          </div>
+          <div id="grocery-fridge-chips" class="chip-wrap"></div>
+        </div>
+      </div>
+
+      <!-- 3 Fresh Grocery Platforms Comparison -->
+      <div class="surface">
+        <div class="surface-header">
+          <div>
+            <h2 class="surface-title">🛒 美团小象超市 / 叮咚买菜 / 盒马鲜生 预估实付比价</h2>
+            <p class="surface-sub">自动计入各平台起送免邮门槛与基础运费，点击一键复制合并清单并唤起接力引导</p>
+          </div>
+        </div>
+        <div id="platform-quotes-grid" class="platform-grid"></div>
+      </div>
+
+      <!-- Merged Deduplicated Grocery Checklist -->
+      <div class="surface">
+        <div class="surface-header">
+          <div>
+            <h2 id="merged-list-heading" class="surface-title">🥬 跨菜合并去重采购清单</h2>
+            <p id="folded-staples-note" class="surface-sub"></p>
+          </div>
+          <div style="display: flex; gap: 10px; align-items: center;">
+            <label style="display: inline-flex; align-items: center; gap: 6px; font-size: 13px; cursor: pointer;">
+              <input id="chk-hide-staples" type="checkbox" checked style="accent-color: var(--terracotta);" />
+              <span>折叠油盐葱姜蒜</span>
+            </label>
+            <button id="btn-copy-all-grocery" class="btn btn-primary" type="button">📋 一键复制完整清单</button>
+          </div>
+        </div>
+
+        <div id="rtc-grocery-section" style="display: none; margin-bottom: 14px; padding: 12px 16px; border-radius: var(--radius-sm); background: var(--amber-soft); border: 1px solid var(--amber-border);"></div>
+        <div id="grocery-items-container"></div>
+      </div>
+    </section>
+
+    <!-- ==================== TAB 4: 我的食光 & 大模型调度网关 ==================== -->
+    <section id="panel-profile" class="tab-panel" aria-labelledby="tab-btn-profile">
+      <!-- 4 KPI Cards -->
+      <div class="kpi-grid">
+        <div class="kpi-box">
+          <span class="surface-sub">累计下厨打卡</span>
+          <strong id="kpi-total-meals" class="kpi-num">0 次</strong>
+        </div>
+        <div class="kpi-box">
+          <span class="surface-sub">累计买菜实花</span>
+          <strong id="kpi-total-spent" class="kpi-num">¥0.0</strong>
+        </div>
+        <div class="kpi-box">
+          <span class="surface-sub">预计比点外卖净省</span>
+          <strong id="kpi-takeout-saved" class="kpi-num sage">¥0.0</strong>
+        </div>
+        <div class="kpi-box">
+          <span class="surface-sub">餐均摄入热量</span>
+          <strong id="kpi-avg-cal" class="kpi-num">0 kcal</strong>
+        </div>
+      </div>
+
+      <div class="two-col-grid">
+        <!-- Left: Dietary Preferences + Recent Cooking Logs -->
+        <div>
+          <div class="surface">
+            <div class="surface-header">
+              <h2 class="surface-title">🥗 家庭饮食偏好与严格忌口</h2>
+              <span class="surface-sub">持久化同步至 SQLite</span>
+            </div>
+
+            <div class="two-col-grid" style="gap: 12px; margin-bottom: 12px;">
+              <div>
+                <label for="pref-servings" class="surface-sub">默认用餐人数</label>
+                <input id="pref-servings" class="text-input" type="number" min="1" max="8" value="2" style="margin-top: 4px;" />
+              </div>
+              <div>
+                <label for="pref-budget" class="surface-sub">默认单餐预算 (¥)</label>
+                <input id="pref-budget" class="text-input" type="number" min="15" max="300" value="65" style="margin-top: 4px;" />
+              </div>
+            </div>
+
+            <p class="surface-sub">常见过敏源与忌口速选（排菜与换一换将 100% 过滤）：</p>
+            <div id="exclusion-preset-chips" class="chip-wrap"></div>
+
+            <div class="input-row" style="margin-top: 12px;">
+              <input id="pref-custom-excl" class="text-input" type="text" placeholder="添加自定义忌口（如：苦瓜、芹菜）" />
+              <button id="btn-add-excl" class="btn btn-soft" type="button">+ 加入忌口</button>
+            </div>
+
+            <button id="btn-save-prefs" class="btn btn-primary btn-block" type="button" style="margin-top: 16px;">
+              保存家庭偏好并更新排菜
+            </button>
+          </div>
+
+          <div class="surface">
+            <div class="surface-header">
+              <h2 class="surface-title">🍽️ 最近开饭打卡手账</h2>
+              <span id="logs-count-sub" class="surface-sub">0 条记录</span>
+            </div>
+            <div id="cooking-logs-list"></div>
+          </div>
+        </div>
+
+        <!-- Right: Multi-Provider LLM Dispatch Configurator + Live /api/v1/metrics -->
+        <div>
+          <div class="surface">
+            <div class="surface-header">
+              <h2 class="surface-title">🧠 大模型统一调度网关配置</h2>
+              <span id="llm-mode-pill" class="tag-badge tag-private">🛡️ 本地语义兜底</span>
+            </div>
+            <p class="surface-sub">兼容 OpenAI 标准协议：支持 DeepSeek / 通义千问 / 火山豆包 / 智谱 / Kimi / 本地 Ollama 热切换</p>
+
+            <div id="llm-provider-cards" class="provider-cards"></div>
+
+            <div style="display: grid; gap: 10px;">
+              <div>
+                <label for="llm-base-url" class="surface-sub">API Base URL</label>
+                <input id="llm-base-url" class="text-input" type="text" placeholder="https://api.deepseek.com/v1" style="margin-top: 4px;" />
+              </div>
+              <div>
+                <label for="llm-fast-model" class="surface-sub">主力推理模型 (Fast Model)</label>
+                <input id="llm-fast-model" class="text-input" type="text" placeholder="deepseek-chat" style="margin-top: 4px;" />
+              </div>
+              <div>
+                <label for="llm-api-key" class="surface-sub">API Key（留空则安全降级至本地语义规则引擎，零中断可用）</label>
+                <input id="llm-api-key" class="text-input" type="password" placeholder="sk-..." style="margin-top: 4px;" />
+              </div>
+            </div>
+
+            <button id="btn-save-llm" class="btn btn-sage btn-block" type="button" style="margin-top: 16px;">
+              保存并热切换大模型网关
+            </button>
+          </div>
+
+          <div class="surface">
+            <div class="surface-header">
+              <h2 class="surface-title">📊 服务运行与网关监控指标 (/api/v1/metrics)</h2>
+              <button id="btn-refresh-metrics" class="btn btn-soft" type="button" style="padding: 5px 12px; font-size: 12.5px;">↻ 刷新指标</button>
+            </div>
+            <div id="runtime-metrics-grid" class="metrics-kv-grid"></div>
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <!-- ==================== Platform Relay Simulation Modal ==================== -->
+  <div id="relay-modal" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="relay-modal-title">
+    <div class="modal-dialog">
+      <div class="surface-header">
+        <h3 id="relay-modal-title" class="surface-title">前往生鲜平台接力加购</h3>
+        <button id="btn-close-modal" class="btn btn-soft" type="button" style="padding: 4px 10px;">✕</button>
+      </div>
+      <p id="relay-modal-desc" class="surface-sub"></p>
+      <pre id="relay-modal-clipboard" class="clipboard-preview"></pre>
+      <div id="relay-modal-meta" style="font-size: 12.5px; color: var(--sage); margin-bottom: 16px;"></div>
+      <div style="display: flex; gap: 10px;">
+        <button id="btn-modal-recopy" class="btn btn-primary btn-block" type="button">✓ 已写入剪贴板 · 知道了</button>
+      </div>
+    </div>
+  </div>
+
+  <div id="toast" class="toast-layer" role="status" aria-live="polite"></div>
+
+  <!-- ==================== Embedded Seed Recipes & Dual-Mode Full-Stack Engine ==================== -->
+  <script>
+    (function () {
+      'use strict';
+
+      /* ---------- 1. Authentic 18 Seed Recipes (100% synced with seed_recipes.json) ---------- */
+      const SEED_RECIPES = [
+        {"id":"oss_hongshaorou","name":"本帮红烧肉","cuisine":"江浙菜","category":"meat","source_type":"oss","base_servings":2,"taste_score":4.9,"prep_complexity":2,"cook_complexity":3,"lunchbox_friendly":true,"flavor_tags":["咸甜","浓油赤酱","下饭","硬菜","下酒"],"calories_per_base_serving":560,"family_tip":"老人小孩同桌可多炖 10 分钟至酥烂入口即化，收汁前盛出少糖清淡份。","ingredients":[{"ingredient_id":"pork_belly","name":"带皮五花肉","category":"肉禽蛋","amount":350,"unit":"g","scaling_type":"linear","is_optional":false,"is_pantry_staple":false,"substitutes":["猪前腿梅花肉"],"ref_price_per_unit":0.042},{"ingredient_id":"quail_egg","name":"熟鹌鹑蛋","category":"肉禽蛋","amount":8,"unit":"个","scaling_type":"linear","is_optional":true,"is_pantry_staple":false,"substitutes":["水煮鸡蛋","百叶结"],"ref_price_per_unit":0.45},{"ingredient_id":"scallion","name":"小葱","category":"厨房常备调料","amount":15,"unit":"g","scaling_type":"step","is_optional":false,"is_pantry_staple":true,"substitutes":["大葱段"],"ref_price_per_unit":0.015},{"ingredient_id":"ginger","name":"生姜","category":"厨房常备调料","amount":12,"unit":"g","scaling_type":"step","is_optional":false,"is_pantry_staple":true,"substitutes":[],"ref_price_per_unit":0.018},{"ingredient_id":"rock_sugar","name":"黄冰糖","category":"厨房常备调料","amount":22,"unit":"g","scaling_type":"log","is_optional":false,"is_pantry_staple":true,"substitutes":["白砂糖"],"ref_price_per_unit":0.02},{"ingredient_id":"light_soy","name":"生抽","category":"厨房常备调料","amount":20,"unit":"ml","scaling_type":"log","is_optional":false,"is_pantry_staple":true,"substitutes":[],"ref_price_per_unit":0.015}],"steps":[{"step_no":1,"phase":"prep","instruction":"五花肉切 2.5cm 方块，冷水加姜片焯水 5 分钟撇净浮沫沥干。","duration_minutes":7,"is_marinate":false,"timer_seconds":300},{"step_no":2,"phase":"active_fry","instruction":"少油小火炒化冰糖呈琥珀色，下五花肉翻炒上色，冲入足量开水与生抽。","duration_minutes":5,"is_marinate":false,"timer_seconds":240},{"step_no":3,"phase":"parallel_cook","instruction":"转砂锅最小火慢炖 40 分钟（可选鹌鹑蛋最后 15 分钟下），大火收浓汤汁。","duration_minutes":40,"is_marinate":false,"timer_seconds":2400}],"ready_to_cook":{"sku_keyword":"本帮红烧肉预制快手菜 400g","estimated_price":29.9,"platforms":["盒马鲜生","叮咚买菜","小象超市"],"saves_minutes":42},"tips":"务必加开水慢炖，加冷水会让肉质瞬间收紧发柴。"},
+        {"id":"oss_tudouniunan","name":"番茄土豆炖牛腩","cuisine":"北方家常","category":"meat","source_type":"oss","base_servings":2,"taste_score":4.9,"prep_complexity":2,"cook_complexity":2,"lunchbox_friendly":true,"flavor_tags":["酸甜浓郁","暖胃","下饭","耐复热便当"],"calories_per_base_serving":430,"family_tip":"天然酸甜不辣、牛腩软烂，非常适合老人孩子及次日微波炉带饭复热。","ingredients":[{"ingredient_id":"beef_brisket","name":"谷饲牛腩块","category":"肉禽蛋","amount":320,"unit":"g","scaling_type":"linear","is_optional":false,"is_pantry_staple":false,"substitutes":["牛肋条"],"ref_price_per_unit":0.078},{"ingredient_id":"potato","name":"黄心土豆","category":"新鲜蔬菜","amount":220,"unit":"g","scaling_type":"linear","is_optional":false,"is_pantry_staple":false,"substitutes":["山药块","胡萝卜"],"ref_price_per_unit":0.009},{"ingredient_id":"tomato","name":"沙瓤番茄","category":"新鲜蔬菜","amount":250,"unit":"g","scaling_type":"linear","is_optional":false,"is_pantry_staple":false,"substitutes":[],"ref_price_per_unit":0.014},{"ingredient_id":"ginger","name":"生姜","category":"厨房常备调料","amount":12,"unit":"g","scaling_type":"step","is_optional":false,"is_pantry_staple":true,"substitutes":[],"ref_price_per_unit":0.018},{"ingredient_id":"light_soy","name":"生抽","category":"厨房常备调料","amount":20,"unit":"ml","scaling_type":"log","is_optional":false,"is_pantry_staple":true,"substitutes":[],"ref_price_per_unit":0.015}],"steps":[{"step_no":1,"phase":"prep","instruction":"牛腩冷水加姜片焯水 5 分钟温水洗净；番茄切碎丁，土豆切滚刀块。","duration_minutes":8,"is_marinate":false,"timer_seconds":300},{"step_no":2,"phase":"active_fry","instruction":"底油将一半番茄丁炒出浓红沙汁，下牛腩翻炒裹汁，加生抽与开水。","duration_minutes":4,"is_marinate":false,"timer_seconds":240},{"step_no":3,"phase":"parallel_cook","instruction":"转电压力锅或砂锅慢炖 35 分钟（土豆块最后 15 分钟下防化泥）。","duration_minutes":35,"is_marinate":false,"timer_seconds":2100}],"ready_to_cook":{"sku_keyword":"番茄牛腩预制煲 500g","estimated_price":35.8,"platforms":["盒马鲜生","小象超市","叮咚买菜"],"saves_minutes":38},"tips":"洗焯水后的牛腩一定要用温热水。"},
+        {"id":"oss_gongbaojiding","name":"家常宫保鸡丁","cuisine":"川湘菜","category":"meat","source_type":"oss","base_servings":2,"taste_score":4.8,"prep_complexity":3,"cook_complexity":3,"lunchbox_friendly":true,"flavor_tags":["微辣","酸甜","下饭","下酒"],"calories_per_base_serving":360,"family_tip":"一菜两做：鸡丁与糖醋汁炒匀后可先盛出免辣儿童份，余下再投干辣椒段激香。","ingredients":[{"ingredient_id":"chicken_thigh","name":"去骨鸡腿肉","category":"肉禽蛋","amount":260,"unit":"g","scaling_type":"linear","is_optional":false,"is_pantry_staple":false,"substitutes":["鸡胸肉"],"ref_price_per_unit":0.032},{"ingredient_id":"cucumber","name":"黄瓜","category":"新鲜蔬菜","amount":100,"unit":"g","scaling_type":"linear","is_optional":true,"is_pantry_staple":false,"substitutes":["胡萝卜丁","莴笋丁"],"ref_price_per_unit":0.009},{"ingredient_id":"fried_peanuts","name":"酒鬼花生米","category":"豆制品与菌菇","amount":45,"unit":"g","scaling_type":"linear","is_optional":false,"is_pantry_staple":false,"substitutes":["熟腰果"],"ref_price_per_unit":0.045},{"ingredient_id":"scallion","name":"小葱","category":"厨房常备调料","amount":25,"unit":"g","scaling_type":"step","is_optional":false,"is_pantry_staple":true,"substitutes":[],"ref_price_per_unit":0.015},{"ingredient_id":"light_soy","name":"生抽","category":"厨房常备调料","amount":15,"unit":"ml","scaling_type":"log","is_optional":false,"is_pantry_staple":true,"substitutes":[],"ref_price_per_unit":0.015},{"ingredient_id":"vinegar","name":"香醋","category":"厨房常备调料","amount":15,"unit":"ml","scaling_type":"log","is_optional":false,"is_pantry_staple":true,"substitutes":["陈醋"],"ref_price_per_unit":0.012}],"steps":[{"step_no":1,"phase":"prep","instruction":"鸡腿肉切 1.5cm 丁抓生抽淀粉腌制 10 分钟；切葱段并调匀糖醋碗汁。","duration_minutes":6,"is_marinate":true,"timer_seconds":600},{"step_no":2,"phase":"active_fry","instruction":"热锅凉油滑炒鸡丁 90 秒至变色，下黄瓜丁与碗汁大火挂浆，关火拌入花生米。","duration_minutes":4,"is_marinate":false,"timer_seconds":120}],"ready_to_cook":{"sku_keyword":"宫保鸡丁冷藏净菜包 350g","estimated_price":19.9,"platforms":["叮咚买菜","小象超市","盒马鲜生"],"saves_minutes":10},"tips":"花生米务必关火前最后一秒下锅保持酥脆。"},
+        {"id":"oss_qingzhengluyu","name":"广式清蒸鲈鱼","cuisine":"粤菜","category":"meat","source_type":"oss","base_servings":2,"taste_score":4.8,"prep_complexity":1,"cook_complexity":2,"lunchbox_friendly":false,"flavor_tags":["清淡","鲜美","高蛋白","减脂","少油烟"],"calories_per_base_serving":205,"family_tip":"鲈鱼只有一根主刺无细刺，极适合老人与幼童食用。","ingredients":[{"ingredient_id":"sea_bass","name":"鲜活加州鲈鱼(开背)","category":"水产海鲜","amount":500,"unit":"g","scaling_type":"linear","is_optional":false,"is_pantry_staple":false,"substitutes":["多宝鱼","桂花鱼"],"ref_price_per_unit":0.048},{"ingredient_id":"scallion","name":"小葱","category":"厨房常备调料","amount":25,"unit":"g","scaling_type":"step","is_optional":false,"is_pantry_staple":true,"substitutes":[],"ref_price_per_unit":0.015},{"ingredient_id":"ginger","name":"生姜","category":"厨房常备调料","amount":20,"unit":"g","scaling_type":"step","is_optional":false,"is_pantry_staple":true,"substitutes":[],"ref_price_per_unit":0.018},{"ingredient_id":"steamed_fish_soy","name":"蒸鱼豉油","category":"厨房常备调料","amount":25,"unit":"ml","scaling_type":"log","is_optional":false,"is_pantry_staple":true,"substitutes":["生抽+少许糖"],"ref_price_per_unit":0.02}],"steps":[{"step_no":1,"phase":"prep","instruction":"洗净鱼腹黑膜与贴骨血，切葱姜丝泡清水卷曲。","duration_minutes":4,"is_marinate":false,"timer_seconds":180},{"step_no":2,"phase":"parallel_cook","instruction":"蒸锅水大开后入锅大火蒸 8 分钟，关火虚蒸 2 分钟倒掉腥汤。","duration_minutes":10,"is_marinate":false,"timer_seconds":480},{"step_no":3,"phase":"active_fry","instruction":"铺葱姜丝淋蒸鱼豉油，浇一勺热油激香上桌。","duration_minutes":2,"is_marinate":false,"timer_seconds":60}],"ready_to_cook":{"sku_keyword":"免洗开背清蒸鲈鱼净菜 450g","estimated_price":26.8,"platforms":["盒马鲜生","叮咚买菜","小象超市"],"saves_minutes":6},"tips":"不适合隔夜带饭（复热易有鱼腥味），建议现蒸现吃。"},
+        {"id":"priv_kelejichi","name":"私房柠香可乐鸡翅","cuisine":"家常菜","category":"meat","source_type":"private","base_servings":2,"taste_score":4.9,"prep_complexity":1,"cook_complexity":1,"lunchbox_friendly":true,"flavor_tags":["甜咸","零失败","下饭","耐复热便当"],"calories_per_base_serving":385,"family_tip":"小朋友最爱招牌菜，柠檬片去籽后清香解腻不发苦。","ingredients":[{"ingredient_id":"chicken_wings","name":"鸡中翅","category":"肉禽蛋","amount":320,"unit":"g","scaling_type":"linear","is_optional":false,"is_pantry_staple":false,"substitutes":["翅根"],"ref_price_per_unit":0.052},{"ingredient_id":"cola","name":"含糖可乐","category":"厨房常备调料","amount":250,"unit":"ml","scaling_type":"log","is_optional":false,"is_pantry_staple":false,"substitutes":[],"ref_price_per_unit":0.012},{"ingredient_id":"lemon","name":"黄柠檬","category":"新鲜蔬菜","amount":0.5,"unit":"个","scaling_type":"step","is_optional":true,"is_pantry_staple":false,"substitutes":["陈皮丝"],"ref_price_per_unit":2.5},{"ingredient_id":"ginger","name":"生姜","category":"厨房常备调料","amount":10,"unit":"g","scaling_type":"step","is_optional":false,"is_pantry_staple":true,"substitutes":[],"ref_price_per_unit":0.018},{"ingredient_id":"light_soy","name":"生抽","category":"厨房常备调料","amount":15,"unit":"ml","scaling_type":"log","is_optional":false,"is_pantry_staple":true,"substitutes":[],"ref_price_per_unit":0.015}],"steps":[{"step_no":1,"phase":"prep","instruction":"鸡翅背面划两刀，冷水加姜片焯水 3 分钟沥干；柠檬去籽切片。","duration_minutes":5,"is_marinate":false,"timer_seconds":180},{"step_no":2,"phase":"active_fry","instruction":"少油中小火将鸡翅两面煎至金黄焦香，倒入可乐与生抽。","duration_minutes":4,"is_marinate":false,"timer_seconds":240},{"step_no":3,"phase":"parallel_cook","instruction":"盖盖焖煮 12 分钟，最后 1 分钟放柠檬片大火收浓酱汁。","duration_minutes":13,"is_marinate":false,"timer_seconds":720}],"ready_to_cook":null,"tips":"私域秘方：柠檬务必剔除全部果核且出锅前 1 分钟再放。"},
+        {"id":"oss_heizhaoniuliu","name":"黑椒杏鲍菇牛肉粒","cuisine":"粤菜","category":"meat","source_type":"oss","base_servings":2,"taste_score":4.8,"prep_complexity":2,"cook_complexity":2,"lunchbox_friendly":true,"flavor_tags":["黑椒咸鲜","高蛋白","减脂","精致晚餐","耐复热便当"],"calories_per_base_serving":290,"family_tip":"黑胡椒碎可根据孩子接受度减半，杏鲍菇多汁柔嫩近似肉感。","ingredients":[{"ingredient_id":"beef_tenderloin","name":"牛里脊/上脑","category":"肉禽蛋","amount":220,"unit":"g","scaling_type":"linear","is_optional":false,"is_pantry_staple":false,"substitutes":["鸡胸肉丁"],"ref_price_per_unit":0.082},{"ingredient_id":"king_oyster_mushroom","name":"杏鲍菇","category":"豆制品与菌菇","amount":200,"unit":"g","scaling_type":"linear","is_optional":false,"is_pantry_staple":false,"substitutes":["口蘑"],"ref_price_per_unit":0.015},{"ingredient_id":"garlic","name":"大蒜子","category":"厨房常备调料","amount":15,"unit":"g","scaling_type":"step","is_optional":false,"is_pantry_staple":true,"substitutes":[],"ref_price_per_unit":0.018},{"ingredient_id":"oyster_sauce","name":"蚝油","category":"厨房常备调料","amount":15,"unit":"g","scaling_type":"log","is_optional":false,"is_pantry_staple":true,"substitutes":[],"ref_price_per_unit":0.018}],"steps":[{"step_no":1,"phase":"prep","instruction":"牛肉切 2cm 粒加生抽、黑胡椒与一勺油抓匀锁水腌制 10 分钟；杏鲍菇切同尺寸方丁。","duration_minutes":6,"is_marinate":true,"timer_seconds":600},{"step_no":2,"phase":"active_fry","instruction":"先把杏鲍菇丁煎至微黄盛出；大火快煎牛肉粒 90 秒至七分熟，合入杏鲍菇与蚝油翻匀出锅。","duration_minutes":5,"is_marinate":false,"timer_seconds":150}],"ready_to_cook":{"sku_keyword":"黑椒牛肉粒冷藏净菜 300g","estimated_price":29.9,"platforms":["盒马鲜生","小象超市"],"saves_minutes":8},"tips":"牛肉粒入锅先静置煎定型 30 秒再翻面，锁住肉汁不老。"},
+        {"id":"oss_suanrongfensixia","name":"蒜蓉粉丝蒸开背虾","cuisine":"粤菜","category":"meat","source_type":"oss","base_servings":2,"taste_score":4.9,"prep_complexity":3,"cook_complexity":1,"lunchbox_friendly":false,"flavor_tags":["蒜香浓郁","高蛋白","精致晚餐","聚餐硬菜"],"calories_per_base_serving":275,"family_tip":"粉丝吸饱鲜甜虾汁，完全不辣，聚餐摆盘颜值极高。","ingredients":[{"ingredient_id":"fresh_prawns","name":"鲜活基围虾/罗氏虾","category":"水产海鲜","amount":300,"unit":"g","scaling_type":"linear","is_optional":false,"is_pantry_staple":false,"substitutes":["鲜冻大虾仁"],"ref_price_per_unit":0.078},{"ingredient_id":"vermicelli","name":"龙口绿豆粉丝","category":"豆制品与菌菇","amount":60,"unit":"g","scaling_type":"linear","is_optional":false,"is_pantry_staple":false,"substitutes":["金针菇垫底"],"ref_price_per_unit":0.035},{"ingredient_id":"garlic","name":"大蒜子","category":"厨房常备调料","amount":40,"unit":"g","scaling_type":"step","is_optional":false,"is_pantry_staple":true,"substitutes":[],"ref_price_per_unit":0.018},{"ingredient_id":"light_soy","name":"生抽","category":"厨房常备调料","amount":20,"unit":"ml","scaling_type":"log","is_optional":false,"is_pantry_staple":true,"substitutes":[],"ref_price_per_unit":0.015}],"steps":[{"step_no":1,"phase":"prep","instruction":"粉丝温水泡软剪段铺盘底；大虾剪须开背去虾线，蒜末炸一半金蒜混一半生蒜铺虾背。","duration_minutes":10,"is_marinate":true,"timer_seconds":300},{"step_no":2,"phase":"parallel_cook","instruction":"水开入蒸锅大火蒸 5 分钟立即关火，淋生抽撒葱花浇热油。","duration_minutes":6,"is_marinate":false,"timer_seconds":300}],"ready_to_cook":{"sku_keyword":"蒜蓉粉丝开背虾免洗蒸盘 320g","estimated_price":29.8,"platforms":["盒马鲜生","叮咚买菜","小象超市"],"saves_minutes":10},"tips":"水开后严格计时 5 分钟，蒸久虾肉会缩水发粉。"},
+        {"id":"oss_fanqiechaodan","name":"国民番茄炒蛋","cuisine":"家常菜","category":"mixed","source_type":"oss","base_servings":2,"taste_score":4.7,"prep_complexity":1,"cook_complexity":1,"lunchbox_friendly":true,"flavor_tags":["酸甜","快手","下饭","暖胃","耐复热便当"],"calories_per_base_serving":245,"family_tip":"老少咸宜国民菜，汤汁拌米饭一绝。","ingredients":[{"ingredient_id":"tomato","name":"沙瓤番茄","category":"新鲜蔬菜","amount":320,"unit":"g","scaling_type":"linear","is_optional":false,"is_pantry_staple":false,"substitutes":["普罗旺斯番茄"],"ref_price_per_unit":0.014},{"ingredient_id":"egg","name":"鲜鸡蛋","category":"肉禽蛋","amount":3,"unit":"个","scaling_type":"linear","is_optional":false,"is_pantry_staple":false,"substitutes":[],"ref_price_per_unit":0.9},{"ingredient_id":"scallion","name":"小葱","category":"厨房常备调料","amount":10,"unit":"g","scaling_type":"step","is_optional":true,"is_pantry_staple":true,"substitutes":[],"ref_price_per_unit":0.015},{"ingredient_id":"salt","name":"食用盐","category":"厨房常备调料","amount":3,"unit":"g","scaling_type":"log","is_optional":false,"is_pantry_staple":true,"substitutes":[],"ref_price_per_unit":0.005}],"steps":[{"step_no":1,"phase":"prep","instruction":"番茄切块（留四分之一切碎丁更易出红沙），鸡蛋加少盐与一勺水打散。","duration_minutes":3,"is_marinate":false,"timer_seconds":120},{"step_no":2,"phase":"active_fry","instruction":"滑炒蓬松大块鸡蛋盛出；底油炒出番茄浓汁，倒回鸡蛋大火翻匀撒葱花。","duration_minutes":4,"is_marinate":false,"timer_seconds":180}],"ready_to_cook":null,"tips":"蛋液加一小勺清水能让炒蛋蓬松柔嫩。"},
+        {"id":"oss_qingjiaorousi","name":"农家辣椒小炒肉","cuisine":"川湘菜","category":"mixed","source_type":"oss","base_servings":2,"taste_score":4.8,"prep_complexity":2,"cook_complexity":2,"lunchbox_friendly":true,"flavor_tags":["香辣","锅气","下饭","下酒"],"calories_per_base_serving":395,"family_tip":"怕辣可用不辣薄皮菜椒替代一半螺丝椒，保留椒香不烧胃。","ingredients":[{"ingredient_id":"pork_belly","name":"带皮五花肉","category":"肉禽蛋","amount":180,"unit":"g","scaling_type":"linear","is_optional":false,"is_pantry_staple":false,"substitutes":["猪前腿肉"],"ref_price_per_unit":0.042},{"ingredient_id":"screw_pepper","name":"螺丝椒","category":"新鲜蔬菜","amount":200,"unit":"g","scaling_type":"linear","is_optional":false,"is_pantry_staple":false,"substitutes":["不辣菜椒","二荆条"],"ref_price_per_unit":0.016},{"ingredient_id":"garlic","name":"大蒜子","category":"厨房常备调料","amount":20,"unit":"g","scaling_type":"step","is_optional":false,"is_pantry_staple":true,"substitutes":[],"ref_price_per_unit":0.018},{"ingredient_id":"light_soy","name":"生抽","category":"厨房常备调料","amount":15,"unit":"ml","scaling_type":"log","is_optional":false,"is_pantry_staple":true,"substitutes":[],"ref_price_per_unit":0.015}],"steps":[{"step_no":1,"phase":"prep","instruction":"螺丝椒拍扁切滚刀块，五花肉切薄片，大蒜拍扁。","duration_minutes":5,"is_marinate":false,"timer_seconds":240},{"step_no":2,"phase":"active_fry","instruction":"干锅先将螺丝椒煸出虎皮盛出；再煸五花肉出油爆香拍蒜，倒回青椒淋生抽猛火翻炒 30 秒出锅。","duration_minutes":5,"is_marinate":false,"timer_seconds":180}],"ready_to_cook":{"sku_keyword":"农家小炒肉切配净菜 350g","estimated_price":18.8,"platforms":["小象超市","叮咚买菜"],"saves_minutes":6},"tips":"先干煸青椒去水汽，再吸肉油才香。"},
+        {"id":"oss_xilanhuaxiaren","name":"蒜香西兰花炒虾仁","cuisine":"轻食","category":"mixed","source_type":"oss","base_servings":2,"taste_score":4.6,"prep_complexity":2,"cook_complexity":1,"lunchbox_friendly":true,"flavor_tags":["清淡","减脂","高蛋白","快手"],"calories_per_base_serving":190,"family_tip":"高蛋白高膳食纤维，减脂期与长身体儿童均宜。","ingredients":[{"ingredient_id":"shrimp_meat","name":"鲜冻大虾仁","category":"水产海鲜","amount":180,"unit":"g","scaling_type":"linear","is_optional":false,"is_pantry_staple":false,"substitutes":["鸡胸肉片"],"ref_price_per_unit":0.075},{"ingredient_id":"broccoli","name":"西兰花","category":"新鲜蔬菜","amount":260,"unit":"g","scaling_type":"linear","is_optional":false,"is_pantry_staple":false,"substitutes":["荷兰豆","芦笋"],"ref_price_per_unit":0.015},{"ingredient_id":"carrot","name":"胡萝卜","category":"新鲜蔬菜","amount":40,"unit":"g","scaling_type":"linear","is_optional":true,"is_pantry_staple":false,"substitutes":["口蘑片"],"ref_price_per_unit":0.008},{"ingredient_id":"garlic","name":"大蒜子","category":"厨房常备调料","amount":15,"unit":"g","scaling_type":"step","is_optional":false,"is_pantry_staple":true,"substitutes":[],"ref_price_per_unit":0.018},{"ingredient_id":"salt","name":"食用盐","category":"厨房常备调料","amount":2.5,"unit":"g","scaling_type":"log","is_optional":false,"is_pantry_staple":true,"substitutes":[],"ref_price_per_unit":0.005}],"steps":[{"step_no":1,"phase":"prep","instruction":"虾仁吸干水分加黑胡椒抓腌 5 分钟；西兰花剪小朵沸水焯烫 60 秒捞出。","duration_minutes":6,"is_marinate":true,"timer_seconds":60},{"step_no":2,"phase":"active_fry","instruction":"少油爆香蒜末煎红虾仁，倒入西兰花胡萝卜加盐大火快炒 45 秒出锅。","duration_minutes":3,"is_marinate":false,"timer_seconds":90}],"ready_to_cook":null,"tips":"西兰花焯水别超 60 秒，保持翠绿脆爽。"},
+        {"id":"oss_muxurou","name":"地道家常木须肉","cuisine":"北方家常","category":"mixed","source_type":"oss","base_servings":2,"taste_score":4.7,"prep_complexity":2,"cook_complexity":2,"lunchbox_friendly":true,"flavor_tags":["咸鲜","营养均衡","下饭","耐复热便当"],"calories_per_base_serving":310,"family_tip":"一盘集齐肉、蛋、菌菇与蔬菜，不辣咸香。","ingredients":[{"ingredient_id":"pork_loin","name":"猪里脊肉","category":"肉禽蛋","amount":150,"unit":"g","scaling_type":"linear","is_optional":false,"is_pantry_staple":false,"substitutes":["猪前腿瘦肉"],"ref_price_per_unit":0.042},{"ingredient_id":"egg","name":"鲜鸡蛋","category":"肉禽蛋","amount":2,"unit":"个","scaling_type":"linear","is_optional":false,"is_pantry_staple":false,"substitutes":[],"ref_price_per_unit":0.9},{"ingredient_id":"cucumber","name":"黄瓜","category":"新鲜蔬菜","amount":140,"unit":"g","scaling_type":"linear","is_optional":false,"is_pantry_staple":false,"substitutes":["西葫芦片"],"ref_price_per_unit":0.009},{"ingredient_id":"wood_ear","name":"干黑木耳","category":"豆制品与菌菇","amount":12,"unit":"g","scaling_type":"step","is_optional":false,"is_pantry_staple":false,"substitutes":["鲜木耳 80g"],"ref_price_per_unit":0.16},{"ingredient_id":"light_soy","name":"生抽","category":"厨房常备调料","amount":15,"unit":"ml","scaling_type":"log","is_optional":false,"is_pantry_staple":true,"substitutes":[],"ref_price_per_unit":0.015}],"steps":[{"step_no":1,"phase":"prep","instruction":"干木耳温水加一勺面粉快速泡发 8 分钟洗净；里脊切片抓生抽腌制，黄瓜切菱形片。","duration_minutes":8,"is_marinate":true,"timer_seconds":480},{"step_no":2,"phase":"active_fry","instruction":"先炒散鸡蛋盛出；滑炒肉片变色下木耳黄瓜片淋生抽翻炒 1 分钟，倒回鸡蛋颠匀出锅。","duration_minutes":4,"is_marinate":false,"timer_seconds":150}],"ready_to_cook":null,"tips":"温水加少许面粉摇晃泡木耳，5~8分钟即可泡发且吸附泥沙。"},
+        {"id":"priv_huotuichaofan","name":"私房包菜鸡蛋火腿快手焖饭","cuisine":"家常菜","category":"mixed","source_type":"private","base_servings":2,"taste_score":4.7,"prep_complexity":1,"cook_complexity":1,"lunchbox_friendly":true,"flavor_tags":["快手","清冰箱神器","一锅出","耐复热便当"],"calories_per_base_serving":340,"family_tip":"一锅连菜带主食全搞定，少洗两个盘子。","ingredients":[{"ingredient_id":"cabbage","name":"牛心包菜","category":"新鲜蔬菜","amount":220,"unit":"g","scaling_type":"linear","is_optional":false,"is_pantry_staple":false,"substitutes":["上海青","豆角丁"],"ref_price_per_unit":0.008},{"ingredient_id":"egg","name":"鲜鸡蛋","category":"肉禽蛋","amount":2,"unit":"个","scaling_type":"linear","is_optional":false,"is_pantry_staple":false,"substitutes":[],"ref_price_per_unit":0.9},{"ingredient_id":"ham_sausage","name":"精肉火腿/午餐肉","category":"肉禽蛋","amount":120,"unit":"g","scaling_type":"linear","is_optional":true,"is_pantry_staple":false,"substitutes":["广式腊肠"],"ref_price_per_unit":0.038},{"ingredient_id":"light_soy","name":"生抽","category":"厨房常备调料","amount":18,"unit":"ml","scaling_type":"log","is_optional":false,"is_pantry_staple":true,"substitutes":[],"ref_price_per_unit":0.015}],"steps":[{"step_no":1,"phase":"prep","instruction":"包菜切粗丝，火腿切丁，鸡蛋打散。","duration_minutes":3,"is_marinate":false,"timer_seconds":120},{"step_no":2,"phase":"active_fry","instruction":"炒散鸡蛋与火腿丁爆香，下包菜丝炒软淋生抽蚝油，可直接盖浇米饭或拌入剩米饭大火翻炒 2 分钟。","duration_minutes":4,"is_marinate":false,"timer_seconds":120}],"ready_to_cook":null,"tips":"清冰箱半颗包菜与剩饭的最佳归宿。"},
+        {"id":"oss_suanrongshengcai","name":"蒜蓉蚝油白灼生菜","cuisine":"粤菜","category":"veg","source_type":"oss","base_servings":2,"taste_score":4.6,"prep_complexity":1,"cook_complexity":1,"lunchbox_friendly":false,"flavor_tags":["清淡","解腻","快手","减脂","素菜"],"calories_per_base_serving":95,"family_tip":"脆嫩爽口，适合搭配红烧肉等浓味硬菜解腻。","ingredients":[{"ingredient_id":"lettuce","name":"球生菜/罗马生菜","category":"新鲜蔬菜","amount":300,"unit":"g","scaling_type":"linear","is_optional":false,"is_pantry_staple":false,"substitutes":["油麦菜","广东菜心"],"ref_price_per_unit":0.011},{"ingredient_id":"garlic","name":"大蒜子","category":"厨房常备调料","amount":20,"unit":"g","scaling_type":"step","is_optional":false,"is_pantry_staple":true,"substitutes":[],"ref_price_per_unit":0.018},{"ingredient_id":"oyster_sauce","name":"蚝油","category":"厨房常备调料","amount":15,"unit":"g","scaling_type":"log","is_optional":false,"is_pantry_staple":true,"substitutes":[],"ref_price_per_unit":0.018}],"steps":[{"step_no":1,"phase":"prep","instruction":"生菜洗净手撕大块，大蒜剁成细末。","duration_minutes":3,"is_marinate":false,"timer_seconds":120},{"step_no":2,"phase":"active_fry","instruction":"沸水滴少许油烫生菜 20 秒立即捞出；爆香蒜末加蚝油清水勾薄芡浇在生菜上。","duration_minutes":3,"is_marinate":false,"timer_seconds":20}],"ready_to_cook":null,"tips":"绿叶烫菜隔夜易发黄且产生亚硝酸盐，便当模式会自动为您过滤此菜。"},
+        {"id":"oss_shousibaocai","name":"干锅风味手撕包菜","cuisine":"川湘菜","category":"veg","source_type":"oss","base_servings":2,"taste_score":4.7,"prep_complexity":1,"cook_complexity":2,"lunchbox_friendly":true,"flavor_tags":["爽脆","微辣","下饭","素菜"],"calories_per_base_serving":140,"family_tip":"不放干辣椒改放少许糖提鲜即为江浙清甜手撕包菜。","ingredients":[{"ingredient_id":"cabbage","name":"牛心包菜","category":"新鲜蔬菜","amount":320,"unit":"g","scaling_type":"linear","is_optional":false,"is_pantry_staple":false,"substitutes":["娃娃菜"],"ref_price_per_unit":0.008},{"ingredient_id":"garlic","name":"大蒜子","category":"厨房常备调料","amount":15,"unit":"g","scaling_type":"step","is_optional":false,"is_pantry_staple":true,"substitutes":[],"ref_price_per_unit":0.018},{"ingredient_id":"light_soy","name":"生抽","category":"厨房常备调料","amount":15,"unit":"ml","scaling_type":"log","is_optional":false,"is_pantry_staple":true,"substitutes":[],"ref_price_per_unit":0.015},{"ingredient_id":"vinegar","name":"香醋","category":"厨房常备调料","amount":8,"unit":"ml","scaling_type":"log","is_optional":true,"is_pantry_staple":true,"substitutes":[],"ref_price_per_unit":0.012}],"steps":[{"step_no":1,"phase":"prep","instruction":"包菜去硬梗手撕大片，彻底甩干水分。","duration_minutes":4,"is_marinate":false,"timer_seconds":120},{"step_no":2,"phase":"active_fry","instruction":"热油爆香蒜片，大火快炒包菜 90 秒，沿锅边淋生抽陈醋激香出锅。","duration_minutes":3,"is_marinate":false,"timer_seconds":90}],"ready_to_cook":null,"tips":"包菜耐热不易黄，适合带饭便当。"},
+        {"id":"oss_mapodoufu","name":"鲜香家常麻婆豆腐","cuisine":"川湘菜","category":"veg","source_type":"oss","base_servings":2,"taste_score":4.8,"prep_complexity":1,"cook_complexity":2,"lunchbox_friendly":true,"flavor_tags":["微辣","嫩滑","下饭","低成本","耐复热便当"],"calories_per_base_serving":210,"family_tip":"一菜两做：用生抽蚝油替代豆瓣酱即为咸鲜白玉肉沫豆腐，宝宝超爱拌饭。","ingredients":[{"ingredient_id":"soft_tofu","name":"嫩豆腐","category":"豆制品与菌菇","amount":350,"unit":"g","scaling_type":"linear","is_optional":false,"is_pantry_staple":false,"substitutes":["北豆腐","内酯豆腐"],"ref_price_per_unit":0.009},{"ingredient_id":"minced_pork","name":"猪瘦肉末","category":"肉禽蛋","amount":50,"unit":"g","scaling_type":"linear","is_optional":true,"is_pantry_staple":false,"substitutes":["香菇碎(纯素)"],"ref_price_per_unit":0.04},{"ingredient_id":"doubanjiang","name":"郫县豆瓣酱","category":"厨房常备调料","amount":18,"unit":"g","scaling_type":"log","is_optional":false,"is_pantry_staple":true,"substitutes":[],"ref_price_per_unit":0.025},{"ingredient_id":"scallion","name":"小葱","category":"厨房常备调料","amount":10,"unit":"g","scaling_type":"step","is_optional":false,"is_pantry_staple":true,"substitutes":[],"ref_price_per_unit":0.015}],"steps":[{"step_no":1,"phase":"prep","instruction":"嫩豆腐切 2cm 方块入淡盐水焯烫 60 秒去豆腥防碎。","duration_minutes":4,"is_marinate":false,"timer_seconds":60},{"step_no":2,"phase":"active_fry","instruction":"炒香可选肉末与豆瓣酱出红油，加半碗热水滑入豆腐咕嘟 3 分钟，淋水淀粉勾芡撒葱花。","duration_minutes":5,"is_marinate":false,"timer_seconds":180}],"ready_to_cook":null,"tips":"用勺背轻推代替铲子翻炒，豆腐完整不碎。"},
+        {"id":"oss_suanlatudousi","name":"脆爽酸辣土豆丝","cuisine":"北方家常","category":"veg","source_type":"oss","base_servings":2,"taste_score":4.7,"prep_complexity":3,"cook_complexity":2,"lunchbox_friendly":true,"flavor_tags":["酸辣","爽脆","下饭","极致省钱","素菜"],"calories_per_base_serving":155,"family_tip":"不放干辣椒只放香醋与青椒丝即为醋溜土豆丝。","ingredients":[{"ingredient_id":"potato","name":"黄心土豆","category":"新鲜蔬菜","amount":350,"unit":"g","scaling_type":"linear","is_optional":false,"is_pantry_staple":false,"substitutes":["绿豆芽"],"ref_price_per_unit":0.009},{"ingredient_id":"screw_pepper","name":"螺丝椒","category":"新鲜蔬菜","amount":40,"unit":"g","scaling_type":"step","is_optional":true,"is_pantry_staple":false,"substitutes":["胡萝卜丝"],"ref_price_per_unit":0.016},{"ingredient_id":"vinegar","name":"香醋","category":"厨房常备调料","amount":18,"unit":"ml","scaling_type":"log","is_optional":false,"is_pantry_staple":true,"substitutes":["白醋"],"ref_price_per_unit":0.012},{"ingredient_id":"salt","name":"食用盐","category":"厨房常备调料","amount":3,"unit":"g","scaling_type":"log","is_optional":false,"is_pantry_staple":true,"substitutes":[],"ref_price_per_unit":0.005}],"steps":[{"step_no":1,"phase":"prep","instruction":"土豆切细丝（或擦丝器擦粗丝），清水淘洗两遍洗掉表面多余淀粉沥干。","duration_minutes":6,"is_marinate":false,"timer_seconds":180},{"step_no":2,"phase":"active_fry","instruction":"大火热油爆香蒜末，下土豆丝淋入一半香醋猛火快炒 90 秒，出锅前加盐与剩余香醋兜匀。","duration_minutes":3,"is_marinate":false,"timer_seconds":90}],"ready_to_cook":{"sku_keyword":"免切鲜切土豆丝净菜 300g","estimated_price":4.9,"platforms":["叮咚买菜","小象超市"],"saves_minutes":6},"tips":"分两次烹醋：第一次入锅脆爽，第二次出锅提香。"},
+        {"id":"oss_荷塘小炒","name":"清甜荷塘小炒","cuisine":"轻食","category":"veg","source_type":"oss","base_servings":2,"taste_score":4.6,"prep_complexity":2,"cook_complexity":1,"lunchbox_friendly":true,"flavor_tags":["清淡","减脂","高颜值","素菜","耐复热便当"],"calories_per_base_serving":120,"family_tip":"色彩缤纷清甜脆嫩，全年龄段健康素菜。","ingredients":[{"ingredient_id":"lotus_root","name":"脆莲藕","category":"新鲜蔬菜","amount":160,"unit":"g","scaling_type":"linear","is_optional":false,"is_pantry_staple":false,"substitutes":["山药片"],"ref_price_per_unit":0.016},{"ingredient_id":"snow_peas","name":"荷兰豆","category":"新鲜蔬菜","amount":120,"unit":"g","scaling_type":"linear","is_optional":false,"is_pantry_staple":false,"substitutes":["西芹片"],"ref_price_per_unit":0.028},{"ingredient_id":"wood_ear","name":"干黑木耳","category":"豆制品与菌菇","amount":8,"unit":"g","scaling_type":"step","is_optional":false,"is_pantry_staple":false,"substitutes":[],"ref_price_per_unit":0.16},{"ingredient_id":"carrot","name":"胡萝卜","category":"新鲜蔬菜","amount":40,"unit":"g","scaling_type":"linear","is_optional":true,"is_pantry_staple":false,"substitutes":[],"ref_price_per_unit":0.008},{"ingredient_id":"salt","name":"食用盐","category":"厨房常备调料","amount":2.5,"unit":"g","scaling_type":"log","is_optional":false,"is_pantry_staple":true,"substitutes":[],"ref_price_per_unit":0.005}],"steps":[{"step_no":1,"phase":"prep","instruction":"木耳泡发，莲藕切薄片、荷兰豆掐筋，一同沸水焯烫 45 秒捞出。","duration_minutes":7,"is_marinate":true,"timer_seconds":45},{"step_no":2,"phase":"active_fry","instruction":"少油爆香蒜片，下全部食材加盐大火翻炒 45 秒淋薄水淀粉亮油出锅。","duration_minutes":2,"is_marinate":false,"timer_seconds":60}],"ready_to_cook":{"sku_keyword":"荷塘月色什锦净菜拼盘 350g","estimated_price":12.8,"platforms":["盒马鲜生","叮咚买菜","小象超市"],"saves_minutes":7},"tips":"焯水时加几滴油和白醋，藕片洁白荷兰豆翠绿。"},
+        {"id":"priv_yumipaigutang","name":"私房甜玉米胡萝卜排骨汤","cuisine":"粤菜","category":"soup","source_type":"private","base_servings":2,"taste_score":4.9,"prep_complexity":2,"cook_complexity":1,"lunchbox_friendly":true,"flavor_tags":["清淡","暖胃","清甜","汤煲"],"calories_per_base_serving":275,"family_tip":"天然清甜暖胃，女性生理期、秋冬降温及儿童补钙首选汤品。","ingredients":[{"ingredient_id":"pork_ribs","name":"猪精肋排(剁段)","category":"肉禽蛋","amount":300,"unit":"g","scaling_type":"linear","is_optional":false,"is_pantry_staple":false,"substitutes":["猪筒骨","鲜鸡块"],"ref_price_per_unit":0.058},{"ingredient_id":"sweet_corn","name":"水果甜玉米","category":"新鲜蔬菜","amount":220,"unit":"g","scaling_type":"linear","is_optional":false,"is_pantry_staple":false,"substitutes":["铁棍山药"],"ref_price_per_unit":0.016},{"ingredient_id":"carrot","name":"胡萝卜","category":"新鲜蔬菜","amount":120,"unit":"g","scaling_type":"linear","is_optional":true,"is_pantry_staple":false,"substitutes":["马蹄"],"ref_price_per_unit":0.008},{"ingredient_id":"ginger","name":"生姜","category":"厨房常备调料","amount":10,"unit":"g","scaling_type":"step","is_optional":false,"is_pantry_staple":true,"substitutes":[],"ref_price_per_unit":0.018},{"ingredient_id":"salt","name":"食用盐","category":"厨房常备调料","amount":3,"unit":"g","scaling_type":"log","is_optional":false,"is_pantry_staple":true,"substitutes":[],"ref_price_per_unit":0.005}],"steps":[{"step_no":1,"phase":"prep","instruction":"肋排冷水加姜片焯水 4 分钟洗净；甜玉米与胡萝卜切块。","duration_minutes":6,"is_marinate":false,"timer_seconds":240},{"step_no":2,"phase":"parallel_cook","instruction":"全部食材入砂锅/电压力锅加开水慢煲 35 分钟，出锅前调盐。","duration_minutes":35,"is_marinate":false,"timer_seconds":2100}],"ready_to_cook":{"sku_keyword":"玉米排骨汤煲汤净菜组合 550g","estimated_price":28.9,"platforms":["盒马鲜生","叮咚买菜"],"saves_minutes":8},"tips":"出锅前再放盐，汤色清亮肉质嫩。"},
+        {"id":"oss_fanqiedoufujuntang","name":"番茄白玉菇嫩豆腐汤","cuisine":"轻食","category":"soup","source_type":"oss","base_servings":2,"taste_score":4.7,"prep_complexity":1,"cook_complexity":1,"lunchbox_friendly":true,"flavor_tags":["酸甜开胃","暖胃","减脂","快手","汤煲"],"calories_per_base_serving":115,"family_tip":"暖胃低脂高钙，没胃口时喝一碗立刻舒坦。","ingredients":[{"ingredient_id":"tomato","name":"沙瓤番茄","category":"新鲜蔬菜","amount":200,"unit":"g","scaling_type":"linear","is_optional":false,"is_pantry_staple":false,"substitutes":[],"ref_price_per_unit":0.014},{"ingredient_id":"soft_tofu","name":"嫩豆腐","category":"豆制品与菌菇","amount":200,"unit":"g","scaling_type":"linear","is_optional":false,"is_pantry_staple":false,"substitutes":["内酯豆腐"],"ref_price_per_unit":0.009},{"ingredient_id":"shimeji_mushroom","name":"白玉菇/金针菇","category":"豆制品与菌菇","amount":120,"unit":"g","scaling_type":"linear","is_optional":true,"is_pantry_staple":false,"substitutes":["海鲜菇"],"ref_price_per_unit":0.018},{"ingredient_id":"salt","name":"食用盐","category":"厨房常备调料","amount":2.5,"unit":"g","scaling_type":"log","is_optional":false,"is_pantry_staple":true,"substitutes":[],"ref_price_per_unit":0.005}],"steps":[{"step_no":1,"phase":"prep","instruction":"番茄切小丁，嫩豆腐切块，白玉菇洗净去根。","duration_minutes":3,"is_marinate":false,"timer_seconds":120},{"step_no":2,"phase":"parallel_cook","instruction":"汤锅少油炒软番茄丁出浓汁，冲入 500ml 开水下菌菇与豆腐中火煮 6 分钟加盐葱花。","duration_minutes":7,"is_marinate":false,"timer_seconds":360}],"ready_to_cook":null,"tips":"菌菇自带天然谷氨酸鲜味，无需放鸡精。"},
+        {"id":"oss_zicaidanhuatang","name":"虾皮紫菜蛋花汤","cuisine":"家常菜","category":"soup","source_type":"oss","base_servings":2,"taste_score":4.5,"prep_complexity":1,"cook_complexity":1,"lunchbox_friendly":false,"flavor_tags":["鲜美","快手","清淡","汤煲"],"calories_per_base_serving":85,"family_tip":"3 分钟极速汤品，虾皮富含天然钙质。","ingredients":[{"ingredient_id":"seaweed","name":"头水免洗紫菜","category":"豆制品与菌菇","amount":10,"unit":"g","scaling_type":"step","is_optional":false,"is_pantry_staple":false,"substitutes":["裙带菜"],"ref_price_per_unit":0.25},{"ingredient_id":"egg","name":"鲜鸡蛋","category":"肉禽蛋","amount":1,"unit":"个","scaling_type":"step","is_optional":false,"is_pantry_staple":false,"substitutes":[],"ref_price_per_unit":0.9},{"ingredient_id":"salt","name":"食用盐","category":"厨房常备调料","amount":2,"unit":"g","scaling_type":"log","is_optional":false,"is_pantry_staple":true,"substitutes":[],"ref_price_per_unit":0.005}],"steps":[{"step_no":1,"phase":"prep","instruction":"紫菜撕碎入汤碗，鸡蛋打散。","duration_minutes":1,"is_marinate":false,"timer_seconds":60},{"step_no":2,"phase":"parallel_cook","instruction":"汤锅水开下紫菜煮 1 分钟，关小火转圈淋蛋液静置 5 秒成薄透蛋花。","duration_minutes":3,"is_marinate":false,"timer_seconds":60}],"ready_to_cook":null,"tips":"淋蛋液时保持水微沸不翻滚，蛋花漂亮汤不浑。"}
+      ];
+
+      const DEFAULT_PRESETS = [
+        { id: 'quick_workday', name: '工作日快手', icon: '⚡', tagline: '25分钟两菜一汤，下班开火不纠结', servings: 2, meat_ratio: 0.5, max_prep_complexity: 2, max_cook_complexity: 2, budget_per_meal: 45, lunchbox_only: false, preferred_flavors: ['快手', '下饭'] },
+        { id: 'couple_dinner', name: '二人精致晚餐', icon: '🕯️', tagline: '仪式感拉满的双人烛光微醺食光', servings: 2, meat_ratio: 0.6, max_prep_complexity: 3, max_cook_complexity: 3, budget_per_meal: 88, lunchbox_only: false, preferred_flavors: ['精致晚餐', '鲜美'] },
+        { id: 'lunchbox', name: '打工人带饭便当', icon: '🍱', tagline: '严选耐复热菜品，自动过滤易黄绿叶菜与蒸鱼', servings: 1, meat_ratio: 0.5, max_prep_complexity: 2, max_cook_complexity: 2, budget_per_meal: 35, lunchbox_only: true, preferred_flavors: ['耐复热便当', '下饭'] },
+        { id: 'light_fit', name: '控卡高蛋白轻食', icon: '🥗', tagline: '高蛋白低热量，吃饱享瘦无负担', servings: 1, meat_ratio: 0.5, max_prep_complexity: 2, max_cook_complexity: 2, budget_per_meal: 45, lunchbox_only: false, preferred_flavors: ['减脂', '清淡', '高蛋白'] },
+        { id: 'clear_fridge', name: '清冰箱防浪费', icon: '🧊', tagline: '优先匹配冰箱余料，免买直减买菜账单', servings: 2, meat_ratio: 0.5, max_prep_complexity: 3, max_cook_complexity: 3, budget_per_meal: 40, lunchbox_only: false, preferred_flavors: ['快手', '下饭'] }
+      ];
+
+      const DEFAULT_LLM_PROVIDERS = [
+        { provider_id: 'agy_pool', name: 'AGY 号池反代网关', base_url: 'http://127.0.0.1:8317/v1', default_fast_model: 'gemini-2.5-flash', default_vision_model: 'gemini-2.5-pro' },
+        { provider_id: 'codex_pool', name: 'Codex 号池反代网关', base_url: 'http://127.0.0.1:8318/v1', default_fast_model: 'codex-mini-latest', default_vision_model: 'gpt-4o' },
+        { provider_id: 'deepseek', name: 'DeepSeek 官方', base_url: 'https://api.deepseek.com/v1', default_fast_model: 'deepseek-chat', default_vision_model: 'deepseek-chat' },
+        { provider_id: 'qwen', name: '阿里云百炼通义千问', base_url: 'https://dashscope.aliyuncs.com/compatible-mode/v1', default_fast_model: 'qwen-plus', default_vision_model: 'qwen-vl-plus' },
+        { provider_id: 'doubao', name: '火山方舟豆包', base_url: 'https://ark.cn-beijing.volces.com/api/v3', default_fast_model: 'doubao-pro-32k', default_vision_model: 'doubao-vision-pro-32k' },
+        { provider_id: 'zhipu', name: '智谱清言 GLM', base_url: 'https://open.bigmodel.cn/api/paas/v4', default_fast_model: 'glm-4-flash', default_vision_model: 'glm-4v-flash' },
+        { provider_id: 'kimi', name: 'Moonshot Kimi', base_url: 'https://api.moonshot.cn/v1', default_fast_model: 'moonshot-v1-8k', default_vision_model: 'moonshot-v1-8k' },
+        { provider_id: 'ollama', name: '本地 Ollama 免Key引擎', base_url: 'http://127.0.0.1:11434/v1', default_fast_model: 'qwen2.5:7b', default_vision_model: 'llava' }
+      ];
+
+      /* ---------- 2. Application Reactive State ---------- */
+      const state = {
+        online: false,
+        apiBase: '',
+        bootTs: Date.now(),
+        localReqCount: 0,
+        customRecipes: [],
+
+        presets: DEFAULT_PRESETS.slice(),
+        activePresetId: 'quick_workday',
+        mode: 'daily',
+        servings: 2,
+        meatRatio: 0.5,
+        maxComplexity: 2,
+        budgetPerMeal: 45,
+        lunchboxOnly: false,
+        preferredFlavors: ['快手', '下饭'],
+
+        pantryIngredients: ['番茄', '鸡蛋'],
+        excludedIngredients: [],
+        likedRecipeIds: ['priv_kelejichi'],
+        cityTierFactor: 1.0,
+        cityName: '标准城市生活圈',
+
+        days: [],
+        timeline: null,
+        grocery: null,
+        readyToCookIds: [],
+        excludePantryStaples: true,
+        expandedDishIds: {},
+        checkedGroceryIds: {},
+
+        activeStepIdx: 0,
+        timerSeconds: 180,
+        timerRunning: false,
+        timerHandle: null,
+        checkinRating: 5,
+
+        llmStatus: {
+          active_provider: 'deepseek',
+          base_url: 'https://api.deepseek.com/v1',
+          fast_model: 'deepseek-chat',
+          vision_model: 'deepseek-chat',
+          has_api_key: false,
+          dispatch_mode: 'smart_fallback',
+          available_providers: DEFAULT_LLM_PROVIDERS
+        },
+        selectedProviderId: 'deepseek',
+        logSummary: { total_meals: 0, total_spent: 0, estimated_takeout_saved: 0, avg_calories_per_meal: 0, logs: [] },
+        metrics: null
+      };
+
+      try {
+        const savedLogs = JSON.parse(localStorage.getItem('jrsg_offline_logs') || '[]');
+        if (Array.isArray(savedLogs) && savedLogs.length) {
+          recomputeOfflineSummary(savedLogs);
+        }
+      } catch (_) {}
+
+      /* ---------- 3. Client-Side V1 Fallback Engine (Mirrors backend/app/engine.py & llm.py) ---------- */
+      const SYNONYMS = { '西红柿': '番茄', '马铃薯': '土豆', '圆白菜': '包菜', '卷心菜': '包菜' };
+      const DAY_LABELS = ['周一', '周二', '周三', '周四', '周五', '周六', '周日'];
+      const FRY_RANK = { veg: 0, soup: 1, mixed: 2, meat: 3 };
+
+      function normKw(kw) {
+        const s = String(kw || '').trim();
+        return SYNONYMS[s] || s;
+      }
+
+      function matchesAny(name, list) {
+        return (list || []).some(raw => {
+          const kw = normKw(raw);
+          return kw && (name.includes(kw) || kw.includes(name));
+        });
+      }
+
+      function scaleFactor(type, r) {
+        if (type === 'linear') return Math.pow(r, 0.92);
+        if (type === 'step') {
+          if (r <= 1.0) return 1.0;
+          if (r <= 1.5) return 1.5;
+          if (r <= 2.5) return 2.0;
+          return 2.5;
+        }
+        return r >= 1.0 ? 1.0 + 0.65 * Math.log(r) : Math.max(0.65, r);
+      }
+
+      function allLocalRecipes() {
+        const map = new Map();
+        SEED_RECIPES.forEach(r => map.set(r.id, r));
+        state.customRecipes.forEach(r => map.set(r.id, r));
+        return Array.from(map.values());
+      }
+
+      function localScaleRecipe(recipe, servings, factor, useRtc, pantry) {
+        const r = servings / recipe.base_servings;
+        const fridgeMatched = [];
+        const scaledIngs = recipe.ingredients.map(ing => {
+          const amt = Number((ing.amount * scaleFactor(ing.scaling_type, r)).toFixed(1));
+          const inFridge = matchesAny(ing.name, pantry);
+          const cost = Number((amt * ing.ref_price_per_unit * factor).toFixed(2));
+          if (inFridge && !fridgeMatched.includes(ing.name)) fridgeMatched.push(ing.name);
+          return Object.assign({}, ing, { scaled_amount: amt, estimated_cost: cost, in_fridge: inFridge });
+        });
+
+        const rtcActive = Boolean(useRtc && recipe.ready_to_cook);
+        const rawMin = Number(recipe.steps.reduce((s, st) => s + st.duration_minutes, 0).toFixed(1));
+        let dishCost, totalMin;
+        if (rtcActive && recipe.ready_to_cook) {
+          dishCost = Number((recipe.ready_to_cook.estimated_price * Math.max(1, r) * factor).toFixed(2));
+          totalMin = Number(Math.max(3, rawMin - recipe.ready_to_cook.saves_minutes).toFixed(1));
+        } else {
+          dishCost = Number(scaledIngs.reduce((s, i) => s + (!i.is_pantry_staple && !i.in_fridge ? i.estimated_cost : 0), 0).toFixed(2));
+          totalMin = rawMin;
+        }
+
+        const hasFry = recipe.steps.some(s => s.phase === 'active_fry');
+        return {
+          recipe_id: recipe.id,
+          name: recipe.name,
+          cuisine: recipe.cuisine,
+          category: recipe.category,
+          source_type: recipe.source_type,
+          taste_score: recipe.taste_score,
+          prep_complexity: recipe.prep_complexity,
+          cook_complexity: recipe.cook_complexity,
+          lunchbox_friendly: recipe.lunchbox_friendly,
+          flavor_tags: recipe.flavor_tags,
+          servings: servings,
+          estimated_dish_cost: dishCost,
+          total_calories: Math.round(recipe.calories_per_base_serving * servings),
+          total_time_minutes: totalMin,
+          use_ready_to_cook: rtcActive,
+          ready_to_cook: recipe.ready_to_cook,
+          wok_warning: (servings >= 5 && hasFry) ? ('当前 ' + servings + ' 人份食材量较大，建议「' + recipe.name + '」分两锅猛火快炒以保持锅气。') : null,
+          family_tip: recipe.family_tip,
+          tips: recipe.tips,
+          fridge_matched_items: fridgeMatched,
+          ingredients: scaledIngs,
+          steps: recipe.steps
+        };
+      }
+
+      function localBuildTimeline(recipeIds, servings, rtcIds) {
+        const byId = {};
+        allLocalRecipes().forEach(r => { byId[r.id] = r; });
+        const rtcSet = new Set(rtcIds || []);
+        const selected = recipeIds.map(id => byId[id]).filter(Boolean);
+        const rawTasks = [];
+
+        selected.forEach(r => {
+          if (rtcSet.has(r.id) && r.ready_to_cook) {
+            const rawDur = r.steps.reduce((s, x) => s + x.duration_minutes, 0);
+            const fastDur = Math.max(3, Number((rawDur - r.ready_to_cook.saves_minutes).toFixed(1)));
+            rawTasks.push([r, { step_no: 1, phase: 'active_fry', instruction: '拆封净菜/预制包【' + r.ready_to_cook.sku_keyword + '】快速复热出锅。', duration_minutes: fastDur, is_marinate: false, timer_seconds: Math.round(fastDur * 60) }]);
+          } else {
+            r.steps.forEach(s => rawTasks.push([r, s]));
+          }
+        });
+
+        const serialTotal = Number(rawTasks.reduce((a, pair) => a + pair[1].duration_minutes, 0).toFixed(1));
+        const marinate = rawTasks.filter(p => p[1].is_marinate);
+        const parallel = rawTasks.filter(p => !p[1].is_marinate && p[1].phase === 'parallel_cook').sort((a, b) => b[1].duration_minutes - a[1].duration_minutes);
+        const prep = rawTasks.filter(p => !p[1].is_marinate && p[1].phase === 'prep');
+        const fry = rawTasks.filter(p => !p[1].is_marinate && p[1].phase === 'active_fry').sort((a, b) => (FRY_RANK[a[0].category] - FRY_RANK[b[0].category]) || (a[1].step_no - b[1].step_no));
+
+        const ordered = [].concat(marinate, parallel, prep, fry);
+        let cursor = 0, maxEnd = 0;
+        const nodes = ordered.map((pair, idx) => {
+          const r = pair[0], s = pair[1];
+          const startM = Number(cursor.toFixed(1));
+          const endM = Number((startM + s.duration_minutes).toFixed(1));
+          maxEnd = Math.max(maxEnd, endM);
+          let label = '猛火快炒', hint = null;
+          if (s.is_marinate) {
+            label = '提前腌泡';
+            cursor += Number((s.duration_minutes * (ordered.length > 1 ? 0.5 : 1)).toFixed(1));
+            if (ordered.length > 1) hint = '静置腌泡期间可立即切配下一道菜';
+          } else if (s.phase === 'parallel_cook') {
+            label = '并行煲蒸';
+            cursor += Math.min(2, Number((s.duration_minutes * 0.25).toFixed(1)));
+            hint = '锅具后台煲蒸中，腾出双手同步备菜与快炒';
+          } else if (s.phase === 'prep') {
+            label = '集中备菜';
+            cursor += s.duration_minutes;
+          } else {
+            cursor += s.duration_minutes;
+          }
+          return {
+            order: idx + 1,
+            start_minute: startM,
+            end_minute: endM,
+            phase: s.phase,
+            phase_label: label,
+            recipe_id: r.id,
+            dish_name: r.name,
+            action: (servings >= 5 && s.phase === 'active_fry') ? (s.instruction + '（' + servings + '人份建议分两锅炒）') : s.instruction,
+            parallel_hint: hint,
+            timer_seconds: s.timer_seconds
+          };
+        });
+
+        const orchTotal = Number(Math.max(cursor, maxEnd).toFixed(1));
+        return {
+          servings: servings,
+          dish_count: selected.length,
+          serial_total_minutes: serialTotal,
+          orchestrated_total_minutes: orchTotal,
+          saved_minutes: Number(Math.max(0, serialTotal - orchTotal).toFixed(1)),
+          keep_screen_on_recommended: true,
+          nodes: nodes
+        };
+      }
+
+      function localGeneratePlan(req) {
+        const servings = req.servings || 2;
+        const meatRatio = req.meat_ratio ?? 0.5;
+        const maxC = req.max_cook_complexity || 3;
+        const lunchbox = Boolean(req.lunchbox_only);
+        const pantry = req.pantry_ingredients || [];
+        const excluded = req.excluded_ingredients || [];
+        const flavors = req.preferred_flavors || [];
+        const likedSet = new Set(req.liked_recipe_ids || []);
+        const factor = req.city_tier_factor || 1.0;
+
+        const targetCount = servings === 1 ? 2 : (servings === 2 ? (lunchbox ? 2 : 3) : (servings <= 4 ? 4 : (servings <= 6 ? 5 : 6)));
+        const all = allLocalRecipes().filter(r => (!lunchbox || r.lunchbox_friendly) && !r.ingredients.some(i => matchesAny(i.name, excluded)));
+        const strict = all.filter(r => r.prep_complexity <= maxC && r.cook_complexity <= maxC);
+        const pool = strict.length >= targetCount ? strict : all;
+
+        const daysCount = req.mode === 'weekly' ? 5 : 1;
+        const usedIds = new Set();
+        const days = [];
+
+        for (let d = 0; d < daysCount; d++) {
+          const scaledMap = {};
+          pool.forEach(r => { scaledMap[r.id] = localScaleRecipe(r, servings, factor, false, pantry); });
+          const scored = pool.slice().sort((a, b) => {
+            const scoreOf = (r) => {
+              let sc = r.taste_score * 10;
+              const hits = r.ingredients.filter(i => !i.is_pantry_staple && matchesAny(i.name, pantry)).length;
+              sc += hits * 25;
+              if (likedSet.has(r.id)) sc += 20;
+              if (r.source_type === 'private') sc += 8;
+              flavors.forEach(f => { if (r.flavor_tags.some(t => t.includes(f) || f.includes(t))) sc += 10; });
+              if (usedIds.has(r.id)) sc -= 45;
+              return sc;
+            };
+            return scoreOf(b) - scoreOf(a);
+          });
+
+          const soups = scored.filter(r => r.category === 'soup');
+          let wantSoup = (targetCount >= 3 && soups.length && !lunchbox) ? 1 : 0;
+          const mainSlots = targetCount - wantSoup;
+          let meatSlots = Math.round(mainSlots * meatRatio);
+          let vegSlots = mainSlots - meatSlots;
+
+          const chosen = [];
+          const chosenIds = new Set();
+          const pick = (cands, cnt) => {
+            for (const c of cands) {
+              if (chosen.length >= targetCount || cnt <= 0) break;
+              if (!chosenIds.has(c.id)) { chosen.push(c); chosenIds.add(c.id); cnt--; }
+            }
+          };
+
+          if (pantry.length && scored.length && scored[0].ingredients.some(i => !i.is_pantry_staple && matchesAny(i.name, pantry))) {
+            chosen.push(scored[0]);
+            chosenIds.add(scored[0].id);
+            if (scored[0].category === 'soup' && wantSoup > 0) wantSoup--;
+            else if ((scored[0].category === 'meat' || scored[0].category === 'mixed') && meatSlots > 0) meatSlots--;
+            else if (vegSlots > 0) vegSlots--;
+          }
+
+          pick(scored.filter(r => r.category === 'meat' || r.category === 'mixed'), meatSlots);
+          pick(scored.filter(r => r.category === 'veg' || r.category === 'mixed'), vegSlots);
+          if (wantSoup > 0) pick(soups, wantSoup);
+          if (chosen.length < targetCount) pick(scored, targetCount - chosen.length);
+
+          const dishes = chosen.map(r => scaledMap[r.id]);
+          chosen.forEach(r => usedIds.add(r.id));
+          const tl = localBuildTimeline(dishes.map(x => x.recipe_id), servings, []);
+          const dayCost = Number(dishes.reduce((s, x) => s + x.estimated_dish_cost, 0).toFixed(2));
+          const dayCal = dishes.reduce((s, x) => s + x.total_calories, 0);
+          const fHits = Array.from(new Set(dishes.flatMap(x => x.fridge_matched_items)));
+
+          days.push({
+            day_index: d,
+            day_label: daysCount === 1 ? '今日菜单' : DAY_LABELS[d % 7],
+            dishes: dishes,
+            total_estimated_cost: dayCost,
+            cost_per_person: Number((dayCost / servings).toFixed(2)),
+            total_calories: dayCal,
+            calories_per_person: Math.round(dayCal / servings),
+            serial_time_minutes: tl.serial_total_minutes,
+            orchestrated_time_minutes: tl.orchestrated_total_minutes,
+            fridge_hits: fHits
+          });
+        }
+
+        return {
+          servings: servings,
+          mode: req.mode || 'daily',
+          applied_preset: req.preset_id || null,
+          days: days,
+          total_estimated_cost: Number(days.reduce((s, x) => s + x.total_estimated_cost, 0).toFixed(2))
+        };
+      }
+
+      function localMergeGrocery(req) {
+        const byId = {};
+        allLocalRecipes().forEach(r => { byId[r.id] = r; });
+        const rtcSet = new Set(req.ready_to_cook_recipe_ids || []);
+        const merged = {};
+        const rtcItems = [];
+        const factor = req.city_tier_factor || 1.0;
+
+        (req.recipe_ids || []).forEach(rid => {
+          const recipe = byId[rid];
+          if (!recipe) return;
+          if (rtcSet.has(rid) && recipe.ready_to_cook) {
+            const mult = Math.max(1, req.servings / recipe.base_servings) * factor;
+            rtcItems.push({
+              sku_keyword: recipe.ready_to_cook.sku_keyword,
+              estimated_price: Number((recipe.ready_to_cook.estimated_price * mult).toFixed(2)),
+              platforms: recipe.ready_to_cook.platforms,
+              saves_minutes: recipe.ready_to_cook.saves_minutes
+            });
+            return;
+          }
+          const scaled = localScaleRecipe(recipe, req.servings, factor, false, req.pantry_ingredients);
+          scaled.ingredients.forEach(si => {
+            if (merged[si.ingredient_id]) {
+              const cur = merged[si.ingredient_id];
+              cur.total_amount = Number((cur.total_amount + si.scaled_amount).toFixed(1));
+              cur.estimated_cost = Number((cur.estimated_cost + si.estimated_cost).toFixed(2));
+              cur.in_fridge = cur.in_fridge || si.in_fridge;
+              if (!cur.used_in_dishes.includes(recipe.name)) cur.used_in_dishes.push(recipe.name);
+            } else {
+              merged[si.ingredient_id] = {
+                ingredient_id: si.ingredient_id,
+                name: si.name,
+                category: si.category,
+                total_amount: si.scaled_amount,
+                unit: si.unit,
+                is_pantry_staple: si.is_pantry_staple,
+                is_optional: si.is_optional,
+                in_fridge: si.in_fridge,
+                used_in_dishes: [recipe.name],
+                substitutes: si.substitutes || [],
+                estimated_cost: si.estimated_cost,
+                search_keyword: si.name.split('/')[0].split('(')[0]
+              };
+            }
+          });
+        });
+
+        const allItems = Object.values(merged);
+        const staplesFolded = req.exclude_pantry_staples ? allItems.filter(i => i.is_pantry_staple) : [];
+        const items = (req.exclude_pantry_staples ? allItems.filter(i => !i.is_pantry_staple) : allItems)
+          .sort((a, b) => Number(a.in_fridge) - Number(b.in_fridge));
+
+        const savedByFridge = Number(items.filter(i => i.in_fridge && !i.is_pantry_staple).reduce((s, i) => s + i.estimated_cost, 0).toFixed(2));
+        const payableIngs = items.filter(i => !i.in_fridge && !i.is_pantry_staple).reduce((s, i) => s + i.estimated_cost, 0);
+        const rtcTotal = rtcItems.reduce((s, x) => s + x.estimated_price, 0);
+        const ingTotal = Number((payableIngs + rtcTotal).toFixed(2));
+
+        const pfDefs = [
+          ['xiaoxiang', '美团小象超市', 0.98, 29, 3.0, 'wx_miniprogram', 'wx58110531c764b252', 'pages/index/index'],
+          ['dingdong', '叮咚买菜', 1.00, 29, 3.5, 'wx_miniprogram', 'wx1e113254eda17715', 'pages/home/index'],
+          ['hema', '盒马鲜生', 1.06, 39, 5.0, 'app_scheme_or_clipboard', null, null]
+        ];
+        const quotes = pfDefs.map(d => {
+          const basket = Number((ingTotal * d[2]).toFixed(2));
+          let gap = 0, payable = 0, instr = '';
+          if (basket <= 0) {
+            gap = d[3]; payable = 0; instr = '冰箱与常备库已集齐全部食材，无需额外下单！';
+          } else if (basket >= d[3]) {
+            gap = 0; payable = basket; instr = '已满 ¥' + d[3] + ' 免基础运费，复制清单即可一键搜购。';
+          } else {
+            gap = Number((d[3] - basket).toFixed(2));
+            payable = Number((basket + d[4]).toFixed(2));
+            instr = '还差 ¥' + gap.toFixed(1) + ' 免运费（可顺手补牛奶/葱姜凑单）。';
+          }
+          return {
+            platform_id: d[0], platform_name: d[1], jump_mode: d[5], wx_app_id: d[6], wx_path: d[7],
+            delivery_threshold: d[3], base_delivery_fee: d[4], estimated_basket_total: basket,
+            estimated_payable_total: payable, free_shipping_gap: gap, relay_instruction: instr
+          };
+        });
+
+        const buyLines = items.filter(i => !i.in_fridge).map(i => '□ ' + i.name + ' ' + i.total_amount + i.unit);
+        const rtcLines = rtcItems.map(x => '□ [净菜] ' + x.sku_keyword);
+        let summary = '【几人食光·买菜清单 (' + req.servings + '人份)】\n' + ([].concat(buyLines, rtcLines).join('\n') || '全部食材冰箱已有！');
+        if (savedByFridge > 0) summary += '\n✨ 冰箱消纳立省 ¥' + savedByFridge.toFixed(2);
+
+        return {
+          servings: req.servings,
+          items: items,
+          pantry_staples_folded: staplesFolded,
+          ready_to_cook_items: rtcItems,
+          clipboard_summary_text: summary,
+          estimated_ingredients_total: ingTotal,
+          saved_by_fridge_amount: savedByFridge,
+          platform_quotes: quotes
+        };
+      }
+
+      /* ---------- 4. Unified Dual-Mode API Dispatcher ---------- */
+      async function probeBackend() {
+        const candidates = [];
+        if (window.location.protocol.startsWith('http')) {
+          candidates.push('');
+        }
+        candidates.push('http://127.0.0.1:8000');
+
+        for (const base of candidates) {
+          try {
+            const ctrl = new AbortController();
+            const timer = setTimeout(() => ctrl.abort(), 1100);
+            const resp = await fetch(base + '/api/v1/presets', { signal: ctrl.signal });
+            clearTimeout(timer);
+            if (resp.ok) {
+              const data = await resp.json();
+              state.online = true;
+              state.apiBase = base;
+              if (Array.isArray(data) && data.length) state.presets = data;
+              updateConnectionBadge();
+              return true;
+            }
+          } catch (_) {}
+        }
+        state.online = false;
+        updateConnectionBadge();
+        return false;
+      }
+
+      function updateConnectionBadge() {
+        const badge = document.getElementById('conn-status-badge');
+        const txt = document.getElementById('conn-status-text');
+        if (state.online) {
+          badge.classList.remove('offline');
+          txt.textContent = '🟢 已连接 FastAPI + 大模型调度网关 (实时全栈模式)';
+        } else {
+          badge.classList.add('offline');
+          txt.textContent = '🟠 本地独立 V1 引擎运行中 (免后端完整可交互 · 点击重连)';
+        }
+      }
+
+      async function apiFetch(path, method, body) {
+        state.localReqCount += 1;
+        if (!state.online) throw new Error('offline');
+        const opts = { method: method || 'GET', headers: { 'Content-Type': 'application/json' } };
+        if (body !== undefined) opts.body = JSON.stringify(body);
+        const resp = await fetch(state.apiBase + path, opts);
+        if (!resp.ok) throw new Error('HTTP ' + resp.status);
+        return resp.json();
+      }
+
+      /* ---------- 5. Core Actions (Live API + Seamless Offline Fallback) ---------- */
+      async function refreshPlan() {
+        const payload = {
+          preset_id: state.activePresetId,
+          mode: state.mode,
+          days: state.mode === 'weekly' ? 5 : 1,
+          servings: state.servings,
+          meat_ratio: state.meatRatio,
+          max_prep_complexity: state.maxComplexity,
+          max_cook_complexity: state.maxComplexity,
+          budget_per_meal: state.budgetPerMeal,
+          lunchbox_only: state.lunchboxOnly,
+          pantry_ingredients: state.pantryIngredients,
+          preferred_flavors: state.preferredFlavors,
+          liked_recipe_ids: state.likedRecipeIds,
+          excluded_ingredients: state.excludedIngredients,
+          city_tier_factor: state.cityTierFactor
+        };
+
+        let planRes;
+        try {
+          planRes = await apiFetch('/api/v1/plans/generate', 'POST', payload);
+        } catch (_) {
+          planRes = localGeneratePlan(payload);
+        }
+        state.days = planRes.days || [];
+        state.readyToCookIds = [];
+        state.activeStepIdx = 0;
+        await refreshTimelineAndGrocery();
+        renderAll();
+      }
+
+      async function refreshTimelineAndGrocery() {
+        const firstDay = state.days[0];
+        if (!firstDay || !firstDay.dishes.length) return;
+        const todayIds = firstDay.dishes.map(d => d.recipe_id);
+        const allIds = state.days.flatMap(d => d.dishes.map(x => x.recipe_id));
+
+        const tlReq = { recipe_ids: todayIds, servings: state.servings, ready_to_cook_recipe_ids: state.readyToCookIds };
+        const grReq = {
+          recipe_ids: allIds,
+          ready_to_cook_recipe_ids: state.readyToCookIds,
+          servings: state.servings,
+          exclude_pantry_staples: state.excludePantryStaples,
+          pantry_ingredients: state.pantryIngredients,
+          excluded_ingredient_ids: state.excludedIngredients,
+          city_tier_factor: state.cityTierFactor
+        };
+
+        try {
+          const [tl, gr] = await Promise.all([
+            apiFetch('/api/v1/timeline', 'POST', tlReq),
+            apiFetch('/api/v1/grocery', 'POST', grReq)
+          ]);
+          state.timeline = tl;
+          state.grocery = gr;
+        } catch (_) {
+          state.timeline = localBuildTimeline(todayIds, state.servings, state.readyToCookIds);
+          state.grocery = localMergeGrocery(grReq);
+        }
+
+        if (state.days[0] && state.timeline) {
+          state.days[0].orchestrated_time_minutes = state.timeline.orchestrated_total_minutes;
+          state.days[0].serial_time_minutes = state.timeline.serial_total_minutes;
+        }
+        syncCurrentStepTimer();
+      }
+
+      async function runAIInspire(promptText) {
+        const clean = String(promptText || '').trim();
+        if (clean.length < 2) { showToast('请输入至少 2 个字描述点菜想法'); return; }
+        const btn = document.getElementById('btn-ai-inspire');
+        btn.textContent = '思考中...';
+
+        try {
+          const res = await apiFetch('/api/v1/ai/inspire', 'POST', { prompt: clean, city_tier_factor: state.cityTierFactor });
+          applyInspireResult(res);
+        } catch (_) {
+          // Local NLP fallback
+          let sv = state.servings;
+          const mNum = clean.match(/([1-8])\s*(?:人|个人|口|位)/);
+          if (mNum) sv = Number(mNum[1]);
+          else if (/一人|单人|独居/.test(clean)) sv = 1;
+          else if (/两人|二人|情侣|夫妻/.test(clean)) sv = 2;
+          else if (/三人|三口/.test(clean)) sv = 3;
+          else if (/四人|四口/.test(clean)) sv = 4;
+
+          const lunchbox = /带饭|便当|复热/.test(clean);
+          const known = ['番茄', '鸡蛋', '土豆', '牛腩', '豆腐', '包菜', '鸡翅', '排骨', '虾仁', '牛肉'];
+          const foundPantry = known.filter(k => clean.includes(k));
+          foundPantry.forEach(k => { if (!state.pantryIngredients.includes(k)) state.pantryIngredients.push(k); });
+
+          const flavors = [];
+          if (/暖胃|生理期|酸甜/.test(clean)) flavors.push('暖胃', '酸甜');
+          if (/减脂|轻食|低卡|高蛋白/.test(clean)) flavors.push('减脂', '高蛋白');
+          if (/硬菜|聚餐|下酒/.test(clean)) flavors.push('硬菜', '下酒');
+          if (/快手/.test(clean)) flavors.push('快手');
+
+          const parsedReq = {
+            mode: /周|五天/.test(clean) ? 'weekly' : 'daily',
+            servings: sv,
+            meat_ratio: 0.5,
+            max_cook_complexity: 3,
+            budget_per_meal: state.budgetPerMeal,
+            lunchbox_only: lunchbox,
+            pantry_ingredients: state.pantryIngredients,
+            preferred_flavors: flavors,
+            excluded_ingredients: state.excludedIngredients,
+            city_tier_factor: state.cityTierFactor
+          };
+          const plan = localGeneratePlan(parsedReq);
+          const titles = (plan.days[0]?.dishes || []).map(d => d.name).join('、');
+          applyInspireResult({
+            chef_message: '主厨已按您的诉求定制 ' + sv + ' 人份菜单：' + titles + '。整餐预计采买约 ¥' + plan.total_estimated_cost + '！',
+            parsed_request: parsedReq,
+            plan: plan,
+            provider_used: 'local_nlp_fallback',
+            dispatch_mode: 'smart_fallback',
+            latency_ms: 4.2
+          });
+        } finally {
+          btn.textContent = 'AI 灵感排菜';
+        }
+      }
+
+      async function applyInspireResult(res) {
+        if (res.parsed_request) {
+          state.servings = res.parsed_request.servings || state.servings;
+          state.mode = res.parsed_request.mode || 'daily';
+          state.lunchboxOnly = Boolean(res.parsed_request.lunchbox_only);
+          (res.parsed_request.pantry_ingredients || []).forEach(k => {
+            if (!state.pantryIngredients.includes(k)) state.pantryIngredients.push(k);
+          });
+        }
+        state.activePresetId = null;
+        state.days = res.plan.days || [];
+        state.readyToCookIds = [];
+
+        const box = document.getElementById('ai-chef-feedback');
+        box.style.display = 'block';
+        document.getElementById('ai-chef-provider').textContent =
+          '👨‍🍳 主厨特调 · 引擎: ' + res.provider_used + ' (' + res.dispatch_mode + ')';
+        document.getElementById('ai-chef-latency').textContent = res.latency_ms + ' ms';
+        document.getElementById('ai-chef-text').textContent = res.chef_message;
+
+        await refreshTimelineAndGrocery();
+        renderAll();
+        showToast('✨ AI 灵感菜单已生成');
+      }
+
+      async function runAIFridgeRecipe() {
+        if (!state.pantryIngredients.length) {
+          showToast('请先添加至少 1 样冰箱现有食材');
+          return;
+        }
+        const taste = document.getElementById('select-fridge-taste').value;
+        let res;
+        try {
+          res = await apiFetch('/api/v1/ai/fridge-recipe', 'POST', {
+            ingredients: state.pantryIngredients,
+            servings: state.servings,
+            taste_hint: taste,
+            save_to_private: true
+          });
+        } catch (_) {
+          const ings = state.pantryIngredients.slice(0, 4);
+          const isSoup = taste.includes('汤') || taste.includes('煲');
+          const custom = {
+            id: 'priv_custom_' + Date.now().toString(36),
+            name: isSoup ? ('私房暖心' + ings.slice(0, 3).join('') + '鲜煲') : ('主厨清冰箱·' + taste + ings.slice(0, 3).join('') + '小炒'),
+            cuisine: '私房创意',
+            category: isSoup ? 'soup' : 'mixed',
+            source_type: 'private',
+            base_servings: 2,
+            taste_score: 4.8,
+            prep_complexity: 1,
+            cook_complexity: 2,
+            lunchbox_friendly: !isSoup,
+            flavor_tags: [taste, '清冰箱神器', '零浪费'],
+            calories_per_base_serving: 240,
+            family_tip: '围绕冰箱存货量身创编，少油爆香老少皆宜。',
+            ingredients: ings.map((nm, idx) => ({
+              ingredient_id: 'custom_ing_' + idx,
+              name: nm,
+              category: '新鲜蔬菜',
+              amount: 200,
+              unit: 'g',
+              scaling_type: 'linear',
+              is_optional: false,
+              is_pantry_staple: false,
+              substitutes: [],
+              ref_price_per_unit: 0.015
+            })).concat([
+              { ingredient_id: 'light_soy', name: '生抽', category: '厨房常备调料', amount: 15, unit: 'ml', scaling_type: 'log', is_optional: false, is_pantry_staple: true, substitutes: [], ref_price_per_unit: 0.015 }
+            ]),
+            steps: [
+              { step_no: 1, phase: 'prep', instruction: '将' + ings.join('、') + '洗净改刀均匀块状备用。', duration_minutes: 4, is_marinate: false, timer_seconds: 240 },
+              { step_no: 2, phase: isSoup ? 'parallel_cook' : 'active_fry', instruction: isSoup ? ('少油炒香' + ings.join('、') + '冲入开水慢煮 8 分钟加盐出锅。') : ('热锅凉油依次下' + ings.join('、') + '大火快炒，淋生抽激香出锅。'), duration_minutes: isSoup ? 8 : 5, is_marinate: false, timer_seconds: 300 }
+            ],
+            ready_to_cook: null,
+            tips: '清冰箱零浪费专属新菜！'
+          };
+          state.customRecipes.push(custom);
+          res = {
+            chef_tip: '围绕冰箱里的「' + ings.join(' + ') + '」创编完成，已加入今日菜单首位！',
+            dish: localScaleRecipe(custom, state.servings, state.cityTierFactor, false, state.pantryIngredients),
+            provider_used: 'local_creative_chef',
+            dispatch_mode: 'smart_fallback',
+            latency_ms: 3.1
+          };
+        }
+
+        if (state.days.length) {
+          state.days[0].dishes.unshift(res.dish);
+          recomputeDayTotals(state.days[0]);
+        }
+        const box = document.getElementById('ai-chef-feedback');
+        box.style.display = 'block';
+        document.getElementById('ai-chef-provider').textContent = '✨ 清冰箱新菜创编 · ' + res.provider_used;
+        document.getElementById('ai-chef-latency').textContent = res.latency_ms + ' ms';
+        document.getElementById('ai-chef-text').textContent = res.chef_tip;
+
+        await refreshTimelineAndGrocery();
+        renderAll();
+        showToast('✨ 已创编新菜：' + res.dish.name);
+      }
+
+      function recomputeDayTotals(day) {
+        const cost = day.dishes.reduce((s, d) => s + d.estimated_dish_cost, 0);
+        const cal = day.dishes.reduce((s, d) => s + d.total_calories, 0);
+        day.total_estimated_cost = Number(cost.toFixed(2));
+        day.cost_per_person = Number((cost / state.servings).toFixed(2));
+        day.total_calories = Math.round(cal);
+        day.calories_per_person = Math.round(cal / state.servings);
+      }
+
+      async function swapSingleDish(dayIdx, recipeId, category) {
+        const day = state.days[dayIdx];
+        if (!day) return;
+        const excludeIds = day.dishes.map(d => d.recipe_id);
+        let replacement;
+        try {
+          replacement = await apiFetch('/api/v1/plans/swap', 'POST', {
+            current_recipe_id: recipeId,
+            exclude_recipe_ids: excludeIds,
+            target_category: category,
+            servings: state.servings,
+            max_prep_complexity: state.maxComplexity,
+            max_cook_complexity: state.maxComplexity,
+            lunchbox_only: state.lunchboxOnly,
+            pantry_ingredients: state.pantryIngredients,
+            preferred_flavors: state.preferredFlavors,
+            excluded_ingredients: state.excludedIngredients,
+            city_tier_factor: state.cityTierFactor
+          });
+        } catch (_) {
+          const cands = allLocalRecipes().filter(r => !excludeIds.includes(r.id) && r.category === category && (!state.lunchboxOnly || r.lunchbox_friendly));
+          const pick = cands[Math.floor(Math.random() * cands.length)] || allLocalRecipes().find(r => r.id !== recipeId);
+          replacement = localScaleRecipe(pick, state.servings, state.cityTierFactor, false, state.pantryIngredients);
+        }
+
+        const pos = day.dishes.findIndex(d => d.recipe_id === recipeId);
+        if (pos !== -1 && replacement) {
+          day.dishes.splice(pos, 1, replacement);
+          state.readyToCookIds = state.readyToCookIds.filter(id => id !== recipeId);
+          recomputeDayTotals(day);
+          await refreshTimelineAndGrocery();
+          renderAll();
+          showToast('↻ 已为您替换为「' + replacement.name + '」');
+        }
+      }
+
+      async function runAIChefAsk(qText) {
+        const q = String(qText || '').trim();
+        if (q.length < 2) { showToast('请输入您的做菜疑问'); return; }
+        const ctxDishes = (state.days[0]?.dishes || []).map(d => d.name);
+        let res;
+        try {
+          res = await apiFetch('/api/v1/ai/ask', 'POST', { question: q, context_dishes: ctxDishes });
+        } catch (_) {
+          const ctx = ctxDishes.length ? ('（结合当前菜单「' + ctxDishes.join('、') + '」）') : '';
+          if (/咸/.test(q)) {
+            res = { answer: '急救方案' + ctx + '：加少量温开水稀释，或放入嫩豆腐块/土豆片同煮 2 分钟吸盐，再加半小勺白糖柔和咸涩感。', quick_tips: ['豆腐与土豆吸盐最快', '少许白糖可中和舌尖咸感', '切忌加大量冷水防肉柴'] };
+          } else if (/没有|代替|缺|蚝油|料酒/.test(q)) {
+            res = { answer: '调料平替锦囊' + ctx + '：缺蚝油可用「1勺生抽 + 0.3勺白糖」提鲜；缺料酒可用「葱姜拍碎泡温水」或少许米酒/啤酒替代；缺蒸鱼豉油可用「2勺生抽 + 1勺温水 + 半勺糖」。', quick_tips: ['蚝油 → 生抽+少许白糖', '料酒 → 葱姜水或少许啤酒', '冰糖 → 0.8倍白砂糖'] };
+          } else if (/糊|焦|粘锅/.test(q)) {
+            res = { answer: '立刻关火离灶' + ctx + '！切勿铲动锅底焦黑层，迅速把上层好菜盛入净碗，刷锅后重调少许碗汁收尾即可挽救。', quick_tips: ['千万别翻动锅底焦糊层', '换净锅重淋少许底油与生抽', '滑肉前先润锅做到热锅凉油'] };
+          } else {
+            res = { answer: '主厨锁嫩口诀' + ctx + '：肉类按「生抽+少许清水+薄淀粉抓匀，最后封一勺食用油」腌制，大火快滑 90 秒变色即嫩滑多汁！', quick_tips: ['先抓水份淀粉再封油锁汁', '生肉冷水下锅焯水去腥', '沿高温锅边淋醋或生抽激香'] };
+          }
+        }
+
+        const box = document.getElementById('ai-ask-answer-box');
+        box.style.display = 'block';
+        document.getElementById('ai-ask-answer-text').textContent = res.answer;
+        const ul = document.getElementById('ai-ask-tips-list');
+        ul.innerHTML = (res.quick_tips || []).map(t => '<li>' + escapeHtml(t) + '</li>').join('');
+      }
+
+      async function calibrateCity(params) {
+        const qs = new URLSearchParams(params).toString();
+        try {
+          const data = await apiFetch('/api/v1/location/factor?' + qs, 'GET');
+          state.cityName = data.city_name;
+          state.cityTierFactor = data.city_tier_factor ?? data.city_factor ?? 1.0;
+        } catch (_) {
+          const c = params.city || '';
+          if (/上海|深圳/.test(c)) { state.cityName = c + '核心生活圈'; state.cityTierFactor = 1.18; }
+          else if (/北京/.test(c)) { state.cityName = '北京市生活圈'; state.cityTierFactor = 1.16; }
+          else if (/杭州|广州/.test(c)) { state.cityName = c + '生活圈'; state.cityTierFactor = 1.10; }
+          else if (/成都|重庆/.test(c)) { state.cityName = c + '生活圈'; state.cityTierFactor = 0.92; }
+          else { state.cityName = '标准城市生活圈'; state.cityTierFactor = 1.0; }
+        }
+        await syncPreferencesQuietly();
+        await refreshPlan();
+        showToast('📍 已切换至' + state.cityName + ' (×' + state.cityTierFactor.toFixed(2) + ')');
+      }
+
+      async function syncPreferencesQuietly() {
+        const body = {
+          default_servings: state.servings,
+          meat_ratio: state.meatRatio,
+          max_complexity: state.maxComplexity,
+          budget_per_meal: state.budgetPerMeal,
+          excluded_ingredients: state.excludedIngredients,
+          liked_recipe_ids: state.likedRecipeIds,
+          pantry_ingredients: state.pantryIngredients,
+          city_factor: state.cityTierFactor,
+          city_name: state.cityName
+        };
+        try { await apiFetch('/api/v1/preferences', 'PUT', body); } catch (_) {}
+      }
+
+      function recomputeOfflineSummary(logs) {
+        const count = logs.length;
+        const spent = Number(logs.reduce((s, l) => s + Number(l.total_cost || 0), 0).toFixed(2));
+        const takeoutSaved = Number(logs.reduce((s, l) => s + Math.max(12, l.servings * 32 - l.total_cost), 0).toFixed(2));
+        const avgCal = count ? Math.round(logs.reduce((s, l) => s + Number(l.total_calories || 0), 0) / count) : 0;
+        state.logSummary = { total_meals: count, total_spent: spent, estimated_takeout_saved: takeoutSaved, avg_calories_per_meal: avgCal, logs: logs };
+      }
+
+      async function submitCookingCheckIn() {
+        const day = state.days[0];
+        if (!day || !day.dishes.length) { showToast('请先生成今日菜单'); return; }
+        const noteEl = document.getElementById('checkin-note-input');
+        const payload = {
+          servings: state.servings,
+          dish_names: day.dishes.map(d => d.name),
+          recipe_ids: day.dishes.map(d => d.recipe_id),
+          total_cost: day.total_estimated_cost,
+          total_calories: day.total_calories,
+          rating: state.checkinRating,
+          note: noteEl.value.trim() || ('并行统筹完成 ' + day.dishes.length + ' 道家常好菜')
+        };
+
+        try {
+          await apiFetch('/api/v1/logs', 'POST', payload);
+          state.logSummary = await apiFetch('/api/v1/logs', 'GET');
+          await loadMetrics();
+        } catch (_) {
+          const entry = Object.assign({ id: Date.now(), created_at: new Date().toISOString() }, payload);
+          const nextLogs = [entry].concat(state.logSummary.logs || []);
+          recomputeOfflineSummary(nextLogs);
+          try { localStorage.setItem('jrsg_offline_logs', JSON.stringify(nextLogs)); } catch (_) {}
+        }
+        noteEl.value = '';
+        renderProfile();
+        showToast('🎉 开饭打卡成功！已计入食光省钱与热量账本');
+      }
+
+      async function loadProfileAndGateway() {
+        try {
+          const [prefs, logs, llm, metrics] = await Promise.all([
+            apiFetch('/api/v1/preferences', 'GET'),
+            apiFetch('/api/v1/logs', 'GET'),
+            apiFetch('/api/v1/llm/config', 'GET'),
+            apiFetch('/api/v1/metrics', 'GET')
+          ]);
+          if (prefs) {
+            if (prefs.pantry_ingredients?.length) state.pantryIngredients = prefs.pantry_ingredients;
+            state.excludedIngredients = prefs.excluded_ingredients || [];
+            if (prefs.liked_recipe_ids?.length) state.likedRecipeIds = prefs.liked_recipe_ids;
+            state.cityTierFactor = prefs.city_factor || 1.0;
+            state.cityName = prefs.city_name || '标准城市生活圈';
+          }
+          if (logs) state.logSummary = logs;
+          if (llm) {
+            state.llmStatus = llm;
+            state.selectedProviderId = llm.active_provider;
+          }
+          if (metrics) state.metrics = metrics;
+        } catch (_) {
+          await loadMetrics();
+        }
+      }
+
+      async function loadMetrics() {
+        try {
+          state.metrics = await apiFetch('/api/v1/metrics', 'GET');
+        } catch (_) {
+          state.metrics = {
+            status: 'standalone_healthy',
+            uptime_seconds: Math.round((Date.now() - state.bootTs) / 1000),
+            total_requests: state.localReqCount,
+            error_requests: 0,
+            avg_latency_ms: 1.8,
+            recipe_count: allLocalRecipes().length,
+            cooking_logs_count: state.logSummary.logs.length,
+            llm_stats: {
+              active_provider: state.llmStatus.active_provider,
+              dispatch_mode: state.llmStatus.dispatch_mode,
+              calls_total: state.localReqCount,
+              cache_hits: 0,
+              fallbacks: state.localReqCount
+            }
+          };
+        }
+        renderMetrics();
+      }
+
+      /* ---------- 6. Rendering Functions ---------- */
+      function escapeHtml(s) {
+        return String(s ?? '')
+          .replace(/&/g, '&amp;')
+          .replace(/</g, '&lt;')
+          .replace(/>/g, '&gt;')
+          .replace(/"/g, '&quot;');
+      }
+
+      function renderAll() {
+        renderHeaderCounts();
+        renderPresets();
+        renderFridgeAreas();
+        renderControlSync();
+        renderMealDays();
+        renderCookingTab();
+        renderGroceryTab();
+        renderProfile();
+      }
+
+      function renderHeaderCounts() {
+        const dishCount = (state.days[0]?.dishes || []).length;
+        document.getElementById('badge-plan-count').textContent = dishCount + '道';
+        document.getElementById('badge-cook-time').textContent =
+          (state.timeline ? state.timeline.orchestrated_total_minutes : '--') + 'm';
+        document.getElementById('badge-grocery-count').textContent =
+          (state.grocery ? state.grocery.items.length : 0) + '项';
+      }
+
+      function renderPresets() {
+        const wrap = document.getElementById('preset-list-container');
+        wrap.innerHTML = state.presets.map(p => {
+          const active = state.activePresetId === p.id ? 'active' : '';
+          return (
+            '<button type="button" class="preset-item ' + active + '" data-preset-id="' + escapeHtml(p.id) + '">' +
+              '<div>' +
+                '<span class="preset-name">' + escapeHtml(p.icon + ' ' + p.name) + '</span>' +
+                '<span class="preset-tagline">' + escapeHtml(p.tagline) + '</span>' +
+              '</div>' +
+              '<span class="preset-meta-pill">' + p.servings + '人 · ¥' + p.budget_per_meal + '</span>' +
+            '</button>'
+          );
+        }).join('');
+      }
+
+      function renderFridgeAreas() {
+        document.getElementById('fridge-count-label').textContent = '已录 ' + state.pantryIngredients.length + ' 样';
+        const quickList = ['番茄', '鸡蛋', '土豆', '牛腩', '嫩豆腐', '包菜', '鸡翅', '排骨', '虾仁'];
+        document.getElementById('quick-fridge-chips').innerHTML = quickList.map(item => {
+          const sel = state.pantryIngredients.includes(item) ? 'sage-active' : '';
+          return '<button type="button" class="chip ' + sel + '" data-quick-fridge="' + escapeHtml(item) + '">' +
+            (sel ? '✓ ' : '+ ') + escapeHtml(item) + '</button>';
+        }).join('');
+
+        const activeHtml = state.pantryIngredients.map(item =>
+          '<button type="button" class="chip sage-active" data-remove-fridge="' + escapeHtml(item) + '" title="点击移除">' +
+          '🧊 ' + escapeHtml(item) + ' ×</button>'
+        ).join('');
+        document.getElementById('active-fridge-chips').innerHTML = activeHtml;
+        document.getElementById('grocery-fridge-chips').innerHTML = activeHtml;
+      }
+
+      function renderControlSync() {
+        document.getElementById('btn-mode-daily').classList.toggle('active', state.mode === 'daily');
+        document.getElementById('btn-mode-weekly').classList.toggle('active', state.mode === 'weekly');
+        document.getElementById('slider-servings').value = state.servings;
+        document.getElementById('lbl-servings').textContent = state.servings + ' 人食';
+        document.getElementById('slider-meat-ratio').value = Math.round(state.meatRatio * 100);
+        document.getElementById('lbl-meat-ratio').textContent = Math.round(state.meatRatio * 100) + '% 荤菜';
+        document.getElementById('slider-complexity').value = state.maxComplexity;
+        document.getElementById('lbl-complexity').textContent = state.maxComplexity + ' 星上限';
+        document.getElementById('slider-budget').value = state.budgetPerMeal;
+        document.getElementById('lbl-budget').textContent = '¥' + state.budgetPerMeal;
+        document.getElementById('chk-lunchbox').checked = state.lunchboxOnly;
+      }
+
+      function catLabel(cat) {
+        return { meat: '主荤硬菜', mixed: '荤素小炒', veg: '时令素菜', soup: '暖胃汤煲' }[cat] || cat;
+      }
+
+      function scaleRuleLabel(st) {
+        if (st === 'log') return '调料对数降权 1+0.65ln(r)';
+        if (st === 'step') return '辅料阶梯折算';
+        return '主料近线性 r^0.92';
+      }
+
+      function renderMealDays() {
+        const container = document.getElementById('meal-days-container');
+        if (!state.days.length) {
+          container.innerHTML = '<div class="surface"><p class="surface-sub">暂无排菜结果，请调整左侧筛选条件重试。</p></div>';
+          return;
+        }
+
+        container.innerHTML = state.days.map((day, dIdx) => {
+          const fridgeBanner = (day.fridge_hits && day.fridge_hits.length)
+            ? '<div class="callout-note" style="background: var(--sage-soft); color: var(--sage); margin-bottom: 14px;">🧊 已优先命中并消纳冰箱食材：<strong>' + escapeHtml(day.fridge_hits.join('、')) + '</strong>（买菜账单已自动免除对应成本）</div>'
+            : '';
+
+          const dishesHtml = day.dishes.map(dish => {
+            const isLiked = state.likedRecipeIds.includes(dish.recipe_id);
+            const isRtc = state.readyToCookIds.includes(dish.recipe_id);
+            const isExpanded = Boolean(state.expandedDishIds[dish.recipe_id]);
+
+            const rtcHtml = dish.ready_to_cook ? (
+              '<div class="rtc-bar ' + (isRtc ? 'enabled' : '') + '" data-toggle-rtc="' + escapeHtml(dish.recipe_id) + '">' +
+                '<span>⚡ ' + (isRtc
+                  ? ('已启用快手净菜包「' + escapeHtml(dish.ready_to_cook.sku_keyword) + '」· 立省 ' + dish.ready_to_cook.saves_minutes + ' 分钟洗切')
+                  : ('可切换快手净菜包「' + escapeHtml(dish.ready_to_cook.sku_keyword) + '」约 ¥' + dish.ready_to_cook.estimated_price + ' · 省时 ' + dish.ready_to_cook.saves_minutes + ' 分钟')) +
+                '</span>' +
+                '<span>' + (isRtc ? '切换回鲜切原材' : '一键启用 ›') + '</span>' +
+              '</div>'
+            ) : '';
+
+            const ingRows = dish.ingredients.map(ing => (
+              '<tr>' +
+                '<td><strong>' + escapeHtml(ing.name) + '</strong> ' +
+                  (ing.in_fridge ? '<span class="tag-badge tag-lunchbox">冰箱已有</span>' : '') +
+                '</td>' +
+                '<td><strong>' + ing.scaled_amount + escapeHtml(ing.unit) + '</strong></td>' +
+                '<td><span style="font-size:11.5px; color:var(--text-muted);">' + scaleRuleLabel(ing.scaling_type) + '</span></td>' +
+                '<td>' + (ing.substitutes?.length ? escapeHtml(ing.substitutes.join(' / ')) : '—') + '</td>' +
+              '</tr>'
+            )).join('');
+
+            return (
+              '<article class="dish-item">' +
+                '<div class="dish-head">' +
+                  '<div class="dish-title-row">' +
+                    '<h3 class="dish-title">' + escapeHtml(dish.name) + '</h3>' +
+                    '<span class="tag-badge tag-cat">' + catLabel(dish.category) + '</span>' +
+                    (dish.source_type === 'private' ? '<span class="tag-badge tag-private">私房秘制</span>' : '') +
+                    (dish.lunchbox_friendly ? '<span class="tag-badge tag-lunchbox">🍱 带饭友好</span>' : '') +
+                  '</div>' +
+                  '<div class="dish-actions">' +
+                    '<button type="button" class="chip ' + (isLiked ? 'danger-active' : '') + '" data-like-id="' + escapeHtml(dish.recipe_id) + '">' +
+                      (isLiked ? '❤️ 已收藏' : '🤍 收藏') +
+                    '</button>' +
+                    '<button type="button" class="chip active" data-swap-day="' + dIdx + '" data-swap-id="' + escapeHtml(dish.recipe_id) + '" data-swap-cat="' + escapeHtml(dish.category) + '">↻ 换一换</button>' +
+                  '</div>' +
+                '</div>' +
+                '<div class="dish-submeta">' +
+                  '<span>' + escapeHtml(dish.cuisine) + ' · ★' + dish.taste_score + '</span>' +
+                  '<span>外采约 <strong>¥' + dish.estimated_dish_cost + '</strong></span>' +
+                  '<span>整道 ' + dish.total_calories + ' kcal</span>' +
+                  '<span>单菜耗时 ' + dish.total_time_minutes + ' 分钟</span>' +
+                  '<span>口味：' + escapeHtml((dish.flavor_tags || []).join(' / ')) + '</span>' +
+                '</div>' +
+                (dish.family_tip ? '<div class="callout-note">👨‍👩‍👧 一菜两做贴士：' + escapeHtml(dish.family_tip) + '</div>' : '') +
+                (dish.wok_warning ? '<div class="callout-note warn">🔥 ' + escapeHtml(dish.wok_warning) + '</div>' : '') +
+                rtcHtml +
+                '<div class="ingredients-drawer">' +
+                  '<button type="button" class="drawer-toggle" data-expand-dish="' + escapeHtml(dish.recipe_id) + '">' +
+                    '📐 ' + (isExpanded ? '收起' : '展开') + ' ' + dish.servings + ' 人食非线性精准配料明细 (' + dish.ingredients.length + '项) ' + (isExpanded ? '▲' : '▼') +
+                  '</button>' +
+                  (isExpanded ? (
+                    '<table class="ing-table">' +
+                      '<thead><tr><th>食材名称</th><th>折算用量</th><th>算量曲线</th><th>平替建议</th></tr></thead>' +
+                      '<tbody>' + ingRows + '</tbody>' +
+                    '</table>' +
+                    (dish.tips ? '<p style="font-size:12.5px; color:var(--amber); margin-top:8px;">💡 主厨关键火候：' + escapeHtml(dish.tips) + '</p>' : '')
+                  ) : '') +
+                '</div>' +
+              '</article>'
+            );
+          }).join('');
+
+          return (
+            '<div class="surface">' +
+              '<div class="surface-header">' +
+                '<h2 class="surface-title">' + escapeHtml(day.day_label) + ' · ' + state.servings + ' 人食整餐简报</h2>' +
+                '<span class="surface-sub">共 ' + day.dishes.length + ' 道配伍均衡菜品</span>' +
+              '</div>' +
+              '<div class="day-summary-banner">' +
+                '<div><strong class="summary-stat-val sage">' + day.orchestrated_time_minutes + ' 分钟</strong><span class="summary-stat-lbl">并行统筹出锅 (串行 ' + day.serial_time_minutes + 'm)</span></div>' +
+                '<div><strong class="summary-stat-val">¥' + day.total_estimated_cost + '</strong><span class="summary-stat-lbl">整餐外采预估</span></div>' +
+                '<div><strong class="summary-stat-val">¥' + day.cost_per_person + '</strong><span class="summary-stat-lbl">人均买菜成本</span></div>' +
+                '<div><strong class="summary-stat-val">' + day.calories_per_person + ' kcal</strong><span class="summary-stat-lbl">人均热量 (总 ' + day.total_calories + ' kcal)</span></div>' +
+              '</div>' +
+              fridgeBanner +
+              dishesHtml +
+            '</div>'
+          );
+        }).join('');
+      }
+
+      /* ---------- 7. Cooking Tab & Stopwatch Logic ---------- */
+      function renderCookingTab() {
+        const tl = state.timeline;
+        if (!tl || !tl.nodes.length) return;
+
+        document.getElementById('cook-save-headline').textContent =
+          '多灶多线程编排净省 ' + tl.saved_minutes + ' 分钟（提前腌泡与煲蒸后台并行执行）';
+        document.getElementById('lbl-serial-min').textContent = tl.serial_total_minutes + 'm';
+        document.getElementById('lbl-parallel-min').textContent = tl.orchestrated_total_minutes + 'm';
+        const pct = tl.serial_total_minutes > 0
+          ? Math.max(25, Math.min(100, Math.round((tl.orchestrated_total_minutes / tl.serial_total_minutes) * 100)))
+          : 65;
+        document.getElementById('bar-parallel-fill').style.width = pct + '%';
+
+        if (state.activeStepIdx >= tl.nodes.length) state.activeStepIdx = 0;
+        const node = tl.nodes[state.activeStepIdx];
+
+        document.getElementById('stage-step-badge').textContent =
+          '第 ' + node.order + ' / ' + tl.nodes.length + ' 步 · ' + node.phase_label;
+        document.getElementById('stage-time-window').textContent =
+          node.start_minute + 'm ~ ' + node.end_minute + 'm';
+        document.getElementById('stage-dish-name').textContent = '【' + node.dish_name + '】';
+        document.getElementById('stage-action-text').textContent = node.action;
+
+        const hintEl = document.getElementById('stage-parallel-hint');
+        if (node.parallel_hint) {
+          hintEl.style.display = 'block';
+          hintEl.textContent = '💡 并行调度提示：' + node.parallel_hint;
+        } else {
+          hintEl.style.display = 'none';
+        }
+
+        document.getElementById('timeline-total-steps').textContent = '共 ' + tl.nodes.length + ' 个步骤节点';
+        document.getElementById('timeline-nodes-list').innerHTML = tl.nodes.map((n, idx) => {
+          const cls = idx === state.activeStepIdx ? 'active' : (idx < state.activeStepIdx ? 'done' : '');
+          return (
+            '<div class="timeline-row ' + cls + '" data-step-idx="' + idx + '">' +
+              '<div>' +
+                '<strong style="color:var(--terracotta); font-size:13px;">' + (idx < state.activeStepIdx ? '✓ ' : '') + 'Step ' + n.order + ' · ' + escapeHtml(n.phase_label) + '</strong> ' +
+                '<strong style="margin-left:6px;">【' + escapeHtml(n.dish_name) + '】</strong>' +
+                '<p style="font-size:14px; margin-top:4px;">' + escapeHtml(n.action) + '</p>' +
+              '</div>' +
+              '<span style="font-family:var(--font-mono); font-size:12px; color:var(--text-muted); white-space:nowrap;">' + n.start_minute + 'm - ' + n.end_minute + 'm</span>' +
+            '</div>'
+          );
+        }).join('');
+      }
+
+      function syncCurrentStepTimer() {
+        stopTimer();
+        const node = state.timeline?.nodes?.[state.activeStepIdx];
+        if (!node) { state.timerSeconds = 180; updateTimerDigits(); return; }
+        const fallback = Math.max(30, Math.round((node.end_minute - node.start_minute) * 60));
+        state.timerSeconds = node.timer_seconds || fallback;
+        updateTimerDigits();
+      }
+
+      function updateTimerDigits() {
+        const m = Math.floor(state.timerSeconds / 60);
+        const s = state.timerSeconds % 60;
+        document.getElementById('timer-display').textContent =
+          String(m).padStart(2, '0') + ':' + String(s).padStart(2, '0');
+        document.getElementById('btn-timer-toggle').textContent = state.timerRunning ? '⏸ 暂停计时' : '▶ 开始计时';
+      }
+
+      function stopTimer() {
+        if (state.timerHandle) { clearInterval(state.timerHandle); state.timerHandle = null; }
+        state.timerRunning = false;
+        updateTimerDigits();
+      }
+
+      function playKitchenChime() {
+        try {
+          const Ctx = window.AudioContext || window.webkitAudioContext;
+          if (!Ctx) return;
+          const ctx = new Ctx();
+          const osc = ctx.createOscillator();
+          const gain = ctx.createGain();
+          osc.type = 'sine';
+          osc.frequency.setValueAtTime(880, ctx.currentTime);
+          gain.gain.setValueAtTime(0.15, ctx.currentTime);
+          gain.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + 0.6);
+          osc.connect(gain);
+          gain.connect(ctx.destination);
+          osc.start();
+          osc.stop(ctx.currentTime + 0.6);
+        } catch (_) {}
+      }
+
+      /* ---------- 8. Grocery Tab Rendering ---------- */
+      function renderGroceryTab() {
+        document.getElementById('city-factor-title').textContent =
+          '📍 ' + state.cityName + ' (×' + state.cityTierFactor.toFixed(2) + ')';
+        const gr = state.grocery;
+        if (!gr) return;
+
+        document.getElementById('grocery-fridge-saved').textContent =
+          gr.saved_by_fridge_amount > 0 ? ('本单立省 ¥' + gr.saved_by_fridge_amount.toFixed(2)) : '暂未命中存货';
+
+        let minPay = Infinity, bestIdx = 0;
+        gr.platform_quotes.forEach((q, idx) => {
+          if (q.estimated_payable_total < minPay) { minPay = q.estimated_payable_total; bestIdx = idx; }
+        });
+
+        document.getElementById('platform-quotes-grid').innerHTML = gr.platform_quotes.map((pf, idx) => {
+          const isBest = idx === bestIdx;
+          return (
+            '<div class="platform-card ' + (isBest ? 'best' : '') + '">' +
+              '<div>' +
+                '<div style="display:flex; justify-content:space-between; align-items:center;">' +
+                  '<strong>' + escapeHtml(pf.platform_name) + '</strong>' +
+                  (isBest ? '<span class="tag-badge tag-private">本单最省</span>' : '<span class="tag-badge tag-cat">' + (pf.jump_mode === 'wx_miniprogram' ? '小程序接力' : 'App接力') + '</span>') +
+                '</div>' +
+                '<div class="pf-price-big" style="margin-top:8px;">¥' + pf.estimated_payable_total.toFixed(2) + '</div>' +
+                '<p style="font-size:12.5px; color:var(--text-secondary); margin-top:4px;">商品篮 ¥' + pf.estimated_basket_total.toFixed(2) + ' · 满 ¥' + pf.delivery_threshold + ' 免基础运费</p>' +
+                '<p style="font-size:12px; color:' + (pf.free_shipping_gap > 0 ? 'var(--amber)' : 'var(--sage)') + '; margin-top:4px; font-weight:600;">' +
+                  escapeHtml(pf.relay_instruction) +
+                '</p>' +
+              '</div>' +
+              '<button type="button" class="btn ' + (isBest ? 'btn-primary' : 'btn-soft') + ' btn-block" data-relay-idx="' + idx + '">复制清单并接力前往 ›</button>' +
+            '</div>'
+          );
+        }).join('');
+
+        const rtcSec = document.getElementById('rtc-grocery-section');
+        if (gr.ready_to_cook_items && gr.ready_to_cook_items.length) {
+          rtcSec.style.display = 'block';
+          rtcSec.innerHTML = '<strong>⚡ 已选快手净菜包：</strong> ' +
+            gr.ready_to_cook_items.map(x => escapeHtml(x.sku_keyword) + ' (¥' + x.estimated_price + ')').join(' 、 ');
+        } else {
+          rtcSec.style.display = 'none';
+        }
+
+        document.getElementById('merged-list-heading').textContent =
+          '🥬 跨菜合并去重采购清单 (' + gr.items.length + '项)';
+        document.getElementById('folded-staples-note').textContent =
+          gr.pantry_staples_folded?.length
+            ? ('已自动折叠厨房常备调料：' + gr.pantry_staples_folded.map(s => s.name).join('、'))
+            : '当前显示全量食材与调料';
+
+        document.getElementById('grocery-items-container').innerHTML = gr.items.map(item => {
+          const checked = Boolean(state.checkedGroceryIds[item.ingredient_id]) || item.in_fridge;
+          return (
+            '<div class="grocery-item-row ' + (checked ? 'checked' : '') + '">' +
+              '<label style="display:flex; align-items:flex-start; gap:10px; cursor:pointer; flex:1;">' +
+                '<input type="checkbox" ' + (checked ? 'checked' : '') + ' data-check-ing="' + escapeHtml(item.ingredient_id) + '" style="margin-top:5px; accent-color:var(--terracotta);" />' +
+                '<div>' +
+                  '<strong>' + escapeHtml(item.name) + '</strong> ' +
+                  '<strong style="color:var(--terracotta);">' + item.total_amount + escapeHtml(item.unit) + '</strong> ' +
+                  (item.in_fridge ? '<span class="tag-badge tag-lunchbox">冰箱已有免买</span>' : '<span style="font-size:12.5px; color:var(--text-muted);">约 ¥' + item.estimated_cost + '</span>') +
+                  '<div style="font-size:12px; color:var(--text-muted);">合并自：' + escapeHtml(item.used_in_dishes.join(' + ')) +
+                    (item.substitutes?.length ? (' · 平替：' + escapeHtml(item.substitutes.join('、'))) : '') +
+                  '</div>' +
+                '</div>' +
+              '</label>' +
+              '<button type="button" class="chip" data-copy-kw="' + escapeHtml(item.search_keyword) + '">复制搜词</button>' +
+            '</div>'
+          );
+        }).join('');
+      }
+
+      /* ---------- 9. Profile, LLM Configurator & Metrics Rendering ---------- */
+      function renderProfile() {
+        const sum = state.logSummary;
+        document.getElementById('kpi-total-meals').textContent = (sum.total_meals || 0) + ' 次';
+        document.getElementById('kpi-total-spent').textContent = '¥' + Number(sum.total_spent || 0).toFixed(1);
+        document.getElementById('kpi-takeout-saved').textContent = '¥' + Number(sum.estimated_takeout_saved || 0).toFixed(1);
+        document.getElementById('kpi-avg-cal').textContent = (sum.avg_calories_per_meal || 0) + ' kcal';
+
+        document.getElementById('pref-servings').value = state.servings;
+        document.getElementById('pref-budget').value = state.budgetPerMeal;
+
+        const exclPresets = Array.from(new Set(['香菜', '折耳根', '芹菜', '花生', '海鲜', '辣椒'].concat(state.excludedIngredients)));
+        document.getElementById('exclusion-preset-chips').innerHTML = exclPresets.map(ex => {
+          const active = state.excludedIngredients.includes(ex);
+          return '<button type="button" class="chip ' + (active ? 'danger-active' : '') + '" data-toggle-excl="' + escapeHtml(ex) + '">' +
+            (active ? '🚫 ' : '') + escapeHtml(ex) + '</button>';
+        }).join('');
+
+        const logs = sum.logs || [];
+        document.getElementById('logs-count-sub').textContent = logs.length + ' 条记录';
+        document.getElementById('cooking-logs-list').innerHTML = logs.length ? logs.map(l => (
+          '<div style="padding:12px 0; border-bottom:1px solid var(--border-subtle);">' +
+            '<div style="display:flex; justify-content:space-between; font-size:12.5px; color:var(--text-muted);">' +
+              '<span>' + escapeHtml(String(l.created_at || '').replace('T', ' ').slice(0, 16)) + ' · ' + l.servings + '人食</span>' +
+              '<span style="color:var(--terracotta);">' + '★'.repeat(l.rating || 5) + '</span>' +
+            '</div>' +
+            '<strong style="display:block; margin-top:4px;">' + escapeHtml((l.dish_names || []).join(' · ')) + '</strong>' +
+            '<div style="font-size:12.5px; color:var(--text-secondary); margin-top:3px;">食材 ¥' + l.total_cost + ' · ' + l.total_calories + ' kcal' +
+              (l.note ? (' · “' + escapeHtml(l.note) + '”') : '') +
+            '</div>' +
+          '</div>'
+        )).join('') : '<p class="surface-sub">暂无打卡记录，去「统筹跟做」页点击今日开饭打卡体验吧！</p>';
+
+        const pill = document.getElementById('llm-mode-pill');
+        if (state.llmStatus.dispatch_mode === 'live_llm') {
+          pill.className = 'tag-badge tag-lunchbox';
+          pill.textContent = '🟢 实时云端大模型已直连';
+        } else {
+          pill.className = 'tag-badge tag-private';
+          pill.textContent = '🛡️ 本地语义兜底零中断';
+        }
+
+        const providers = state.llmStatus.available_providers?.length ? state.llmStatus.available_providers : DEFAULT_LLM_PROVIDERS;
+        document.getElementById('llm-provider-cards').innerHTML = providers.map(pv => {
+          const sel = state.selectedProviderId === pv.provider_id ? 'selected' : '';
+          return (
+            '<button type="button" class="provider-option ' + sel + '" data-pv-id="' + escapeHtml(pv.provider_id) + '">' +
+              '<strong style="font-size:13.5px; display:block;">' + escapeHtml(pv.name) + '</strong>' +
+              '<span style="font-family:var(--font-mono); font-size:11.5px; color:var(--text-muted);">' + escapeHtml(pv.default_fast_model) + '</span>' +
+            '</button>'
+          );
+        }).join('');
+
+        renderMetrics();
+      }
+
+      function renderMetrics() {
+        const m = state.metrics;
+        if (!m) return;
+        const llmStats = m.llm_stats || {};
+        const tiles = [
+          ['运行状态', m.status],
+          ['服务运行时长', m.uptime_seconds + 's'],
+          ['累计 API 请求', m.total_requests],
+          ['平均响应耗时', m.avg_latency_ms + ' ms'],
+          ['菜谱库总量', m.recipe_count + ' 道'],
+          ['AI 调度/缓存命中', (llmStats.calls_total ?? 0) + ' / ' + (llmStats.cache_hits ?? 0)]
+        ];
+        document.getElementById('runtime-metrics-grid').innerHTML = tiles.map(t =>
+          '<div class="metric-tile"><span class="surface-sub">' + escapeHtml(t[0]) + '</span><strong>' + escapeHtml(t[1]) + '</strong></div>'
+        ).join('');
+      }
+
+      /* ---------- 10. Clipboard, Modal & Toast Utilities ---------- */
+      function copyText(text, msg) {
+        if (navigator.clipboard && navigator.clipboard.writeText) {
+          navigator.clipboard.writeText(text).then(() => showToast(msg || '已复制到剪贴板')).catch(() => fallbackCopy(text, msg));
+        } else {
+          fallbackCopy(text, msg);
+        }
+      }
+
+      function fallbackCopy(text, msg) {
+        const ta = document.createElement('textarea');
+        ta.value = text;
+        document.body.appendChild(ta);
+        ta.select();
+        try { document.execCommand('copy'); } catch (_) {}
+        document.body.removeChild(ta);
+        showToast(msg || '已复制到剪贴板');
+      }
+
+      let toastTimer = null;
+      function showToast(text) {
+        const el = document.getElementById('toast');
+        el.textContent = text;
+        el.classList.add('visible');
+        if (toastTimer) clearTimeout(toastTimer);
+        toastTimer = setTimeout(() => el.classList.remove('visible'), 2600);
+      }
+
+      function openRelayModal(pf) {
+        if (!state.grocery) return;
+        copyText(state.grocery.clipboard_summary_text, '采购清单已写入剪贴板');
+        document.getElementById('relay-modal-title').textContent = '前往「' + pf.platform_name + '」接力加购';
+        document.getElementById('relay-modal-desc').textContent = pf.relay_instruction;
+        document.getElementById('relay-modal-clipboard').textContent = state.grocery.clipboard_summary_text;
+        document.getElementById('relay-modal-meta').textContent = pf.wx_app_id
+          ? ('微信小程序环境将自动调用 wx.navigateToMiniProgram(appId: "' + pf.wx_app_id + '") 直达首页')
+          : '已为您复制完整精简搜词清单，打开盒马 App 即可逐项极速搜购';
+        document.getElementById('relay-modal').classList.add('open');
+      }
+
+      /* ---------- 11. Event Bindings ---------- */
+      function bindEvents() {
+        // Theme toggle
+        const savedTheme = localStorage.getItem('jrsg_theme') || 'light';
+        setTheme(savedTheme);
+        document.getElementById('btn-theme-toggle').addEventListener('click', () => {
+          const next = document.documentElement.getAttribute('data-theme') === 'dark' ? 'light' : 'dark';
+          setTheme(next);
+        });
+
+        // Re-probe backend
+        document.getElementById('conn-status-badge').addEventListener('click', async () => {
+          const ok = await probeBackend();
+          if (ok) { await loadProfileAndGateway(); await refreshPlan(); showToast('🟢 已成功连接实时 FastAPI 后端'); }
+          else { showToast('当前未检测到 8000 端口服务，继续使用内置 V1 引擎'); }
+        });
+
+        // Tab navigation
+        document.querySelectorAll('.nav-tab').forEach(btn => {
+          btn.addEventListener('click', () => {
+            const target = btn.getAttribute('data-tab');
+            document.querySelectorAll('.nav-tab').forEach(b => b.classList.toggle('active', b === btn));
+            document.querySelectorAll('.tab-panel').forEach(p => p.classList.toggle('active', p.id === 'panel-' + target));
+            if (target === 'profile') loadMetrics();
+          });
+        });
+
+        // Sample AI Inspire chips
+        const samples = [
+          '今晚两人吃，冰箱有番茄和鸡蛋，想吃暖胃快手菜',
+          '明天上班带饭便当，1人份耐复热不发黄',
+          '周末4人朋友聚餐，来道浓油赤酱硬菜和靓汤',
+          '控卡高蛋白轻食晚餐，预算45元以内'
+        ];
+        document.getElementById('inspire-sample-chips').innerHTML = samples.map(s =>
+          '<button type="button" class="chip" data-sample-inspire="' + escapeHtml(s) + '">' + escapeHtml(s) + '</button>'
+        ).join('');
+
+        const askSamples = [
+          '汤不小心放咸了怎么补救？',
+          '家里没蚝油和料酒用什么平替？',
+          '牛肉粒怎么煎才嫩滑锁汁？',
+          '菜底有点粘锅糊了怎么抢救？'
+        ];
+        document.getElementById('ask-quick-chips').innerHTML = askSamples.map(q =>
+          '<button type="button" class="chip" data-sample-ask="' + escapeHtml(q) + '">' + escapeHtml(q) + '</button>'
+        ).join('');
+
+        document.getElementById('btn-ai-inspire').addEventListener('click', () => {
+          runAIInspire(document.getElementById('ai-inspire-input').value);
+        });
+        document.getElementById('ai-inspire-input').addEventListener('keydown', e => {
+          if (e.key === 'Enter') runAIInspire(e.target.value);
+        });
+
+        // Fridge add (both Tab 1 & Tab 3)
+        const addFridgeFrom = async (inputId) => {
+          const inp = document.getElementById(inputId);
+          const parts = inp.value.split(/[,，、\s]+/).map(s => s.trim()).filter(Boolean);
+          if (!parts.length) return;
+          parts.forEach(p => { if (!state.pantryIngredients.includes(p)) state.pantryIngredients.push(p); });
+          inp.value = '';
+          await syncPreferencesQuietly();
+          await refreshPlan();
+        };
+        document.getElementById('btn-fridge-add').addEventListener('click', () => addFridgeFrom('fridge-input'));
+        document.getElementById('fridge-input').addEventListener('keydown', e => { if (e.key === 'Enter') addFridgeFrom('fridge-input'); });
+        document.getElementById('btn-grocery-fridge-add').addEventListener('click', () => addFridgeFrom('grocery-fridge-input'));
+        document.getElementById('grocery-fridge-input').addEventListener('keydown', e => { if (e.key === 'Enter') addFridgeFrom('grocery-fridge-input'); });
+
+        document.getElementById('btn-ai-fridge-recipe').addEventListener('click', runAIFridgeRecipe);
+
+        // Sliders & mode toggles
+        document.getElementById('btn-mode-daily').addEventListener('click', () => { state.mode = 'daily'; state.activePresetId = null; refreshPlan(); });
+        document.getElementById('btn-mode-weekly').addEventListener('click', () => { state.mode = 'weekly'; state.activePresetId = null; refreshPlan(); });
+
+        document.getElementById('slider-servings').addEventListener('input', e => {
+          state.servings = Number(e.target.value);
+          document.getElementById('lbl-servings').textContent = state.servings + ' 人食';
+        });
+        document.getElementById('slider-servings').addEventListener('change', () => { state.activePresetId = null; refreshPlan(); });
+
+        document.getElementById('slider-meat-ratio').addEventListener('input', e => {
+          state.meatRatio = Number(e.target.value) / 100;
+          document.getElementById('lbl-meat-ratio').textContent = e.target.value + '% 荤菜';
+        });
+        document.getElementById('slider-meat-ratio').addEventListener('change', () => { state.activePresetId = null; refreshPlan(); });
+
+        document.getElementById('slider-complexity').addEventListener('input', e => {
+          state.maxComplexity = Number(e.target.value);
+          document.getElementById('lbl-complexity').textContent = state.maxComplexity + ' 星上限';
+        });
+        document.getElementById('slider-complexity').addEventListener('change', () => { state.activePresetId = null; refreshPlan(); });
+
+        document.getElementById('slider-budget').addEventListener('input', e => {
+          state.budgetPerMeal = Number(e.target.value);
+          document.getElementById('lbl-budget').textContent = '¥' + state.budgetPerMeal;
+        });
+        document.getElementById('slider-budget').addEventListener('change', () => { state.activePresetId = null; refreshPlan(); });
+
+        document.getElementById('chk-lunchbox').addEventListener('change', e => {
+          state.lunchboxOnly = e.target.checked;
+          state.activePresetId = null;
+          refreshPlan();
+        });
+        document.getElementById('btn-generate-plan').addEventListener('click', refreshPlan);
+
+        // Cooking controls & timer
+        document.getElementById('btn-timer-toggle').addEventListener('click', () => {
+          if (state.timerRunning) { stopTimer(); return; }
+          if (state.timerSeconds <= 0) syncCurrentStepTimer();
+          state.timerRunning = true;
+          updateTimerDigits();
+          state.timerHandle = setInterval(() => {
+            if (state.timerSeconds > 1) {
+              state.timerSeconds -= 1;
+              updateTimerDigits();
+            } else {
+              state.timerSeconds = 0;
+              stopTimer();
+              playKitchenChime();
+              showToast('⏰ 当前步骤计时完成！可以进入下一步啦');
+            }
+          }, 1000);
+        });
+        document.getElementById('btn-timer-plus30').addEventListener('click', () => {
+          state.timerSeconds += 30;
+          updateTimerDigits();
+        });
+        document.getElementById('btn-timer-reset').addEventListener('click', syncCurrentStepTimer);
+
+        document.getElementById('btn-step-prev').addEventListener('click', () => {
+          if (state.activeStepIdx > 0) { state.activeStepIdx -= 1; syncCurrentStepTimer(); renderCookingTab(); }
+        });
+        document.getElementById('btn-step-next').addEventListener('click', () => {
+          const total = state.timeline?.nodes?.length || 0;
+          if (state.activeStepIdx < total - 1) { state.activeStepIdx += 1; syncCurrentStepTimer(); renderCookingTab(); }
+        });
+
+        document.getElementById('chk-wake-lock').addEventListener('change', async e => {
+          if (e.target.checked && navigator.wakeLock?.request) {
+            try { await navigator.wakeLock.request('screen'); showToast('已开启屏幕常亮锁'); } catch (_) {}
+          }
+        });
+
+        document.getElementById('btn-ai-ask').addEventListener('click', () => {
+          runAIChefAsk(document.getElementById('ai-ask-input').value);
+        });
+        document.getElementById('ai-ask-input').addEventListener('keydown', e => {
+          if (e.key === 'Enter') runAIChefAsk(e.target.value);
+        });
+
+        document.getElementById('checkin-stars').addEventListener('click', e => {
+          const rect = e.currentTarget.getBoundingClientRect();
+          const ratio = Math.max(0.2, Math.min(1, (e.clientX - rect.left) / rect.width));
+          state.checkinRating = Math.ceil(ratio * 5);
+          e.currentTarget.textContent = '★'.repeat(state.checkinRating) + '☆'.repeat(5 - state.checkinRating);
+        });
+        document.getElementById('btn-checkin-log').addEventListener('click', submitCookingCheckIn);
+
+        // Grocery controls
+        document.getElementById('select-city').addEventListener('change', e => calibrateCity({ city: e.target.value }));
+        document.getElementById('btn-geo-calibrate').addEventListener('click', () => {
+          if (!navigator.geolocation) { calibrateCity({ city: '上海' }); return; }
+          navigator.geolocation.getCurrentPosition(
+            pos => calibrateCity({ lat: pos.coords.latitude, lng: pos.coords.longitude }),
+            () => { showToast('未授予浏览器定位权限，为您演示上海生活圈参考价'); calibrateCity({ city: '上海' }); },
+            { timeout: 3500 }
+          );
+        });
+
+        document.getElementById('chk-hide-staples').addEventListener('change', async e => {
+          state.excludePantryStaples = e.target.checked;
+          await refreshTimelineAndGrocery();
+          renderGroceryTab();
+        });
+
+        document.getElementById('btn-copy-all-grocery').addEventListener('click', () => {
+          if (state.grocery) copyText(state.grocery.clipboard_summary_text, '📋 完整买菜清单已复制');
+        });
+
+        // Profile & LLM Config
+        document.getElementById('btn-add-excl').addEventListener('click', () => {
+          const inp = document.getElementById('pref-custom-excl');
+          const v = inp.value.trim();
+          if (v && !state.excludedIngredients.includes(v)) {
+            state.excludedIngredients.push(v);
+            inp.value = '';
+            renderProfile();
+          }
+        });
+
+        document.getElementById('btn-save-prefs').addEventListener('click', async () => {
+          state.servings = Math.max(1, Math.min(8, Number(document.getElementById('pref-servings').value) || 2));
+          state.budgetPerMeal = Math.max(15, Number(document.getElementById('pref-budget').value) || 65);
+          await syncPreferencesQuietly();
+          await refreshPlan();
+          showToast('✓ 家庭饮食偏好与忌口已保存生效');
+        });
+
+        document.getElementById('btn-save-llm').addEventListener('click', async () => {
+          const payload = {
+            provider_id: state.selectedProviderId,
+            base_url: document.getElementById('llm-base-url').value.trim(),
+            fast_model: document.getElementById('llm-fast-model').value.trim(),
+            api_key: document.getElementById('llm-api-key').value.trim() || null
+          };
+          try {
+            state.llmStatus = await apiFetch('/api/v1/llm/config', 'PUT', payload);
+            await loadMetrics();
+          } catch (_) {
+            state.llmStatus.active_provider = payload.provider_id;
+            state.llmStatus.base_url = payload.base_url;
+            state.llmStatus.fast_model = payload.fast_model;
+            state.llmStatus.has_api_key = Boolean(payload.api_key);
+            state.llmStatus.dispatch_mode = payload.api_key ? 'live_llm' : 'smart_fallback';
+          }
+          document.getElementById('llm-api-key').value = '';
+          renderProfile();
+          showToast('🧠 大模型调度网关已切换至 ' + state.selectedProviderId);
+        });
+
+        document.getElementById('btn-refresh-metrics').addEventListener('click', async () => {
+          await loadMetrics();
+          showToast('📊 实时监控指标已刷新');
+        });
+
+        // Modal close
+        document.getElementById('btn-close-modal').addEventListener('click', () => document.getElementById('relay-modal').classList.remove('open'));
+        document.getElementById('btn-modal-recopy').addEventListener('click', () => document.getElementById('relay-modal').classList.remove('open'));
+        document.getElementById('relay-modal').addEventListener('click', e => {
+          if (e.target.id === 'relay-modal') e.currentTarget.classList.remove('open');
+        });
+
+        // Delegated click handlers for dynamic lists
+        document.body.addEventListener('click', async e => {
+          const el = e.target.closest('button, [data-toggle-rtc], [data-step-idx]');
+          if (!el) return;
+
+          if (el.dataset.presetId) {
+            const p = state.presets.find(x => x.id === el.dataset.presetId);
+            if (p) {
+              state.activePresetId = p.id;
+              state.mode = 'daily';
+              state.servings = p.servings;
+              state.meatRatio = p.meat_ratio;
+              state.maxComplexity = p.max_cook_complexity;
+              state.budgetPerMeal = p.budget_per_meal;
+              state.lunchboxOnly = p.lunchbox_only;
+              state.preferredFlavors = (p.preferred_flavors || []).slice();
+              await refreshPlan();
+            }
+          } else if (el.dataset.sampleInspire) {
+            document.getElementById('ai-inspire-input').value = el.dataset.sampleInspire;
+            runAIInspire(el.dataset.sampleInspire);
+          } else if (el.dataset.sampleAsk) {
+            document.getElementById('ai-ask-input').value = el.dataset.sampleAsk;
+            runAIChefAsk(el.dataset.sampleAsk);
+          } else if (el.dataset.quickFridge) {
+            const item = el.dataset.quickFridge;
+            const idx = state.pantryIngredients.indexOf(item);
+            if (idx >= 0) state.pantryIngredients.splice(idx, 1);
+            else state.pantryIngredients.push(item);
+            await syncPreferencesQuietly();
+            await refreshPlan();
+          } else if (el.dataset.removeFridge) {
+            state.pantryIngredients = state.pantryIngredients.filter(x => x !== el.dataset.removeFridge);
+            await syncPreferencesQuietly();
+            await refreshPlan();
+          } else if (el.dataset.likeId) {
+            const rid = el.dataset.likeId;
+            const pos = state.likedRecipeIds.indexOf(rid);
+            if (pos >= 0) { state.likedRecipeIds.splice(pos, 1); showToast('已取消收藏'); }
+            else { state.likedRecipeIds.push(rid); showToast('❤️ 已加入偏爱菜谱'); }
+            await syncPreferencesQuietly();
+            renderMealDays();
+          } else if (el.dataset.swapId) {
+            await swapSingleDish(Number(el.dataset.swapDay), el.dataset.swapId, el.dataset.swapCat);
+          } else if (el.dataset.toggleRtc) {
+            const rid = el.dataset.toggleRtc;
+            const pos = state.readyToCookIds.indexOf(rid);
+            if (pos >= 0) state.readyToCookIds.splice(pos, 1);
+            else state.readyToCookIds.push(rid);
+            await refreshTimelineAndGrocery();
+            renderAll();
+          } else if (el.dataset.expandDish) {
+            const rid = el.dataset.expandDish;
+            state.expandedDishIds[rid] = !state.expandedDishIds[rid];
+            renderMealDays();
+          } else if (el.dataset.stepIdx !== undefined) {
+            state.activeStepIdx = Number(el.dataset.stepIdx);
+            syncCurrentStepTimer();
+            renderCookingTab();
+          } else if (el.dataset.relayIdx !== undefined) {
+            const pf = state.grocery?.platform_quotes?.[Number(el.dataset.relayIdx)];
+            if (pf) openRelayModal(pf);
+          } else if (el.dataset.copyKw) {
+            copyText(el.dataset.copyKw, '已复制搜词「' + el.dataset.copyKw + '」');
+          } else if (el.dataset.toggleExcl) {
+            const ex = el.dataset.toggleExcl;
+            const pos = state.excludedIngredients.indexOf(ex);
+            if (pos >= 0) state.excludedIngredients.splice(pos, 1);
+            else state.excludedIngredients.push(ex);
+            renderProfile();
+          } else if (el.dataset.pvId) {
+            const pv = (state.llmStatus.available_providers || DEFAULT_LLM_PROVIDERS).find(x => x.provider_id === el.dataset.pvId);
+            if (pv) {
+              state.selectedProviderId = pv.provider_id;
+              document.getElementById('llm-base-url').value = pv.base_url;
+              document.getElementById('llm-fast-model').value = pv.default_fast_model;
+              renderProfile();
+            }
+          }
+        });
+
+        document.body.addEventListener('change', e => {
+          if (e.target.dataset?.checkIng) {
+            const id = e.target.dataset.checkIng;
+            state.checkedGroceryIds[id] = e.target.checked;
+            renderGroceryTab();
+          }
+        });
+      }
+
+      function setTheme(theme) {
+        document.documentElement.setAttribute('data-theme', theme);
+        try { localStorage.setItem('jrsg_theme', theme); } catch (_) {}
+        document.getElementById('theme-toggle-label').textContent =
+          theme === 'dark' ? '☀️ 暖瓷日间' : '🌙 铸铁夜间';
+      }
+
+      /* ---------- 12. Bootstrap ---------- */
+      async function init() {
+        bindEvents();
+        await probeBackend();
+        if (state.online) {
+          await loadProfileAndGateway();
+        } else {
+          await loadMetrics();
+        }
+        document.getElementById('llm-base-url').value = state.llmStatus.base_url;
+        document.getElementById('llm-fast-model').value = state.llmStatus.fast_model;
+        await refreshPlan();
+      }
+
+      init();
+    })();
+  </script>
+</body>
+</html>

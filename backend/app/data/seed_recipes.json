@@ -9,8 +9,10 @@
     "taste_score": 4.9,
     "prep_complexity": 2,
     "cook_complexity": 3,
-    "flavor_tags": ["咸甜", "浓油赤酱", "下饭", "硬菜"],
-    "calories_per_base_serving": 580,
+    "lunchbox_friendly": true,
+    "flavor_tags": ["咸甜", "浓油赤酱", "下饭", "硬菜", "下酒"],
+    "calories_per_base_serving": 560,
+    "family_tip": "老人小孩同桌可多炖 10 分钟至酥烂入口即化，收汁前盛出少糖清淡份。",
     "ingredients": [
       {"ingredient_id": "pork_belly", "name": "带皮五花肉", "category": "肉禽蛋", "amount": 350, "unit": "g", "scaling_type": "linear", "is_optional": false, "is_pantry_staple": false, "substitutes": ["猪前腿梅花肉"], "ref_price_per_unit": 0.042},
       {"ingredient_id": "quail_egg", "name": "熟鹌鹑蛋", "category": "肉禽蛋", "amount": 8, "unit": "个", "scaling_type": "linear", "is_optional": true, "is_pantry_staple": false, "substitutes": ["水煮鸡蛋", "百叶结"], "ref_price_per_unit": 0.45},
@@ -20,17 +22,41 @@
       {"ingredient_id": "light_soy", "name": "生抽", "category": "厨房常备调料", "amount": 20, "unit": "ml", "scaling_type": "log", "is_optional": false, "is_pantry_staple": true, "substitutes": [], "ref_price_per_unit": 0.015}
     ],
     "steps": [
-      {"step_no": 1, "phase": "prep", "instruction": "五花肉切 2.5cm 方块，冷水下锅加姜片焯水 5 分钟撇去浮沫捞出沥干。", "duration_minutes": 7, "is_marinate": false, "timer_seconds": 300},
-      {"step_no": 2, "phase": "active_fry", "instruction": "锅中少油下冰糖小火炒出琥珀色糖色，倒入五花肉翻炒上色，烹入生抽与开水没过肉块。", "duration_minutes": 5, "is_marinate": false, "timer_seconds": 300},
-      {"step_no": 3, "phase": "parallel_cook", "instruction": "转入砂锅或调最小火盖盖慢炖 40 分钟（若加可选鹌鹑蛋，最后 15 分钟放入），出锅前大火收浓汤汁。", "duration_minutes": 40, "is_marinate": false, "timer_seconds": 2400}
+      {"step_no": 1, "phase": "prep", "instruction": "五花肉切 2.5cm 方块，冷水加姜片焯水 5 分钟撇净浮沫沥干。", "duration_minutes": 7, "is_marinate": false, "timer_seconds": 300},
+      {"step_no": 2, "phase": "active_fry", "instruction": "少油小火炒化冰糖呈琥珀色，下五花肉翻炒上色，冲入足量开水与生抽。", "duration_minutes": 5, "is_marinate": false, "timer_seconds": 240},
+      {"step_no": 3, "phase": "parallel_cook", "instruction": "转砂锅最小火慢炖 40 分钟（可选鹌鹑蛋最后 15 分钟下），大火收浓汤汁。", "duration_minutes": 40, "is_marinate": false, "timer_seconds": 2400}
     ],
-    "ready_to_cook": {
-      "sku_keyword": "本帮红烧肉预制快手菜 400g",
-      "estimated_price": 29.9,
-      "platforms": ["盒马鲜生", "叮咚买菜", "小象超市"],
-      "saves_minutes": 42
-    },
-    "tips": "加热水切忌加冷水，否则肉质瞬间收紧咬不动。"
+    "ready_to_cook": {"sku_keyword": "本帮红烧肉预制快手菜 400g", "estimated_price": 29.9, "platforms": ["盒马鲜生", "叮咚买菜", "小象超市"], "saves_minutes": 42},
+    "tips": "务必加开水慢炖，加冷水会让肉质瞬间收紧发柴。"
+  },
+  {
+    "id": "oss_tudouniunan",
+    "name": "番茄土豆炖牛腩",
+    "cuisine": "北方家常",
+    "category": "meat",
+    "source_type": "oss",
+    "base_servings": 2,
+    "taste_score": 4.9,
+    "prep_complexity": 2,
+    "cook_complexity": 2,
+    "lunchbox_friendly": true,
+    "flavor_tags": ["酸甜浓郁", "暖胃", "下饭", "耐复热便当"],
+    "calories_per_base_serving": 430,
+    "family_tip": "天然酸甜不辣、牛腩软烂，非常适合老人孩子及次日微波炉带饭复热。",
+    "ingredients": [
+      {"ingredient_id": "beef_brisket", "name": "谷饲牛腩块", "category": "肉禽蛋", "amount": 320, "unit": "g", "scaling_type": "linear", "is_optional": false, "is_pantry_staple": false, "substitutes": ["牛肋条"], "ref_price_per_unit": 0.078},
+      {"ingredient_id": "potato", "name": "黄心土豆", "category": "新鲜蔬菜", "amount": 220, "unit": "g", "scaling_type": "linear", "is_optional": false, "is_pantry_staple": false, "substitutes": ["山药块", "胡萝卜"], "ref_price_per_unit": 0.009},
+      {"ingredient_id": "tomato", "name": "沙瓤番茄", "category": "新鲜蔬菜", "amount": 250, "unit": "g", "scaling_type": "linear", "is_optional": false, "is_pantry_staple": false, "substitutes": [], "ref_price_per_unit": 0.014},
+      {"ingredient_id": "ginger", "name": "生姜", "category": "厨房常备调料", "amount": 12, "unit": "g", "scaling_type": "step", "is_optional": false, "is_pantry_staple": true, "substitutes": [], "ref_price_per_unit": 0.018},
+      {"ingredient_id": "light_soy", "name": "生抽", "category": "厨房常备调料", "amount": 20, "unit": "ml", "scaling_type": "log", "is_optional": false, "is_pantry_staple": true, "substitutes": [], "ref_price_per_unit": 0.015}
+    ],
+    "steps": [
+      {"step_no": 1, "phase": "prep", "instruction": "牛腩冷水加姜片焯水 5 分钟温水洗净；番茄切碎丁，土豆切滚刀块。", "duration_minutes": 8, "is_marinate": false, "timer_seconds": 300},
+      {"step_no": 2, "phase": "active_fry", "instruction": "底油将一半番茄丁炒出浓红沙汁，下牛腩翻炒裹汁，加生抽与开水。", "duration_minutes": 4, "is_marinate": false, "timer_seconds": 240},
+      {"step_no": 3, "phase": "parallel_cook", "instruction": "转电压力锅或砂锅慢炖 35 分钟（土豆块最后 15 分钟下防化泥）。", "duration_minutes": 35, "is_marinate": false, "timer_seconds": 2100}
+    ],
+    "ready_to_cook": {"sku_keyword": "番茄牛腩预制煲 500g", "estimated_price": 35.8, "platforms": ["盒马鲜生", "小象超市", "叮咚买菜"], "saves_minutes": 38},
+    "tips": "洗焯水后的牛腩一定要用温热水。"
   },
   {
     "id": "oss_gongbaojiding",
@@ -42,27 +68,24 @@
     "taste_score": 4.8,
     "prep_complexity": 3,
     "cook_complexity": 3,
-    "flavor_tags": ["糊辣荔枝口", "微辣", "酸甜", "下饭"],
+    "lunchbox_friendly": true,
+    "flavor_tags": ["微辣", "酸甜", "下饭", "下酒"],
     "calories_per_base_serving": 360,
+    "family_tip": "一菜两做：鸡丁与糖醋汁炒匀后可先盛出免辣儿童份，余下再投干辣椒段激香。",
     "ingredients": [
       {"ingredient_id": "chicken_thigh", "name": "去骨鸡腿肉", "category": "肉禽蛋", "amount": 260, "unit": "g", "scaling_type": "linear", "is_optional": false, "is_pantry_staple": false, "substitutes": ["鸡胸肉"], "ref_price_per_unit": 0.032},
       {"ingredient_id": "cucumber", "name": "黄瓜", "category": "新鲜蔬菜", "amount": 100, "unit": "g", "scaling_type": "linear", "is_optional": true, "is_pantry_staple": false, "substitutes": ["胡萝卜丁", "莴笋丁"], "ref_price_per_unit": 0.009},
       {"ingredient_id": "fried_peanuts", "name": "酒鬼花生米", "category": "豆制品与菌菇", "amount": 45, "unit": "g", "scaling_type": "linear", "is_optional": false, "is_pantry_staple": false, "substitutes": ["熟腰果"], "ref_price_per_unit": 0.045},
-      {"ingredient_id": "scallion", "name": "大葱白", "category": "厨房常备调料", "amount": 30, "unit": "g", "scaling_type": "step", "is_optional": false, "is_pantry_staple": true, "substitutes": ["小葱头"], "ref_price_per_unit": 0.015},
+      {"ingredient_id": "scallion", "name": "小葱", "category": "厨房常备调料", "amount": 25, "unit": "g", "scaling_type": "step", "is_optional": false, "is_pantry_staple": true, "substitutes": [], "ref_price_per_unit": 0.015},
       {"ingredient_id": "light_soy", "name": "生抽", "category": "厨房常备调料", "amount": 15, "unit": "ml", "scaling_type": "log", "is_optional": false, "is_pantry_staple": true, "substitutes": [], "ref_price_per_unit": 0.015},
       {"ingredient_id": "vinegar", "name": "香醋", "category": "厨房常备调料", "amount": 15, "unit": "ml", "scaling_type": "log", "is_optional": false, "is_pantry_staple": true, "substitutes": ["陈醋"], "ref_price_per_unit": 0.012}
     ],
     "steps": [
-      {"step_no": 1, "phase": "prep", "instruction": "鸡腿肉切 1.5cm 丁，加少许生抽、淀粉抓匀腌制 10 分钟；同步切好葱段并将糖醋碗汁调匀备用。", "duration_minutes": 6, "is_marinate": true, "timer_seconds": 600},
-      {"step_no": 2, "phase": "active_fry", "instruction": "热锅凉油下干辣椒花椒爆香，下鸡丁大火滑炒 90 秒至变色，倒入葱段、黄瓜丁与碗汁翻炒挂浆，关火拌入脆花生米出锅。", "duration_minutes": 4, "is_marinate": false, "timer_seconds": 120}
+      {"step_no": 1, "phase": "prep", "instruction": "鸡腿肉切 1.5cm 丁抓生抽淀粉腌制 10 分钟；切葱段并调匀糖醋碗汁。", "duration_minutes": 6, "is_marinate": true, "timer_seconds": 600},
+      {"step_no": 2, "phase": "active_fry", "instruction": "热锅凉油滑炒鸡丁 90 秒至变色，下黄瓜丁与碗汁大火挂浆，关火拌入花生米。", "duration_minutes": 4, "is_marinate": false, "timer_seconds": 120}
     ],
-    "ready_to_cook": {
-      "sku_keyword": "宫保鸡丁冷藏净菜包 350g",
-      "estimated_price": 19.9,
-      "platforms": ["叮咚买菜", "小象超市", "盒马鲜生"],
-      "saves_minutes": 12
-    },
-    "tips": "花生米务必关火前最后一秒放入，保持酥脆。"
+    "ready_to_cook": {"sku_keyword": "宫保鸡丁冷藏净菜包 350g", "estimated_price": 19.9, "platforms": ["叮咚买菜", "小象超市", "盒马鲜生"], "saves_minutes": 10},
+    "tips": "花生米务必关火前最后一秒下锅保持酥脆。"
   },
   {
     "id": "oss_qingzhengluyu",
@@ -74,26 +97,23 @@
     "taste_score": 4.8,
     "prep_complexity": 1,
     "cook_complexity": 2,
-    "flavor_tags": ["清淡", "鲜美", "高蛋白", "少油烟"],
-    "calories_per_base_serving": 210,
+    "lunchbox_friendly": false,
+    "flavor_tags": ["清淡", "鲜美", "高蛋白", "减脂", "少油烟"],
+    "calories_per_base_serving": 205,
+    "family_tip": "鲈鱼只有一根主刺无细刺，极适合老人与幼童食用。",
     "ingredients": [
-      {"ingredient_id": "sea_bass", "name": "鲜活加州鲈鱼(宰杀开背)", "category": "水产海鲜", "amount": 500, "unit": "g", "scaling_type": "linear", "is_optional": false, "is_pantry_staple": false, "substitutes": ["桂花鱼", "多宝鱼"], "ref_price_per_unit": 0.048},
+      {"ingredient_id": "sea_bass", "name": "鲜活加州鲈鱼(开背)", "category": "水产海鲜", "amount": 500, "unit": "g", "scaling_type": "linear", "is_optional": false, "is_pantry_staple": false, "substitutes": ["多宝鱼", "桂花鱼"], "ref_price_per_unit": 0.048},
       {"ingredient_id": "scallion", "name": "小葱", "category": "厨房常备调料", "amount": 25, "unit": "g", "scaling_type": "step", "is_optional": false, "is_pantry_staple": true, "substitutes": [], "ref_price_per_unit": 0.015},
       {"ingredient_id": "ginger", "name": "生姜", "category": "厨房常备调料", "amount": 20, "unit": "g", "scaling_type": "step", "is_optional": false, "is_pantry_staple": true, "substitutes": [], "ref_price_per_unit": 0.018},
-      {"ingredient_id": "steamed_fish_soy", "name": "蒸鱼豉油", "category": "厨房常备调料", "amount": 25, "unit": "ml", "scaling_type": "log", "is_optional": false, "is_pantry_staple": true, "substitutes": ["生抽加少许白糖"], "ref_price_per_unit": 0.02}
+      {"ingredient_id": "steamed_fish_soy", "name": "蒸鱼豉油", "category": "厨房常备调料", "amount": 25, "unit": "ml", "scaling_type": "log", "is_optional": false, "is_pantry_staple": true, "substitutes": ["生抽+少许糖"], "ref_price_per_unit": 0.02}
     ],
     "steps": [
-      {"step_no": 1, "phase": "prep", "instruction": "杀好的鲈鱼彻底洗净腹内黑膜与贴骨血，切葱姜丝泡水备用。", "duration_minutes": 4, "is_marinate": false, "timer_seconds": null},
-      {"step_no": 2, "phase": "parallel_cook", "instruction": "蒸锅水大开后放入鲈鱼大火蒸 8 分钟，关火虚蒸 2 分钟后倒掉腥汤。", "duration_minutes": 10, "is_marinate": false, "timer_seconds": 480},
-      {"step_no": 3, "phase": "active_fry", "instruction": "铺上新鲜葱姜丝，淋入蒸鱼豉油，烧一勺滚油激发出香味即可上桌。", "duration_minutes": 2, "is_marinate": false, "timer_seconds": null}
+      {"step_no": 1, "phase": "prep", "instruction": "洗净鱼腹黑膜与贴骨血，切葱姜丝泡清水卷曲。", "duration_minutes": 4, "is_marinate": false, "timer_seconds": 180},
+      {"step_no": 2, "phase": "parallel_cook", "instruction": "蒸锅水大开后入锅大火蒸 8 分钟，关火虚蒸 2 分钟倒掉腥汤。", "duration_minutes": 10, "is_marinate": false, "timer_seconds": 480},
+      {"step_no": 3, "phase": "active_fry", "instruction": "铺葱姜丝淋蒸鱼豉油，浇一勺热油激香上桌。", "duration_minutes": 2, "is_marinate": false, "timer_seconds": 60}
     ],
-    "ready_to_cook": {
-      "sku_keyword": "免洗免切清蒸鲈鱼净菜(含调料包) 450g",
-      "estimated_price": 26.8,
-      "platforms": ["盒马鲜生", "叮咚买菜", "小象超市"],
-      "saves_minutes": 8
-    },
-    "tips": "买鱼时备注让摊主或平台开背处理好，蒸出的盘底汤很腥一定要倒掉。"
+    "ready_to_cook": {"sku_keyword": "免洗开背清蒸鲈鱼净菜 450g", "estimated_price": 26.8, "platforms": ["盒马鲜生", "叮咚买菜", "小象超市"], "saves_minutes": 6},
+    "tips": "不适合隔夜带饭（复热易有鱼腥味），建议现蒸现吃。"
   },
   {
     "id": "priv_kelejichi",
@@ -105,8 +125,10 @@
     "taste_score": 4.9,
     "prep_complexity": 1,
     "cook_complexity": 1,
-    "flavor_tags": ["甜咸", "零失败", "老少皆宜", "解腻"],
-    "calories_per_base_serving": 390,
+    "lunchbox_friendly": true,
+    "flavor_tags": ["甜咸", "零失败", "下饭", "耐复热便当"],
+    "calories_per_base_serving": 385,
+    "family_tip": "小朋友最爱招牌菜，柠檬片去籽后清香解腻不发苦。",
     "ingredients": [
       {"ingredient_id": "chicken_wings", "name": "鸡中翅", "category": "肉禽蛋", "amount": 320, "unit": "g", "scaling_type": "linear", "is_optional": false, "is_pantry_staple": false, "substitutes": ["翅根"], "ref_price_per_unit": 0.052},
       {"ingredient_id": "cola", "name": "含糖可乐", "category": "厨房常备调料", "amount": 250, "unit": "ml", "scaling_type": "log", "is_optional": false, "is_pantry_staple": false, "substitutes": [], "ref_price_per_unit": 0.012},
@@ -115,12 +137,66 @@
       {"ingredient_id": "light_soy", "name": "生抽", "category": "厨房常备调料", "amount": 15, "unit": "ml", "scaling_type": "log", "is_optional": false, "is_pantry_staple": true, "substitutes": [], "ref_price_per_unit": 0.015}
     ],
     "steps": [
-      {"step_no": 1, "phase": "prep", "instruction": "鸡中翅背面划两刀，冷水加姜片焯水 3 分钟捞出沥干；柠檬去籽切片。", "duration_minutes": 5, "is_marinate": false, "timer_seconds": 180},
+      {"step_no": 1, "phase": "prep", "instruction": "鸡翅背面划两刀，冷水加姜片焯水 3 分钟沥干；柠檬去籽切片。", "duration_minutes": 5, "is_marinate": false, "timer_seconds": 180},
       {"step_no": 2, "phase": "active_fry", "instruction": "少油中小火将鸡翅两面煎至金黄焦香，倒入可乐与生抽。", "duration_minutes": 4, "is_marinate": false, "timer_seconds": 240},
-      {"step_no": 3, "phase": "parallel_cook", "instruction": "盖盖中小火焖煮 12 分钟，出锅前放入去籽柠檬片大火收汁 1 分钟。", "duration_minutes": 13, "is_marinate": false, "timer_seconds": 720}
+      {"step_no": 3, "phase": "parallel_cook", "instruction": "盖盖焖煮 12 分钟，最后 1 分钟放柠檬片大火收浓酱汁。", "duration_minutes": 13, "is_marinate": false, "timer_seconds": 720}
     ],
     "ready_to_cook": null,
-    "tips": "私域改良点：柠檬一定要去籽且最后1分钟再放，清香解腻且绝不发苦！"
+    "tips": "私域秘方：柠檬务必剔除全部果核且出锅前 1 分钟再放。"
+  },
+  {
+    "id": "oss_heizhaoniuliu",
+    "name": "黑椒杏鲍菇牛肉粒",
+    "cuisine": "粤菜",
+    "category": "meat",
+    "source_type": "oss",
+    "base_servings": 2,
+    "taste_score": 4.8,
+    "prep_complexity": 2,
+    "cook_complexity": 2,
+    "lunchbox_friendly": true,
+    "flavor_tags": ["黑椒咸鲜", "高蛋白", "减脂", "精致晚餐", "耐复热便当"],
+    "calories_per_base_serving": 290,
+    "family_tip": "黑胡椒碎可根据孩子接受度减半，杏鲍菇多汁柔嫩近似肉感。",
+    "ingredients": [
+      {"ingredient_id": "beef_tenderloin", "name": "牛里脊/上脑", "category": "肉禽蛋", "amount": 220, "unit": "g", "scaling_type": "linear", "is_optional": false, "is_pantry_staple": false, "substitutes": ["鸡胸肉丁"], "ref_price_per_unit": 0.082},
+      {"ingredient_id": "king_oyster_mushroom", "name": "杏鲍菇", "category": "豆制品与菌菇", "amount": 200, "unit": "g", "scaling_type": "linear", "is_optional": false, "is_pantry_staple": false, "substitutes": ["口蘑"], "ref_price_per_unit": 0.015},
+      {"ingredient_id": "garlic", "name": "大蒜子", "category": "厨房常备调料", "amount": 15, "unit": "g", "scaling_type": "step", "is_optional": false, "is_pantry_staple": true, "substitutes": [], "ref_price_per_unit": 0.018},
+      {"ingredient_id": "oyster_sauce", "name": "蚝油", "category": "厨房常备调料", "amount": 15, "unit": "g", "scaling_type": "log", "is_optional": false, "is_pantry_staple": true, "substitutes": [], "ref_price_per_unit": 0.018}
+    ],
+    "steps": [
+      {"step_no": 1, "phase": "prep", "instruction": "牛肉切 2cm 粒加生抽、黑胡椒与一勺油抓匀锁水腌制 10 分钟；杏鲍菇切同尺寸方丁。", "duration_minutes": 6, "is_marinate": true, "timer_seconds": 600},
+      {"step_no": 2, "phase": "active_fry", "instruction": "先把杏鲍菇丁煎至微黄盛出；大火快煎牛肉粒 90 秒至七分熟，合入杏鲍菇与蚝油翻匀出锅。", "duration_minutes": 5, "is_marinate": false, "timer_seconds": 150}
+    ],
+    "ready_to_cook": {"sku_keyword": "黑椒牛肉粒冷藏净菜 300g", "estimated_price": 29.9, "platforms": ["盒马鲜生", "小象超市"], "saves_minutes": 8},
+    "tips": "牛肉粒入锅先静置煎定型 30 秒再翻面，锁住肉汁不老。"
+  },
+  {
+    "id": "oss_suanrongfensixia",
+    "name": "蒜蓉粉丝蒸开背虾",
+    "cuisine": "粤菜",
+    "category": "meat",
+    "source_type": "oss",
+    "base_servings": 2,
+    "taste_score": 4.9,
+    "prep_complexity": 3,
+    "cook_complexity": 1,
+    "lunchbox_friendly": false,
+    "flavor_tags": ["蒜香浓郁", "高蛋白", "精致晚餐", "聚餐硬菜"],
+    "calories_per_base_serving": 275,
+    "family_tip": "粉丝吸饱鲜甜虾汁，完全不辣，聚餐摆盘颜值极高。",
+    "ingredients": [
+      {"ingredient_id": "fresh_prawns", "name": "鲜活基围虾/罗氏虾", "category": "水产海鲜", "amount": 300, "unit": "g", "scaling_type": "linear", "is_optional": false, "is_pantry_staple": false, "substitutes": ["鲜冻大虾仁"], "ref_price_per_unit": 0.078},
+      {"ingredient_id": "vermicelli", "name": "龙口绿豆粉丝", "category": "豆制品与菌菇", "amount": 60, "unit": "g", "scaling_type": "linear", "is_optional": false, "is_pantry_staple": false, "substitutes": ["金针菇垫底"], "ref_price_per_unit": 0.035},
+      {"ingredient_id": "garlic", "name": "大蒜子", "category": "厨房常备调料", "amount": 40, "unit": "g", "scaling_type": "step", "is_optional": false, "is_pantry_staple": true, "substitutes": [], "ref_price_per_unit": 0.018},
+      {"ingredient_id": "light_soy", "name": "生抽", "category": "厨房常备调料", "amount": 20, "unit": "ml", "scaling_type": "log", "is_optional": false, "is_pantry_staple": true, "substitutes": [], "ref_price_per_unit": 0.015}
+    ],
+    "steps": [
+      {"step_no": 1, "phase": "prep", "instruction": "粉丝温水泡软剪段铺盘底；大虾剪须开背去虾线，蒜末炸一半金蒜混一半生蒜铺虾背。", "duration_minutes": 10, "is_marinate": true, "timer_seconds": 300},
+      {"step_no": 2, "phase": "parallel_cook", "instruction": "水开入蒸锅大火蒸 5 分钟立即关火，淋生抽撒葱花浇热油。", "duration_minutes": 6, "is_marinate": false, "timer_seconds": 300}
+    ],
+    "ready_to_cook": {"sku_keyword": "蒜蓉粉丝开背虾免洗蒸盘 320g", "estimated_price": 29.8, "platforms": ["盒马鲜生", "叮咚买菜", "小象超市"], "saves_minutes": 10},
+    "tips": "水开后严格计时 5 分钟，蒸久虾肉会缩水发粉。"
   },
   {
     "id": "oss_fanqiechaodan",
@@ -132,25 +208,26 @@
     "taste_score": 4.7,
     "prep_complexity": 1,
     "cook_complexity": 1,
-    "flavor_tags": ["酸甜", "快手", "拌饭神器"],
-    "calories_per_base_serving": 250,
+    "lunchbox_friendly": true,
+    "flavor_tags": ["酸甜", "快手", "下饭", "暖胃", "耐复热便当"],
+    "calories_per_base_serving": 245,
+    "family_tip": "老少咸宜国民菜，汤汁拌米饭一绝。",
     "ingredients": [
       {"ingredient_id": "tomato", "name": "沙瓤番茄", "category": "新鲜蔬菜", "amount": 320, "unit": "g", "scaling_type": "linear", "is_optional": false, "is_pantry_staple": false, "substitutes": ["普罗旺斯番茄"], "ref_price_per_unit": 0.014},
       {"ingredient_id": "egg", "name": "鲜鸡蛋", "category": "肉禽蛋", "amount": 3, "unit": "个", "scaling_type": "linear", "is_optional": false, "is_pantry_staple": false, "substitutes": [], "ref_price_per_unit": 0.9},
       {"ingredient_id": "scallion", "name": "小葱", "category": "厨房常备调料", "amount": 10, "unit": "g", "scaling_type": "step", "is_optional": true, "is_pantry_staple": true, "substitutes": [], "ref_price_per_unit": 0.015},
-      {"ingredient_id": "salt", "name": "食用盐", "category": "厨房常备调料", "amount": 3, "unit": "g", "scaling_type": "log", "is_optional": false, "is_pantry_staple": true, "substitutes": [], "ref_price_per_unit": 0.005},
-      {"ingredient_id": "cooking_oil", "name": "食用油", "category": "厨房常备调料", "amount": 18, "unit": "ml", "scaling_type": "log", "is_optional": false, "is_pantry_staple": true, "substitutes": [], "ref_price_per_unit": 0.015}
+      {"ingredient_id": "salt", "name": "食用盐", "category": "厨房常备调料", "amount": 3, "unit": "g", "scaling_type": "log", "is_optional": false, "is_pantry_staple": true, "substitutes": [], "ref_price_per_unit": 0.005}
     ],
     "steps": [
-      {"step_no": 1, "phase": "prep", "instruction": "番茄切滚刀块（留四分之一切碎丁更易出沙），鸡蛋加少许盐与一勺清水打散。", "duration_minutes": 3, "is_marinate": false, "timer_seconds": null},
-      {"step_no": 2, "phase": "active_fry", "instruction": "油热滑入蛋液炒成蓬松大块盛出；底油下番茄碎丁炒出浓郁红汁，再倒回鸡蛋大火翻匀撒葱花出锅。", "duration_minutes": 4, "is_marinate": false, "timer_seconds": 180}
+      {"step_no": 1, "phase": "prep", "instruction": "番茄切块（留四分之一切碎丁更易出红沙），鸡蛋加少盐与一勺水打散。", "duration_minutes": 3, "is_marinate": false, "timer_seconds": 120},
+      {"step_no": 2, "phase": "active_fry", "instruction": "滑炒蓬松大块鸡蛋盛出；底油炒出番茄浓汁，倒回鸡蛋大火翻匀撒葱花。", "duration_minutes": 4, "is_marinate": false, "timer_seconds": 180}
     ],
     "ready_to_cook": null,
-    "tips": "蛋液加一小勺清水，炒出来蓬松滑嫩。"
+    "tips": "蛋液加一小勺清水能让炒蛋蓬松柔嫩。"
   },
   {
     "id": "oss_qingjiaorousi",
-    "name": "老乡鸡风味农家小炒肉",
+    "name": "农家辣椒小炒肉",
     "cuisine": "川湘菜",
     "category": "mixed",
     "source_type": "oss",
@@ -158,26 +235,22 @@
     "taste_score": 4.8,
     "prep_complexity": 2,
     "cook_complexity": 2,
-    "flavor_tags": ["香辣", "锅气", "超级下饭"],
-    "calories_per_base_serving": 410,
+    "lunchbox_friendly": true,
+    "flavor_tags": ["香辣", "锅气", "下饭", "下酒"],
+    "calories_per_base_serving": 395,
+    "family_tip": "怕辣可用不辣薄皮菜椒替代一半螺丝椒，保留椒香不烧胃。",
     "ingredients": [
       {"ingredient_id": "pork_belly", "name": "带皮五花肉", "category": "肉禽蛋", "amount": 180, "unit": "g", "scaling_type": "linear", "is_optional": false, "is_pantry_staple": false, "substitutes": ["猪前腿肉"], "ref_price_per_unit": 0.042},
-      {"ingredient_id": "screw_pepper", "name": "螺丝椒", "category": "新鲜蔬菜", "amount": 200, "unit": "g", "scaling_type": "linear", "is_optional": false, "is_pantry_staple": false, "substitutes": ["二荆条青椒", "不辣菜椒"], "ref_price_per_unit": 0.016},
+      {"ingredient_id": "screw_pepper", "name": "螺丝椒", "category": "新鲜蔬菜", "amount": 200, "unit": "g", "scaling_type": "linear", "is_optional": false, "is_pantry_staple": false, "substitutes": ["不辣菜椒", "二荆条"], "ref_price_per_unit": 0.016},
       {"ingredient_id": "garlic", "name": "大蒜子", "category": "厨房常备调料", "amount": 20, "unit": "g", "scaling_type": "step", "is_optional": false, "is_pantry_staple": true, "substitutes": [], "ref_price_per_unit": 0.018},
-      {"ingredient_id": "fermented_black_beans", "name": "豆豉", "category": "厨房常备调料", "amount": 8, "unit": "g", "scaling_type": "log", "is_optional": true, "is_pantry_staple": true, "substitutes": ["老干妈豆豉"], "ref_price_per_unit": 0.03},
       {"ingredient_id": "light_soy", "name": "生抽", "category": "厨房常备调料", "amount": 15, "unit": "ml", "scaling_type": "log", "is_optional": false, "is_pantry_staple": true, "substitutes": [], "ref_price_per_unit": 0.015}
     ],
     "steps": [
-      {"step_no": 1, "phase": "prep", "instruction": "螺丝椒拍扁切滚刀块，五花肉切薄片，大蒜拍扁。", "duration_minutes": 5, "is_marinate": false, "timer_seconds": null},
-      {"step_no": 2, "phase": "active_fry", "instruction": "干锅不放油先将螺丝椒加少盐煸出虎皮盛出；再下五花肉煸出油脂，放拍蒜豆豉爆香，倒回青椒淋生抽猛火翻炒 30 秒出锅。", "duration_minutes": 5, "is_marinate": false, "timer_seconds": 180}
+      {"step_no": 1, "phase": "prep", "instruction": "螺丝椒拍扁切滚刀块，五花肉切薄片，大蒜拍扁。", "duration_minutes": 5, "is_marinate": false, "timer_seconds": 240},
+      {"step_no": 2, "phase": "active_fry", "instruction": "干锅先将螺丝椒煸出虎皮盛出；再煸五花肉出油爆香拍蒜，倒回青椒淋生抽猛火翻炒 30 秒出锅。", "duration_minutes": 5, "is_marinate": false, "timer_seconds": 180}
     ],
-    "ready_to_cook": {
-      "sku_keyword": "农家小炒肉切配净菜 350g",
-      "estimated_price": 18.8,
-      "platforms": ["小象超市", "叮咚买菜"],
-      "saves_minutes": 7
-    },
-    "tips": "先干煸青椒去生水，再与肉油融合才香而不腻。"
+    "ready_to_cook": {"sku_keyword": "农家小炒肉切配净菜 350g", "estimated_price": 18.8, "platforms": ["小象超市", "叮咚买菜"], "saves_minutes": 6},
+    "tips": "先干煸青椒去水汽，再吸肉油才香。"
   },
   {
     "id": "oss_xilanhuaxiaren",
@@ -189,25 +262,82 @@
     "taste_score": 4.6,
     "prep_complexity": 2,
     "cook_complexity": 1,
-    "flavor_tags": ["清淡", "低卡减脂", "高蛋白", "快手"],
-    "calories_per_base_serving": 195,
+    "lunchbox_friendly": true,
+    "flavor_tags": ["清淡", "减脂", "高蛋白", "快手"],
+    "calories_per_base_serving": 190,
+    "family_tip": "高蛋白高膳食纤维，减脂期与长身体儿童均宜。",
     "ingredients": [
-      {"ingredient_id": "shrimp_meat", "name": "鲜冻大虾仁", "category": "水产海鲜", "amount": 180, "unit": "g", "scaling_type": "linear", "is_optional": false, "is_pantry_staple": false, "substitutes": ["鲜活基围虾"], "ref_price_per_unit": 0.075},
-      {"ingredient_id": "broccoli", "name": "西兰花", "category": "新鲜蔬菜", "amount": 260, "unit": "g", "scaling_type": "linear", "is_optional": false, "is_pantry_staple": false, "substitutes": ["有机花菜", "荷兰豆"], "ref_price_per_unit": 0.015},
+      {"ingredient_id": "shrimp_meat", "name": "鲜冻大虾仁", "category": "水产海鲜", "amount": 180, "unit": "g", "scaling_type": "linear", "is_optional": false, "is_pantry_staple": false, "substitutes": ["鸡胸肉片"], "ref_price_per_unit": 0.075},
+      {"ingredient_id": "broccoli", "name": "西兰花", "category": "新鲜蔬菜", "amount": 260, "unit": "g", "scaling_type": "linear", "is_optional": false, "is_pantry_staple": false, "substitutes": ["荷兰豆", "芦笋"], "ref_price_per_unit": 0.015},
       {"ingredient_id": "carrot", "name": "胡萝卜", "category": "新鲜蔬菜", "amount": 40, "unit": "g", "scaling_type": "linear", "is_optional": true, "is_pantry_staple": false, "substitutes": ["口蘑片"], "ref_price_per_unit": 0.008},
       {"ingredient_id": "garlic", "name": "大蒜子", "category": "厨房常备调料", "amount": 15, "unit": "g", "scaling_type": "step", "is_optional": false, "is_pantry_staple": true, "substitutes": [], "ref_price_per_unit": 0.018},
       {"ingredient_id": "salt", "name": "食用盐", "category": "厨房常备调料", "amount": 2.5, "unit": "g", "scaling_type": "log", "is_optional": false, "is_pantry_staple": true, "substitutes": [], "ref_price_per_unit": 0.005}
     ],
     "steps": [
-      {"step_no": 1, "phase": "prep", "instruction": "虾仁吸干水分加黑胡椒抓腌 5 分钟；西兰花剪小朵，沸水加几滴油焯水 60 秒捞出。", "duration_minutes": 6, "is_marinate": true, "timer_seconds": 60},
-      {"step_no": 2, "phase": "active_fry", "instruction": "少油爆香蒜末，下虾仁煎至两面变红，倒入焯好的西兰花与胡萝卜片加盐大火快炒 45 秒出锅。", "duration_minutes": 3, "is_marinate": false, "timer_seconds": 90}
+      {"step_no": 1, "phase": "prep", "instruction": "虾仁吸干水分加黑胡椒抓腌 5 分钟；西兰花剪小朵沸水焯烫 60 秒捞出。", "duration_minutes": 6, "is_marinate": true, "timer_seconds": 60},
+      {"step_no": 2, "phase": "active_fry", "instruction": "少油爆香蒜末煎红虾仁，倒入西兰花胡萝卜加盐大火快炒 45 秒出锅。", "duration_minutes": 3, "is_marinate": false, "timer_seconds": 90}
     ],
     "ready_to_cook": null,
-    "tips": "西兰花焯水千万别超 1 分钟，保留翠绿脆嫩口感。"
+    "tips": "西兰花焯水别超 60 秒，保持翠绿脆爽。"
   },
   {
-    "id": "oss_suanrongxilanhua",
-    "name": "蒜蓉蚝油生菜",
+    "id": "oss_muxurou",
+    "name": "地道家常木须肉",
+    "cuisine": "北方家常",
+    "category": "mixed",
+    "source_type": "oss",
+    "base_servings": 2,
+    "taste_score": 4.7,
+    "prep_complexity": 2,
+    "cook_complexity": 2,
+    "lunchbox_friendly": true,
+    "flavor_tags": ["咸鲜", "营养均衡", "下饭", "耐复热便当"],
+    "calories_per_base_serving": 310,
+    "family_tip": "一盘集齐肉、蛋、菌菇与蔬菜，不辣咸香。",
+    "ingredients": [
+      {"ingredient_id": "pork_loin", "name": "猪里脊肉", "category": "肉禽蛋", "amount": 150, "unit": "g", "scaling_type": "linear", "is_optional": false, "is_pantry_staple": false, "substitutes": ["猪前腿瘦肉"], "ref_price_per_unit": 0.042},
+      {"ingredient_id": "egg", "name": "鲜鸡蛋", "category": "肉禽蛋", "amount": 2, "unit": "个", "scaling_type": "linear", "is_optional": false, "is_pantry_staple": false, "substitutes": [], "ref_price_per_unit": 0.9},
+      {"ingredient_id": "cucumber", "name": "黄瓜", "category": "新鲜蔬菜", "amount": 140, "unit": "g", "scaling_type": "linear", "is_optional": false, "is_pantry_staple": false, "substitutes": ["西葫芦片"], "ref_price_per_unit": 0.009},
+      {"ingredient_id": "wood_ear", "name": "干黑木耳", "category": "豆制品与菌菇", "amount": 12, "unit": "g", "scaling_type": "step", "is_optional": false, "is_pantry_staple": false, "substitutes": ["鲜木耳 80g"], "ref_price_per_unit": 0.16},
+      {"ingredient_id": "light_soy", "name": "生抽", "category": "厨房常备调料", "amount": 15, "unit": "ml", "scaling_type": "log", "is_optional": false, "is_pantry_staple": true, "substitutes": [], "ref_price_per_unit": 0.015}
+    ],
+    "steps": [
+      {"step_no": 1, "phase": "prep", "instruction": "干木耳温水加一勺面粉快速泡发 8 分钟洗净；里脊切片抓生抽腌制，黄瓜切菱形片。", "duration_minutes": 8, "is_marinate": true, "timer_seconds": 480},
+      {"step_no": 2, "phase": "active_fry", "instruction": "先炒散鸡蛋盛出；滑炒肉片变色下木耳黄瓜片淋生抽翻炒 1 分钟，倒回鸡蛋颠匀出锅。", "duration_minutes": 4, "is_marinate": false, "timer_seconds": 150}
+    ],
+    "ready_to_cook": null,
+    "tips": "温水加少许面粉摇晃泡木耳，5~8分钟即可泡发且吸附泥沙。"
+  },
+  {
+    "id": "priv_huotuichaofan",
+    "name": "私房包菜鸡蛋火腿快手焖饭",
+    "cuisine": "家常菜",
+    "category": "mixed",
+    "source_type": "private",
+    "base_servings": 2,
+    "taste_score": 4.7,
+    "prep_complexity": 1,
+    "cook_complexity": 1,
+    "lunchbox_friendly": true,
+    "flavor_tags": ["快手", "清冰箱神器", "一锅出", "耐复热便当"],
+    "calories_per_base_serving": 340,
+    "family_tip": "一锅连菜带主食全搞定，少洗两个盘子。",
+    "ingredients": [
+      {"ingredient_id": "cabbage", "name": "牛心包菜", "category": "新鲜蔬菜", "amount": 220, "unit": "g", "scaling_type": "linear", "is_optional": false, "is_pantry_staple": false, "substitutes": ["上海青", "豆角丁"], "ref_price_per_unit": 0.008},
+      {"ingredient_id": "egg", "name": "鲜鸡蛋", "category": "肉禽蛋", "amount": 2, "unit": "个", "scaling_type": "linear", "is_optional": false, "is_pantry_staple": false, "substitutes": [], "ref_price_per_unit": 0.9},
+      {"ingredient_id": "ham_sausage", "name": "精肉火腿/午餐肉", "category": "肉禽蛋", "amount": 120, "unit": "g", "scaling_type": "linear", "is_optional": true, "is_pantry_staple": false, "substitutes": ["广式腊肠"], "ref_price_per_unit": 0.038},
+      {"ingredient_id": "light_soy", "name": "生抽", "category": "厨房常备调料", "amount": 18, "unit": "ml", "scaling_type": "log", "is_optional": false, "is_pantry_staple": true, "substitutes": [], "ref_price_per_unit": 0.015}
+    ],
+    "steps": [
+      {"step_no": 1, "phase": "prep", "instruction": "包菜切粗丝，火腿切丁，鸡蛋打散。", "duration_minutes": 3, "is_marinate": false, "timer_seconds": 120},
+      {"step_no": 2, "phase": "active_fry", "instruction": "炒散鸡蛋与火腿丁爆香，下包菜丝炒软淋生抽蚝油，可直接盖浇米饭或拌入剩米饭大火翻炒 2 分钟。", "duration_minutes": 4, "is_marinate": false, "timer_seconds": 120}
+    ],
+    "ready_to_cook": null,
+    "tips": "清冰箱半颗包菜与剩饭的最佳归宿。"
+  },
+  {
+    "id": "oss_suanrongshengcai",
+    "name": "蒜蓉蚝油白灼生菜",
     "cuisine": "粤菜",
     "category": "veg",
     "source_type": "oss",
@@ -215,19 +345,21 @@
     "taste_score": 4.6,
     "prep_complexity": 1,
     "cook_complexity": 1,
-    "flavor_tags": ["清脆", "解腻", "5分钟快手", "素菜"],
+    "lunchbox_friendly": false,
+    "flavor_tags": ["清淡", "解腻", "快手", "减脂", "素菜"],
     "calories_per_base_serving": 95,
+    "family_tip": "脆嫩爽口，适合搭配红烧肉等浓味硬菜解腻。",
     "ingredients": [
-      {"ingredient_id": "lettuce", "name": "球生菜/罗马生菜", "category": "新鲜蔬菜", "amount": 300, "unit": "g", "scaling_type": "linear", "is_optional": false, "is_pantry_staple": false, "substitutes": ["油麦菜", "菜心"], "ref_price_per_unit": 0.011},
+      {"ingredient_id": "lettuce", "name": "球生菜/罗马生菜", "category": "新鲜蔬菜", "amount": 300, "unit": "g", "scaling_type": "linear", "is_optional": false, "is_pantry_staple": false, "substitutes": ["油麦菜", "广东菜心"], "ref_price_per_unit": 0.011},
       {"ingredient_id": "garlic", "name": "大蒜子", "category": "厨房常备调料", "amount": 20, "unit": "g", "scaling_type": "step", "is_optional": false, "is_pantry_staple": true, "substitutes": [], "ref_price_per_unit": 0.018},
       {"ingredient_id": "oyster_sauce", "name": "蚝油", "category": "厨房常备调料", "amount": 15, "unit": "g", "scaling_type": "log", "is_optional": false, "is_pantry_staple": true, "substitutes": [], "ref_price_per_unit": 0.018}
     ],
     "steps": [
-      {"step_no": 1, "phase": "prep", "instruction": "生菜洗净手撕大块，大蒜剁成蒜末。", "duration_minutes": 3, "is_marinate": false, "timer_seconds": null},
-      {"step_no": 2, "phase": "active_fry", "instruction": "烧开水加几滴油，生菜烫 20 秒立即捞出装盘；另起小锅爆香蒜末加蚝油与半碗水勾薄芡浇在生菜上。", "duration_minutes": 3, "is_marinate": false, "timer_seconds": 20}
+      {"step_no": 1, "phase": "prep", "instruction": "生菜洗净手撕大块，大蒜剁成细末。", "duration_minutes": 3, "is_marinate": false, "timer_seconds": 120},
+      {"step_no": 2, "phase": "active_fry", "instruction": "沸水滴少许油烫生菜 20 秒立即捞出；爆香蒜末加蚝油清水勾薄芡浇在生菜上。", "duration_minutes": 3, "is_marinate": false, "timer_seconds": 20}
     ],
     "ready_to_cook": null,
-    "tips": "生菜入沸水默数 20 秒立刻捞出，久煮发黑软烂。"
+    "tips": "绿叶烫菜隔夜易发黄且产生亚硝酸盐，便当模式会自动为您过滤此菜。"
   },
   {
     "id": "oss_shousibaocai",
@@ -239,24 +371,26 @@
     "taste_score": 4.7,
     "prep_complexity": 1,
     "cook_complexity": 2,
-    "flavor_tags": ["爽脆", "微辣", "开胃", "素菜"],
+    "lunchbox_friendly": true,
+    "flavor_tags": ["爽脆", "微辣", "下饭", "素菜"],
     "calories_per_base_serving": 140,
+    "family_tip": "不放干辣椒改放少许糖提鲜即为江浙清甜手撕包菜。",
     "ingredients": [
-      {"ingredient_id": "cabbage", "name": "牛心包菜", "category": "新鲜蔬菜", "amount": 320, "unit": "g", "scaling_type": "linear", "is_optional": false, "is_pantry_staple": false, "substitutes": ["普通圆白菜", "娃娃菜"], "ref_price_per_unit": 0.008},
+      {"ingredient_id": "cabbage", "name": "牛心包菜", "category": "新鲜蔬菜", "amount": 320, "unit": "g", "scaling_type": "linear", "is_optional": false, "is_pantry_staple": false, "substitutes": ["娃娃菜"], "ref_price_per_unit": 0.008},
       {"ingredient_id": "garlic", "name": "大蒜子", "category": "厨房常备调料", "amount": 15, "unit": "g", "scaling_type": "step", "is_optional": false, "is_pantry_staple": true, "substitutes": [], "ref_price_per_unit": 0.018},
       {"ingredient_id": "light_soy", "name": "生抽", "category": "厨房常备调料", "amount": 15, "unit": "ml", "scaling_type": "log", "is_optional": false, "is_pantry_staple": true, "substitutes": [], "ref_price_per_unit": 0.015},
       {"ingredient_id": "vinegar", "name": "香醋", "category": "厨房常备调料", "amount": 8, "unit": "ml", "scaling_type": "log", "is_optional": true, "is_pantry_staple": true, "substitutes": [], "ref_price_per_unit": 0.012}
     ],
     "steps": [
-      {"step_no": 1, "phase": "prep", "instruction": "包菜去掉硬梗，用手撕成大片，彻底甩干表面水分（防炒菜出水关键）。", "duration_minutes": 4, "is_marinate": false, "timer_seconds": null},
-      {"step_no": 2, "phase": "active_fry", "instruction": "大火热油爆香蒜片干辣椒，倒入包菜全程大火快炒 90 秒，沿锅边淋入生抽与几滴陈醋激香出锅。", "duration_minutes": 3, "is_marinate": false, "timer_seconds": 90}
+      {"step_no": 1, "phase": "prep", "instruction": "包菜去硬梗手撕大片，彻底甩干水分。", "duration_minutes": 4, "is_marinate": false, "timer_seconds": 120},
+      {"step_no": 2, "phase": "active_fry", "instruction": "热油爆香蒜片，大火快炒包菜 90 秒，沿锅边淋生抽陈醋激香出锅。", "duration_minutes": 3, "is_marinate": false, "timer_seconds": 90}
     ],
     "ready_to_cook": null,
-    "tips": "牛心包菜比扁圆包菜甜脆得多，洗完一定要沥干水。"
+    "tips": "包菜耐热不易黄，适合带饭便当。"
   },
   {
     "id": "oss_mapodoufu",
-    "name": "鲜香麻婆豆腐",
+    "name": "鲜香家常麻婆豆腐",
     "cuisine": "川湘菜",
     "category": "veg",
     "source_type": "oss",
@@ -264,45 +398,77 @@
     "taste_score": 4.8,
     "prep_complexity": 1,
     "cook_complexity": 2,
-    "flavor_tags": ["麻辣", "嫩滑", "低成本下饭"],
+    "lunchbox_friendly": true,
+    "flavor_tags": ["微辣", "嫩滑", "下饭", "低成本", "耐复热便当"],
     "calories_per_base_serving": 210,
+    "family_tip": "一菜两做：用生抽蚝油替代豆瓣酱即为咸鲜白玉肉沫豆腐，宝宝超爱拌饭。",
     "ingredients": [
-      {"ingredient_id": "soft_tofu", "name": "嫩豆腐/南豆腐", "category": "豆制品与菌菇", "amount": 350, "unit": "g", "scaling_type": "linear", "is_optional": false, "is_pantry_staple": false, "substitutes": ["内酯豆腐", "北豆腐"], "ref_price_per_unit": 0.009},
-      {"ingredient_id": "minced_pork", "name": "猪瘦肉末", "category": "肉禽蛋", "amount": 50, "unit": "g", "scaling_type": "linear", "is_optional": true, "is_pantry_staple": false, "substitutes": ["香菇碎(纯素版)", "牛肉末"], "ref_price_per_unit": 0.04},
+      {"ingredient_id": "soft_tofu", "name": "嫩豆腐", "category": "豆制品与菌菇", "amount": 350, "unit": "g", "scaling_type": "linear", "is_optional": false, "is_pantry_staple": false, "substitutes": ["北豆腐", "内酯豆腐"], "ref_price_per_unit": 0.009},
+      {"ingredient_id": "minced_pork", "name": "猪瘦肉末", "category": "肉禽蛋", "amount": 50, "unit": "g", "scaling_type": "linear", "is_optional": true, "is_pantry_staple": false, "substitutes": ["香菇碎(纯素)"], "ref_price_per_unit": 0.04},
       {"ingredient_id": "doubanjiang", "name": "郫县豆瓣酱", "category": "厨房常备调料", "amount": 18, "unit": "g", "scaling_type": "log", "is_optional": false, "is_pantry_staple": true, "substitutes": [], "ref_price_per_unit": 0.025},
-      {"ingredient_id": "scallion", "name": "小葱", "category": "厨房常备调料", "amount": 10, "unit": "g", "scaling_type": "step", "is_optional": false, "is_pantry_staple": true, "substitutes": ["蒜苗叶"], "ref_price_per_unit": 0.015}
+      {"ingredient_id": "scallion", "name": "小葱", "category": "厨房常备调料", "amount": 10, "unit": "g", "scaling_type": "step", "is_optional": false, "is_pantry_staple": true, "substitutes": [], "ref_price_per_unit": 0.015}
     ],
     "steps": [
-      {"step_no": 1, "phase": "prep", "instruction": "嫩豆腐切 2cm 方块，入淡盐水微沸焯烫 1 分钟去豆腥且不易碎。", "duration_minutes": 4, "is_marinate": false, "timer_seconds": 60},
-      {"step_no": 2, "phase": "active_fry", "instruction": "炒香可选肉末与豆瓣酱出红油，加半碗热水滑入豆腐咕嘟 3 分钟，分两次淋水淀粉勾芡撒葱花出锅。", "duration_minutes": 5, "is_marinate": false, "timer_seconds": 180}
+      {"step_no": 1, "phase": "prep", "instruction": "嫩豆腐切 2cm 方块入淡盐水焯烫 60 秒去豆腥防碎。", "duration_minutes": 4, "is_marinate": false, "timer_seconds": 60},
+      {"step_no": 2, "phase": "active_fry", "instruction": "炒香可选肉末与豆瓣酱出红油，加半碗热水滑入豆腐咕嘟 3 分钟，淋水淀粉勾芡撒葱花。", "duration_minutes": 5, "is_marinate": false, "timer_seconds": 180}
     ],
     "ready_to_cook": null,
-    "tips": "用勺背轻推豆腐而非铲子翻拌，保证块形完整。"
+    "tips": "用勺背轻推代替铲子翻炒，豆腐完整不碎。"
   },
   {
-    "id": "oss_zicaidanhuatang",
-    "name": "虾皮紫菜蛋花汤",
-    "cuisine": "家常菜",
-    "category": "soup",
+    "id": "oss_suanlatudousi",
+    "name": "脆爽酸辣土豆丝",
+    "cuisine": "北方家常",
+    "category": "veg",
     "source_type": "oss",
     "base_servings": 2,
-    "taste_score": 4.5,
-    "prep_complexity": 1,
-    "cook_complexity": 1,
-    "flavor_tags": ["鲜美", "3分钟快手", "清淡汤羹"],
-    "calories_per_base_serving": 85,
+    "taste_score": 4.7,
+    "prep_complexity": 3,
+    "cook_complexity": 2,
+    "lunchbox_friendly": true,
+    "flavor_tags": ["酸辣", "爽脆", "下饭", "极致省钱", "素菜"],
+    "calories_per_base_serving": 155,
+    "family_tip": "不放干辣椒只放香醋与青椒丝即为醋溜土豆丝。",
     "ingredients": [
-      {"ingredient_id": "seaweed", "name": "头水免洗紫菜", "category": "豆制品与菌菇", "amount": 10, "unit": "g", "scaling_type": "step", "is_optional": false, "is_pantry_staple": false, "substitutes": ["裙带菜"], "ref_price_per_unit": 0.25},
-      {"ingredient_id": "egg", "name": "鲜鸡蛋", "category": "肉禽蛋", "amount": 1, "unit": "个", "scaling_type": "step", "is_optional": false, "is_pantry_staple": false, "substitutes": [], "ref_price_per_unit": 0.9},
-      {"ingredient_id": "dried_shrimp", "name": "淡干虾皮", "category": "水产海鲜", "amount": 8, "unit": "g", "scaling_type": "step", "is_optional": true, "is_pantry_staple": true, "substitutes": [], "ref_price_per_unit": 0.12},
-      {"ingredient_id": "salt", "name": "食用盐", "category": "厨房常备调料", "amount": 2, "unit": "g", "scaling_type": "log", "is_optional": false, "is_pantry_staple": true, "substitutes": [], "ref_price_per_unit": 0.005}
+      {"ingredient_id": "potato", "name": "黄心土豆", "category": "新鲜蔬菜", "amount": 350, "unit": "g", "scaling_type": "linear", "is_optional": false, "is_pantry_staple": false, "substitutes": ["绿豆芽"], "ref_price_per_unit": 0.009},
+      {"ingredient_id": "screw_pepper", "name": "螺丝椒", "category": "新鲜蔬菜", "amount": 40, "unit": "g", "scaling_type": "step", "is_optional": true, "is_pantry_staple": false, "substitutes": ["胡萝卜丝"], "ref_price_per_unit": 0.016},
+      {"ingredient_id": "vinegar", "name": "香醋", "category": "厨房常备调料", "amount": 18, "unit": "ml", "scaling_type": "log", "is_optional": false, "is_pantry_staple": true, "substitutes": ["白醋"], "ref_price_per_unit": 0.012},
+      {"ingredient_id": "salt", "name": "食用盐", "category": "厨房常备调料", "amount": 3, "unit": "g", "scaling_type": "log", "is_optional": false, "is_pantry_staple": true, "substitutes": [], "ref_price_per_unit": 0.005}
     ],
     "steps": [
-      {"step_no": 1, "phase": "prep", "instruction": "紫菜撕碎放入汤碗，鸡蛋打散成蛋液。", "duration_minutes": 1, "is_marinate": false, "timer_seconds": null},
-      {"step_no": 2, "phase": "parallel_cook", "instruction": "汤锅烧开 500ml 清水放入紫菜虾皮煮 1 分钟，关小火转圈淋入蛋液静置 5 秒成漂亮蛋花，加盐香油即成。", "duration_minutes": 3, "is_marinate": false, "timer_seconds": 60}
+      {"step_no": 1, "phase": "prep", "instruction": "土豆切细丝（或擦丝器擦粗丝），清水淘洗两遍洗掉表面多余淀粉沥干。", "duration_minutes": 6, "is_marinate": false, "timer_seconds": 180},
+      {"step_no": 2, "phase": "active_fry", "instruction": "大火热油爆香蒜末，下土豆丝淋入一半香醋猛火快炒 90 秒，出锅前加盐与剩余香醋兜匀。", "duration_minutes": 3, "is_marinate": false, "timer_seconds": 90}
     ],
-    "ready_to_cook": null,
-    "tips": "水微沸时淋蛋液，不要立刻搅动，蛋花才会大片轻盈。"
+    "ready_to_cook": {"sku_keyword": "免切鲜切土豆丝净菜 300g", "estimated_price": 4.9, "platforms": ["叮咚买菜", "小象超市"], "saves_minutes": 6},
+    "tips": "分两次烹醋：第一次入锅脆爽，第二次出锅提香。"
+  },
+  {
+    "id": "oss_荷塘小炒",
+    "name": "清甜荷塘小炒",
+    "cuisine": "轻食",
+    "category": "veg",
+    "source_type": "oss",
+    "base_servings": 2,
+    "taste_score": 4.6,
+    "prep_complexity": 2,
+    "cook_complexity": 1,
+    "lunchbox_friendly": true,
+    "flavor_tags": ["清淡", "减脂", "高颜值", "素菜", "耐复热便当"],
+    "calories_per_base_serving": 120,
+    "family_tip": "色彩缤纷清甜脆嫩，全年龄段健康素菜。",
+    "ingredients": [
+      {"ingredient_id": "lotus_root", "name": "脆莲藕", "category": "新鲜蔬菜", "amount": 160, "unit": "g", "scaling_type": "linear", "is_optional": false, "is_pantry_staple": false, "substitutes": ["山药片"], "ref_price_per_unit": 0.016},
+      {"ingredient_id": "snow_peas", "name": "荷兰豆", "category": "新鲜蔬菜", "amount": 120, "unit": "g", "scaling_type": "linear", "is_optional": false, "is_pantry_staple": false, "substitutes": ["西芹片"], "ref_price_per_unit": 0.028},
+      {"ingredient_id": "wood_ear", "name": "干黑木耳", "category": "豆制品与菌菇", "amount": 8, "unit": "g", "scaling_type": "step", "is_optional": false, "is_pantry_staple": false, "substitutes": [], "ref_price_per_unit": 0.16},
+      {"ingredient_id": "carrot", "name": "胡萝卜", "category": "新鲜蔬菜", "amount": 40, "unit": "g", "scaling_type": "linear", "is_optional": true, "is_pantry_staple": false, "substitutes": [], "ref_price_per_unit": 0.008},
+      {"ingredient_id": "salt", "name": "食用盐", "category": "厨房常备调料", "amount": 2.5, "unit": "g", "scaling_type": "log", "is_optional": false, "is_pantry_staple": true, "substitutes": [], "ref_price_per_unit": 0.005}
+    ],
+    "steps": [
+      {"step_no": 1, "phase": "prep", "instruction": "木耳泡发，莲藕切薄片、荷兰豆掐筋，一同沸水焯烫 45 秒捞出。", "duration_minutes": 7, "is_marinate": true, "timer_seconds": 45},
+      {"step_no": 2, "phase": "active_fry", "instruction": "少油爆香蒜片，下全部食材加盐大火翻炒 45 秒淋薄水淀粉亮油出锅。", "duration_minutes": 2, "is_marinate": false, "timer_seconds": 60}
+    ],
+    "ready_to_cook": {"sku_keyword": "荷塘月色什锦净菜拼盘 350g", "estimated_price": 12.8, "platforms": ["盒马鲜生", "叮咚买菜", "小象超市"], "saves_minutes": 7},
+    "tips": "焯水时加几滴油和白醋，藕片洁白荷兰豆翠绿。"
   },
   {
     "id": "priv_yumipaigutang",
@@ -314,25 +480,75 @@
     "taste_score": 4.9,
     "prep_complexity": 2,
     "cook_complexity": 1,
-    "flavor_tags": ["清甜", "暖胃", "滋补汤煲"],
-    "calories_per_base_serving": 280,
+    "lunchbox_friendly": true,
+    "flavor_tags": ["清淡", "暖胃", "清甜", "汤煲"],
+    "calories_per_base_serving": 275,
+    "family_tip": "天然清甜暖胃，女性生理期、秋冬降温及儿童补钙首选汤品。",
     "ingredients": [
       {"ingredient_id": "pork_ribs", "name": "猪精肋排(剁段)", "category": "肉禽蛋", "amount": 300, "unit": "g", "scaling_type": "linear", "is_optional": false, "is_pantry_staple": false, "substitutes": ["猪筒骨", "鲜鸡块"], "ref_price_per_unit": 0.058},
-      {"ingredient_id": "sweet_corn", "name": "水果甜玉米", "category": "新鲜蔬菜", "amount": 220, "unit": "g", "scaling_type": "linear", "is_optional": false, "is_pantry_staple": false, "substitutes": ["山药段", "莲藕块"], "ref_price_per_unit": 0.016},
-      {"ingredient_id": "carrot", "name": "胡萝卜", "category": "新鲜蔬菜", "amount": 120, "unit": "g", "scaling_type": "linear", "is_optional": true, "is_pantry_staple": false, "substitutes": ["马蹄(荸荠)"], "ref_price_per_unit": 0.008},
+      {"ingredient_id": "sweet_corn", "name": "水果甜玉米", "category": "新鲜蔬菜", "amount": 220, "unit": "g", "scaling_type": "linear", "is_optional": false, "is_pantry_staple": false, "substitutes": ["铁棍山药"], "ref_price_per_unit": 0.016},
+      {"ingredient_id": "carrot", "name": "胡萝卜", "category": "新鲜蔬菜", "amount": 120, "unit": "g", "scaling_type": "linear", "is_optional": true, "is_pantry_staple": false, "substitutes": ["马蹄"], "ref_price_per_unit": 0.008},
       {"ingredient_id": "ginger", "name": "生姜", "category": "厨房常备调料", "amount": 10, "unit": "g", "scaling_type": "step", "is_optional": false, "is_pantry_staple": true, "substitutes": [], "ref_price_per_unit": 0.018},
       {"ingredient_id": "salt", "name": "食用盐", "category": "厨房常备调料", "amount": 3, "unit": "g", "scaling_type": "log", "is_optional": false, "is_pantry_staple": true, "substitutes": [], "ref_price_per_unit": 0.005}
     ],
     "steps": [
-      {"step_no": 1, "phase": "prep", "instruction": "肋排冷水下锅加姜片焯水 4 分钟洗净浮沫；甜玉米与胡萝卜切块。", "duration_minutes": 6, "is_marinate": false, "timer_seconds": 240},
-      {"step_no": 2, "phase": "parallel_cook", "instruction": "排骨、玉米、胡萝卜与姜片一同放入砂锅或电压力锅，加足量开水慢煲 35 分钟，出锅前调入食盐即可。", "duration_minutes": 35, "is_marinate": false, "timer_seconds": 2100}
+      {"step_no": 1, "phase": "prep", "instruction": "肋排冷水加姜片焯水 4 分钟洗净；甜玉米与胡萝卜切块。", "duration_minutes": 6, "is_marinate": false, "timer_seconds": 240},
+      {"step_no": 2, "phase": "parallel_cook", "instruction": "全部食材入砂锅/电压力锅加开水慢煲 35 分钟，出锅前调盐。", "duration_minutes": 35, "is_marinate": false, "timer_seconds": 2100}
     ],
-    "ready_to_cook": {
-      "sku_keyword": "玉米排骨汤煲汤净菜组合 550g",
-      "estimated_price": 28.9,
-      "platforms": ["盒马鲜生", "叮咚买菜"],
-      "saves_minutes": 10
-    },
-    "tips": "盐一定要出锅前再放，太早放盐肉质发柴且汤色不鲜甜。"
+    "ready_to_cook": {"sku_keyword": "玉米排骨汤煲汤净菜组合 550g", "estimated_price": 28.9, "platforms": ["盒马鲜生", "叮咚买菜"], "saves_minutes": 8},
+    "tips": "出锅前再放盐，汤色清亮肉质嫩。"
+  },
+  {
+    "id": "oss_fanqiedoufujuntang",
+    "name": "番茄白玉菇嫩豆腐汤",
+    "cuisine": "轻食",
+    "category": "soup",
+    "source_type": "oss",
+    "base_servings": 2,
+    "taste_score": 4.7,
+    "prep_complexity": 1,
+    "cook_complexity": 1,
+    "lunchbox_friendly": true,
+    "flavor_tags": ["酸甜开胃", "暖胃", "减脂", "快手", "汤煲"],
+    "calories_per_base_serving": 115,
+    "family_tip": "暖胃低脂高钙，没胃口时喝一碗立刻舒坦。",
+    "ingredients": [
+      {"ingredient_id": "tomato", "name": "沙瓤番茄", "category": "新鲜蔬菜", "amount": 200, "unit": "g", "scaling_type": "linear", "is_optional": false, "is_pantry_staple": false, "substitutes": [], "ref_price_per_unit": 0.014},
+      {"ingredient_id": "soft_tofu", "name": "嫩豆腐", "category": "豆制品与菌菇", "amount": 200, "unit": "g", "scaling_type": "linear", "is_optional": false, "is_pantry_staple": false, "substitutes": ["内酯豆腐"], "ref_price_per_unit": 0.009},
+      {"ingredient_id": "shimeji_mushroom", "name": "白玉菇/金针菇", "category": "豆制品与菌菇", "amount": 120, "unit": "g", "scaling_type": "linear", "is_optional": true, "is_pantry_staple": false, "substitutes": ["海鲜菇"], "ref_price_per_unit": 0.018},
+      {"ingredient_id": "salt", "name": "食用盐", "category": "厨房常备调料", "amount": 2.5, "unit": "g", "scaling_type": "log", "is_optional": false, "is_pantry_staple": true, "substitutes": [], "ref_price_per_unit": 0.005}
+    ],
+    "steps": [
+      {"step_no": 1, "phase": "prep", "instruction": "番茄切小丁，嫩豆腐切块，白玉菇洗净去根。", "duration_minutes": 3, "is_marinate": false, "timer_seconds": 120},
+      {"step_no": 2, "phase": "parallel_cook", "instruction": "汤锅少油炒软番茄丁出浓汁，冲入 500ml 开水下菌菇与豆腐中火煮 6 分钟加盐葱花。", "duration_minutes": 7, "is_marinate": false, "timer_seconds": 360}
+    ],
+    "ready_to_cook": null,
+    "tips": "菌菇自带天然谷氨酸鲜味，无需放鸡精。"
+  },
+  {
+    "id": "oss_zicaidanhuatang",
+    "name": "虾皮紫菜蛋花汤",
+    "cuisine": "家常菜",
+    "category": "soup",
+    "source_type": "oss",
+    "base_servings": 2,
+    "taste_score": 4.5,
+    "prep_complexity": 1,
+    "cook_complexity": 1,
+    "lunchbox_friendly": false,
+    "flavor_tags": ["鲜美", "快手", "清淡", "汤煲"],
+    "calories_per_base_serving": 85,
+    "family_tip": "3 分钟极速汤品，虾皮富含天然钙质。",
+    "ingredients": [
+      {"ingredient_id": "seaweed", "name": "头水免洗紫菜", "category": "豆制品与菌菇", "amount": 10, "unit": "g", "scaling_type": "step", "is_optional": false, "is_pantry_staple": false, "substitutes": ["裙带菜"], "ref_price_per_unit": 0.25},
+      {"ingredient_id": "egg", "name": "鲜鸡蛋", "category": "肉禽蛋", "amount": 1, "unit": "个", "scaling_type": "step", "is_optional": false, "is_pantry_staple": false, "substitutes": [], "ref_price_per_unit": 0.9},
+      {"ingredient_id": "salt", "name": "食用盐", "category": "厨房常备调料", "amount": 2, "unit": "g", "scaling_type": "log", "is_optional": false, "is_pantry_staple": true, "substitutes": [], "ref_price_per_unit": 0.005}
+    ],
+    "steps": [
+      {"step_no": 1, "phase": "prep", "instruction": "紫菜撕碎入汤碗，鸡蛋打散。", "duration_minutes": 1, "is_marinate": false, "timer_seconds": 60},
+      {"step_no": 2, "phase": "parallel_cook", "instruction": "汤锅水开下紫菜煮 1 分钟，关小火转圈淋蛋液静置 5 秒成薄透蛋花。", "duration_minutes": 3, "is_marinate": false, "timer_seconds": 60}
+    ],
+    "ready_to_cook": null,
+    "tips": "淋蛋液时保持水微沸不翻滚，蛋花漂亮汤不浑。"
   }
 ]

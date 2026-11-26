@@ -1,8 +1,11 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
 [project]
 name = "jiren-shiguang-backend"
-version = "0.1.0"
-description = "几人食光 (jiren-shiguang) 微信小程序后端服务与开源/私域菜谱清洗管线 (Phase 1 MVP)"
-readme = "../README.md"
+version = "1.0.0"
+description = "几人食光 (jiren-shiguang) V1.0 — 快引擎 + 多号池大模型调度网关后端服务"
 requires-python = ">=3.12"
 dependencies = [
     "fastapi>=0.115.0",
@@ -13,16 +16,13 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-prod = [
-    "sqlmodel>=0.0.22",
-    "psycopg[binary]>=3.2.0",
-    "pgvector>=0.3.5",
-    "arq>=0.26.0",
-    "openai>=1.50.0",
-]
 dev = [
     "pytest>=8.0.0",
 ]
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["app*"]
 
 [tool.pytest.ini_options]
 pythonpath = ["."]

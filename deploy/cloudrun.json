@@ -1,0 +1,50 @@
+{
+  "serviceName": "jiren-shiguang-api",
+  "version": "1.0.0",
+  "description": "几人食光 (jiren-shiguang) 微信小程序云托管服务 — 早晚潮汐弹性扩缩容与多号池容灾配置",
+  "dockerfilePath": "deploy/Dockerfile",
+  "buildDir": ".",
+  "containerPort": 8000,
+  "cpu": 1,
+  "mem": 2,
+  "minNum": 0,
+  "maxNum": 8,
+  "policyType": "cpu",
+  "policyThreshold": 65,
+  "policyDetails": [
+    {
+      "PolicyType": "cpu",
+      "PolicyThreshold": 65
+    },
+    {
+      "PolicyType": "mem",
+      "PolicyThreshold": 75
+    }
+  ],
+  "healthCheck": {
+    "path": "/health",
+    "port": 8000,
+    "initialDelaySeconds": 5,
+    "periodSeconds": 20,
+    "timeoutSeconds": 5,
+    "failureThreshold": 3
+  },
+  "customLogs": "stdout",
+  "envParams": {
+    "APP_ENV": "cloudrun",
+    "PORT": "8000",
+    "DB_PATH": "/app/data/jiren_shiguang.db",
+    "LLM_PROVIDER": "deepseek",
+    "LLM_FAILOVER_CHAIN": "agy_pool,codex_pool,deepseek,smart_fallback",
+    "AGY_POOL_BASE_URL": "http://127.0.0.1:8317/v1",
+    "AGY_POOL_MODEL": "gemini-2.5-flash",
+    "CODEX_POOL_BASE_URL": "http://127.0.0.1:8318/v1",
+    "CODEX_POOL_MODEL": "codex-mini-latest",
+    "LLM_BASE_URL": "https://api.deepseek.com/v1",
+    "LLM_FAST_MODEL": "deepseek-chat",
+    "LLM_VISION_MODEL": "qwen-vl-plus",
+    "LLM_TIMEOUT_SECONDS": "10",
+    "XIAOXIANG_WX_APPID": "wx9fe2a6e64c9b2e13",
+    "DINGDONG_WX_APPID": "wx1e113254eda17715"
+  }
+}

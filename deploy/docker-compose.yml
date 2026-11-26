@@ -1,0 +1,53 @@
+name: jiren-shiguang
+
+services:
+  jiren-shiguang-api:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+    image: jiren-shiguang-api:v1.0
+    container_name: jiren-shiguang-api
+    ports:
+      - "${PORT:-8000}:8000"
+    env_file:
+      - path: ../.env
+        required: false
+    environment:
+      APP_ENV: ${APP_ENV:-production}
+      PORT: 8000
+      DB_PATH: /app/data/jiren_shiguang.db
+      LLM_PROVIDER: ${LLM_PROVIDER:-deepseek}
+      LLM_BASE_URL: ${LLM_BASE_URL:-https://api.deepseek.com/v1}
+      LLM_API_KEY: ${LLM_API_KEY:-}
+      LLM_FAST_MODEL: ${LLM_FAST_MODEL:-deepseek-chat}
+      LLM_VISION_MODEL: ${LLM_VISION_MODEL:-qwen-vl-plus}
+      LLM_TIMEOUT_SECONDS: ${LLM_TIMEOUT_SECONDS:-10}
+      XIAOXIANG_WX_APPID: ${XIAOXIANG_WX_APPID:-wx9fe2a6e64c9b2e13}
+      DINGDONG_WX_APPID: ${DINGDONG_WX_APPID:-wx1e113254eda17715}
+    volumes:
+      - app_data:/app/data
+    healthcheck:
+      test: ["CMD", "python3", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health')"]
+      interval: 20s
+      timeout: 5s
+      retries: 3
+      start_period: 5s
+    restart: unless-stopped
+
+  nginx:
+    image: nginx:1.27-alpine
+    container_name: jiren-shiguang-gateway
+    profiles:
+      - gateway
+    ports:
+      - "${GATEWAY_PORT:-80}:80"
+    volumes:
+      - ./nginx.conf:/etc/nginx/conf.d/default.conf:ro
+    depends_on:
+      jiren-shiguang-api:
+        condition: service_healthy
+    restart: unless-stopped
+
+volumes:
+  app_data:
+    name: jiren_shiguang_data

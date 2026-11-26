@@ -15,7 +15,13 @@
     {
       "path": "pages/grocery/index",
       "style": {
-        "navigationBarTitleText": "智能买菜清单"
+        "navigationBarTitleText": "买菜比价清单"
+      }
+    },
+    {
+      "path": "pages/profile/index",
+      "style": {
+        "navigationBarTitleText": "我的食光"
       }
     }
   ],
@@ -32,12 +38,12 @@
   "globalStyle": {
     "navigationBarTextStyle": "black",
     "navigationBarTitleText": "几人食光",
-    "navigationBarBackgroundColor": "#FAF8F5",
-    "backgroundColor": "#FAF8F5"
+    "navigationBarBackgroundColor": "#FAF8F4",
+    "backgroundColor": "#FAF8F4"
   },
   "tabBar": {
     "color": "#78716C",
-    "selectedColor": "#D95D39",
+    "selectedColor": "#D65A31",
     "backgroundColor": "#FFFFFF",
     "borderStyle": "black",
     "list": [
@@ -52,6 +58,10 @@
       {
         "pagePath": "pages/grocery/index",
         "text": "买菜清单"
+      },
+      {
+        "pagePath": "pages/profile/index",
+        "text": "我的食光"
       }
     ]
   }

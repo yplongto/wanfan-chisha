@@ -21,7 +21,12 @@ miniapp/unpackage/
 .env.*
 !.env.example
 
-# OS / IDE
+# OS / IDE / Runtime DB
 .DS_Store
 .idea/
 .vscode/
+*.db
+*.db-shm
+*.db-wal
+backend/data/
+
