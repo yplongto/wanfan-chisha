@@ -232,6 +232,7 @@ class MergedGroceryItem(BaseModel):
     is_pantry_staple: bool
     is_optional: bool
     in_fridge: bool = False
+    fridge_deducted_amount: float = 0.0
     used_in_dishes: list[str]
     substitutes: list[str]
     estimated_cost: float
@@ -273,6 +274,55 @@ class GroceryListResponse(BaseModel):
     platform_quotes: list[PlatformRelayConfig]
 
 
+# ==================== 我的冰箱库存管理契约 ====================
+
+FridgeCategory = Literal["蔬果生鲜", "肉禽海鲜", "蛋奶豆品", "熟食冷冻"]
+
+
+class FridgeItemCreate(BaseModel):
+    name: str = Field(..., min_length=1, max_length=40)
+    amount: float = Field(default=1.0, gt=0)
+    unit: str = Field(default="份", max_length=10)
+    category: FridgeCategory | None = None
+    stored_at: str | None = Field(default=None, description="存入日期 YYYY-MM-DD，默认今天")
+    shelf_life_days: int | None = Field(default=None, ge=1, le=180)
+
+
+class FridgeItemPatch(BaseModel):
+    amount: float | None = Field(default=None, ge=0)
+    stored_at: str | None = None
+
+
+class FridgeItem(BaseModel):
+    id: int
+    name: str
+    category: FridgeCategory
+    amount: float
+    unit: str
+    stored_at: str
+    shelf_life_days: int
+    days_stored: int
+    days_left: int
+    freshness: Literal["urgent", "soon", "fresh"]
+
+
+class FridgeTextParseRequest(BaseModel):
+    text: str = Field(..., min_length=1, max_length=500, description="如: 昨天买的嫩豆腐1盒，番茄3颗，五花肉300g")
+
+
+class FridgeScanImageRequest(BaseModel):
+    image_base64: str | None = None
+    note: str = ""
+    auto_save: bool = True
+
+
+class FridgeBatchResponse(BaseModel):
+    added: list[FridgeItem]
+    items: list[FridgeItem]
+    dispatch_mode: Literal["live_llm", "smart_fallback", "rule_parser"] = "rule_parser"
+    message: str = ""
+
+
 class CookingLogCreate(BaseModel):
     servings: int = Field(default=2, ge=1, le=8)
     dish_names: list[str] = Field(..., min_length=1)
@@ -281,6 +331,7 @@ class CookingLogCreate(BaseModel):
     total_calories: int = Field(default=0, ge=0)
     rating: int = Field(default=5, ge=1, le=5)
     note: str = ""
+    consume_fridge: bool = True
 
 
 class CookingLog(CookingLogCreate):

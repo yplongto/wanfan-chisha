@@ -127,6 +127,9 @@
             <text class="g-name">{{ item.name }}</text>
             <text class="g-amount">{{ item.total_amount }}{{ item.unit }}</text>
             <text v-if="item.in_fridge" class="in-fridge-pill">冰箱已有免买</text>
+            <text v-else-if="item.fridge_deducted_amount && item.fridge_deducted_amount > 0" class="in-fridge-pill">
+              已抵冰箱{{ item.fridge_deducted_amount }}{{ item.unit }}
+            </text>
             <text v-if="item.is_optional" class="opt-pill">可选</text>
           </view>
           <text class="g-dishes">用于：{{ item.used_in_dishes.join(' + ') }} · 约 ¥{{ item.estimated_cost }}</text>

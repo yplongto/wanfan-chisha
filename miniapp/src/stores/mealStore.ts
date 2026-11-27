@@ -146,6 +146,7 @@ export const useMealStore = defineStore('meal', () => {
     await Promise.allSettled([
       loadPresets(),
       loadPreferences(),
+      loadFridge(),
       loadCookingLogs(),
       loadLLMConfig(),
     ])
@@ -542,18 +543,91 @@ export const useMealStore = defineStore('meal', () => {
       total_cost: todayPlan.value?.total_estimated_cost ?? 0,
       total_calories: todayPlan.value?.total_calories ?? 0,
       rating,
-      note: note.trim() || `统筹跟做完成 ${dishes.length} 道好菜`,
+      note: note.trim() || `完成 ${dishes.length} 道家常菜`,
+      consume_fridge: true,
     }
     try {
       await apiRequest<CookingLog | CookingLogSummary>('/api/v1/logs', 'POST', payload)
-      await loadCookingLogs()
-      uni.showToast({ title: '🎉 开饭打卡成功，已计入下厨账本', icon: 'none' })
+      await Promise.allSettled([loadCookingLogs(), loadFridge()])
+      uni.showToast({ title: '已打卡并自动扣减冰箱库存', icon: 'none' })
       return true
     } catch (err) {
       const msg = err instanceof Error ? err.message : '打卡保存失败'
       uni.showToast({ title: msg, icon: 'none' })
       return false
     }
+  }
+
+  // 我的冰箱库存管理
+  const fridgeItems = ref<import('@/types/api').FridgeItem[]>([])
+
+  async function loadFridge(): Promise<void> {
+    try {
+      const list = await apiRequest<import('@/types/api').FridgeItem[]>('/api/v1/fridge', 'GET')
+      fridgeItems.value = Array.isArray(list) ? list : []
+      pantryIngredients.value = fridgeItems.value.map((x) => x.name)
+    } catch {
+      // 离线静默降级
+    }
+  }
+
+  async function addFridgeQuickText(text: string): Promise<boolean> {
+    if (!text.trim()) return false
+    try {
+      const res = await apiRequest<import('@/types/api').FridgeBatchResponse>('/api/v1/fridge/quick-text', 'POST', { text })
+      fridgeItems.value = res.items
+      pantryIngredients.value = res.items.map((x) => x.name)
+      uni.showToast({ title: res.message || '已放入冰箱', icon: 'none' })
+      await refreshTimelineAndGrocery()
+      return true
+    } catch {
+      return false
+    }
+  }
+
+  async function addFridgeSingle(item: import('@/types/api').FridgeItemCreate): Promise<boolean> {
+    try {
+      await apiRequest<import('@/types/api').FridgeItem>('/api/v1/fridge', 'POST', item)
+      await loadFridge()
+      await refreshTimelineAndGrocery()
+      return true
+    } catch {
+      return false
+    }
+  }
+
+  async function scanFridgePhoto(imageBase64?: string, note = ''): Promise<boolean> {
+    aiLoading.value = true
+    try {
+      const res = await apiRequest<import('@/types/api').FridgeBatchResponse>('/api/v1/fridge/scan-image', 'POST', {
+        image_base64: imageBase64 || null,
+        note,
+        auto_save: true,
+      })
+      fridgeItems.value = res.items
+      pantryIngredients.value = res.items.map((x) => x.name)
+      uni.showToast({ title: res.message || '拍照识别完成', icon: 'none' })
+      await refreshTimelineAndGrocery()
+      return true
+    } finally {
+      aiLoading.value = false
+    }
+  }
+
+  async function removeFridgeItem(id: number): Promise<void> {
+    try {
+      await apiRequest(`/api/v1/fridge/${id}`, 'DELETE')
+      await loadFridge()
+      await refreshTimelineAndGrocery()
+    } catch {
+      fridgeItems.value = fridgeItems.value.filter((x) => x.id !== id)
+    }
+  }
+
+  async function recommendFromFridge(): Promise<void> {
+    activePresetId.value = 'clear_fridge'
+    pantryIngredients.value = fridgeItems.value.map((x) => x.name)
+    await generatePlan()
   }
 
   async function loadLLMConfig(): Promise<void> {
@@ -567,10 +641,10 @@ export const useMealStore = defineStore('meal', () => {
   async function updateLLMConfig(payload: LLMConfigUpdate): Promise<boolean> {
     try {
       llmConfig.value = await apiRequest<LLMConfigStatus>('/api/v1/llm/config', 'PUT', payload)
-      uni.showToast({ title: '大模型调度配置已更新', icon: 'none' })
+      uni.showToast({ title: '设置已保存', icon: 'none' })
       return true
     } catch (err) {
-      const msg = err instanceof Error ? err.message : '更新模型配置失败'
+      const msg = err instanceof Error ? err.message : '保存失败'
       uni.showToast({ title: msg, icon: 'none' })
       return false
     }
@@ -588,6 +662,7 @@ export const useMealStore = defineStore('meal', () => {
     lunchboxOnly,
     preferredFlavors,
     pantryIngredients,
+    fridgeItems,
     excludedIngredients,
     likedRecipeIds,
     cityTierFactor,
@@ -620,6 +695,12 @@ export const useMealStore = defineStore('meal', () => {
     toggleLikeRecipe,
     addPantryIngredient,
     removePantryIngredient,
+    loadFridge,
+    addFridgeQuickText,
+    addFridgeSingle,
+    scanFridgePhoto,
+    removeFridgeItem,
+    recommendFromFridge,
     calibrateLocation,
     refreshTimelineAndGrocery,
     loadCookingLogs,

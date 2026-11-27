@@ -3,25 +3,31 @@
     {
       "path": "pages/index/index",
       "style": {
-        "navigationBarTitleText": "晚饭吃啥 · 智能排菜"
+        "navigationBarTitleText": "晚饭吃啥"
+      }
+    },
+    {
+      "path": "pages/fridge/index",
+      "style": {
+        "navigationBarTitleText": "我的冰箱"
       }
     },
     {
       "path": "pages/cooking/index",
       "style": {
-        "navigationBarTitleText": "多菜统筹跟做"
+        "navigationBarTitleText": "做菜步骤"
       }
     },
     {
       "path": "pages/grocery/index",
       "style": {
-        "navigationBarTitleText": "买菜比价清单"
+        "navigationBarTitleText": "买菜清单"
       }
     },
     {
       "path": "pages/profile/index",
       "style": {
-        "navigationBarTitleText": "我的食账"
+        "navigationBarTitleText": "我的"
       }
     }
   ],
@@ -38,30 +44,34 @@
   "globalStyle": {
     "navigationBarTextStyle": "black",
     "navigationBarTitleText": "晚饭吃啥",
-    "navigationBarBackgroundColor": "#FAF8F4",
-    "backgroundColor": "#FAF8F4"
+    "navigationBarBackgroundColor": "#F7F7F5",
+    "backgroundColor": "#F7F7F5"
   },
   "tabBar": {
-    "color": "#78716C",
-    "selectedColor": "#D65A31",
+    "color": "#8E8E93",
+    "selectedColor": "#1F1F1F",
     "backgroundColor": "#FFFFFF",
     "borderStyle": "black",
     "list": [
       {
         "pagePath": "pages/index/index",
-        "text": "智能排菜"
+        "text": "吃啥"
+      },
+      {
+        "pagePath": "pages/fridge/index",
+        "text": "我的冰箱"
       },
       {
         "pagePath": "pages/cooking/index",
-        "text": "统筹做菜"
+        "text": "做菜"
       },
       {
         "pagePath": "pages/grocery/index",
-        "text": "买菜清单"
+        "text": "买菜"
       },
       {
         "pagePath": "pages/profile/index",
-        "text": "我的食账"
+        "text": "我的"
       }
     ]
   }

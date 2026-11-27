@@ -334,6 +334,33 @@ def run_e2e_suite(client: httpx.Client, openid: str) -> list[CaseResult]:
             f"errors={metrics['error_requests']}, llm_calls={llm_calls}"
         )
 
+    def case_9_my_fridge_inventory_and_expiry() -> str:
+        f_headers = {"x-wx-openid": f"{openid}_fridge_e2e"}
+        r_txt = client.post(
+            "/api/v1/fridge/quick-text",
+            headers=f_headers,
+            json={"text": "3天前的嫩豆腐 300g，昨天买的五花肉 200g"},
+        )
+        _assert(r_txt.status_code == 200, f"fridge quick-text status={r_txt.status_code}")
+        items = r_txt.json()["items"]
+        _assert(len(items) >= 2 and items[0]["freshness"] == "urgent", f"expected urgent item first: {items}")
+
+        r_scan = client.post(
+            "/api/v1/fridge/scan-image",
+            headers=f_headers,
+            json={"image_base64": "ZmFrZV9pbWFnZQ==", "note": "番茄 3颗"},
+        )
+        _assert(r_scan.status_code == 200 and len(r_scan.json()["added"]) == 1, "fridge scan-image failed")
+
+        groc = client.post(
+            "/api/v1/grocery",
+            headers=f_headers,
+            json={"recipe_ids": ["oss_hongshaorou", "oss_qingjiaorousi"], "servings": 2},
+        ).json()
+        pork = next(i for i in groc["items"] if i["ingredient_id"] == "pork_belly")
+        _assert(pork["fridge_deducted_amount"] == 200.0 and pork["total_amount"] == 330.0, f"partial deduction mismatch: {pork}")
+        return f"items={len(r_scan.json()['items'])}, top={items[0]['name']}({items[0]['freshness']}), pork_buy={pork['total_amount']}g"
+
     execute_case("Case 1", "Health & CloudRun OpenID", case_1_health_and_identity)
     execute_case("Case 2", "Lunchbox Nitrite Safety", case_2_lunchbox_safety)
     execute_case("Case 3", "6P Nonlinear & Wok Warn", case_3_banquet_scaling_and_wok)
@@ -342,6 +369,7 @@ def run_e2e_suite(client: httpx.Client, openid: str) -> list[CaseResult]:
     execute_case("Case 6", "AI Inspire NL Dispatch", case_6_ai_inspire)
     execute_case("Case 7", "AI Fridge Dish & Chef QA", case_7_ai_fridge_and_ask)
     execute_case("Case 8", "Persistence, UI & Metrics", case_8_persistence_ui_and_metrics)
+    execute_case("Case 9", "My Fridge Stock & Expiry", case_9_my_fridge_inventory_and_expiry)
 
     return results
 

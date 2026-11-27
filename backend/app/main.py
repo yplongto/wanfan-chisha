@@ -5,7 +5,7 @@ import time
 from pathlib import Path
 from typing import Any
 
-from fastapi import FastAPI, Query, Request
+from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
@@ -16,6 +16,7 @@ from app.engine import (
     generate_plan,
     get_all_recipes,
     merge_grocery,
+    scale_recipe,
     swap_dish,
 )
 from app.llm import LLMOrchestrator
@@ -30,6 +31,12 @@ from app.schemas import (
     CookingLogCreate,
     CookingLogSummary,
     DishCategory,
+    FridgeBatchResponse,
+    FridgeItem,
+    FridgeItemCreate,
+    FridgeItemPatch,
+    FridgeScanImageRequest,
+    FridgeTextParseRequest,
     GroceryListRequest,
     GroceryListResponse,
     LLMConfigStatus,
@@ -54,8 +61,8 @@ BOOT_TIME = time.monotonic()
 
 app = FastAPI(
     title="晚饭吃啥 (wanfan-chisha) 智能家庭餐饮决策与大模型调度 API",
-    version="1.0.0",
-    description="兼容微信小程序与 Web 工作台的智能排菜、多菜并行时间轴、买菜比价与多厂商 LLM 统一调度后端服务",
+    version="1.1.0",
+    description="兼容微信小程序与极简 Web 端的智能排菜、我的冰箱库存、多菜并行统筹、买菜比价与多号池 LLM 调度服务",
 )
 
 app.add_middleware(
@@ -118,8 +125,6 @@ async def observability_and_identity_middleware(request: Request, call_next):
     return response
 
 
-# ==================== Static & System ====================
-
 if STATIC_DIR.exists():
     app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
 
@@ -129,14 +134,7 @@ def serve_root():
     index_file = STATIC_DIR / "index.html"
     if index_file.is_file():
         return FileResponse(index_file)
-    return JSONResponse(
-        {
-            "service": "晚饭吃啥 (wanfan-chisha)",
-            "version": "1.0.0",
-            "docs": "/docs",
-            "health": "/health",
-        }
-    )
+    return JSONResponse({"service": "晚饭吃啥 (wanfan-chisha)", "version": "1.1.0", "health": "/health"})
 
 
 @app.get("/health", tags=["System"])
@@ -144,7 +142,7 @@ def health_check(request: Request) -> dict[str, str]:
     return {
         "status": "ok",
         "service": "wanfan-chisha-backend",
-        "version": "1.0.0",
+        "version": "1.1.0",
         "openid": getattr(request.state, "openid", "dev_local_openid"),
     }
 
@@ -163,6 +161,62 @@ def get_metrics(request: Request) -> RuntimeMetrics:
         recipe_count=len(get_all_recipes(store)),
         cooking_logs_count=store.count_all_cooking_logs(),
         llm_stats=llm.get_stats(),
+    )
+
+
+# ==================== 我的冰箱 (My Fridge) ====================
+
+@app.get("/api/v1/fridge", response_model=list[FridgeItem], tags=["My Fridge"])
+def list_fridge(request: Request) -> list[FridgeItem]:
+    store, _, openid = get_runtime(request)
+    return store.list_fridge_items(openid)
+
+
+@app.post("/api/v1/fridge", response_model=FridgeItem, tags=["My Fridge"])
+def add_fridge_item(item_in: FridgeItemCreate, request: Request) -> FridgeItem:
+    store, _, openid = get_runtime(request)
+    return store.upsert_fridge_item(openid, item_in)
+
+
+@app.patch("/api/v1/fridge/{item_id}", response_model=FridgeItem | None, tags=["My Fridge"])
+def update_fridge_item(item_id: int, patch: FridgeItemPatch, request: Request) -> FridgeItem | None:
+    store, _, openid = get_runtime(request)
+    return store.patch_fridge_item(openid, item_id, patch)
+
+
+@app.delete("/api/v1/fridge/{item_id}", tags=["My Fridge"])
+def remove_fridge_item(item_id: int, request: Request) -> dict[str, bool]:
+    store, _, openid = get_runtime(request)
+    deleted = store.delete_fridge_item(openid, item_id)
+    if not deleted:
+        raise HTTPException(status_code=404, detail="冰箱中未找到该食材")
+    return {"ok": True}
+
+
+@app.post("/api/v1/fridge/quick-text", response_model=FridgeBatchResponse, tags=["My Fridge"])
+def add_fridge_by_text(req: FridgeTextParseRequest, request: Request) -> FridgeBatchResponse:
+    store, llm, openid = get_runtime(request)
+    parsed = llm.parse_fridge_text(req.text)
+    added = [store.upsert_fridge_item(openid, p) for p in parsed]
+    all_items = store.list_fridge_items(openid)
+    return FridgeBatchResponse(
+        added=added,
+        items=all_items,
+        dispatch_mode="rule_parser",
+        message=f"已录入 {len(added)} 项食材" if added else "未能识别出食材名称，请按‘番茄 3颗’格式输入",
+    )
+
+
+@app.post("/api/v1/fridge/scan-image", response_model=FridgeBatchResponse, tags=["My Fridge"])
+def scan_fridge_photo(req: FridgeScanImageRequest, request: Request) -> FridgeBatchResponse:
+    store, llm, openid = get_runtime(request)
+    parsed, msg, mode = llm.scan_fridge_image(req.image_base64, req.note, store)
+    added = [store.upsert_fridge_item(openid, p) for p in parsed] if req.auto_save else []
+    return FridgeBatchResponse(
+        added=added,
+        items=store.list_fridge_items(openid),
+        dispatch_mode=mode,
+        message=msg,
     )
 
 
@@ -227,7 +281,6 @@ def get_location_factor(
 ) -> dict[str, Any]:
     city_name = "标准城市生活圈"
     factor = 1.0
-
     if city:
         c = city.strip()
         if any(k in c for k in ("上海", "深圳")):
@@ -251,12 +304,7 @@ def get_location_factor(
             city_name, factor = "杭州生活圈", 1.12
         elif 30.3 <= lat <= 31.0 and 103.7 <= lng <= 104.5:
             city_name, factor = "成都生活圈", 0.92
-
-    return {
-        "city_name": city_name,
-        "city_factor": factor,
-        "city_tier_factor": factor,
-    }
+    return {"city_name": city_name, "city_factor": factor, "city_tier_factor": factor}
 
 
 # ==================== Meal Planning, Timeline & Grocery ====================
@@ -271,8 +319,8 @@ def api_generate_plan(req: MealPlanRequest, request: Request) -> MealPlanRespons
 @app.post("/api/v1/plans/swap", response_model=PlannedDish, tags=["Core Engine"])
 @app.post("/api/v1/meal-plans/swap", response_model=PlannedDish, include_in_schema=False)
 def api_swap_dish(req: SwapDishRequest, request: Request) -> PlannedDish:
-    store, _, _ = get_runtime(request)
-    return swap_dish(req, store)
+    store, _, openid = get_runtime(request)
+    return swap_dish(req, store, openid=openid)
 
 
 @app.post("/api/v1/timeline", response_model=OrchestratedTimelineResponse, tags=["Core Engine"])
@@ -285,8 +333,8 @@ def api_build_timeline(req: TimelineRequest, request: Request) -> OrchestratedTi
 @app.post("/api/v1/grocery", response_model=GroceryListResponse, tags=["Core Engine"])
 @app.post("/api/v1/grocery-list/merge", response_model=GroceryListResponse, include_in_schema=False)
 def api_merge_grocery(req: GroceryListRequest, request: Request) -> GroceryListResponse:
-    store, _, _ = get_runtime(request)
-    return merge_grocery(req, store)
+    store, _, openid = get_runtime(request)
+    return merge_grocery(req, store, openid=openid)
 
 
 # ==================== Cooking Logs ====================
@@ -300,6 +348,17 @@ def get_cooking_logs(request: Request) -> CookingLogSummary:
 @app.post("/api/v1/logs", response_model=CookingLog, tags=["Cooking Logs"])
 def add_cooking_log(log_in: CookingLogCreate, request: Request) -> CookingLog:
     store, _, openid = get_runtime(request)
+    if log_in.consume_fridge and log_in.recipe_ids:
+        by_id = {r.id: r for r in get_all_recipes(store)}
+        usages: list[tuple[str, float, str]] = []
+        for rid in log_in.recipe_ids:
+            if rid in by_id:
+                scaled = scale_recipe(by_id[rid], log_in.servings)
+                for si in scaled.ingredients:
+                    if not si.is_pantry_staple:
+                        usages.append((si.name, si.scaled_amount, si.unit))
+        if usages:
+            store.consume_fridge_ingredients(openid, usages)
     return store.add_cooking_log(openid, log_in)
 
 

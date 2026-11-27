@@ -6,11 +6,11 @@ from functools import lru_cache
 from pathlib import Path
 
 from app.schemas import (
-    CookingStep, DailyMealPlan, DishCategory, GroceryListRequest, GroceryListResponse,
-    MealPlanRequest, MealPlanResponse, MergedGroceryItem, OrchestratedTimelineResponse,
-    PlanMode, PlannedDish, PlatformRelayConfig, ReadyToCookOption, Recipe,
-    ScaledIngredient, ScalingType, ScenePreset, SourceType, StepPhase,
-    SwapDishRequest, TimelineNode, TimelineRequest,
+    CookingStep, DailyMealPlan, DishCategory, FridgeItem, GroceryListRequest,
+    GroceryListResponse, MealPlanRequest, MealPlanResponse, MergedGroceryItem,
+    OrchestratedTimelineResponse, PlanMode, PlannedDish, PlatformRelayConfig,
+    ReadyToCookOption, Recipe, ScaledIngredient, ScalingType, ScenePreset,
+    SourceType, StepPhase, SwapDishRequest, TimelineNode, TimelineRequest,
 )
 from app.store import Store
 
@@ -23,7 +23,7 @@ SCENE_PRESETS: list[ScenePreset] = [
         budget_per_meal=45.0, lunchbox_only=False, preferred_flavors=["快手", "下饭"],
     ),
     ScenePreset(
-        id="couple_dinner", name="二人精致晚餐", icon="🕯️", tagline="仪式感拉满的双人烛光微醺食光",
+        id="couple_dinner", name="二人精致晚餐", icon="🕯️", tagline="仪式感拉满的双人精致晚餐",
         servings=2, meat_ratio=0.6, max_prep_complexity=3, max_cook_complexity=3,
         budget_per_meal=88.0, lunchbox_only=False, preferred_flavors=["精致晚餐", "鲜美"],
     ),
@@ -38,7 +38,7 @@ SCENE_PRESETS: list[ScenePreset] = [
         budget_per_meal=45.0, lunchbox_only=False, preferred_flavors=["减脂", "清淡", "高蛋白"],
     ),
     ScenePreset(
-        id="clear_fridge", name="清冰箱防浪费", icon="🧊", tagline="优先匹配冰箱余料，免买直减买菜账单",
+        id="clear_fridge", name="清冰箱防浪费", icon="🧊", tagline="优先消耗冰箱临期食材，直减买菜账单",
         servings=2, meat_ratio=0.5, max_prep_complexity=3, max_cook_complexity=3,
         budget_per_meal=40.0, lunchbox_only=False, preferred_flavors=["快手", "下饭"],
     ),
@@ -62,9 +62,13 @@ def get_all_recipes(store: Store | None = None) -> list[Recipe]:
     return list(by_id.values())
 
 
+def _norm_kw(raw: str) -> str:
+    return _SYNONYMS.get(raw.strip(), raw.strip())
+
+
 def _matches_any(name: str, keywords: list[str]) -> bool:
     for raw in keywords:
-        kw = _SYNONYMS.get(raw.strip(), raw.strip())
+        kw = _norm_kw(raw)
         if kw and (kw in name or name in kw):
             return True
     return False
@@ -126,8 +130,24 @@ def scale_recipe(
     )
 
 
-def _fridge_hit_count(recipe: Recipe, pantry: list[str]) -> int:
-    return sum(1 for i in recipe.ingredients if not i.is_pantry_staple and _matches_any(i.name, pantry)) if pantry else 0
+def _fridge_urgency_bonus(recipe: Recipe, pantry: list[str], fridge_items: list[FridgeItem]) -> float:
+    """结合冰箱存放天数计算优先推荐权重：临期食材 (+48) > 近期食用 (+34) > 新鲜库存 (+25)"""
+    if not pantry and not fridge_items:
+        return 0.0
+    bonus = 0.0
+    for ing in recipe.ingredients:
+        if ing.is_pantry_staple:
+            continue
+        best_w = 0.0
+        for f in fridge_items:
+            fn = _norm_kw(f.name)
+            if fn and (fn in ing.name or ing.name in fn):
+                w = 48.0 if f.freshness == "urgent" else (34.0 if f.freshness == "soon" else 25.0)
+                best_w = max(best_w, w)
+        if best_w == 0.0 and _matches_any(ing.name, pantry):
+            best_w = 25.0
+        bonus += best_w
+    return bonus
 
 
 def _is_excluded(recipe: Recipe, excluded: list[str]) -> bool:
@@ -135,10 +155,10 @@ def _is_excluded(recipe: Recipe, excluded: list[str]) -> bool:
 
 
 def _score_recipe(
-    recipe: Recipe, pantry: list[str], flavors: list[str], liked_ids: set[str],
-    recent_ids: set[str], used_across_days: set[str], dish_cost: float, budget: float | None,
+    recipe: Recipe, pantry: list[str], fridge_items: list[FridgeItem], flavors: list[str],
+    liked_ids: set[str], recent_ids: set[str], used_across_days: set[str], dish_cost: float, budget: float | None,
 ) -> float:
-    score = recipe.taste_score * 10.0 + 25.0 * _fridge_hit_count(recipe, pantry)
+    score = recipe.taste_score * 10.0 + _fridge_urgency_bonus(recipe, pantry, fridge_items)
     score += 20.0 if recipe.id in liked_ids else 0.0
     score += 8.0 if recipe.source_type == SourceType.PRIVATE else 0.0
     if flavors:
@@ -167,7 +187,9 @@ def generate_plan(req: MealPlanRequest, store: Store | None = None, openid: str 
     flavors = list(dict.fromkeys([*(preset.preferred_flavors if preset else []), *req.preferred_flavors]))
 
     prefs = store.get_preferences(openid) if (store and store.has_preferences(openid)) else None
-    pantry = req.pantry_ingredients if ("pantry_ingredients" in fset or not prefs) else prefs.pantry_ingredients
+    fridge_items = store.list_fridge_items(openid) if store else []
+    base_pantry = req.pantry_ingredients if ("pantry_ingredients" in fset or not prefs) else prefs.pantry_ingredients
+    pantry = list(dict.fromkeys([*(f.name for f in fridge_items), *base_pantry]))
     liked_ids = set(req.liked_recipe_ids) | (set(prefs.liked_recipe_ids) if prefs else set())
     excluded = list(dict.fromkeys([*req.excluded_ingredients, *(prefs.excluded_ingredients if prefs else [])]))
     city_factor = req.city_tier_factor if ("city_tier_factor" in fset or not prefs) else prefs.city_factor
@@ -186,7 +208,7 @@ def generate_plan(req: MealPlanRequest, store: Store | None = None, openid: str 
         scaled_map = {r.id: scale_recipe(r, servings, city_factor, False, pantry) for r in pool}
         scored = sorted(
             pool,
-            key=lambda r: _score_recipe(r, pantry, flavors, liked_ids, recent_ids, used_across_days, scaled_map[r.id].estimated_dish_cost, budget),
+            key=lambda r: _score_recipe(r, pantry, fridge_items, flavors, liked_ids, recent_ids, used_across_days, scaled_map[r.id].estimated_dish_cost, budget),
             reverse=True,
         )
         soups = [r for r in scored if r.category == DishCategory.SOUP]
@@ -206,7 +228,7 @@ def generate_plan(req: MealPlanRequest, store: Store | None = None, openid: str 
                     chosen_ids.add(c.id)
                     cnt -= 1
 
-        if pantry and scored and _fridge_hit_count(scored[0], pantry) > 0:
+        if (pantry or fridge_items) and scored and _fridge_urgency_bonus(scored[0], pantry, fridge_items) > 0:
             top = scored[0]
             chosen.append(top)
             chosen_ids.add(top.id)
@@ -244,19 +266,21 @@ def generate_plan(req: MealPlanRequest, store: Store | None = None, openid: str 
     )
 
 
-def swap_dish(req: SwapDishRequest, store: Store | None = None) -> PlannedDish:
+def swap_dish(req: SwapDishRequest, store: Store | None = None, openid: str = "default") -> PlannedDish:
     all_recipes = get_all_recipes(store)
     by_id = {r.id: r for r in all_recipes}
     current = by_id.get(req.current_recipe_id)
     target_cat = req.target_category or (current.category if current else None)
     blocked = {req.current_recipe_id, *req.exclude_recipe_ids}
+    fridge_items = store.list_fridge_items(openid) if store else []
+    pantry = list(dict.fromkeys([*(f.name for f in fridge_items), *req.pantry_ingredients]))
     valid = [r for r in all_recipes if r.id not in blocked and (not req.lunchbox_only or r.lunchbox_friendly) and not _is_excluded(r, req.excluded_ingredients)]
     if not valid:
         valid = [r for r in all_recipes if (not req.lunchbox_only or r.lunchbox_friendly) and r.id != req.current_recipe_id] or all_recipes
     cat_ok = [r for r in valid if (target_cat is None or r.category == target_cat) and r.prep_complexity <= req.max_prep_complexity and r.cook_complexity <= req.max_cook_complexity]
     cands = cat_ok or [r for r in valid if target_cat is None or r.category == target_cat] or valid
-    best = max(cands, key=lambda r: _score_recipe(r, req.pantry_ingredients, req.preferred_flavors, set(), set(), set(), 0.0, None))
-    return scale_recipe(best, req.servings, req.city_tier_factor, False, req.pantry_ingredients)
+    best = max(cands, key=lambda r: _score_recipe(r, pantry, fridge_items, req.preferred_flavors, set(), set(), set(), 0.0, None))
+    return scale_recipe(best, req.servings, req.city_tier_factor, False, pantry)
 
 
 def build_timeline(req: TimelineRequest, store: Store | None = None) -> OrchestratedTimelineResponse:
@@ -316,9 +340,10 @@ def build_timeline(req: TimelineRequest, store: Store | None = None) -> Orchestr
     )
 
 
-def merge_grocery(req: GroceryListRequest, store: Store | None = None) -> GroceryListResponse:
+def merge_grocery(req: GroceryListRequest, store: Store | None = None, openid: str = "default") -> GroceryListResponse:
     by_id = {r.id: r for r in get_all_recipes(store)}
     rtc_ids, excluded_ids = set(req.ready_to_cook_recipe_ids), set(req.excluded_ingredient_ids)
+    fridge_items = store.list_fridge_items(openid) if store else []
     merged: dict[str, MergedGroceryItem] = {}
     rtc_items: list[ReadyToCookOption] = []
 
@@ -354,13 +379,47 @@ def merge_grocery(req: GroceryListRequest, store: Store | None = None) -> Grocer
                     search_keyword=si.name.split("/")[0].split("(")[0],
                 )
 
+    # 按我的冰箱真实克重/颗数执行全额免买或差额补买扣减
+    saved_by_fridge = 0.0
+    for item in merged.values():
+        if item.is_pantry_staple:
+            continue
+        if item.in_fridge:
+            item.fridge_deducted_amount = item.total_amount
+            saved_by_fridge += item.estimated_cost
+            continue
+        matched_f = [f for f in fridge_items if _norm_kw(f.name) in item.name or item.name in _norm_kw(f.name)]
+        if not matched_f:
+            continue
+        same_unit_stock = sum(
+            f.amount for f in matched_f
+            if f.unit == item.unit or ({f.unit, item.unit} <= {"个", "颗"})
+        )
+        if same_unit_stock > 0:
+            if same_unit_stock >= item.total_amount:
+                item.in_fridge = True
+                item.fridge_deducted_amount = item.total_amount
+                saved_by_fridge += item.estimated_cost
+            else:
+                unit_cost = item.estimated_cost / item.total_amount if item.total_amount > 0 else 0.0
+                deduct_cost = round(same_unit_stock * unit_cost, 2)
+                item.fridge_deducted_amount = round(same_unit_stock, 1)
+                item.total_amount = round(item.total_amount - same_unit_stock, 1)
+                item.estimated_cost = round(max(0.0, item.estimated_cost - deduct_cost), 2)
+                saved_by_fridge += deduct_cost
+        else:
+            # 单位为“盒/把/份”等非克重匹配时默认整项抵扣免买
+            item.in_fridge = True
+            item.fridge_deducted_amount = item.total_amount
+            saved_by_fridge += item.estimated_cost
+
+    saved_by_fridge = round(saved_by_fridge, 2)
     all_items = list(merged.values())
     staples_folded = [i for i in all_items if i.is_pantry_staple] if req.exclude_pantry_staples else []
     items = sorted(
         [i for i in all_items if not i.is_pantry_staple] if req.exclude_pantry_staples else all_items,
         key=lambda x: (x.is_pantry_staple, x.in_fridge, x.category),
     )
-    saved_by_fridge = round(sum(i.estimated_cost for i in items if i.in_fridge and not i.is_pantry_staple), 2)
     ingredients_total = round(sum(i.estimated_cost for i in items if not i.in_fridge and not i.is_pantry_staple) + sum(x.estimated_price for x in rtc_items), 2)
 
     platforms_meta = [

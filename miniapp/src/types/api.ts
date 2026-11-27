@@ -192,10 +192,42 @@ export interface MergedGroceryItem {
   is_pantry_staple: boolean
   is_optional: boolean
   in_fridge: boolean
+  fridge_deducted_amount?: number
   used_in_dishes: string[]
   substitutes: string[]
   estimated_cost: number
   search_keyword: string
+}
+
+export type FridgeCategory = '蔬果生鲜' | '肉禽海鲜' | '蛋奶豆品' | '熟食冷冻'
+
+export interface FridgeItemCreate {
+  name: string
+  amount?: number
+  unit?: string
+  category?: FridgeCategory | null
+  stored_at?: string | null
+  shelf_life_days?: number | null
+}
+
+export interface FridgeItem {
+  id: number
+  name: string
+  category: FridgeCategory
+  amount: number
+  unit: string
+  stored_at: string
+  shelf_life_days: number
+  days_stored: number
+  days_left: number
+  freshness: 'urgent' | 'soon' | 'fresh'
+}
+
+export interface FridgeBatchResponse {
+  added: FridgeItem[]
+  items: FridgeItem[]
+  dispatch_mode: 'live_llm' | 'smart_fallback' | 'rule_parser'
+  message: string
 }
 
 export interface PlatformRelayConfig {
@@ -241,6 +273,7 @@ export interface CookingLogCreate {
   total_calories: number
   rating: number
   note?: string
+  consume_fridge?: boolean
 }
 
 export interface CookingLog extends CookingLogCreate {

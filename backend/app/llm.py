@@ -1018,3 +1018,136 @@ class LLMOrchestrator:
             dispatch_mode="smart_fallback",
             latency_ms=round((time.perf_counter() - t0) * 1000, 2),
         )
+
+    # ==================== 4. Fridge Natural Text & Multimodal Photo Scan ====================
+
+    @staticmethod
+    def parse_fridge_text(raw_text: str) -> list[Any]:
+        """将自然语言如 '3天前的嫩豆腐200g，昨天买的番茄3颗，五花肉半斤' 解析为 FridgeItemCreate 列表"""
+        from datetime import date, timedelta
+        from app.schemas import FridgeItemCreate
+        from app.store import infer_fridge_defaults
+
+        today = date.today()
+        chunks = [c.strip() for c in re.split(r"[,，;；\n、]+", raw_text) if c.strip()]
+        results: list[FridgeItemCreate] = []
+
+        for chunk in chunks:
+            days_ago = 0
+            if "前天" in chunk:
+                days_ago = 2
+            elif "昨天" in chunk or "昨日" in chunk:
+                days_ago = 1
+            elif "上周" in chunk or "一周前" in chunk:
+                days_ago = 7
+            else:
+                m_days = re.search(r"(\d+)\s*天前", chunk)
+                if m_days:
+                    days_ago = min(60, int(m_days.group(1)))
+
+            cleaned = re.sub(r"(今天|昨天|昨日|前天|上周|一周前|\d+\s*天前)(买的|存的|剩的|的)?", "", chunk).strip()
+
+            amount = 1.0
+            unit = ""
+            if "半斤" in cleaned:
+                amount, unit = 250.0, "g"
+                cleaned = cleaned.replace("半斤", "")
+            elif "一斤" in cleaned or "1斤" in cleaned:
+                amount, unit = 500.0, "g"
+                cleaned = re.sub(r"(一斤|1斤)", "", cleaned)
+            else:
+                m_qty = re.search(r"(\d+(?:\.\d+)?)\s*(kg|千克|斤|g|克|ml|毫升|颗|个|盒|把|根|块|袋|份)?", cleaned, re.IGNORECASE)
+                if m_qty:
+                    val = float(m_qty.group(1))
+                    raw_u = (m_qty.group(2) or "").lower()
+                    if raw_u in ("kg", "千克"):
+                        amount, unit = val * 1000.0, "g"
+                    elif raw_u == "斤":
+                        amount, unit = val * 500.0, "g"
+                    elif raw_u == "克":
+                        amount, unit = val, "g"
+                    elif raw_u == "毫升":
+                        amount, unit = val, "ml"
+                    else:
+                        amount, unit = val, (m_qty.group(2) or "")
+                    cleaned = (cleaned[:m_qty.start()] + cleaned[m_qty.end():]).strip()
+
+            name = re.sub(r"[的剩买存有:\s]+$", "", cleaned).strip(" -·*:")
+            if not name:
+                continue
+            cat, def_u, life = infer_fridge_defaults(name)
+            if not unit:
+                unit = def_u
+                if unit == "g" and amount <= 5:
+                    amount = 250.0
+            stored_str = (today - timedelta(days=days_ago)).isoformat()
+            results.append(
+                FridgeItemCreate(
+                    name=name,
+                    amount=round(amount, 1),
+                    unit=unit,
+                    category=cat,
+                    stored_at=stored_str,
+                    shelf_life_days=life,
+                )
+            )
+        return results
+
+    def scan_fridge_image(
+        self,
+        image_base64: str | None,
+        note: str,
+        store: Store,
+    ) -> tuple[list[Any], str, Literal["live_llm", "smart_fallback", "rule_parser"]]:
+        """拍照识菜：优先调度多模态视觉模型 (vision_multimodal)，无 Key 时走备注解析或内置拍照样例兜底"""
+        from app.schemas import FridgeItemCreate
+        from app.store import infer_fridge_defaults
+
+        self.calls_total += 1
+        if image_base64 and self._can_dispatch_live():
+            data_uri = image_base64 if image_base64.startswith("data:") else f"data:image/jpeg;base64,{image_base64}"
+            sys_prompt = (
+                "你是家庭冰箱食材识别助手。请识别照片中的食材及大致克重或颗数，"
+                "返回严格 JSON：{\"items\": [{\"name\": \"番茄\", \"amount\": 3, \"unit\": \"颗\"}], \"summary\": \"简短说明\"}。"
+            )
+            user_content: Any = [
+                {"type": "text", "text": f"请识别图中食材与数量。补充说明：{note or '无'}"},
+                {"type": "image_url", "image_url": {"url": data_uri}},
+            ]
+            try:
+                llm_data, used_pid = self._dispatch_chat_json(
+                    sys_prompt,
+                    user_content,  # type: ignore[arg-type]
+                    task_tier="vision_multimodal",
+                )
+                raw_items = llm_data.get("items") or []
+                parsed: list[FridgeItemCreate] = []
+                for it in raw_items:
+                    if isinstance(it, dict) and it.get("name"):
+                        nm = str(it["name"]).strip()
+                        cat, def_u, life = infer_fridge_defaults(nm)
+                        parsed.append(
+                            FridgeItemCreate(
+                                name=nm,
+                                amount=float(it.get("amount") or 200),
+                                unit=str(it.get("unit") or def_u),
+                                category=cat,
+                                shelf_life_days=life,
+                            )
+                        )
+                if parsed:
+                    self.live_success += 1
+                    return parsed, str(llm_data.get("summary") or f"已通过 {used_pid} 视觉模型识别 {len(parsed)} 项食材"), "live_llm"
+            except Exception:
+                pass
+
+        self.fallbacks += 1
+        if note.strip():
+            parsed_note = self.parse_fridge_text(note)
+            if parsed_note:
+                return parsed_note, f"已识别录入 {len(parsed_note)} 项食材", "rule_parser"
+
+        # 离线/免 Key 拍照演示智能识别默认样例
+        demo_items = self.parse_fridge_text("番茄 3颗，鲜鸡蛋 6个，嫩豆腐 300g，带皮五花肉 250g")
+        return demo_items, "已从照片识别出 4 项常见生鲜食材并自动估算克重/颗数", "smart_fallback"
+

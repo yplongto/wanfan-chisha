@@ -610,3 +610,56 @@ def test_multi_pool_circuit_breaker_failover_agy_to_codex(
     assert pool_stats["codex_pool"]["successes"] == 3
 
 
+def test_my_fridge_inventory_expiry_priority_partial_deduction_and_photo_scan(client: TestClient) -> None:
+    # 1. 自然语言文字快录：含“3天前的嫩豆腐400g（保鲜3天 -> urgent 临期！）”与“五花肉 200g”
+    r_txt = client.post(
+        "/api/v1/fridge/quick-text",
+        json={"text": "3天前的嫩豆腐 400g，昨天买的五花肉 200g"},
+    )
+    assert r_txt.status_code == 200
+    batch = r_txt.json()
+    assert len(batch["added"]) == 2
+    items = batch["items"]
+    # 嫩豆腐已存 3 天（保鲜 3 天，剩余 0 天）必须排在第一位且标记为 urgent
+    assert items[0]["name"] == "嫩豆腐"
+    assert items[0]["freshness"] == "urgent"
+    assert items[0]["days_stored"] == 3
+
+    # 2. 排菜推荐自动读取我的冰箱并优先消耗临期嫩豆腐
+    plan = client.post("/api/v1/plans/generate", json={"servings": 2}).json()
+    dish_names = [d["name"] for d in plan["days"][0]["dishes"]]
+    assert any("豆腐" in nm for nm in dish_names)
+
+    # 3. 买菜清单克重差额抵扣：本帮红烧肉(350g) + 辣椒小炒肉(180g) 共需 530g 五花肉，冰箱有 200g -> 仅需补买 330g！
+    groc = client.post(
+        "/api/v1/grocery",
+        json={"recipe_ids": ["oss_hongshaorou", "oss_qingjiaorousi"], "servings": 2},
+    ).json()
+    pork = next(i for i in groc["items"] if i["ingredient_id"] == "pork_belly")
+    assert pork["in_fridge"] is False
+    assert pork["fridge_deducted_amount"] == 200.0
+    assert pork["total_amount"] == 330.0
+    assert groc["saved_by_fridge_amount"] > 0
+
+    # 4. 拍照识菜入库接口
+    scan = client.post(
+        "/api/v1/fridge/scan-image",
+        json={"image_base64": "ZmFrZV9pbWFnZQ==", "note": "番茄 3颗，鸡蛋 4个"},
+    ).json()
+    assert len(scan["added"]) == 2
+
+    # 5. 开饭打卡自动扣减冰箱库存（麻婆豆腐 2人份消耗 350g 嫩豆腐 -> 400g 剩余 50g）
+    client.post(
+        "/api/v1/logs",
+        json={
+            "servings": 2,
+            "dish_names": ["鲜香家常麻婆豆腐"],
+            "recipe_ids": ["oss_mapodoufu"],
+            "total_cost": 12.0,
+            "total_calories": 420,
+            "consume_fridge": True,
+        },
+    )
+    after_items = client.get("/api/v1/fridge").json()
+    tofu_after = next(i for i in after_items if i["name"] == "嫩豆腐")
+    assert tofu_after["amount"] == 50.0
