@@ -690,7 +690,7 @@ class LLMOrchestrator:
 
         if self._can_dispatch_live():
             sys_prompt = (
-                "你是「几人食光」家庭主厨与营养统筹师。请把用户的自然语言点菜诉求解析为严格 JSON 对象，"
+                "你是「晚饭吃啥」家庭主厨与营养统筹师。请把用户的自然语言点菜诉求解析为严格 JSON 对象，"
                 "字段包括: servings(1-8), days(1-7), mode('daily'|'weekly'), meat_ratio(0-1), "
                 "max_prep_complexity(1-5), max_cook_complexity(1-5), budget_per_meal(数字), "
                 "lunchbox_only(布尔), pantry_ingredients(字符串数组), preferred_flavors(字符串数组), "
@@ -890,7 +890,7 @@ class LLMOrchestrator:
 
         if self._can_dispatch_live():
             sys_prompt = (
-                "你是「几人食光」创意私房主厨。请用用户冰箱现有食材设计一道零浪费家常菜，返回严格 JSON 对象，"
+                "你是「晚饭吃啥」创意私房主厨。请用用户冰箱现有食材设计一道零浪费家常菜，返回严格 JSON 对象，"
                 "包含 chef_tip(一句话秘诀) 与 recipe(含 name, cuisine, category['meat'|'mixed'|'veg'|'soup'], "
                 "calories_per_base_serving, flavor_tags, ingredients, steps)。"
             )
@@ -986,7 +986,7 @@ class LLMOrchestrator:
 
         if self._can_dispatch_live():
             sys_prompt = (
-                "你是「几人食光」随身大厨顾问。请针对用户的做菜急救、食材替换或火候调味问题给出简明实用的解答，"
+                "你是「晚饭吃啥」随身大厨顾问。请针对用户的做菜急救、食材替换或火候调味问题给出简明实用的解答，"
                 "返回严格 JSON 对象：{\"answer\": \"详细解答\", \"quick_tips\": [\"要点1\", \"要点2\", \"要点3\"]}。"
             )
             ctx_line = f"当前菜品上下文：{', '.join(req.context_dishes)}\n" if req.context_dishes else ""

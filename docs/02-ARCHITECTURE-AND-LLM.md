@@ -1,6 +1,6 @@
 # 02 · 极简高内聚架构、双引擎网关与跨端合规设计
 
-> 本文档阐述「几人食光 (`jiren-shiguang`)」V1.0 的前后端高内聚收敛架构、**「快引擎 + 智引擎」双引擎协同机制**、多厂商大模型网关容灾设计，以及 iOS/Android 微信小程序兼容与生鲜三平台合规接力方案。
+> 本文档阐述「晚饭吃啥 (`wanfan-chisha`)」V1.0 的前后端高内聚收敛架构、**「快引擎 + 智引擎」双引擎协同机制**、多厂商大模型网关容灾设计，以及 iOS/Android 微信小程序兼容与生鲜三平台合规接力方案。
 
 ---
 
@@ -15,7 +15,7 @@
   4. `llm.py`：**智引擎**（OpenAI 协议兼容多厂商调度网关、SQLite 语义缓存、超时熔断与无 Key 本地中文语义兜底引擎）。
   5. `main.py`：FastAPI 应用入口（微信云托管 `x-wx-openid` 免鉴权中间件、请求延迟/错误率指标采集、RESTful v1 路由及 `/` Web H5 交互预览托管）。
 - **前端收敛为 4 Tab + 单一状态源 (`miniapp/src/`)**：
-  - 基于 `uni-app + Vue 3 + TypeScript` 构建四大核心页（灵感排菜 `index` / 统筹跟做 `cooking` / 买菜清单 `grocery` / 食光手账与设置 `profile`），由单一 Pinia Store 统一驱动状态同步，主包体积严格控制在 `< 1.5MB`。
+  - 基于 `uni-app + Vue 3 + TypeScript` 构建四大核心页（灵感排菜 `index` / 统筹跟做 `cooking` / 买菜清单 `grocery` / 美食手账与设置 `profile`），由单一 Pinia Store 统一驱动状态同步，主包体积严格控制在 `< 1.5MB`。
 
 ```mermaid
 flowchart TB
@@ -127,7 +127,7 @@ flowchart TD
 | **系统与监控** | `GET /` | `text/html` | 零构建内嵌 Web H5 交互预览工作台 |
 | **系统与监控** | `GET /health` | `{"status": "ok", "openid": ...}` | 容器与云托管健康探针，支持 `x-wx-openid` 透传验证 |
 | **系统与监控** | `GET /api/v1/metrics` | `RuntimeMetrics` | 实时运行指标（Uptime、请求数、错误数、延迟、LLM 统计） |
-| **快引擎排菜** | `GET /api/v1/presets` | `list[ScenePreset]` | 获取五大一键食光场景预设列表 |
+| **快引擎排菜** | `GET /api/v1/presets` | `list[ScenePreset]` | 获取五大一键用餐场景预设列表 |
 | **快引擎排菜** | `GET /api/v1/recipes` | `list[Recipe]` | 查询全量开源与私域结构化菜谱库 |
 | **快引擎排菜** | `POST /api/v1/plans/generate` | `MealPlanRequest` → `MealPlanResponse` | 多约束排菜、冰箱命中加权、非线性算量与分锅预警 |
 | **快引擎排菜** | `POST /api/v1/plans/swap` | `SwapDishRequest` → `PlannedDish` | 同品类排除式单菜“换一换” |

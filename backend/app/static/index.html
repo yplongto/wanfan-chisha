@@ -3,8 +3,8 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>几人食光 V1.0 — 家庭智能排菜 · 多菜并行统筹 · 买菜比价全栈工作台</title>
-  <meta name="description" content="几人食光 (jiren-shiguang) V1.0：支持 1~8 人非线性调料算量、AI 一句话灵感点菜、清冰箱新菜创编、多灶并行跟做秒表、三大生鲜平台比价接力与多厂商大模型统一调度。" />
+  <title>晚饭吃啥 V1.0 — 家庭智能排菜 · 多菜并行统筹 · 买菜比价全栈工作台</title>
+  <meta name="description" content="晚饭吃啥 (wanfan-chisha) V1.0：支持 1~8 人非线性调料算量、AI 一句话灵感点菜、清冰箱新菜创编、多灶并行跟做秒表、三大生鲜平台比价接力与多厂商大模型统一调度。" />
   <style>
     /* ==================== 1. Curated Culinary Design System Tokens ==================== */
     :root {
@@ -1061,7 +1061,7 @@
       <div class="brand-group">
         <div class="brand-emblem" aria-hidden="true">食</div>
         <div class="brand-titles">
-          <h1>几人食光</h1>
+          <h1>晚饭吃啥</h1>
           <p class="brand-subtitle">家庭几人食非线性排菜 · 多灶并行统筹 · 生鲜三平台比价工作台 V1.0</p>
         </div>
       </div>
@@ -1087,7 +1087,7 @@
         🛒 买菜比价 <span id="badge-grocery-count" class="nav-count">0项</span>
       </button>
       <button id="tab-btn-profile" class="nav-tab" type="button" data-tab="profile">
-        📖 我的食光 &amp; 调度网关
+        📖 我的食账 &amp; 调度网关
       </button>
     </nav>
   </header>
@@ -1287,7 +1287,7 @@
             </div>
             <input id="checkin-note-input" class="text-input" type="text" placeholder="写一句美味小记（如：番茄牛腩汤汁拌饭绝了！）" style="margin-bottom: 12px;" />
             <button id="btn-checkin-log" class="btn btn-primary btn-block" type="button">
-              🎉 今日开饭打卡（计入食光省钱账本）
+              🎉 今日开饭打卡（计入下厨省钱账本）
             </button>
           </div>
         </aside>
@@ -1400,7 +1400,7 @@
       </div>
     </section>
 
-    <!-- ==================== TAB 4: 我的食光 & 大模型调度网关 ==================== -->
+    <!-- ==================== TAB 4: 我的食账 & 大模型调度网关 ==================== -->
     <section id="panel-profile" class="tab-panel" aria-labelledby="tab-btn-profile">
       <!-- 4 KPI Cards -->
       <div class="kpi-grid">
@@ -1966,7 +1966,7 @@
 
         const buyLines = items.filter(i => !i.in_fridge).map(i => '□ ' + i.name + ' ' + i.total_amount + i.unit);
         const rtcLines = rtcItems.map(x => '□ [净菜] ' + x.sku_keyword);
-        let summary = '【几人食光·买菜清单 (' + req.servings + '人份)】\n' + ([].concat(buyLines, rtcLines).join('\n') || '全部食材冰箱已有！');
+        let summary = '【晚饭吃啥·买菜清单 (' + req.servings + '人份)】\n' + ([].concat(buyLines, rtcLines).join('\n') || '全部食材冰箱已有！');
         if (savedByFridge > 0) summary += '\n✨ 冰箱消纳立省 ¥' + savedByFridge.toFixed(2);
 
         return {
@@ -2399,7 +2399,7 @@
         }
         noteEl.value = '';
         renderProfile();
-        showToast('🎉 开饭打卡成功！已计入食光省钱与热量账本');
+        showToast('🎉 开饭打卡成功！已计入下厨省钱与热量账本');
       }
 
       async function loadProfileAndGateway() {

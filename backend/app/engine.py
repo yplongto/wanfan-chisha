@@ -385,7 +385,7 @@ def merge_grocery(req: GroceryListRequest, store: Store | None = None) -> Grocer
         ))
 
     buy_lines = [f"□ {i.name} {i.total_amount:g}{i.unit}" for i in items if not i.in_fridge] + [f"□ [净菜] {x.sku_keyword}" for x in rtc_items]
-    summary = f"【几人食光·买菜清单 ({req.servings}人份)】\n" + ("\n".join(buy_lines) or "全部食材冰箱已有！")
+    summary = f"【晚饭吃啥·买菜清单 ({req.servings}人份)】\n" + ("\n".join(buy_lines) or "全部食材冰箱已有！")
     if saved_by_fridge > 0:
         summary += f"\n✨ 冰箱消纳立省 ¥{saved_by_fridge:.2f}"
 

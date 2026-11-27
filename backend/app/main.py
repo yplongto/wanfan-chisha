@@ -53,7 +53,7 @@ STATIC_DIR = APP_DIR / "static"
 BOOT_TIME = time.monotonic()
 
 app = FastAPI(
-    title="几人食光 (jiren-shiguang) 智能家庭餐饮决策与大模型调度 API",
+    title="晚饭吃啥 (wanfan-chisha) 智能家庭餐饮决策与大模型调度 API",
     version="1.0.0",
     description="兼容微信小程序与 Web 工作台的智能排菜、多菜并行时间轴、买菜比价与多厂商 LLM 统一调度后端服务",
 )
@@ -76,7 +76,7 @@ app.state.total_latency_ms = 0.0
 def _current_db_path() -> str:
     return os.getenv(
         "DB_PATH",
-        str(APP_DIR.parent / "data" / "jiren_shiguang.db"),
+        str(APP_DIR.parent / "data" / "wanfan_chisha.db"),
     )
 
 
@@ -131,7 +131,7 @@ def serve_root():
         return FileResponse(index_file)
     return JSONResponse(
         {
-            "service": "几人食光 (jiren-shiguang)",
+            "service": "晚饭吃啥 (wanfan-chisha)",
             "version": "1.0.0",
             "docs": "/docs",
             "health": "/health",
@@ -143,7 +143,7 @@ def serve_root():
 def health_check(request: Request) -> dict[str, str]:
     return {
         "status": "ok",
-        "service": "jiren-shiguang-backend",
+        "service": "wanfan-chisha-backend",
         "version": "1.0.0",
         "openid": getattr(request.state, "openid", "dev_local_openid"),
     }

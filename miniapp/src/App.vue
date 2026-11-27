@@ -4,12 +4,12 @@ import { isIOSPlatform } from '@/utils/platform'
 
 onLaunch(() => {
   const ios = isIOSPlatform()
-  console.log(`[JiRenShiGuang V1.0] Booted on ${ios ? 'iOS (virtual-pay guard active)' : 'Android/Other'}`)
+  console.log(`[WanFanChiSha V1.0] Booted on ${ios ? 'iOS (virtual-pay guard active)' : 'Android/Other'}`)
 })
 </script>
 
 <style>
-/* 几人食光 V1.0 全局烹饪美学色板与 iOS/Android 安全区底座 */
+/* 晚饭吃啥 V1.0 全局烹饪美学色板与 iOS/Android 安全区底座 */
 page {
   background-color: #faf8f4;
   color: #1c1917;

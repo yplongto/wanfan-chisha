@@ -106,7 +106,7 @@ export const useMealStore = defineStore('meal', () => {
   const lunchboxOnly = ref<boolean>(false)
   const preferredFlavors = ref<string[]>([])
 
-  // 2. 跨端共享偏好与冰箱食材状态（排菜页 <-> 买菜页 <-> 我的食光 实时联动）
+  // 2. 跨端共享偏好与冰箱食材状态（排菜页 <-> 买菜页 <-> 我的食账 实时联动）
   const pantryIngredients = ref<string[]>([])
   const excludedIngredients = ref<string[]>([])
   const likedRecipeIds = ref<string[]>([])
@@ -547,7 +547,7 @@ export const useMealStore = defineStore('meal', () => {
     try {
       await apiRequest<CookingLog | CookingLogSummary>('/api/v1/logs', 'POST', payload)
       await loadCookingLogs()
-      uni.showToast({ title: '🎉 开饭打卡成功，已计入食光账本', icon: 'none' })
+      uni.showToast({ title: '🎉 开饭打卡成功，已计入下厨账本', icon: 'none' })
       return true
     } catch (err) {
       const msg = err instanceof Error ? err.message : '打卡保存失败'

@@ -1,6 +1,6 @@
 # 03 · 部署运维、潮汐扩缩容与端到端监控指南
 
-> 本文档覆盖「几人食光 (`jiren-shiguang`)」V1.0 从本地零依赖启动、Docker Compose 容器编排、微信云托管（WeChat CloudRun）潮汐弹性部署，到 GitHub Actions CI 与 `/api/v1/metrics` 持续监控巡检的完整工程化闭环。
+> 本文档覆盖「晚饭吃啥 (`wanfan-chisha`)」V1.0 从本地零依赖启动、Docker Compose 容器编排、微信云托管（WeChat CloudRun）潮汐弹性部署，到 GitHub Actions CI 与 `/api/v1/metrics` 持续监控巡检的完整工程化闭环。
 
 ---
 
@@ -40,12 +40,12 @@ npm run dev:mp-weixin   # 编译产物位于 miniapp/dist/dev/mp-weixin，使用
 镜像基于 `python:3.12-slim` 构建，必须以 **仓库根目录** 作为构建上下文：
 
 ```bash
-docker build -f deploy/Dockerfile -t jiren-shiguang-api:v1.0 .
-docker run -d --name jiren-api -p 8000:8000 -v jiren_data:/app/data jiren-shiguang-api:v1.0
+docker build -f deploy/Dockerfile -t wanfan-chisha-api:v1.0 .
+docker run -d --name wanfan-api -p 8000:8000 -v wanfan_data:/app/data wanfan-chisha-api:v1.0
 ```
 
 ### 2.2 Docker Compose 编排与 Nginx 防刷网关 (`deploy/docker-compose.yml`)
-- **标准单机模式**（拉起后端服务 + `app_data` 命名卷持久化 `/app/data/jiren_shiguang.db`）：
+- **标准单机模式**（拉起后端服务 + `app_data` 命名卷持久化 `/app/data/wanfan_chisha.db`）：
   ```bash
   docker compose -f deploy/docker-compose.yml up -d --build
   ```
@@ -95,7 +95,7 @@ flowchart LR
 
 ### 5.1 核心监控端点说明
 1. **`GET /health`（存活与身份链路探针）**
-   - 返回 `{"status": "ok", "service": "jiren-shiguang-backend", "openid": "..."}`；
+   - 返回 `{"status": "ok", "service": "wanfan-chisha-backend", "openid": "..."}`；
    - 响应头 `X-User-OpenID-Mode` 自动标识当前请求处于 `cloudrun`（携带 `x-wx-openid`）还是 `local-dev` 模式。
 2. **`GET /api/v1/metrics`（业务与大模型网关实时指标 `RuntimeMetrics`）**
    - **服务黄金指标**：`uptime_seconds`（运行时长）、`total_requests`（累计请求量）、`error_requests`（`5xx` 异常请求数）、`avg_latency_ms`（全局平均响应耗时）。

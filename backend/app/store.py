@@ -20,7 +20,7 @@ from app.schemas import (
 def _default_db_path() -> str:
     return os.getenv(
         "DB_PATH",
-        str(Path(__file__).resolve().parents[1] / "data" / "jiren_shiguang.db"),
+        str(Path(__file__).resolve().parents[1] / "data" / "wanfan_chisha.db"),
     )
 
 
@@ -29,7 +29,7 @@ def _utc_now_iso() -> str:
 
 
 class Store:
-    """Thread-safe SQLite persistence store (WAL mode) for jiren-shiguang V1.0."""
+    """Thread-safe SQLite persistence store (WAL mode) for wanfan-chisha V1.0."""
 
     def __init__(self, db_path: str | Path | None = None) -> None:
         self.db_path = str(db_path) if db_path is not None else _default_db_path()

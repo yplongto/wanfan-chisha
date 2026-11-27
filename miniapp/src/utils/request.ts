@@ -8,7 +8,7 @@ export type HttpMethod = 'GET' | 'POST' | 'PUT' | 'DELETE'
 
 const USE_WX_CLOUDRUN = false
 const CLOUDRUN_ENV_ID = 'prod-cloudrun-env-id'
-const CLOUDRUN_SERVICE = 'jiren-shiguang-api'
+const CLOUDRUN_SERVICE = 'wanfan-chisha-api'
 const DEFAULT_LOCAL_BASE = 'http://127.0.0.1:8000'
 
 declare const wx:

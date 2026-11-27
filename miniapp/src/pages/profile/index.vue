@@ -1,9 +1,9 @@
 <template>
   <view class="page-wrap">
-    <!-- 1. 我的食光统计看板 -->
+    <!-- 1. 我的食账统计看板 -->
     <view class="card hero-stats-card">
       <view class="row-between">
-        <text class="section-title">📖 我的食光账本</text>
+        <text class="section-title">📖 我的食账账本</text>
         <text class="compliance-pill">
           {{ isIOS ? 'iOS 合规纯净版' : '全功能版' }}
         </text>

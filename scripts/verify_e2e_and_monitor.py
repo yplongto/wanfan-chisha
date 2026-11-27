@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-几人食光 (jiren-shiguang) V1.0 — 端到端 8 大核心场景验收 & 持续健康指标监控脚本
+晚饭吃啥 (wanfan-chisha) V1.0 — 端到端 8 大核心场景验收 & 持续健康指标监控脚本
 
 用法示例:
   1. 单次执行全量 8 大业务与技术场景强断言验收 (CI / 发版门禁):
@@ -347,7 +347,7 @@ def run_e2e_suite(client: httpx.Client, openid: str) -> list[CaseResult]:
 
 
 def print_results_table(base_url: str, results: list[CaseResult]) -> bool:
-    print(f"\n=== 几人食光 (jiren-shiguang) V1.0 E2E Verification @ {base_url} ===")
+    print(f"\n=== 晚饭吃啥 (wanfan-chisha) V1.0 E2E Verification @ {base_url} ===")
     sep = "+" + "-" * 10 + "+" + "-" * 28 + "+" + "-" * 10 + "+" + "-" * 12 + "+" + "-" * 58 + "+"
     print(sep)
     header = (
@@ -444,7 +444,7 @@ def run_continuous_monitor(client: httpx.Client, watch_seconds: int, interval: f
 
 def main() -> int:
     parser = argparse.ArgumentParser(
-        description="几人食光 (jiren-shiguang) V1.0 端到端 8 场景验收与持续健康监控工具"
+        description="晚饭吃啥 (wanfan-chisha) V1.0 端到端 8 场景验收与持续健康监控工具"
     )
     parser.add_argument(
         "--base-url",

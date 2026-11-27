@@ -1,13 +1,13 @@
 FROM python:3.12-slim
 
-LABEL org.opencontainers.image.title="jiren-shiguang-api" \
-      org.opencontainers.image.description="几人食光 (jiren-shiguang) V1.0 — 快引擎 + 多号池大模型调度网关后端服务"
+LABEL org.opencontainers.image.title="wanfan-chisha-api" \
+      org.opencontainers.image.description="晚饭吃啥 (wanfan-chisha) V1.0 — 快引擎 + 多号池大模型调度网关后端服务"
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
     APP_ENV=production \
     PORT=8000 \
-    DB_PATH=/app/data/jiren_shiguang.db
+    DB_PATH=/app/data/wanfan_chisha.db
 
 WORKDIR /app
 

@@ -73,11 +73,11 @@ jobs:
         run: pip install --no-cache-dir httpx
 
       - name: Build production Docker image
-        run: docker build -f deploy/Dockerfile -t jiren-shiguang-api:ci .
+        run: docker build -f deploy/Dockerfile -t wanfan-chisha-api:ci .
 
       - name: Start container & wait for healthcheck
         run: |
-          docker run -d --name jiren-shiguang-ci -p 8000:8000 jiren-shiguang-api:ci
+          docker run -d --name wanfan-chisha-ci -p 8000:8000 wanfan-chisha-api:ci
           for i in $(seq 1 30); do
             if curl -fsS http://127.0.0.1:8000/health >/dev/null 2>&1; then
               echo "Container is healthy after ${i}s"
@@ -86,7 +86,7 @@ jobs:
             sleep 1
           done
           echo "Container failed to become healthy within 30s:"
-          docker logs jiren-shiguang-ci
+          docker logs wanfan-chisha-ci
           exit 1
 
       - name: Run 8-scenario E2E verification & observability check
@@ -94,4 +94,4 @@ jobs:
 
       - name: Dump container logs on failure
         if: failure()
-        run: docker logs jiren-shiguang-ci
+        run: docker logs wanfan-chisha-ci

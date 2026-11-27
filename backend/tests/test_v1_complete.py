@@ -16,7 +16,7 @@ from app.store import Store
 
 @pytest.fixture()
 def client(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> TestClient:
-    db_file = tmp_path / "test_jiren_v1.db"
+    db_file = tmp_path / "test_wanfan_v1.db"
     monkeypatch.setenv("DB_PATH", str(db_file))
     for env_k in ("LLM_API_KEY", "AGY_POOL_API_KEY", "CODEX_POOL_API_KEY", "DEEPSEEK_API_KEY", "LLM_FAILOVER_CHAIN"):
         monkeypatch.delenv(env_k, raising=False)

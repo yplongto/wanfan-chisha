@@ -143,10 +143,10 @@
       </view>
     </view>
 
-    <!-- 5. 底部“🎉 今日开饭打卡（计入食光日志）” -->
+    <!-- 5. 底部“🎉 今日开饭打卡（计入开饭日志）” -->
     <view class="card checkin-card">
       <view class="row-between">
-        <text class="section-title">🍚 开饭啦！记录今日食光</text>
+        <text class="section-title">🍚 开饭啦！记录今日晚餐</text>
         <view class="stars-row">
           <text
             v-for="s in [1, 2, 3, 4, 5]"
@@ -164,7 +164,7 @@
       />
 
       <view class="btn-primary checkin-btn" @tap="onCheckIn">
-        🎉 今日开饭打卡（计入食光日志）
+        🎉 今日开饭打卡（计入开饭日志）
       </view>
     </view>
   </view>
