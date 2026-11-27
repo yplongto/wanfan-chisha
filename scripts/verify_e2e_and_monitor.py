@@ -336,6 +336,11 @@ def run_e2e_suite(client: httpx.Client, openid: str) -> list[CaseResult]:
 
     def case_9_my_fridge_inventory_and_expiry() -> str:
         f_headers = {"x-wx-openid": f"{openid}_fridge_e2e"}
+        existing = client.get("/api/v1/fridge", headers=f_headers)
+        if existing.status_code == 200:
+            for old_item in existing.json():
+                client.delete(f"/api/v1/fridge/{old_item['id']}", headers=f_headers)
+
         r_txt = client.post(
             "/api/v1/fridge/quick-text",
             headers=f_headers,

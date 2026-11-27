@@ -125,13 +125,128 @@
       font-size: 12px; z-index: 90; display: none; white-space: nowrap;
     }
     .hidden { display: none !important; }
+
+    /* ==================== iPhone 17 Pro Max 真机外壳视图 ==================== */
+    .device-toolbar {
+      display: flex; align-items: center; justify-content: center; gap: 8px;
+      padding: 14px 12px 10px; font-size: 12px; color: var(--muted); flex-wrap: wrap;
+    }
+    .device-Only { display: none; }
+    body.iphone-mode {
+      background: #e9e8e3; padding-bottom: 28px; min-height: 100vh;
+    }
+    body.iphone-mode .device-Only { display: flex; }
+    body.iphone-mode .device-stage { display: flex; justify-content: center; padding: 0 12px; }
+    body.iphone-mode .iphone-hw { position: relative; }
+    body.iphone-mode .hw-btn { position: absolute; background: #a8a49c; border-radius: 2px; }
+    body.iphone-mode .hw-act { left: -3px; top: 126px; width: 3px; height: 26px; }
+    body.iphone-mode .hw-vu  { left: -3px; top: 172px; width: 3px; height: 50px; }
+    body.iphone-mode .hw-vd  { left: -3px; top: 234px; width: 3px; height: 50px; }
+    body.iphone-mode .hw-pwr { right: -3px; top: 190px; width: 3px; height: 72px; }
+    body.iphone-mode .hw-cam { right: -3px; top: 486px; width: 3px; height: 44px; opacity: 0.8; }
+    body.iphone-mode .iphone-rim {
+      padding: 3.5px; border-radius: 58px;
+      background: linear-gradient(145deg, #d6d3cd, #9a968e, #cbc8c1);
+      box-shadow: 0 26px 60px rgba(0,0,0,0.18), 0 4px 14px rgba(0,0,0,0.08);
+      transition: background 0.3s ease;
+    }
+    body.iphone-mode[data-finish="desert"] .iphone-rim {
+      background: linear-gradient(145deg, #dccab8, #a9927c, #d2bfac);
+    }
+    body.iphone-mode[data-finish="black"] .iphone-rim {
+      background: linear-gradient(145deg, #48484b, #1d1d1f, #38383b);
+    }
+    body.iphone-mode .iphone-bezel { background: #000; padding: 8px; border-radius: 55px; }
+    body.iphone-mode .iphone-screen {
+      width: 392px; height: 836px; border-radius: 47px; background: var(--bg);
+      position: relative; overflow: hidden; display: flex; flex-direction: column;
+    }
+    body.iphone-mode .ios-statusbar {
+      height: 50px; padding: 0 28px; align-items: center; justify-content: space-between;
+      font-size: 13px; font-weight: 700; flex-shrink: 0; position: relative; z-index: 30;
+    }
+    body.iphone-mode .dynamic-island {
+      position: absolute; left: 50%; top: 11px; transform: translateX(-50%);
+      width: 114px; height: 31px; border-radius: 99px; background: #000; color: #fff;
+      display: flex; align-items: center; justify-content: flex-end; padding: 0 11px;
+      transition: all 0.32s cubic-bezier(0.32, 0.72, 0, 1); overflow: hidden; font-size: 11px; font-weight: 500;
+    }
+    body.iphone-mode .dynamic-island.expanded { width: 256px; justify-content: center; }
+    body.iphone-mode .island-lens {
+      width: 10px; height: 10px; border-radius: 50%; background: #1c1c24; border: 1px solid #32323e;
+    }
+    body.iphone-mode .wx-capsule-bar {
+      height: 40px; padding: 0 16px; align-items: center; justify-content: space-between;
+      border-bottom: 1px solid var(--border); flex-shrink: 0;
+    }
+    body.iphone-mode .wx-capsule {
+      width: 82px; height: 29px; border-radius: 99px; background: rgba(255,255,255,0.86);
+      border: 1px solid #e0e0dc; display: flex; align-items: center; justify-content: space-around; padding: 0 6px;
+      font-size: 12px; color: var(--ink);
+    }
+    body.iphone-mode .shell {
+      flex: 1; overflow-y: auto; width: 100%; max-width: 100%; padding: 12px 14px 18px; scrollbar-width: none;
+    }
+    body.iphone-mode .shell::-webkit-scrollbar { display: none; }
+    body.iphone-mode .topbar .brand { font-size: 15px; color: var(--muted); font-weight: 600; }
+    body.iphone-mode .tabbar {
+      position: relative; left: auto; right: auto; bottom: auto; padding-bottom: 0; flex-shrink: 0;
+    }
+    body.iphone-mode .home-indicator-wrap {
+      height: 21px; background: rgba(255,255,255,0.94); align-items: center; justify-content: center; flex-shrink: 0;
+    }
+    body.iphone-mode .home-indicator { width: 134px; height: 5px; border-radius: 99px; background: #1d1d1f; }
+    body.iphone-mode .toast { position: absolute; bottom: 88px; }
+    @media (max-width: 480px) {
+      .device-toolbar { display: none; }
+    }
   </style>
 </head>
-<body>
+<body class="iphone-mode" data-finish="natural">
+  <!-- 顶部真机外壳切换栏 (桌面端展示 iPhone 17 Pro Max 效果，手机端自动隐藏) -->
+  <div class="device-toolbar">
+    <strong style="color: var(--ink);">iPhone 17 Pro Max · 6.9" 真机效果</strong>
+    <div class="seg">
+      <button id="fm-natural" class="active" onclick="setDeviceMode('natural')">原色钛金属</button>
+      <button id="fm-desert" onclick="setDeviceMode('desert')">沙漠钛金属</button>
+      <button id="fm-black" onclick="setDeviceMode('black')">深空钛黑</button>
+      <button id="fm-full" onclick="setDeviceMode('full')">自适应全宽</button>
+    </div>
+  </div>
+
+  <div class="device-stage">
+    <div class="iphone-hw">
+      <div class="hw-btn hw-act device-Only"></div>
+      <div class="hw-btn hw-vu device-Only"></div>
+      <div class="hw-btn hw-vd device-Only"></div>
+      <div class="hw-btn hw-pwr device-Only"></div>
+      <div class="hw-btn hw-cam device-Only"></div>
+      <div class="iphone-rim">
+        <div class="iphone-bezel">
+          <div class="iphone-screen">
+            <!-- iOS 状态栏 + 灵动岛 -->
+            <div class="ios-statusbar device-Only">
+              <span>9:41</span>
+              <div id="dyn-island" class="dynamic-island">
+                <span id="dyn-island-txt" class="hidden"></span>
+                <span id="dyn-island-lens" class="island-lens"></span>
+              </div>
+              <span style="font-size: 11px; letter-spacing: -0.02em;">5G 🔋</span>
+            </div>
+            <!-- 微信小程序原生导航栏 + 胶囊 -->
+            <div class="wx-capsule-bar device-Only">
+              <span id="wx-bar-title" style="font-size: 16px; font-weight: 700;">晚饭吃啥</span>
+              <div class="wx-capsule" aria-label="小程序胶囊">
+                <span style="font-weight: 900; letter-spacing: 1px;">···</span>
+                <span style="color: #ddd;">|</span>
+                <span>⊙</span>
+              </div>
+            </div>
+
   <div class="shell">
     <!-- 顶部极简标题与人数直选 -->
     <header class="topbar">
-      <h1 class="brand">晚饭吃啥</h1>
+      <h1 class="brand">今晚几人吃</h1>
       <div class="seg" role="group" aria-label="用餐人数">
         <button onclick="setServings(1)" id="sv-1">1人</button>
         <button onclick="setServings(2)" id="sv-2" class="active">2人</button>
@@ -312,9 +427,36 @@
     </div>
   </nav>
 
+  <!-- iOS Home Indicator 横条 -->
+  <div class="home-indicator-wrap device-Only">
+    <div class="home-indicator"></div>
+  </div>
+
   <div id="toast" class="toast"></div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
 
   <script>
+    if (window.innerWidth <= 480) {
+      document.body.classList.remove('iphone-mode');
+    }
+
+    function setDeviceMode(mode) {
+      ['natural', 'desert', 'black', 'full'].forEach(k => {
+        const b = document.getElementById('fm-' + k);
+        if (b) b.classList.toggle('active', k === mode);
+      });
+      if (mode === 'full') {
+        document.body.classList.remove('iphone-mode');
+      } else {
+        document.body.classList.add('iphone-mode');
+        document.body.setAttribute('data-finish', mode);
+      }
+    }
+
     const state = {
       online: false,
       servings: 2,
@@ -339,6 +481,24 @@
     const EXCLUDE_OPTS = ['香菜', '海鲜', '花生', '芹菜', '辣椒'];
 
     function toast(msg) {
+      if (document.body.classList.contains('iphone-mode')) {
+        const isl = document.getElementById('dyn-island');
+        const txt = document.getElementById('dyn-island-txt');
+        const lens = document.getElementById('dyn-island-lens');
+        if (isl && txt && lens) {
+          txt.textContent = msg;
+          txt.classList.remove('hidden');
+          lens.classList.add('hidden');
+          isl.classList.add('expanded');
+          clearTimeout(isl._t);
+          isl._t = setTimeout(() => {
+            isl.classList.remove('expanded');
+            txt.classList.add('hidden');
+            lens.classList.remove('hidden');
+          }, 2100);
+          return;
+        }
+      }
       const el = document.getElementById('toast');
       el.textContent = msg;
       el.style.display = 'block';
@@ -579,6 +739,9 @@
 
     // 交互事件
     function switchTab(t) {
+      const titles = { plan: '晚饭吃啥', fridge: '我的冰箱', cook: '统筹做菜', grocery: '买菜清单', profile: '我的偏好' };
+      const wxTitle = document.getElementById('wx-bar-title');
+      if (wxTitle) wxTitle.textContent = titles[t] || '晚饭吃啥';
       ['plan', 'fridge', 'cook', 'grocery', 'profile'].forEach(k => {
         document.getElementById('view-' + k).classList.toggle('hidden', k !== t);
         document.getElementById('nav-' + k).classList.toggle('active', k === t);
