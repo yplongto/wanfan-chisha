@@ -62,11 +62,13 @@ function cleanDish(value, generateId = false) {
   if (!title) throw new RoomError('INVALID_INPUT', '请填写菜名。')
   const id = value.id || (generateId ? randomBytes(16).toString('hex') : '')
   const remark = cleanText(value.remark, 300, '备注')
+  const backendRecipeId = typeof value.backendRecipeId === 'string' ? value.backendRecipeId.trim().slice(0, 64) : ''
 
   return {
     id: checkDishId(id),
     title,
     notes: cleanText(value.notes, 1500, '菜品说明'),
+    ...(backendRecipeId ? { backendRecipeId } : {}),
     ...(remark ? { remark } : {}),
     ingredients: cleanList(value.ingredients, maxIngredients, '每道菜的食材').map(cleanIngredient),
     ...(value.planned === true ? { planned: true } : {}),
@@ -439,6 +441,7 @@ async function joinRoom(code, openId, name) {
 function sameDish(first, second) {
   return first.title === second.title && first.notes === second.notes &&
     (first.remark || '') === (second.remark || '') &&
+    (first.backendRecipeId || '') === (second.backendRecipeId || '') &&
     (first.planned === true) === (second.planned === true) &&
     JSON.stringify(first.ingredients) === JSON.stringify(second.ingredients) &&
     JSON.stringify(first.steps || []) === JSON.stringify(second.steps || [])
@@ -505,7 +508,10 @@ async function updateDish(code, openId, dish, date) {
   return changeMenuDay(code, openId, date, room => {
     const existing = room.dishes.find(item => item.id === input.id)
     if (!existing) throw new RoomError('DISH_MISSING', '这道菜已被移除，请关闭编辑。')
-    const next = dish.remark === undefined && existing.remark ? { ...input, remark: existing.remark } : input
+    let next = dish.remark === undefined && existing.remark ? { ...input, remark: existing.remark } : input
+    if (dish.backendRecipeId === undefined && existing.backendRecipeId) {
+      next = { ...next, backendRecipeId: existing.backendRecipeId }
+    }
     if (sameDish(existing, next)) return null
     checkVersion(existing, dish.version)
 

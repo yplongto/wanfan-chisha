@@ -1,4 +1,5 @@
 <import src="./dish-row.wxml" />
+<import src="./fullstack-sheets.wxml" />
 
 <view class="nav-shell {{tab === 'settings' ? 'settings-nav' : tab === 'compare' ? 'compare-nav' : tab === 'share' ? 'share-nav' : ''}}" style="padding-top: {{statusHeight}}px;">
   <view class="nav" style="height: {{navHeight}}px;">
@@ -107,6 +108,7 @@
         </button>
       </view>
     </view>
+    <template is="fullstackEntries" data="{{section: 'menu'}}" />
   </block>
 
   <block wx:elif="{{tab === 'fridge'}}">
@@ -148,6 +150,7 @@
         </button>
       </view>
     </view>
+    <template is="fullstackEntries" data="{{section: 'recipes'}}" />
   </block>
 
   <block wx:elif="{{tab === 'share'}}">
@@ -289,6 +292,8 @@
       </view>
       <view wx:if="{{offerSource !== 'manual'}}" class="muted-note">商品库存和实际结算金额以平台为准。</view>
     </view>
+    <template is="fullstackMarket" data="{{configured: backendConfigured, cityLabel: backendCity.name || area || '选择城市',
+      loading: backendMarketLoading, error: backendMarketError, grocery: backendGrocery, radar: backendRadar}}" />
   </block>
 </view>
 
@@ -522,3 +527,5 @@
     <view class="sheet-actions"><button class="primary" bindtap="saveQuote">加入对比</button></view>
   </view>
 </view>
+
+<include src="./fullstack-sheets.wxml" />

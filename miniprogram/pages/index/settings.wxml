@@ -1,3 +1,5 @@
+<import src="./fullstack-sheets.wxml" />
+
 <block wx:if="{{settingsPanel === 'main'}}">
   <button class="settings-profile" data-panel="profile" bindtap="openSettingsPanel" disabled="{{!signedIn}}">
     <image wx:if="{{avatarPath}}" class="settings-avatar" src="{{avatarPath}}" mode="aspectFill" />
@@ -97,6 +99,9 @@
       <view class="settings-tail settings-chevron" aria-hidden="true"></view>
     </button>
   </view>
+
+  <template is="fullstackSettings" data="{{configured: backendConfigured, checking: backendChecking, health: backendHealth,
+    history: backendHistory, report: backendReport, loading: backendReportsLoading}}" />
 
   <view class="settings-group settings-account">
     <block wx:if="{{signedIn}}">

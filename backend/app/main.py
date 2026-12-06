@@ -289,6 +289,31 @@ if STATIC_DIR.exists():
     app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
 
 
+DISH_ASSETS_DIR = APP_DIR.parents[1] / "miniprogram" / "assets" / "dishes"
+_DISH_ASSET_MEDIA_TYPES = {".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".png": "image/png", ".webp": "image/webp"}
+
+if DISH_ASSETS_DIR.is_dir() and DISH_ASSETS_DIR.resolve() == DISH_ASSETS_DIR:
+    def _dish_asset_path(filename: str) -> Path | None:
+        path = DISH_ASSETS_DIR / filename
+        if Path(filename).name != filename or "\\" in filename or "\x00" in filename or path.suffix.lower() not in _DISH_ASSET_MEDIA_TYPES:
+            return None
+        if path.is_symlink() or not path.is_file() or path.resolve().parent != DISH_ASSETS_DIR:
+            return None
+        return path
+
+    @app.get("/assets/dishes/{filename}", include_in_schema=False)
+    def serve_dish_asset(filename: str) -> FileResponse:
+        path = _dish_asset_path(filename)
+        if path is None:
+            raise HTTPException(status_code=404, detail="未找到菜品图片")
+        return FileResponse(path, media_type=_DISH_ASSET_MEDIA_TYPES[path.suffix.lower()], headers={"X-Content-Type-Options": "nosniff"})
+
+    @app.get("/api/v1/assets/dishes", tags=["Recipes & Presets"])
+    def list_dish_assets(request: Request) -> dict[str, int | str | list[str]]:
+        files = sorted(path.name for path in DISH_ASSETS_DIR.iterdir() if _dish_asset_path(path.name) is not None) if DISH_ASSETS_DIR.is_dir() else []
+        return {"count": len(files), "base_url": request.scope.get("root_path", "").rstrip("/") + "/assets/dishes/", "files": files}
+
+
 @app.get("/", include_in_schema=False)
 def serve_root():
     index_file = STATIC_DIR / "index.html"

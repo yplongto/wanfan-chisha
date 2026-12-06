@@ -8,6 +8,7 @@ const { currentWeek, selectedDay } = require('../../utils/menu-calendar')
 const { shoppingControlsData, shoppingControls } = require('../../utils/shopping-controls')
 const { menuShareData, menuShareControls } = require('../../utils/menu-poster')
 const { onboardingData, onboardingControls, surveyFromLocal } = require('../../utils/onboarding')
+const { fullstackData, fullstackControls } = require('../../utils/fullstack-controls')
 
 const STORAGE = 'dinner-menu-v1'
 const GUEST_STORAGE = 'dinner-guest-v1'
@@ -165,6 +166,7 @@ Page({
   ...shoppingControls,
   ...menuShareControls,
   ...onboardingControls,
+  ...fullstackControls,
 
   data: {
     ...plannerData,
@@ -172,6 +174,7 @@ Page({
     ...shoppingControlsData,
     ...menuShareData,
     ...onboardingData,
+    ...fullstackData,
     statusHeight: 20,
     navHeight: 46,
     navRight: 96,
@@ -263,12 +266,15 @@ Page({
     this.applyDishes(this.activeMenuDishes())
     this.refreshPlan()
     if (!invite && signedIn && this.data.cloudReady && !this.local.usePersonalMenu) this.restoreRoom(this.local.roomCode)
+    void this.probeBackendHealth()
+    if (this.data.tab === 'settings' && this.data.settingsPanel === 'main') void this.loadBackendReports()
   },
 
   workspaceData() {
     const area = this.local.area || '浙江省杭州市西湖区'
     return {
       area,
+      backendCity: this.local.backendCity || null,
       platformCards: platformCards([], shoppingPlatformTargets, area),
       nickname: this.local.nickname || '',
       nicknameSaved: Boolean(this.local.nickname),
@@ -297,6 +303,7 @@ Page({
     this.menuShareRequest = null
     this.fridgeScope = null
     this.fridgeRead = null
+    this.releaseFullstack()
     this.cancelDishSwipe()
     this.stopPolling()
   },
@@ -396,6 +403,7 @@ Page({
       weekDates: this.decorateWeekDates(),
       ...selection
     })
+    this.syncBackendMarket()
   },
 
   clearOffers() {
@@ -417,6 +425,7 @@ Page({
     wx.pageScrollTo({ scrollTop: 0, duration: 0 })
     if (tab === 'fridge' || tab === 'compare') this.refreshFridge()
     if (tab === 'compare') this.loadShoppingOffers()
+    if (tab === 'settings') void this.loadBackendReports()
   },
 
   openMenuShopping(event) {
@@ -701,6 +710,7 @@ Page({
         title: dish.title || '',
         remark: dish.remark || '',
         notes: dish.notes || '',
+        ...(dish.backendRecipeId ? { backendRecipeId: dish.backendRecipeId } : {}),
         ingredients: (dish.ingredients || []).map(item => ({
           ...item,
           rowId: item.rowId || id(),
@@ -933,15 +943,18 @@ Page({
       ingredients
     }
     const makeDish = existing => {
+      const backendRecipeId = draft.backendRecipeId || existing?.backendRecipeId
+      const steps = draft.steps || existing?.steps
       const next = {
         ...(existing ? {
           id: existing.id,
           ...(existing.pinned ? { pinned: true } : {}),
           ...(existing.planned ? { planned: true } : {}),
-          ...(existing.steps ? { steps: existing.steps } : {}),
           ...(existing.version != null ? { version: existing.version } : {})
         } : { id: id() }),
         ...baseDish,
+        ...(backendRecipeId ? { backendRecipeId } : {}),
+        ...(steps ? { steps } : {}),
         ...(remark ? { remark } : {}),
         ...(savedPhoto ? { photo: savedPhoto } : {})
       }
@@ -1322,6 +1335,7 @@ Page({
       this.currentQuoteSignature = signature
       this.clearOffers()
     }
+    this.syncBackendMarket()
   },
 
   rememberArea() {
@@ -1338,6 +1352,7 @@ Page({
     this.setData({ area, platformCards: platformCards([], shoppingPlatformTargets, area), quoteMessage: '' })
     this.currentQuoteSignature = quoteSignature(this.pickedItems(), area)
     this.clearOffers()
+    this.syncBackendMarket()
     this.loadShoppingOffers()
   },
 

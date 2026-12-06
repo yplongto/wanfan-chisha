@@ -28,6 +28,11 @@ jobs:
           python -m pip install --upgrade pip
           pip install -e ".[dev]"
 
+      - name: Set up Node.js 22 for native integration tests
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
       - name: Run backend unit, contract & security tests
         working-directory: backend
         run: python -m pytest -v tests
@@ -35,6 +40,9 @@ jobs:
       - name: Validate private YAML recipe ETL dry-run
         working-directory: backend
         run: python scripts/etl_recipes.py --private app/data/private_recipe_template.yaml --dry-run
+
+      - name: Validate native WeChat Mini Program integrity
+        run: python3 scripts/check_native_miniprogram.py
 
   miniapp-typecheck:
     name: "Job 2: Miniapp Type Check & WeChat Build"

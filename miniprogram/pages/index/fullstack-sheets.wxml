@@ -1,0 +1,282 @@
+<template name="fullstackEntries">
+  <view class="stage-tray fullstack-entry-tray">
+    <view class="menu-entry-grid">
+      <button class="menu-entry-card" data-sheet="{{section === 'menu' ? 'budget' : 'catalog'}}" bindtap="openFullstack">
+        <text class="menu-entry-label">{{section === 'menu' ? '盲盒 / 省钱' : '精选 250+ 菜谱'}}</text>
+      </button>
+      <button class="menu-entry-card" data-sheet="{{section === 'menu' ? 'cooking' : 'note'}}" bindtap="openFullstack">
+        <text class="menu-entry-label">{{section === 'menu' ? '开始做菜' : '笔记导入'}}</text>
+      </button>
+    </view>
+  </view>
+</template>
+
+<template name="fullstackSettings">
+  <view class="settings-group">
+    <button class="settings-row" data-sheet="reports" bindtap="openFullstack">
+      <view class="icon icon-plan" aria-hidden="true"></view><text>烹饪打卡与 7 日省钱周报</text>
+      <view class="settings-tail settings-chevron" aria-hidden="true"></view>
+    </button>
+    <view wx:if="{{history || report || loading}}" class="fullstack-settings-summary">
+      <text wx:if="{{history}}">累计打卡 {{history.meals}} 餐</text>
+      <text wx:if="{{report}}">近 7 日预计省 {{report.saved}}</text>
+      <text wx:if="{{loading && !history && !report}}">正在读取打卡和周报…</text>
+    </view>
+  </view>
+  <view class="settings-group">
+    <button class="settings-row" data-sheet="connection" bindtap="openFullstack">
+      <view class="icon icon-menu" aria-hidden="true"></view><text>全栈后端连接与健康检查</text>
+      <view class="settings-tail settings-chevron" aria-hidden="true"></view>
+    </button>
+    <view class="fullstack-settings-summary">
+      <text>{{checking ? '检测中…' : health.ok ? '已连接' : configured ? '连接不可用' : '尚未连接'}}</text>
+      <text wx:if="{{health.ok}}">菜谱 {{health.recipesCount}} · 城市 {{health.cityCount}} · LLM {{health.llmLabel}}</text>
+    </view>
+  </view>
+</template>
+
+<template name="fullstackMarket">
+  <view class="surface fullstack-market">
+    <view class="fullstack-row">
+      <text class="section-title">同城比价</text>
+      <button wx:if="{{configured}}" class="delivery-loc-btn" data-sheet="cities" bindtap="openFullstack">{{cityLabel}} · 切换</button>
+    </view>
+    <block wx:if="{{configured}}">
+      <text class="fullstack-meta">52 城 · 6 平台</text>
+      <button class="secondary" bindtap="loadBackendMarket" loading="{{loading}}" disabled="{{loading}}">{{grocery || radar ? '刷新同城数据' : '查询同城比价与雷达'}}</button>
+      <text wx:if="{{error}}" class="fullstack-meta" aria-role="status">{{error}}</text>
+      <block wx:if="{{grocery}}">
+        <text class="fullstack-meta">按 {{grocery.servings}} 人份估算{{grocery.uncovered ? ' · ' + grocery.uncovered + ' 道自录菜见上方清单' : ''}}</text>
+        <view class="fullstack-quote-grid">
+          <view wx:for="{{grocery.quotes}}" wx:key="key" class="fullstack-card {{item.best ? 'fullstack-best' : ''}}">
+            <text class="fullstack-name">{{item.name}}</text><text class="fullstack-price">{{item.price}}</text>
+            <text wx:if="{{item.caption}}" class="fullstack-meta">{{item.caption}}</text>
+          </view>
+        </view>
+        <view wx:if="{{grocery.strategy.headline}}" class="fullstack-card fullstack-best">
+          <text class="fullstack-name">{{grocery.strategy.headline}}</text>
+          <text class="fullstack-meta">{{grocery.strategy.reason}}</text>
+          <block wx:if="{{grocery.strategy.splitLegs.length}}">
+            <text class="fullstack-name">双平台拆单 {{grocery.strategy.splitTotal}}</text>
+            <text wx:for="{{grocery.strategy.splitLegs}}" wx:key="key" class="fullstack-meta">{{item.name}} {{item.total}} · {{item.items}}</text>
+          </block>
+        </view>
+        <text class="fullstack-meta">{{grocery.disclaimer}}</text>
+      </block>
+      <block wx:if="{{radar}}">
+        <text class="section-title">降价雷达</text>
+        <view wx:for="{{radar.items}}" wx:key="name" class="fullstack-card">
+          <view class="fullstack-row"><text class="fullstack-name">{{item.name}}</text><text class="fullstack-price">{{item.price}}</text></view>
+          <text class="fullstack-meta">{{item.signalBadge}}{{item.dropAmountCents > 0 ? ' · 低于参考高价 ' + item.drop + '（' + item.dropPercent + '%）' : ''}} · {{item.packLabel}} · {{item.cheapestPlatformName}}</text>
+        </view>
+        <text wx:if="{{!radar.items.length}}" class="fullstack-meta">当前城市暂时没有降价信号。</text>
+        <text class="fullstack-meta">{{radar.disclaimer}}</text>
+      </block>
+    </block>
+    <block wx:else>
+      <text class="fullstack-meta">连接后可查看 6 平台同城比价、拆单建议和降价雷达。</text>
+      <button class="secondary" data-sheet="connection" bindtap="openFullstack">设置后端连接</button>
+    </block>
+  </view>
+</template>
+
+<template name="fullstackServingsStepper">
+  <view class="fullstack-row">
+    <text class="field-label">烹饪份量</text>
+    <view class="stepper fullstack-stepper">
+      <button bindtap="stepFullstackServings" data-delta="{{-1}}" disabled="{{locked || servings <= 1}}" aria-label="减少一人份">−</button>
+      <text>{{servings}} 人份</text>
+      <button bindtap="stepFullstackServings" data-delta="{{1}}" disabled="{{locked || servings >= 8}}" aria-label="增加一人份">＋</button>
+    </view>
+  </view>
+</template>
+
+<template name="fullstackIngredients">
+  <block wx:if="{{items.length}}">
+    <text class="fullstack-name">{{title}}</text>
+    <view wx:for="{{items}}" wx:key="ingredientId" class="fullstack-row fullstack-ingredient">
+      <text>{{item.name}}</text><text>{{item.amount ? item.amount + item.unit : '适量'}}</text>
+    </view>
+  </block>
+</template>
+
+<view wx:if="{{fullstackSheet}}" class="overlay" bindtap="closeFullstack">
+  <view class="sheet fullstack-sheet" catchtap="stopTap" aria-role="dialog" aria-label="{{fullstackTitle}}">
+    <view class="sheet-head">
+      <text class="section-title">{{fullstackTitle}}</text>
+      <button class="close" bindtap="closeFullstack" aria-label="关闭" disabled="{{fullstackWriting}}">×</button>
+    </view>
+    <scroll-view class="sheet-scroll fullstack-scroll" scroll-y="{{true}}" scroll-into-view="{{'fullstack-top-' + fullstackSheet}}">
+      <view id="fullstack-top-{{fullstackSheet}}" class="sheet-body fullstack-body">
+        <block wx:if="{{fullstackSheet === 'connection'}}">
+          <label class="field-label" for="fullstack-address">后端服务地址</label>
+          <input id="fullstack-address" class="field-input" value="{{backendAddress}}" bindinput="editBackendAddress" bindconfirm="saveBackendAddress"
+            placeholder="https:// 或本地 http://127.0.0.1:8000" maxlength="300" />
+          <view class="fullstack-actions">
+            <button class="primary" bindtap="saveBackendAddress" loading="{{backendChecking}}" disabled="{{backendChecking}}">保存并测试</button>
+            <button class="secondary" data-clear="{{true}}" bindtap="saveBackendAddress">清除地址</button>
+          </view>
+          <view class="fullstack-card {{backendHealth.ok ? 'fullstack-best' : ''}}" aria-role="status">
+            <text wx:if="{{backendChecking}}">正在测试连通性…</text>
+            <block wx:elif="{{backendHealth.ok}}">
+              <text class="fullstack-name">已连接 · {{backendHealth.latencyMs}} 毫秒</text>
+              <text>菜谱 {{backendHealth.recipesCount == null ? '—' : backendHealth.recipesCount}} · 城市 {{backendHealth.cityCount == null ? '—' : backendHealth.cityCount}}</text>
+              <text>LLM {{backendHealth.llmLabel}}</text>
+            </block>
+            <text wx:elif="{{backendConfigured}}" class="fullstack-meta">{{backendHealth.error || '暂时无法连接后端服务。'}}</text>
+            <text wx:else class="fullstack-meta">当前使用本地和已有云开发功能。</text>
+          </view>
+        </block>
+
+        <block wx:elif="{{!backendConfigured}}">
+          <text class="fullstack-meta">连接后端后即可使用此功能。</text>
+          <button class="primary" data-sheet="connection" bindtap="openFullstack">设置后端连接</button>
+        </block>
+
+        <block wx:elif="{{fullstackSheet === 'catalog'}}">
+          <view class="fullstack-row">
+            <input class="field-input fullstack-search" aria-label="搜索菜谱" value="{{fullstackQuery}}" bindinput="editFullstackQuery" bindconfirm="searchFullstackRecipes" confirm-type="search" placeholder="搜菜名、食材或口味" />
+            <button class="delivery-loc-btn" bindtap="searchFullstackRecipes">搜索</button>
+          </view>
+          <picker mode="selector" range="{{fullstackCategories}}" value="{{fullstackCategory}}" bindchange="pickFullstackCategory" aria-label="菜谱分类">
+            <view class="fullstack-picker">分类 · {{fullstackCategories[fullstackCategory]}} <text>⌄</text></view>
+          </picker>
+          <button wx:for="{{fullstackRecipes}}" wx:key="backendRecipeId" class="fullstack-card fullstack-list-button"
+            data-id="{{item.backendRecipeId}}" bindtap="openFullstackRecipe">
+            <view class="fullstack-row">
+              <text class="fullstack-name">{{item.title}}</text>
+              <text class="fullstack-meta">{{item.categoryLabel}} · {{item.totalMinutes}} 分钟</text>
+            </view>
+          </button>
+          <text wx:if="{{fullstackCatalogLoaded && !fullstackRecipes.length}}" class="fullstack-meta">没有找到匹配的菜谱。</text>
+          <button wx:if="{{fullstackHasMore}}" class="secondary" bindtap="moreFullstackRecipes" disabled="{{fullstackBusy}}">加载更多</button>
+        </block>
+
+        <block wx:elif="{{fullstackSheet === 'recipe'}}">
+          <button class="text-button fullstack-back" bindtap="backFullstackCatalog">‹ 返回精选菜谱</button>
+          <text wx:if="{{fullstackRecipe}}" class="fullstack-heading">{{fullstackRecipe.title}}</text>
+          <template is="fullstackServingsStepper" data="{{servings: fullstackServings}}" />
+          <block wx:if="{{fullstackRecipe}}">
+            <text class="fullstack-meta">{{fullstackRecipe.categoryLabel}} · {{fullstackRecipe.totalMinutes}} 分钟 · 估算 {{fullstackRecipe.priceText}}</text>
+            <view class="fullstack-card">
+              <template is="fullstackIngredients" data="{{title: '主要食材', items: fullstackRecipe.mainIngredients}}" />
+              <template is="fullstackIngredients" data="{{title: '定量调料', items: fullstackRecipe.seasonings}}" />
+            </view>
+            <text wx:if="{{fullstackRecipe.tips}}" class="fullstack-card fullstack-best">一句话窍门 · {{fullstackRecipe.tips}}</text>
+            <text wx:for="{{fullstackRecipe.steps}}" wx:key="text">{{index + 1}}. {{item.text}}</text>
+            <view class="fullstack-actions">
+              <button class="primary" data-menu="{{true}}" bindtap="saveFullstackRecipe">加入今日菜单</button>
+              <button class="secondary" bindtap="saveFullstackRecipe">存入拿手菜</button>
+            </view>
+          </block>
+          <button wx:elif="{{fullstackError}}" class="secondary" bindtap="loadFullstackRecipe">重试菜谱详情</button>
+        </block>
+
+        <block wx:elif="{{fullstackSheet === 'budget'}}">
+          <view class="fullstack-card">
+            <text class="fullstack-name">预算盲盒</text>
+            <label class="field-label" for="fullstack-budget">整桌预算（元）</label>
+            <input id="fullstack-budget" class="field-input" type="digit" maxlength="6" value="{{fullstackBudget}}" bindinput="editFullstackBudget"
+              placeholder="10–300 元" disabled="{{fullstackBusy || fullstackWriting}}" />
+            <template is="fullstackServingsStepper" data="{{servings: fullstackServings, locked: fullstackBusy || fullstackWriting}}" />
+            <button class="secondary" bindtap="drawFullstackBox" disabled="{{fullstackBusy || fullstackWriting}}">{{fullstackBox ? '换一盒' : '开盲盒'}}</button>
+            <block wx:if="{{fullstackBox}}">
+              <text wx:for="{{fullstackBox.dishes}}" wx:key="backendRecipeId">{{item.title}} · {{item.priceText}}</text>
+              <text class="fullstack-meta">{{fullstackBox.funTagline}}</text>
+              <button class="primary" bindtap="applyFullstackBox" disabled="{{fullstackBusy || fullstackWriting || !fullstackBox.dishes.length}}">采纳到今日菜单</button>
+            </block>
+          </view>
+          <view class="fullstack-card">
+            <text class="fullstack-name">整桌省钱 · {{menuDateLabel}}</text>
+            <button class="secondary" bindtap="optimizeFullstackBudget" disabled="{{fullstackBusy || fullstackWriting}}">计算换菜方案</button>
+            <block wx:if="{{fullstackOptimization}}">
+              <text wx:if="{{fullstackOptimization.uncovered}}" class="fullstack-meta">另有 {{fullstackOptimization.uncovered}} 道自录菜。</text>
+              <text>换菜前 · {{fullstackOptimization.before}} · {{fullstackOptimization.currentPrice}}</text>
+              <text>换菜后 · {{fullstackOptimization.after}} · {{fullstackOptimization.optimizedPrice}}</text>
+              <text class="fullstack-price">预计省 {{fullstackOptimization.savings}}</text>
+              <button wx:if="{{fullstackOptimization.canApply}}" class="primary" bindtap="applyFullstackOptimization"
+                loading="{{fullstackWriting}}" disabled="{{fullstackWriting || fullstackBusy}}">应用换菜方案</button>
+            </block>
+          </view>
+        </block>
+
+        <block wx:elif="{{fullstackSheet === 'note'}}">
+          <textarea class="field-input fullstack-textarea" value="{{fullstackNote}}" bindinput="editFullstackNote" disabled="{{fullstackBusy}}"
+            maxlength="6000" placeholder="粘贴含菜名、食材和步骤的做菜笔记" aria-label="做菜笔记" />
+          <button class="secondary" bindtap="parseFullstackNote" disabled="{{fullstackBusy}}">解析并预览</button>
+          <block wx:if="{{fullstackNotePreview}}">
+            <text class="fullstack-heading">{{fullstackNotePreview.title}}</text>
+            <text class="fullstack-meta">{{fullstackNotePreview.message}}</text>
+            <view class="fullstack-card">
+              <template is="fullstackIngredients" data="{{title: '主要食材', items: fullstackNotePreview.mainIngredients}}" />
+              <template is="fullstackIngredients" data="{{title: '调料', items: fullstackNotePreview.seasonings}}" />
+              <text wx:if="{{fullstackNotePreview.notes}}" class="fullstack-note">{{fullstackNotePreview.notes}}</text>
+            </view>
+            <button class="primary" bindtap="confirmFullstackNote" disabled="{{fullstackBusy}}">确认并打开编辑草稿</button>
+          </block>
+        </block>
+
+        <block wx:elif="{{fullstackSheet === 'cooking'}}">
+          <text class="fullstack-meta">{{menuDateLabel}} · {{fullstackServings}} 人份</text>
+          <block wx:if="{{fullstackTimeline.nodes.length}}">
+            <text class="fullstack-card fullstack-best">{{fullstackTimeline.dishCount}} 道菜 · 并行约 {{fullstackTimeline.orchestratedTotalMinutes}} 分钟 · 预计省 {{fullstackTimeline.savedMinutes}} 分钟</text>
+            <view wx:for="{{fullstackTimeline.nodes}}" wx:key="order" class="fullstack-card">
+              <text class="fullstack-name">{{item.startMinute}}–{{item.endMinute}} 分钟 · {{item.dishName}}</text>
+              <text>{{item.action}}</text>
+              <text class="fullstack-meta">{{item.phaseLabel}}{{item.parallelHint ? ' · ' + item.parallelHint : ''}}</text>
+            </view>
+          </block>
+          <button wx:elif="{{!fullstackTimeline && fullstackError}}" class="secondary" bindtap="loadFullstackTimeline" disabled="{{fullstackBusy || fullstackWriting}}">重试时间轴</button>
+          <text wx:elif="{{!fullstackBusy}}" class="fullstack-meta">加入精选菜谱后可生成时间轴。</text>
+          <view wx:if="{{dishes.length}}" class="fullstack-card">
+            <text class="fullstack-name">烹饪打卡</text>
+            <view class="fullstack-ratings">
+              <button wx:for="{{[1, 2, 3, 4, 5]}}" wx:key="*this" class="fullstack-chip {{fullstackRating === item ? 'fullstack-best' : ''}}"
+                data-rating="{{item}}" bindtap="pickFullstackRating" disabled="{{fullstackLogged || fullstackWriting}}" aria-pressed="{{fullstackRating === item}}">{{item}} 星</button>
+            </view>
+            <textarea class="field-input fullstack-textarea fullstack-log-note" value="{{fullstackLogNote}}" bindinput="editFullstackLogNote"
+              maxlength="300" placeholder="备注（选填）" disabled="{{fullstackLogged || fullstackWriting}}" aria-label="打卡备注" />
+            <button class="primary" bindtap="submitFullstackLog" loading="{{fullstackWriting}}" disabled="{{fullstackLogged || fullstackWriting || fullstackBusy}}">
+              {{fullstackLogged ? '已完成打卡' : '完成烹饪并打卡'}}
+            </button>
+          </view>
+        </block>
+
+        <block wx:elif="{{fullstackSheet === 'cities'}}">
+          <picker wx:if="{{fullstackRegions.length}}" mode="selector" range="{{fullstackRegions}}" value="{{fullstackRegion}}" bindchange="pickFullstackRegion" aria-label="选择大区">
+            <view class="fullstack-picker">大区 · {{fullstackRegions[fullstackRegion]}} <text>⌄</text></view>
+          </picker>
+          <view class="fullstack-cities">
+            <button wx:for="{{fullstackCities}}" wx:key="code" class="fullstack-chip {{backendCity.code === item.code ? 'fullstack-best' : ''}}"
+              data-code="{{item.code}}" bindtap="pickFullstackCity">{{item.name}}</button>
+          </view>
+          <button wx:if="{{fullstackError}}" class="secondary" bindtap="loadBackendCities">重新读取城市</button>
+        </block>
+
+        <block wx:elif="{{fullstackSheet === 'reports'}}">
+          <text wx:if="{{backendReportsLoading}}" class="fullstack-meta">读取中…</text>
+          <view wx:if="{{backendReport}}" class="fullstack-card fullstack-best">
+            <text class="fullstack-name">7 日省钱周报</text>
+            <text>{{backendReport.weeklyMeals}} 餐 · 自煮 {{backendReport.spent}} · 预计省 {{backendReport.saved}}</text>
+            <view wx:for="{{backendReport.dailyPoints}}" wx:key="date" class="fullstack-row fullstack-meta">
+              <text>{{item.label}} · {{item.meals}} 餐</text><text>预计省 {{item.saved}}</text>
+            </view>
+          </view>
+          <block wx:if="{{backendHistory}}">
+            <text class="fullstack-name">打卡历史 · {{backendHistory.meals}} 餐</text>
+            <view wx:for="{{backendHistory.logs}}" wx:key="id" class="fullstack-card">
+              <text class="fullstack-name">{{item.dishes}}</text>
+              <text class="fullstack-meta">{{item.date}} · {{item.rating}} 星</text>
+              <text wx:if="{{item.note}}" class="fullstack-note">{{item.note}}</text>
+            </view>
+            <text wx:if="{{!backendHistory.logs.length}}" class="fullstack-meta">暂无打卡记录。</text>
+          </block>
+          <text wx:if="{{backendReportError}}" class="fullstack-error" aria-role="status">{{backendReportError}}</text>
+          <button class="secondary" bindtap="loadBackendReports" disabled="{{backendReportsLoading}}">刷新记录</button>
+        </block>
+        <text wx:if="{{fullstackBusy}}" class="fullstack-meta" aria-role="status">读取中…</text>
+        <text wx:if="{{fullstackError}}" class="fullstack-error" aria-role="status">{{fullstackError}}</text>
+      </view>
+    </scroll-view>
+  </view>
+</view>

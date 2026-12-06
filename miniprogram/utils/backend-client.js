@@ -1,0 +1,243 @@
+const config = require('../config')
+
+const BASE_URL_KEY = 'wanfan_api_base_url'
+const DEVICE_ID_KEY = 'wanfan_device_id'
+const HEALTH_TTL = 30000
+const API = '/api/v1'
+const baseUrlPattern = /^(?:https:\/\/[a-z0-9.-]+|https?:\/\/(?:localhost|127\.0\.0\.1|\[::1\]))(?::\d{1,5})?(?:\/[^\s?#\\]*)?$/i
+const healthProbes = new Map()
+let healthCache
+let deviceId
+
+function readStorage(key) {
+  try {
+    return wx.getStorageSync(key)
+  } catch (_) {
+    return ''
+  }
+}
+
+function normalizeBaseUrl(value) {
+  const url = typeof value === 'string' ? value.trim().replace(/\/+$/, '') : ''
+  return baseUrlPattern.test(url) ? url : ''
+}
+
+function getApiBaseUrl() {
+  return normalizeBaseUrl(readStorage(BASE_URL_KEY)) || normalizeBaseUrl(config.apiBaseUrl)
+}
+
+function setApiBaseUrl(url) {
+  const normalized = normalizeBaseUrl(url)
+  if (typeof url !== 'string' || (url.trim() && !normalized)) {
+    throw new Error('请输入本地 HTTP 或合法域名的 HTTPS 服务地址。')
+  }
+  wx.setStorageSync(BASE_URL_KEY, normalized)
+  healthCache = undefined
+  return getApiBaseUrl()
+}
+
+function getCloudContainer() {
+  const container = config.cloudContainer
+  const service = typeof container?.service === 'string' ? container.service.trim() : ''
+  const env = typeof container?.env === 'string' && container.env.trim()
+    ? container.env.trim()
+    : (typeof config.cloudEnvId === 'string' ? config.cloudEnvId.trim() : '')
+  if (!service) return null
+  if (typeof wx === 'undefined' || !wx.cloud || typeof wx.cloud.callContainer !== 'function') return null
+  return { env, service }
+}
+
+function getTransportTarget() {
+  const storedUrl = normalizeBaseUrl(readStorage(BASE_URL_KEY))
+  if (storedUrl) return { kind: 'http', key: storedUrl, baseUrl: storedUrl }
+  const container = getCloudContainer()
+  if (container) return { kind: 'cloudContainer', key: `cloud://${container.env}/${container.service}`, container }
+  const configUrl = normalizeBaseUrl(config.apiBaseUrl)
+  if (configUrl) return { kind: 'http', key: configUrl, baseUrl: configUrl }
+  return null
+}
+
+function isConfigured() {
+  return Boolean(getTransportTarget())
+}
+
+function getDeviceId() {
+  if (deviceId) return deviceId
+  const stored = readStorage(DEVICE_ID_KEY)
+  if (typeof stored === 'string' && /^[a-z0-9_-]{1,128}$/i.test(stored)) {
+    deviceId = stored
+  } else {
+    deviceId = `device-${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`
+    try {
+      wx.setStorageSync(DEVICE_ID_KEY, deviceId)
+    } catch (_) {
+      // 存储不可用时，本次会话仍使用同一个设备编号。
+    }
+  }
+  return deviceId
+}
+
+function appendQuery(path, query) {
+  const pairs = []
+  for (const [key, value] of Object.entries(query || {})) {
+    for (const item of Array.isArray(value) ? value : [value]) {
+      if (typeof item === 'string' || typeof item === 'boolean' || Number.isFinite(item)) {
+        pairs.push(`${encodeURIComponent(key)}=${encodeURIComponent(item)}`)
+      }
+    }
+  }
+  return pairs.length ? path + (path.includes('?') ? '&' : '?') + pairs.join('&') : path
+}
+
+function apiError(data, status) {
+  let body = data
+  if (typeof body === 'string') {
+    try {
+      body = JSON.parse(body)
+    } catch (_) {
+      body = null
+    }
+  }
+  const detail = body?.detail
+  const message = Array.isArray(detail)
+    ? detail.map(item => typeof item?.msg === 'string' ? item.msg.trim() : '').filter(Boolean).join('；')
+    : (typeof detail === 'string' ? detail.trim() : '')
+  const fallbackMsg = status === 401
+    ? '当前操作需要登录鉴权，请通过微信云托管或已认证网关访问后端。'
+    : `后端请求失败（HTTP ${status}）。`
+  const error = new Error(message || fallbackMsg)
+  error.status = status
+  error.detail = detail
+  return error
+}
+
+function send(target, { path, method = 'GET', query, data, timeout = 15000 }) {
+  return new Promise((resolve, reject) => {
+    if (!target) return reject(new Error('尚未配置后端服务地址。'))
+    if (typeof path !== 'string' || !/^\/(?!\/)[^\s\\#]*$/.test(path)) {
+      return reject(new Error('后端请求路径无效。'))
+    }
+    const fullPath = appendQuery(path, query)
+    const upperMethod = method.toUpperCase()
+    const baseHeaders = { 'X-Device-Id': getDeviceId(), 'content-type': 'application/json' }
+
+    if (target.kind === 'cloudContainer') {
+      const { env, service } = target.container
+      wx.cloud.callContainer({
+        config: env ? { env } : undefined,
+        path: fullPath,
+        method: upperMethod,
+        data,
+        timeout,
+        header: { ...baseHeaders, 'X-WX-SERVICE': service },
+        success(response) {
+          const { statusCode, data: body } = response
+          if (statusCode >= 200 && statusCode < 300) resolve(body)
+          else reject(apiError(body, statusCode))
+        },
+        fail(error) {
+          reject(new Error(/timeout/i.test(error?.errMsg || '') ? '后端请求超时。' : '云托管服务暂不可用。'))
+        }
+      })
+      return
+    }
+
+    if (typeof wx === 'undefined' || typeof wx.request !== 'function') {
+      return reject(new Error('当前环境无法连接后端服务。'))
+    }
+
+    wx.request({
+      url: target.baseUrl + fullPath,
+      method: upperMethod,
+      data,
+      timeout,
+      header: baseHeaders,
+      success(response) {
+        const { statusCode, data: body } = response
+        if (statusCode >= 200 && statusCode < 300) resolve(body)
+        else reject(apiError(body, statusCode))
+      },
+      fail(error) {
+        reject(new Error(/timeout/i.test(error?.errMsg || '') ? '后端请求超时。' : '暂时无法连接后端服务。'))
+      }
+    })
+  })
+}
+
+function request(options = {}) {
+  return send(getTransportTarget(), options)
+}
+
+function readCount(value) {
+  const count = typeof value === 'string' && /^\d+$/.test(value.trim()) ? Number(value) : value
+  return Number.isSafeInteger(count) && count >= 0 ? count : null
+}
+
+function checkHealth(force = false) {
+  const target = getTransportTarget()
+  const targetKey = target ? target.key : ''
+  const startedAt = Date.now()
+  const result = (body, error = '') => {
+    const status = typeof body?.status === 'string' ? body.status.trim() : ''
+    const ok = status === 'ok'
+    return {
+      ok, status,
+      recipesCount: readCount(body?.recipes_count ?? body?.recipe_count),
+      cityCount: readCount(body?.city_count ?? body?.cities_count),
+      llmReady: typeof body?.llm_ready === 'boolean' ? body.llm_ready : null,
+      latencyMs: Math.max(0, Date.now() - startedAt),
+      baseUrl: targetKey,
+      error: ok ? '' : error || '后端健康检查未就绪。'
+    }
+  }
+
+  if (!target) return Promise.resolve(result(null, '尚未配置后端服务地址。'))
+  if (healthProbes.has(targetKey)) return healthProbes.get(targetKey)
+  if (!force && healthCache?.baseUrl === targetKey && startedAt < healthCache.expiresAt) {
+    return Promise.resolve(healthCache.result)
+  }
+
+  const probe = send(target, { path: '/health', timeout: 1500 })
+    .then(body => result(body), error => result(null, error.message))
+    .then(health => {
+      const currentTarget = getTransportTarget()
+      if ((currentTarget ? currentTarget.key : '') === targetKey) {
+        healthCache = { baseUrl: targetKey, result: health, expiresAt: Date.now() + HEALTH_TTL }
+      }
+      healthProbes.delete(targetKey)
+      return health
+    })
+  healthProbes.set(targetKey, probe)
+  return probe
+}
+
+const get = (path, query) => request({ path: API + path, query })
+const post = (path, data) => request({ path: API + path, method: 'POST', data })
+
+module.exports = {
+  getApiBaseUrl,
+  setApiBaseUrl,
+  getCloudContainer,
+  isConfigured,
+  getDeviceId,
+  checkHealth,
+  request,
+  listRecipes: params => get('/recipes', params),
+  getRecipeDetail: (recipeId, params) => get(`/recipes/${encodeURIComponent(recipeId)}`, params),
+  importNote: payload => post('/recipes/import-note', payload),
+  createPrivateRecipe: payload => post('/recipes/private', payload),
+  generatePlan: payload => post('/plans/generate', payload),
+  generateBlindBox: payload => post('/plans/blind-box', payload),
+  optimizeBudget: payload => post('/plans/optimize-budget', payload),
+  getGrocery: payload => post('/grocery', payload),
+  listCities: () => get('/location/cities'),
+  getLocationFactor: params => get('/location/factor', params),
+  getPriceRadar: params => get('/prices/radar', params),
+  getTimeline: payload => post('/timeline', payload),
+  getCookingLogs: () => get('/logs'),
+  createCookingLog: payload => post('/logs', payload),
+  getSavingsReport: days => get('/analytics/savings-report', { days }),
+  listFridge: () => get('/fridge'),
+  batchAddFridge: items => post('/fridge/batch', { items }),
+  patchFridgeItem: (itemId, payload) => request({ path: `${API}/fridge/${encodeURIComponent(itemId)}`, method: 'PATCH', data: payload })
+}

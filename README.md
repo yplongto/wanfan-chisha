@@ -1,63 +1,121 @@
-# 晚饭吃啥（wanfan-chisha）
+# 晚上吃啥儿 · 晚饭吃啥
 
-面向独居青年、情侣和小家庭的晚餐助手。用微信小程序或 Web H5 预览排菜、比价买菜、管理库存和跟做。
+面向个人和家庭的晚餐助手。微信原生小程序保留「晚上吃啥儿」的暖米色界面、拿手菜单、共享冰箱和周日历，可选接入「晚饭吃啥」的菜谱、排菜与比价后端。仓库也提供 FastAPI 驱动的 Web H5 预览和 uni-app 微信构建入口。
 
-## 产品功能
+| 入口 | 位置 | 能力 |
+| --- | --- | --- |
+| 微信原生小程序 | `miniprogram/`、`project.config.json` | 本地菜单、几人食、冰箱、买菜清单、实拍菜图。可启用微信云开发和 FastAPI。 |
+| 微信云开发 | `cloudfunctions/` | 多人菜单和共享冰箱、照片识别、授权服务实时报价。 |
+| FastAPI 与 Web H5 | `backend/`、`backend/app/static/index.html` | 菜谱库、排菜引擎、比价与定位、跟做时间线、SQLite、LLM 网关和 H5。 |
+| uni-app 微信小程序 | `miniapp/` | Vue 3、Pinia、TypeScript 实现的「菜单」「买菜」「我的」。 |
 
-- **薄荷绿界面**。小程序 **5 页、14 个组件**统一薄荷绿风格，Web H5 沿用薄荷白 `#F5F7F6`、纯白卡片与植物绿 `#2F855A` / `#16A34A`。
-- **1,455+ 道菜谱，内置 250 道精选**。覆盖家常快手、秋冬暖胃鲜汤与蒸菜、15 分钟高蛋白低脂鸡/牛肉菜、下饭素菜与豆制品、快手一锅饭/盖饭/拌面、10 分钟黄金料汁凉拌开胃菜、15 分钟蛋类/豆腐菜、快手鱼虾海鲜菜、耐放菌菇根茎菜及经典川/湘/粤/江浙/东北风味快手菜。每道精选菜都提供精准主料用量、多项定量调料配比和一句话窍门。
-- **今晚菜单与找菜谱**。菜单卡底行并排放置「🧂 食材与调料配比 ›」和「+ 加一道菜」，筛选抽屉首行用 `− N人 +` 步进器调人数。「找菜谱」弹窗顶部紧凑，支持一键清空搜索、循环切换排序和按菜谱 ID 分页去重，菜品行可直接点「看配比 ›」。支持收藏、拿手菜和 AI 点菜，多端同时取消同一道菜的收藏时会同步为已取消。小程序整桌省钱显示当前城市和人份，换菜档位以薄荷绿标记选中态。单菜比价自动置顶最低的可用即时达报价，标注「最省」。
-- **笔记导入与预算盲盒**。可一键填入「番茄肥牛」或「万能凉拌汁」示例，解析预览按主料和调料分组展示配比，步骤默认折叠。小程序盲盒估价沿用买菜页的平台屏蔽与偏好设置，菜品行显示单菜估价，轻点可展开配比与窍门。
-- **配比与备菜**。配比页即时缩放 **1–8 人份**，支持勺量速查、厨房常亮、整顿和单菜配比复制。整行轻点即可勾选已备主料或调料，显示柔绿小勾和删除线，小程序轻震反馈。点「重选」可清除单菜的勾选，Web H5 同步备菜交互。净菜包模式按包装说明展示与复制。参考步骤默认折叠，展开时如当前人份与原方不同，会提示以上方缩放后的配比为准。
-- **待购清单与比价**。支持「列表 / 分区 / 按菜」三态切换，按菜视图按 `dish_buy_amounts` 显示抵扣库存后的缺口。工作周同一道菜跨日出现时，按 `recipe_days` 逐日抵扣仍在保质期内的库存，再将缺口分到对应采购批次。清单按 `procurement_batches[].items` 显示批次用量，小程序整周与周初、周中批次的勾选双向同步。Web H5 支持「全部 / 周初先买 / 周中补买」切换。单品可对比 6 平台的同城价差和每斤参考价，区分「自提最省」「即时达最省」，按平台能力提供「去买 ›」或「复制搜购词」。拆单、会员券、线下菜市场与实价校准可在「⚙️ 更多比价工具」展开。
-- **定位与同城菜价**。定位弹窗支持 **52 城**大区快选和折叠查看同城菜价指数。城市中心与 **30 城 60 点**离线菜市场统一使用 GCJ-02 坐标。指定未收录城市时，离线结果为空，有在线结果时仅显示同城菜市场。
-- **单日与工作周菜单分享**。可复制「🍽️ 菜单+配比」或「🛒 菜单+买菜」。小程序的单日和工作周菜单图均校验菜单快照，换菜或改人份后旧图失效。含个人私房菜时提前提示，可改发菜单图或协同邀请。菜单图支持全屏预览、长按转发及授权后保存，Web H5 可下载 PNG，关闭弹窗会取消未完成的生成或下载。好友打开微信菜单卡片可预览配比、采纳至个人菜单或直接比价，周菜单比价计入同一道菜的跨天用量。加入邀请等待期间手动切桌时，邀请返回后保留当前桌，旧桌协同面板保持关闭。 [分享组件](./miniapp/src/components/ShareMenuSheet.vue)
-- **库存与省钱记录**。已购食材按包装量入库。冰箱有临期食材时显示一键清仓排菜提示，空冰箱可直达 **26 项**常备食材快录。采购清单可逐词搜购、导出 Markdown 记账表，并支持常购补货。「我的」可查看 7 日省钱周报，空收藏可一键去菜单挑菜，也提供新手指南回看、微信授权管理、缓存清理和账号数据清除。
-- **烹饪打卡与库存扣减**。`client_request_id` 确保同一次打卡重试只记一次、只扣一次。`fridge_deductions` 与打卡在同一事务内按预期余量做乐观锁扣减。协作者先修改库存时返回 HTTP 409，整笔回滚，小程序自动刷新余量并提示重新确认。
+## 微信原生小程序
 
-## Round 69–70 体验与计价升级
+用微信开发者工具导入仓库根目录。可选择测试号，也可将自己的 AppID 填入 `project.config.json`。配置中的小程序目录为 `miniprogram/`，云函数目录为 `cloudfunctions/`。暖米色主题和 ChillRoundM 字体由 `miniprogram/app.wxss` 配置。
 
-- 定位支持 **52 城**即时模糊匹配，输入 1 字即出候选。工作周总览用单行预览选中日的菜品。
-- 小票计数单位按食材单重换算，如黄瓜 `400g/2根`。缺价私房食材自动从完整报价中隔离，并提示校准实价。双平台拆单比较计入运费、会员优惠和红包后的总实付，在免邮门槛两侧搜索最优方案。
-- 战报、群接龙和 Markdown 记账表共用规格与报价口径。降价雷达区分记录来源，加菜后自动推荐下一道尚未加入的菜。价格条统一保留两位小数，各端会员折扣统一为叮咚绿卡 `9.6折`、盒马 X 会员 `9.2折`。
+1. 在「拿手菜单」点「文字录入」，输入菜名和食材说明，点「识别食材」，核对名称和用量后保存。个人菜单保存在本机，首次打开的两道菜带「示例」标记。菜品左滑后点「删除」可移除。
+2. 在「冰箱」输入已有食材，启用照片识别后也可拍照核对。每个菜单使用各自的库存，共享成员都可以放入或移除食材。切换菜单后，「拜托了冰箱」和买菜清单跟随当前菜单。访客和未启用云开发的个人库存保存在本机。
+3. 在「设置」调整几人食、单餐预算、荤素、口味、难度，查看五日计划并汇总备菜。首页「给我推荐菜单」按这些设置更新所选日期的菜单。退出登录会切到访客模式，重新登录可恢复本机账号资料。
+4. 「买菜清单」按食材名称和可换算的单位扣除库存。点食材可标记免买，长按可复制食材名。点平台卡可复制剩余待买清单，配置授权入口后可跳转。报价明细支持手动录入食材小计、配送和其他费用。
 
-## Round 73 验收
+本地排菜的食材费用和净菜包价格来自内置参考值。可选菜和五日计划的重复程度随筛选条件变化。
 
-`pytest` **1,414/1,414 PASS**（0 xfailed），HTTP E2E 全链路巡检 **45/45 PASS**。覆盖 250 道精选菜谱、生产鉴权与防 SSRF/压缩炸弹/422 脱敏加固、幂等打卡与行版本乐观锁、计数小票单重换算、缺价私房菜隔离及 `9.6折/9.2折` 会员摘要。 [E2E 巡检脚本](./scripts/verify_e2e_and_monitor.py)
+### 连接 FastAPI 后端
 
-微信开发者工具一键就绪体检 **7/7 PASS**，覆盖 **8 个核心构建入口**及组件导入合规检查。微信小程序主包约 **605 KB**，约占微信 **2 MB** 上限的 **29.5%**。 [就绪体检脚本](./scripts/check_wechat_devtools_ready.py) · [核心入口与自测说明](./docs/WECHAT_DEVTOOLS_TEST_GUIDE.md#导入前准备)
+1. 按[本地启动](#本地启动-fastapi-和-web-h5)运行后端，先确认 `GET /health` 返回 `"status":"ok"`。
+2. 编辑 `miniprogram/config.js` 的 `apiBaseUrl`，或在小程序「设置 → 全栈后端连接与健康检查」保存当前设备的服务地址。开发者工具模拟器可使用 `http://127.0.0.1:8000`，调试时在「详情 → 本地设置」关闭合法域名检查。真机和发布版使用设备可访问的 HTTPS 地址，并在微信公众平台将域名加入 `request` 合法域名。填写服务基地址，客户端自动附加 `/api/v1`。
+3. 重新编译后，在开发者工具 Network 面板查看 `/health` 和所用功能的 `/api/v1/...` 请求。将 `apiBaseUrl` 留空并清除设备保存的服务地址，即可使用本地和已配置的微信云开发功能。
 
-Round 43 的历史热态 P50 实测使用了当时的 **1,300 道**公开菜谱。
+原生端通过 `backend-client.js` 请求 FastAPI，`fullstack-adapter.js` 转换菜谱标识、食材、排菜、比价、定位、时间线和省钱报告。后端菜谱标识保存在 `backendRecipeId`，供共享菜单、买菜和跟做复用。`cloudEnvId` 用于微信云开发，可与 `apiBaseUrl` 同时配置。
 
-| 热点接口 | 热态 P50 |
-| --- | ---: |
-| `best-value` | **1.21 ms** |
-| `city-price-index` | **1.07 ms** |
-| `recipe-detail` | **1.31 ms** |
-| `favorites` | **0.78 ms** |
-| `frequent-items` | **8.94 ms** |
+### 微信云开发
 
-## 本地启动
+用自己的微信小程序 AppID 开通云开发，将环境 ID 填入 `miniprogram/config.js` 的 `cloudEnvId`。在微信开发者工具右键分别上传并部署需要的云函数，选择云端安装依赖，使用 Node.js 18 或更高版本。
 
-### 后端与 Web H5 预览
+| 云函数 | 功能 | 环境变量与部署设置 |
+| --- | --- | --- |
+| `menuRoom` | 多人菜单与共享冰箱 | 使用当前云环境。创建 `menu_rooms` 和 `menu_fridges` 文档集合，均设为「仅管理员可读写」或等效规则 `{"read": false, "write": false}`。客户端通过云函数按菜单成员身份读写。 |
+| `analyzeRecipe` | 照片识别 | 设置 `VISION_API_BASE_URL`、`VISION_API_KEY`、`VISION_MODEL`。云存储限创建者读写，云函数超时至少 45 秒。 |
+| `comparePrices` | 实时比价 | 设置 `PRICE_BRIDGE_URL`，按需设置 `PRICE_BRIDGE_TOKEN`。云函数超时至少 10 秒。 |
 
-在仓库根目录运行。需要 Python 3.12，后端默认使用本地 SQLite。
+在「设置 → 管理菜单」创建和切换多个菜单，每个菜单拥有独立的日期餐单、成员和邀请码。管理员可以改名、发微信邀请或复制邀请码，并可在确认后删除菜单。对方从「加入共享菜单」输入邀请码即可加入，首页下拉菜单也能切换个人与共享菜单。已有部署需更新 `menuRoom`，以启用多菜单及删除后的邀请码失效功能。
+
+「我的菜单」首次同步冰箱时可以导入本机旧库存。已有云端库存时会直接载入云端记录。共享菜单分别维护各自的库存，删除共享菜单也会删除它的库存。
+
+#### 照片识别
+
+| 环境变量 | 用途 |
+| --- | --- |
+| `VISION_API_BASE_URL` | 支持 Chat Completions 的视觉服务 HTTPS 基地址，函数会附加 `/chat/completions`。 |
+| `VISION_API_KEY` | 视觉服务密钥，仅保存在云端。 |
+| `VISION_MODEL` | 支持 Base64 `image_url` 输入的视觉模型名称。 |
+
+可拍摄成品菜、食材单或菜谱，也可从相册选图。支持 JPEG、PNG、WebP，单张上限 6 MB。识别时云函数将照片和所填菜谱文字发给配置的视觉模型，尝试结束后清理临时文件。上线时在小程序隐私保护指引中说明选图、上传和所用服务。保存前可逐项修订照片里难以确认的用量。
+
+#### 实时报价与购买接入
+
+`PRICE_BRIDGE_URL` 填已获平台授权的 HTTPS 报价接口完整地址。报价服务负责按配送区域搜索商品、匹配规格和用量、计算商品与配送费用，并返回平台允许使用的购买入口。`comparePrices` 发起 JSON POST，配置 `PRICE_BRIDGE_TOKEN` 时带 `Authorization: Bearer <token>`。
+
+```json
+{
+  "area": "上海市浦东新区陆家嘴",
+  "items": [
+    {"name": "番茄", "amount": 2, "unit": "个", "unmeasured": false},
+    {"name": "鸡蛋", "amount": null, "unit": "", "unmeasured": true}
+  ]
+}
+```
+
+服务返回 HTTP 200 和 `offers` 数组，`goodsCents`、`feeCents` 的单位为整数分。`coveredCount` 只计算能足量配送的清单项。同一平台可以返回多家门店，客户端最多展示 30 条实时结果。无匹配时返回 `{"offers": []}`。
+
+```json
+{
+  "offers": [
+    {
+      "provider": "平台名",
+      "seller": "门店名",
+      "goodsCents": 1590,
+      "feeCents": 300,
+      "coveredCount": 2,
+      "target": {"appId": "wx0000000000000000", "path": "pages/example/index"}
+    }
+  ]
+}
+```
+
+示例的 AppID 和路径是占位值。生产服务应返回已授权的 `{appId, path}`。点平台卡或「复制并购买」会复制待买清单，再由微信确认跳转。可在 `miniprogram/config.js` 的 `shoppingPlatformTargets` 中按 `elephant`、`dingdong`、`hema` 配置授权入口。仅提供 HTTPS 购买链接时，返回 `"target":{"url":"https://example.com/product"}`，用户可从报价明细复制链接。实际金额以平台结算为准。
+
+美团闪购、淘宝闪购和京东秒送的商品、报价和购买能力取决于具体资质、所获权限与供给范围。生产接入需配置平台授权服务。[美团联盟](https://union.meituan.com/) · [淘宝闪购开放平台](https://developer.alibaba.com/docs/api.htm?apiId=66416) · [京东秒送开放平台](https://opendj.jd.com/)
+
+上线前用两台手机检查邀请码加入和并发编辑、照片权限与配额、报价区域与金额以及购买路径。跨小程序跳转以微信真机结果为准。[微信跳转说明](https://developers.weixin.qq.com/miniprogram/dev/api/navigate/wx.navigateToMiniProgram.html)
+
+## FastAPI 全栈功能
+
+- **250 道内置精选菜谱**。包括家常快手、鲜汤蒸菜、高蛋白低脂、素菜豆制品、一锅饭、凉拌菜和经典地方菜。提供定量主料、调料配比和窍门。支持搜索、筛选、收藏、私房菜与笔记导入。从 H5「我的 → 实时菜谱与行情数据同步」可扩展开源菜谱，并在 `/api/v1/data/status` 查看同步状态。
+- **排菜、盲盒与整桌省钱**。支持今晚和工作周菜单、预算与口味、冰箱优先、换菜和预算盲盒。整桌优化比较换菜前后的预估结算金额，双平台拆单计入运费、会员优惠和优惠券。
+- **配比与跟做**。配比支持 1–8 人份缩放、主料和调料勾选、净菜包说明、计时与厨房常亮。时间线按菜品和阶段安排可并行的步骤，方便一顿做多道菜。
+- **6 平台比价和 52 城定位**。覆盖美团小象超市、叮咚买菜、盒马鲜生、朴朴超市、京东七鲜和多多买菜。支持城市模糊搜索、同城价差和菜价指数、市场价参考、自提与即时达区分、每斤参考价、实价校准与降价雷达。配送地址和付款金额以平台页面为准。微信云函数的实时报价走上文的授权接口。
+- **买菜、分享和记录**。清单按列表、分区或菜品展示，使用冰箱库存抵扣，支持周初采购和周中补买、常购补货及导出。菜单可复制配比或买菜清单，也可生成分享图。开饭打卡支持 `client_request_id` 幂等和带版本校验的库存扣减，历史餐费可查看省钱报告。 [动态数据与定位估价](./docs/05-DYNAMIC-DATA-AND-RECOMMENDATION.md) · [实价校准与端侧接入](./docs/04-PRICE-CALIBRATION-AND-LOCAL-AGENT.md)
+
+FastAPI 提供 `/health` 和 `/api/v1` 接口，SQLite 保存用户、菜单、库存和价格数据，LLM 网关提供外部模型配置和本地兜底。带菜品图库的仓库运行环境通过 `GET /api/v1/assets/dishes` 列出已排序的文件，图片通过 `/assets/dishes/<filename>` 访问。 [架构与大模型配置](./docs/02-ARCHITECTURE-AND-LLM.md)
+
+### 本地启动 FastAPI 和 Web H5
+
+在仓库根目录运行，使用 Python 3.12。
 
 ```bash
 cd backend
 python3.12 -m venv .venv
 source .venv/bin/activate
-python -m pip install -e ".[dev]"
+python -m pip install -e '.[dev]'
 python -m uvicorn app.main:app --reload --host 127.0.0.1 --port 8000
 ```
 
-另开终端，运行 `curl -fsS http://127.0.0.1:8000/health`，确认返回 `"status":"ok"`。浏览器打开 `http://127.0.0.1:8000/` 进入 H5 预览台，`http://127.0.0.1:8000/docs` 查看接口。初次启动内置 **240 道**精选菜谱。从「我的 → 实时菜谱与行情数据同步」下载开源菜谱，并在 `/api/v1/data/status` 核对同步数量。Round 71 验收时总菜谱库为 **1,445+ 道**。
+另开终端执行 `curl -fsS http://127.0.0.1:8000/health`。浏览器打开 `http://127.0.0.1:8000/` 进入 H5，可操作排菜、预算盲盒、配比与备菜、买菜比价。查看 `http://127.0.0.1:8000/docs` 的 OpenAPI 接口文档。可直接从仓库打开 `dinner-preview.html` 预览暖米色交互原型。
 
-默认可用本地 AI 兜底。配置高德 `AMAP_WEB_SERVICE_KEY` 或外部模型时，可按仓库根目录的 `.env.example` 创建 `.env`，再在上面的 Uvicorn 命令后追加 `--env-file ../.env`。 [架构与大模型配置](./docs/02-ARCHITECTURE-AND-LLM.md) · [动态数据与定位估价](./docs/05-DYNAMIC-DATA-AND-RECOMMENDATION.md)
+默认使用本地 SQLite。配置 `AMAP_WEB_SERVICE_KEY` 或外部模型时，可参考 `.env.example` 在根目录创建 `.env`，再向 Uvicorn 命令追加 `--env-file ../.env`。
 
-### 微信开发者工具
-
-已有构建产物时可直接导入。需要重建时，从仓库根目录运行以下命令，CI 使用 Node.js 22。
+### 构建 uni-app 微信小程序
 
 ```bash
 cd miniapp
@@ -65,48 +123,12 @@ npm install
 npm run build:mp-weixin
 ```
 
-1. 保持后端运行。在开发者工具选择「导入项目」，目录填 **`miniapp/dist/build/mp-weixin`**。本地产物的 `project.config.json` 使用 `touristappid` 和 `setting.urlCheck: false`，可用测试号做模拟器联调。
+1. 保持 FastAPI 运行。在微信开发者工具导入 `miniapp/dist/build/mp-weixin`。可用界面上的「测试号」生成 AppID，也可将自己的 AppID 填入 `miniapp/src/manifest.json` 的 `mp-weixin.appid` 后重新构建。已登录时，CLI 使用默认 `touristappid` 可能返回 `code 10`，可改用界面导入并选择测试号。
+2. 在「详情 → 本地设置」关闭合法域名等校验，编译后在「菜单」和「买菜」检查发往本地后端的 `/api/v1/` 请求。真机使用手机可访问的后端。 [冒烟测试、场景自测与提审](./docs/WECHAT_DEVTOOLS_TEST_GUIDE.md)
 
-   已登录微信账号时，用开发者工具 CLI `open --project` 打开默认的 `touristappid` 会提示 `code 10`（不存在此 AppID）。在界面点「+ 导入」并选择 `miniapp/dist/build/mp-weixin`，再点 AppID 旁的「测试号」即可自动生成专属 `wx...` 测试号运行，也可将自己的 `wx...` AppID 填入 `miniapp/src/manifest.json` 的 `mp-weixin.appid` 后重新构建。
+## Docker 与微信云托管部署（CloudRun）
 
-2. 在「详情 → 本地设置」开启「不校验合法域名、web-view（业务域名）、TLS 版本以及 HTTPS 证书」，点击「编译」。
-3. 在模拟器打开「菜单」和「买菜」，在调试器 Network 核对发往 `http://127.0.0.1:8000` 的 `/api/v1/` 请求。真机联调使用手机可访问的后端。 [3 分钟冒烟、18 场景点击自测与提审清单](./docs/WECHAT_DEVTOOLS_TEST_GUIDE.md)
-
-## 全量测试与巡检
-
-以下命令块各自从仓库根目录运行。
-
-```bash
-cd backend
-source .venv/bin/activate
-python -m pytest -v tests
-python scripts/etl_recipes.py --private app/data/private_recipe_template.yaml --dry-run
-```
-
-```bash
-cd miniapp
-npm run type-check
-npm run build:mp-weixin
-```
-
-后端运行后，在独立测试实例上执行 45 场景 HTTP E2E。需要在验收后额外巡检 60 秒时使用第二条命令。
-
-```bash
-backend/.venv/bin/python scripts/verify_e2e_and_monitor.py --base-url http://127.0.0.1:8000
-backend/.venv/bin/python scripts/verify_e2e_and_monitor.py --base-url http://127.0.0.1:8000 --watch-seconds 60 --interval 5
-```
-
-后端和小程序构建产物就绪后，从仓库根目录运行微信开发者工具一键体检。
-
-```bash
-backend/.venv/bin/python scripts/check_wechat_devtools_ready.py
-```
-
-GitHub Actions 对推送到 `main`、目标为 `main` 的 PR 和手动触发运行全量 pytest、菜谱 ETL 试跑、小程序类型检查和微信构建。构建后按主包文件字节合计校验体积严格小于 **1,800 KB**（1,843,200 字节），并用 `node --check` 检查 `backend/app/static/index.html` 的内联脚本。Docker 容器通过健康检查后运行全量 E2E。 [CI 工作流](./.github/workflows/ci.yml)
-
-## Docker 与微信云托管发布
-
-从仓库根目录运行。Compose 默认将后端发布到本机 `127.0.0.1:8000`，SQLite 保存在命名卷 `wanfan_chisha_data`。可选 Nginx 网关示例使用本机 8080。
+从仓库根目录运行。Compose 默认将后端发布到 `127.0.0.1:8000`，SQLite 保存在命名卷 `wanfan_chisha_data`。按需启用 Nginx 网关示例。 [Compose 配置](./deploy/docker-compose.yml)
 
 ```bash
 docker compose -f deploy/docker-compose.yml up -d --build
@@ -118,13 +140,39 @@ GATEWAY_PORT=8080 docker compose -f deploy/docker-compose.yml --profile gateway 
 curl -fsS http://127.0.0.1:8080/health
 ```
 
-微信云托管以仓库根目录为构建上下文，使用 `deploy/Dockerfile`，服务名 `wanfan-chisha-api`，容器端口 `8000`，探针 `/health`。当前模板将最小与最大实例数都设为 1，容器运行单个 Uvicorn worker。SQLite 库和 WAL 位于 `/app/data`，更换实例前做一致性备份，持久盘需支持本地文件锁并允许 UID `10001` 写入。小程序正式版重新构建时开启 `VITE_USE_WX_CLOUDRUN` 并指定环境与服务，或配置正式 HTTPS `VITE_API_BASE_URL` 与可信身份网关。 [Compose 配置](./deploy/docker-compose.yml) · [云托管模板](./deploy/cloudrun.json) · [正式版构建与提审](./docs/WECHAT_DEVTOOLS_TEST_GUIDE.md#正式上线与微信提审)
+微信云托管以仓库根目录为构建上下文，使用 `deploy/Dockerfile`，服务名 `wanfan-chisha-api`，容器端口 `8000`，探针 `/health`。模板使用单实例和单个 Uvicorn worker。SQLite 和 WAL 位于 `/app/data`，更换实例前做一致性备份，持久盘须支持本地文件锁并允许 UID `10001` 写入。当前 Docker 镜像打包后端及 H5。若需容器提供菜品图库 API，将 `miniprogram/assets/dishes` 以只读卷挂载到 `/miniprogram/assets/dishes`。 [Dockerfile](./deploy/Dockerfile) · [微信云托管模板](./deploy/cloudrun.json)
 
-生产后端设置 `WANFAN_REQUIRE_AUTH=true`，由所选网关注入校验后的 OpenID。体验版提审前用两个测试账号验证各自数据可读写，并验证缺少可信身份的私有请求返回 HTTP 401。 [正式版鉴权验收](./docs/WECHAT_DEVTOOLS_TEST_GUIDE.md#上传前勾选)
+生产后端设置 `WANFAN_REQUIRE_AUTH=true`，由可信网关校验微信身份并注入 OpenID。原生端的 `apiBaseUrl` 指向网关的 HTTPS 地址，私有数据请求需要经网关认证。uni-app 正式版可启用 `VITE_USE_WX_CLOUDRUN` 并指定环境与服务，或使用正式 HTTPS `VITE_API_BASE_URL` 配合可信网关。提审前用两个账号验证数据隔离，确认缺少可信身份的私有请求返回 HTTP 401。 [正式版构建与鉴权验收](./docs/WECHAT_DEVTOOLS_TEST_GUIDE.md#正式上线与微信提审)
 
-## 仓库导航
+## 自动化测试与体检
 
-- `backend/` 包含 FastAPI、排菜和比价引擎、LLM 网关、SQLite 与 H5 预览台。 [架构说明](./docs/02-ARCHITECTURE-AND-LLM.md)
-- `miniapp/` 包含 uni-app、Vue 3、Pinia 和 TypeScript 微信小程序，底栏为「菜单」「买菜」「我的」。
-- `scripts/` 包含 HTTP E2E 巡检和个人自用买菜任务预览。 [实价校准与端侧接入](./docs/04-PRICE-CALIBRATION-AND-LOCAL-AGENT.md)
-- `deploy/` 包含 Docker、Compose、Nginx 及微信云托管模板。
+从仓库根目录运行。原生集成测试和静态体检需要 PATH 中有 Node.js，CI 使用 Node.js 22。
+
+```bash
+backend/.venv/bin/pytest backend/tests/test_master_fullstack_integration.py
+backend/.venv/bin/pytest backend/tests
+python3 scripts/check_native_miniprogram.py
+```
+
+原生集成测试使用临时 SQLite 和 FastAPI TestClient 验证真实接口，再在 Node.js 中校验原生适配器、元转分、菜谱标识及请求默认值。静态体检检查项目配置、暖米色主题、两端 JS 语法、原生 `require` 和 WXML 引用及客户端路由，并报告原生目录体积。
+
+```bash
+(cd backend && .venv/bin/python scripts/etl_recipes.py --private app/data/private_recipe_template.yaml --dry-run)
+(cd miniapp && npm run type-check && npm run build:mp-weixin)
+backend/.venv/bin/python scripts/check_wechat_devtools_ready.py
+```
+
+微信开发者工具体检依赖已运行的后端和已构建的 uni-app 产物。在独立测试实例运行全链路 HTTP E2E，可继续巡检 60 秒。
+
+```bash
+backend/.venv/bin/python scripts/verify_e2e_and_monitor.py --base-url http://127.0.0.1:8000
+backend/.venv/bin/python scripts/verify_e2e_and_monitor.py --base-url http://127.0.0.1:8000 --watch-seconds 60 --interval 5
+```
+
+GitHub Actions 在推送到 `main`、向 `main` 发起 PR 或手动触发时运行三组检查。
+
+1. 后端 pytest、ETL 试跑、原生小程序完整性校验。
+2. uni-app 类型检查和微信构建，主包体积严格小于 1,800 KB（1,843,200 字节），用 `node --check` 校验 H5 内联脚本。
+3. 构建生产 Docker 镜像，容器健康检查通过后运行全量 HTTP E2E。
+
+[CI 工作流](./.github/workflows/ci.yml)

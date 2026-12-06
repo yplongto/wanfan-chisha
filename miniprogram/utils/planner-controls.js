@@ -54,11 +54,13 @@ function normalizePlanOptions(raw = {}) {
 }
 
 function asMenuDish(dish) {
-  const { title, photo, remark, notes, ingredients, steps, quickPack } = dish
-  if (!quickPack?.selected) return { title, ...(photo ? { photo } : {}), ...(remark ? { remark } : {}), notes, ingredients, steps }
+  const { title, photo, remark, notes, ingredients, steps, quickPack, backendRecipeId } = dish
+  const identity = backendRecipeId ? { backendRecipeId } : {}
+  if (!quickPack?.selected) return { title, ...identity, ...(photo ? { photo } : {}), ...(remark ? { remark } : {}), notes, ingredients, steps }
   const instruction = '核对净菜包的配料和有效期，按包装说明烹饪。'
   return {
     title,
+    ...identity,
     ...(photo ? { photo } : {}),
     ...(remark ? { remark } : {}),
     notes: '1. ' + instruction,
@@ -289,6 +291,7 @@ const plannerControls = {
         this.switchTab({ currentTarget: { dataset: { tab: 'menu' } } })
       }
       wx.showToast({ title: '菜单已更新', icon: 'success' })
+      return true
     } catch (error) {
       wx.showToast({ title: error.message || '本次排菜未保存，请重试。', icon: 'none' })
     } finally {
