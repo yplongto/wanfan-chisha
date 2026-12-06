@@ -1,0 +1,33 @@
+<import src="./dish-row.wxml" />
+
+<view wx:if="{{planOptions.mode === 'weekly'}}" class="section">
+  <view class="section-head">
+    <text class="section-title">5 日菜单</text>
+    <text class="section-count">{{planOptions.servings}} 人份</text>
+  </view>
+  <view class="plan-days">
+    <button wx:for="{{planDays}}" wx:key="id" class="plan-day {{item.id === activePlanDay.id ? 'plan-day-picked' : ''}}" data-id="{{item.id}}" bindtap="pickPlanDay">
+      {{item.label}}
+    </button>
+  </view>
+  <block wx:if="{{activePlanDay && activePlanDay.dishes.length}}">
+    <view class="plan-summary">
+      <text>{{activePlanDay.dishes.length}} 道菜</text>
+      <text class="{{activePlanDay.overBudget ? 'over-budget' : ''}}">食材估算 {{activePlanDay.costText}}{{activePlanDay.overBudget ? ' · 超出预算' : ''}}</text>
+    </view>
+    <view class="surface plan-dishes">
+      <template wx:for="{{activePlanDay.dishes}}" wx:key="id" is="dishRow" data="{{item: item, list: 'planner', rowId: item.id, swipeOpen: swipeOpen}}" />
+    </view>
+    <view wx:if="{{planMessage}}" class="message" aria-role="status">{{planMessage}}</view>
+    <view class="plan-day-actions">
+      <button class="primary next-button" bindtap="usePlanDay" loading="{{planSaving}}" disabled="{{planSaving || roomBusy}}">{{isToday ? '用作今晚菜单' : '用作当天菜单'}} <text>→</text></button>
+      <button class="secondary plan-add-btn" bindtap="openAddPlanDish" disabled="{{planSaving || roomBusy}}">＋ 自己加菜</button>
+    </view>
+    <text class="plan-use-note">保留手动添加的菜。</text>
+  </block>
+  <view wx:else class="plan-empty-wrap">
+    <view class="empty">当天还没有菜品。</view>
+    <button class="secondary plan-add-btn" bindtap="openAddPlanDish" disabled="{{planSaving || roomBusy}}">＋ 自己加菜</button>
+  </view>
+  <button wx:if="{{planDays.length}}" class="text-button centered" bindtap="useWeekBasket">查看 5 日备菜清单</button>
+</view>

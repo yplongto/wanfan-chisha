@@ -1,0 +1,313 @@
+const { generatePlan, swapPlanDish } = require('./meal-planner')
+const { money, readCents } = require('./shopping')
+const rooms = require('./room-client')
+const {
+  MEAT_CHOICES,
+  BUDGET_CHOICES,
+  TASTE_QUICK_CHIPS,
+  normalizeMeatRatio,
+  meatLabelForRatio,
+  normalizeBudgetTier,
+  budgetValueForTier,
+  parseTasteAvoidText,
+  legacyTasteTextFromPlan,
+  appendChipToTasteText,
+  syncSurveyPrefsFromPlan,
+  surveyFromLocal
+} = require('./onboarding')
+
+const defaultOptions = {
+  mode: 'daily',
+  servings: 2,
+  meatRatio: 50,
+  maxComp: 3,
+  budget: 0,
+  budgetTier: '不限',
+  tasteAvoidText: '',
+  flavors: [],
+  avoidSpicy: false,
+  avoidKeywords: [],
+  excludeSeafood: false,
+  seed: 0
+}
+
+const limits = { servings: [1, 8], maxComp: [1, 5], budget: [20, 180] }
+
+function normalizePlanOptions(raw = {}) {
+  const meatRatio = normalizeMeatRatio(raw.meatRatio)
+  const budgetTier = normalizeBudgetTier(raw.budgetTier, raw.budget)
+  const budget = budgetValueForTier(budgetTier)
+  const rawTasteText = legacyTasteTextFromPlan(raw)
+  const parsed = parseTasteAvoidText(rawTasteText)
+  return {
+    ...defaultOptions,
+    ...raw,
+    meatRatio,
+    budgetTier,
+    budget,
+    tasteAvoidText: parsed.tasteAvoidText,
+    avoidSpicy: parsed.avoidSpicy,
+    flavors: parsed.flavors,
+    avoidKeywords: parsed.avoidKeywords,
+    excludeSeafood: parsed.excludeSeafood
+  }
+}
+
+function asMenuDish(dish) {
+  const { title, photo, remark, notes, ingredients, steps, quickPack } = dish
+  if (!quickPack?.selected) return { title, ...(photo ? { photo } : {}), ...(remark ? { remark } : {}), notes, ingredients, steps }
+  const instruction = '核对净菜包的配料和有效期，按包装说明烹饪。'
+  return {
+    title,
+    ...(photo ? { photo } : {}),
+    ...(remark ? { remark } : {}),
+    notes: '1. ' + instruction,
+    ingredients: [{ name: quickPack.keyword, amount: quickPack.amount, unit: quickPack.unit }],
+    steps: [{ text: instruction, phase: 'prep' }]
+  }
+}
+
+function pricePlanWithPacks(day, budget) {
+  const costCents = day.dishes.reduce((sum, dish) => sum + (
+    dish.quickPack?.selected ? readCents(dish.quickPack.priceText.slice(1)) ?? dish.costCents : dish.costCents
+  ), 0)
+  return { ...day, costCents, costText: '¥' + money(costCents), overBudget: Number(budget) > 0 && costCents > budget * 100 }
+}
+
+const plannerData = {
+  planOptions: defaultOptions,
+  planBudgetLabel: '不限',
+  budgetChoices: BUDGET_CHOICES,
+  planMeatLabel: '均衡',
+  planTasteLabel: '不限',
+  tasteQuickChips: TASTE_QUICK_CHIPS,
+  meatChoices: MEAT_CHOICES,
+  planDays: [],
+  activePlanDay: null,
+  planMessage: '',
+  planSaving: false,
+  basketScope: 'menu'
+}
+
+const plannerControls = {
+  refreshPlan(changes = {}, forceFirst = false, explicitSurveyPrefs = null) {
+    const planOptions = normalizePlanOptions({ ...this.data.planOptions, ...changes })
+    const hasChanges = Object.keys(changes).length > 0
+    if (hasChanges) {
+      const surveyPrefs = explicitSurveyPrefs || syncSurveyPrefsFromPlan(planOptions, this.local?.surveyPrefs || {})
+      if (!this.saveLocal({ planOptions, surveyPrefs })) return
+    }
+    const planDays = planOptions.mode === 'weekly' ? generatePlan(planOptions) : []
+    const oldId = this.data.activePlanDay?.id
+    const activePlanDay = (!forceFirst && planDays.find(day => day.id === oldId)) || planDays[0] || null
+    const tasteLabel = planOptions.tasteAvoidText || '不限'
+    const surveySync = hasChanges && this.data.tab !== 'survey' ? surveyFromLocal(this.local) : {}
+    this.setData({
+      planOptions,
+      planBudgetLabel: planOptions.budgetTier || '不限',
+      planMeatLabel: meatLabelForRatio(planOptions.meatRatio),
+      planTasteLabel: tasteLabel,
+      planDays,
+      activePlanDay,
+      swipeOpen: '',
+      planMessage: '',
+      ...surveySync
+    })
+  },
+
+  adjustPlanNumber(event) {
+    const { key, delta } = event.currentTarget.dataset
+    const [minimum, maximum] = limits[key]
+    const value = Math.min(maximum, Math.max(minimum, this.data.planOptions[key] + Number(delta)))
+    this.refreshPlan({ [key]: value })
+  },
+
+  pickBudgetTier(event) {
+    const label = event.currentTarget.dataset.value
+    if (!label) return
+    this.refreshPlan({ budgetTier: label, budget: budgetValueForTier(label) })
+  },
+
+  pickMeat(event) {
+    this.refreshPlan({ meatRatio: normalizeMeatRatio(event.currentTarget.dataset.value) })
+  },
+
+  editPlanTasteText(event) {
+    const value = event.detail.value
+    this.refreshPlan({ tasteAvoidText: value })
+  },
+
+  appendPlanTasteChip(event) {
+    const chip = event.currentTarget.dataset.chip
+    const nextText = appendChipToTasteText(this.data.planOptions.tasteAvoidText || '', chip)
+    this.refreshPlan({ tasteAvoidText: nextText })
+  },
+
+  pickPlanDay(event) {
+    const day = this.data.planDays.find(item => item.id === event.currentTarget.dataset.id)
+    if (day) this.setData({ activePlanDay: day, swipeOpen: '', planMessage: '' })
+  },
+
+  removePlannedDish(id) {
+    const { activePlanDay, planOptions, planDays } = this.data
+    if (!activePlanDay) return
+    const day = pricePlanWithPacks({
+      ...activePlanDay,
+      dishes: activePlanDay.dishes.filter(dish => dish.id !== id)
+    }, planOptions.budget)
+    this.setData({
+      activePlanDay: day,
+      planDays: planDays.map(item => item.id === day.id ? day : item),
+      swipeOpen: ''
+    })
+  },
+
+  addCustomPlanDish(dish) {
+    const { activePlanDay, planOptions, planDays } = this.data
+    if (!activePlanDay) return false
+    const customDish = {
+      ...dish,
+      costCents: Number(dish.costCents) || 0,
+      priceText: dish.priceText || '¥0.00',
+      category: dish.category || 'mixed',
+      categoryLabel: dish.categoryLabel || '自选菜',
+      manual: true
+    }
+    const day = pricePlanWithPacks({
+      ...activePlanDay,
+      dishes: [...activePlanDay.dishes, customDish]
+    }, planOptions.budget)
+    this.setData({
+      activePlanDay: day,
+      planDays: planDays.map(item => item.id === day.id ? day : item),
+      swipeOpen: '',
+      planMessage: ''
+    })
+    return true
+  },
+
+  swapPlannerDish(event) {
+    const { planDays, activePlanDay, planOptions } = this.data
+    const next = swapPlanDish(planDays, activePlanDay.id, event.currentTarget.dataset.id, planOptions)
+    if (next === planDays) {
+      this.setData({ planMessage: '当前条件下没有更多合适的同类菜。' })
+    } else {
+      const updated = next.map(day => pricePlanWithPacks(day, planOptions.budget))
+      this.setData({
+        planDays: updated,
+        activePlanDay: updated.find(day => day.id === activePlanDay.id),
+        swipeOpen: '',
+        planMessage: ''
+      })
+    }
+  },
+
+  toggleQuickPack(event) {
+    const { activePlanDay, planOptions } = this.data
+    const id = event.currentTarget.dataset.id
+    const dishes = activePlanDay.dishes.map(dish => {
+      if (dish.id !== id || !dish.quickPack) return dish
+      return { ...dish, quickPack: { ...dish.quickPack, selected: !dish.quickPack.selected } }
+    })
+    const day = pricePlanWithPacks({ ...activePlanDay, dishes }, planOptions.budget)
+    this.setData({
+      activePlanDay: day,
+      planDays: this.data.planDays.map(item => item.id === day.id ? day : item),
+      planMessage: ''
+    })
+  },
+
+  planNormally() {
+    this.recommendStep = (this.recommendStep || 0) + 1
+    const seed = `${Date.now().toString(36)}-${this.recommendStep}-${Math.random().toString(36).slice(2, 6)}`
+    return this.planForMenu({ recipeSource: 'hz', seed })
+  },
+
+  planFromFridge() {
+    if (this.data.fridgeStatus !== 'ready') {
+      const title = this.data.fridgeStatus === 'loading' ? '正在同步冰箱，请稍候。' : '冰箱暂时无法同步，请到冰箱页重试。'
+      return wx.showToast({ title, icon: 'none' })
+    }
+    const fridge = this.fridgePlanInputs()
+    if (!fridge.fridgeNames.length) {
+      const title = this.data.fridgeItems.length ? '请先检查库存，或放入新食材。' : '冰箱还没记录食材，先放几样吧。'
+      return wx.showToast({ title, icon: 'none' })
+    }
+    return this.planForMenu({ ...fridge, fridgeOnly: true, recipeSource: 'all' }, '库存里暂时凑不出符合条件的菜。')
+  },
+
+  planForMenu(overrides, emptyMessage) {
+    const room = this.currentMenuRoom()
+    const dishes = this.activeMenuDishes()
+    const kept = dishes.filter(dish => dish.pinned === true || (room
+      ? dish.authorId !== room.selfId || !dish.planned
+      : !dish.sample && !dish.planned))
+    const currentPlanned = dishes.filter(dish => dish.planned && dish.pinned !== true).map(dish => dish.title)
+    const recent = Array.isArray(this.recentRecommended) ? this.recentRecommended : []
+    const options = {
+      ...this.data.planOptions, ...overrides, mode: 'daily',
+      pinnedTitles: dishes.filter(dish => dish.pinned === true).map(dish => dish.title),
+      excludedTitles: kept.map(dish => dish.title),
+      previousTitles: [...new Set([...currentPlanned, ...recent])]
+    }
+    const picked = generatePlan(options)[0]?.dishes
+    if (picked?.length) {
+      this.recentRecommended = [...recent, ...picked.map(d => d.title)].slice(-30)
+    }
+    return this.applyMenuPlan(picked, emptyMessage)
+  },
+
+  usePlanDay() {
+    return this.applyMenuPlan(this.data.activePlanDay?.dishes)
+  },
+
+  async applyMenuPlan(choices, emptyMessage = '没有符合当前设置的菜品。') {
+    const { tab, planSaving, roomBusy, saving, deletingDish } = this.data
+    if (planSaving || roomBusy || saving || deletingDish) return
+    if (!choices?.length) {
+      wx.showToast({ title: emptyMessage, icon: 'none' })
+      return
+    }
+    const room = this.currentMenuRoom()
+    const planned = choices.map(dish => ({
+      ...asMenuDish(dish),
+      id: 'planned-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 9),
+      planned: true
+    }))
+    this.setData({ planSaving: true, ...(room ? { roomBusy: true } : {}) })
+    try {
+      if (room) {
+        await this.mutateRoom(() => rooms.applyPlan({ code: room.code, date: this.data.menuDate, dishes: planned }))
+      } else {
+        const personal = this.personalDayDishes().filter(dish => dish.pinned === true || !dish.sample && !dish.planned)
+        const names = new Set(personal.map(dish => dish.title))
+        if (!this.saveDayMenu([...personal, ...planned.filter(dish => !names.has(dish.title))])) return
+      }
+      this.setData({ basketScope: 'menu', planMessage: '', swipeOpen: '' })
+      this.applyDishes(this.activeMenuDishes())
+      if (tab !== 'menu' && this.data.tab === tab) {
+        this.switchTab({ currentTarget: { dataset: { tab: 'menu' } } })
+      }
+      wx.showToast({ title: '菜单已更新', icon: 'success' })
+    } catch (error) {
+      wx.showToast({ title: error.message || '本次排菜未保存，请重试。', icon: 'none' })
+    } finally {
+      this.setData({ planSaving: false, ...(room ? { roomBusy: false } : {}) })
+    }
+  },
+
+  useWeekBasket() {
+    this.weekDishes = this.data.planDays.flatMap(day => day.dishes.map(asMenuDish))
+    this.setData({ basketScope: 'week', tab: 'compare' })
+    this.applyDishes(this.activeMenuDishes())
+    wx.pageScrollTo({ scrollTop: 0, duration: 0 })
+    this.loadShoppingOffers()
+  },
+
+  useMenuBasket() {
+    this.setData({ basketScope: 'menu' })
+    this.applyDishes(this.activeMenuDishes())
+  }
+}
+
+module.exports = { plannerData, plannerControls }

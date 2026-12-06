@@ -1,0 +1,26 @@
+.stepper { display: flex; justify-content: center; gap: 10rpx; align-items: center; margin-top: 8rpx; }
+.stepper text { min-width: 76rpx; text-align: center; font-size: 27rpx; white-space: nowrap; font-variant-numeric: tabular-nums; }
+.stepper button { display: inline-flex; align-items: center; justify-content: center; width: 64rpx; height: 60rpx; min-width: 60rpx; min-height: 60rpx; border-radius: 16rpx; color: var(--green); background: var(--sage); font-size: 30rpx; font-weight: 700; }
+.plan-chips, .plan-days { display: flex; flex-wrap: wrap; gap: 12rpx; }
+.plan-chip { display: inline-flex; align-items: center; justify-content: center; min-height: 64rpx; padding: 10rpx 22rpx; border-radius: 999rpx; border: 2rpx solid #e3d6cc; color: #1e334c; background: #ffffff; font-size: 25rpx; font-weight: 500; transition: background-color 140ms ease, border-color 140ms ease, color 140ms ease; }
+.plan-chip-picked { color: #ffffff; background: #63381f; border-color: #63381f; box-shadow: none; }
+.settings-taste-detail { display: flex; flex-direction: column; gap: 14rpx; }
+.settings-taste-input { width: 100%; height: 76rpx; min-height: 76rpx; padding: 0 24rpx; border-radius: 80rpx; border: 2rpx solid #e3d6cc; background: #ffffff; color: #1e334c; font-size: 26rpx; line-height: 72rpx; }
+.settings-taste-input::placeholder { color: #9ba3b0; }
+.settings-taste-chips { display: flex; flex-wrap: wrap; gap: 10rpx; }
+.settings-quick-chip { display: inline-flex; align-items: center; justify-content: center; height: 50rpx; padding: 0 18rpx; border-radius: 999rpx; background: #ffffff; border: 1.5rpx solid #e8ddd4; color: #63381f; font-size: 22rpx; line-height: 1; }
+.settings-taste-tip { font-size: 22rpx; line-height: 1.45; color: #77859b; }
+.plan-days { margin-bottom: 18rpx; }
+.plan-day { display: inline-flex; align-items: center; justify-content: center; flex: 1; min-height: 68rpx; padding: 10rpx 8rpx; border-radius: 16rpx; background: #efe9dc; color: #625747; font-size: 25rpx; min-width: 100rpx; }
+.plan-day-picked { color: #fff5e9; background: #ad422e; font-weight: 700; }
+.plan-summary { display: flex; justify-content: space-between; gap: 12rpx; margin: 0 4rpx 16rpx; font-size: 26rpx; color: #6c6152; }
+.over-budget { color: #a33d29; }
+.planned-dish-actions { display: flex; flex-direction: column; align-items: stretch; gap: 8rpx; flex-shrink: 0; }
+.plan-pack { display: inline-flex; align-items: center; justify-content: center; min-height: 54rpx; padding: 6rpx 12rpx; color: var(--green); font-size: 23rpx; }
+.plan-swap { display: inline-flex; align-items: center; justify-content: center; min-height: 62rpx; padding: 8rpx 16rpx; border-radius: 14rpx; color: #8d4331; background: #f8eadf; font-size: 25rpx; font-weight: 600; flex-shrink: 0; }
+
+.plan-day-actions { display: flex; flex-direction: column; gap: 16rpx; margin-top: 28rpx; }
+.plan-day-actions .next-button { margin-top: 0; }
+.plan-add-btn { font-family: var(--display-font); font-weight: 400; font-synthesis: none; }
+.plan-empty-wrap { display: flex; flex-direction: column; gap: 18rpx; padding: 24rpx 0; }
+.plan-use-note { display: block; color: #746c5e; font-size: 25rpx; text-align: center; margin: 12rpx 0 0; }

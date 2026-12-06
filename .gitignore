@@ -10,10 +10,11 @@ venv/
 dist/
 build/
 
-# Node / uni-app
+# Node / uni-app / WeChat DevTools
 node_modules/
 miniapp/dist/
 miniapp/unpackage/
+project.private.config.json
 *.log
 
 # Environment & Secrets
@@ -29,4 +30,3 @@ miniapp/unpackage/
 *.db-shm
 *.db-wal
 backend/data/
-
