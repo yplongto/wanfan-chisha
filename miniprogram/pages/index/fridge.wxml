@@ -1,0 +1,50 @@
+<view class="subtab-header">
+  <view class="subtab-heading-copy">
+    <text class="page-title">{{room ? '菜单冰箱' : '我的冰箱'}}</text>
+    <text class="page-count">冰箱现在有（{{fridgeItems.length}}）</text>
+  </view>
+</view>
+<view wx:if="{{room}}" class="basket-source fridge-room-banner"><text>{{room.name}} · 共享库存</text></view>
+
+<view class="stage-tray fridge-tray">
+  <view wx:if="{{fridgeStatus !== 'ready'}}" class="tray-empty-wrap" aria-role="status">
+    <text class="fridge-hint">{{fridgeStatus === 'loading' ? '正在同步冰箱库存…' : '冰箱暂时无法同步。'}}</text>
+    <button wx:if="{{fridgeStatus === 'error'}}" class="text-button" bindtap="refreshFridge">重试</button>
+  </view>
+
+  <block wx:elif="{{fridgeItems.length}}">
+    <view class="fridge-card-list">
+      <view class="fridge-item-card {{item.photo ? 'fridge-item-full' : 'fridge-item-compact'}}" wx:for="{{fridgeItems}}" wx:key="name">
+        <image wx:if="{{item.photo}}" class="dish-photo" mode="aspectFill" src="{{item.photo}}" />
+        <view class="dish-copy">
+          <view class="fridge-item-head">
+            <text class="dish-title">{{item.name}}{{item.quantity ? ' ' + item.quantity : ''}}</text>
+            <button wx:if="{{!item.photo}}" class="fridge-used-mini" bindtap="removeFridgeItem" data-name="{{item.name}}" aria-label="{{item.name + '用完'}}" disabled="{{fridgeBusy}}">用完</button>
+          </view>
+          <text wx:if="{{item.remark}}" class="dish-sub fridge-item-sub">{{item.remark}}</text>
+        </view>
+        <button wx:if="{{item.photo}}" class="fridge-used-btn" bindtap="removeFridgeItem" data-name="{{item.name}}" aria-label="{{item.name + '用完'}}" disabled="{{fridgeBusy}}">用完</button>
+      </view>
+    </view>
+
+    <button class="tray-continue-btn" bindtap="openTabAdd" disabled="{{fridgeBusy}}">
+      <view class="ring-icon-sm" aria-hidden="true">
+        <image class="ring-svg" src="/assets/figma/circle-sm.png" mode="aspectFit" />
+        <text class="ring-plus-sm">+</text>
+      </view>
+      <text class="tray-action-label">继续添加</text>
+    </button>
+  </block>
+
+  <view wx:else class="tray-empty-wrap">
+    <button class="tray-empty-btn" bindtap="openTabAdd" disabled="{{fridgeBusy}}">
+      <view class="ring-icon-lg" aria-hidden="true">
+        <image class="ring-svg" src="/assets/figma/circle-lg.png" mode="aspectFit" />
+        <text class="ring-plus-lg">+</text>
+      </view>
+      <text class="tray-empty-label">🫳往冰箱放菜</text>
+    </button>
+  </view>
+
+  <view wx:if="{{fridgeMessage}}" class="message fridge-tray-msg" aria-role="status">{{fridgeMessage}}</view>
+</view>

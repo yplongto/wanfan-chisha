@@ -1,0 +1,211 @@
+<block wx:if="{{settingsPanel === 'main'}}">
+  <button class="settings-profile" data-panel="profile" bindtap="openSettingsPanel" disabled="{{!signedIn}}">
+    <image wx:if="{{avatarPath}}" class="settings-avatar" src="{{avatarPath}}" mode="aspectFill" />
+    <view wx:else class="settings-avatar settings-avatar-placeholder" aria-hidden="true">☺</view>
+    <view class="settings-profile-copy">
+      <text class="settings-profile-name">{{signedIn ? (nickname || '设置昵称') : '访客'}}</text>
+      <text class="settings-profile-meta">{{signedIn ? (1 + savedRooms.length) + ' 个菜单 · ' + recipeLibrary.length + ' 道拿手菜' : '登录后可使用共享菜单'}}</text>
+    </view>
+    <view wx:if="{{signedIn}}" class="settings-chevron" aria-hidden="true"></view>
+  </button>
+
+  <view wx:if="{{signedIn}}" class="settings-group">
+    <button class="settings-row" data-panel="manage" bindtap="openSettingsPanel">
+      <view class="icon icon-menu" aria-hidden="true"></view><text>管理菜单</text>
+      <text class="settings-value">{{room ? room.name : '我的菜单'}}</text><view class="settings-chevron" aria-hidden="true"></view>
+    </button>
+    <button class="settings-row" data-panel="join" bindtap="openSettingsPanel">
+      <view class="icon icon-people" aria-hidden="true"></view><text>加入共享菜单</text>
+      <view class="settings-tail settings-chevron" aria-hidden="true"></view>
+    </button>
+  </view>
+
+  <view class="settings-group">
+    <button class="settings-row" data-field="servings" bindtap="toggleSettingsField" aria-expanded="{{settingsField === 'servings'}}">
+      <view class="icon icon-people" aria-hidden="true"></view><text>几人食</text>
+      <text class="settings-value">{{planOptions.servings}} 人</text><view class="settings-chevron" aria-hidden="true"></view>
+    </button>
+    <view wx:if="{{settingsField === 'servings'}}" class="settings-detail">
+      <view class="stepper settings-stepper">
+        <button bindtap="adjustPlanNumber" data-key="servings" data-delta="{{-1}}" disabled="{{planOptions.servings <= 1}}" aria-label="减少人数">−</button>
+        <text>{{planOptions.servings}} 人</text>
+        <button bindtap="adjustPlanNumber" data-key="servings" data-delta="{{1}}" disabled="{{planOptions.servings >= 8}}" aria-label="增加人数">＋</button>
+      </view>
+    </view>
+    <button class="settings-row" data-field="budget" bindtap="toggleSettingsField" aria-expanded="{{settingsField === 'budget'}}">
+      <view class="icon icon-bag" aria-hidden="true"></view><text>单餐预算</text>
+      <text class="settings-value">{{planBudgetLabel}}</text><view class="settings-chevron" aria-hidden="true"></view>
+    </button>
+    <view wx:if="{{settingsField === 'budget'}}" class="settings-detail plan-chips">
+      <button wx:for="{{budgetChoices}}" wx:key="label" bindtap="pickBudgetTier" data-value="{{item.label}}" class="plan-chip {{planOptions.budgetTier === item.label ? 'plan-chip-picked' : ''}}" aria-pressed="{{planOptions.budgetTier === item.label}}">{{item.label}}</button>
+    </view>
+    <button class="settings-row" data-field="meat" bindtap="toggleSettingsField" aria-expanded="{{settingsField === 'meat'}}">
+      <view class="icon icon-plan" aria-hidden="true"></view><text>荤素偏好</text>
+      <text class="settings-value">{{planMeatLabel}}</text><view class="settings-chevron" aria-hidden="true"></view>
+    </button>
+    <view wx:if="{{settingsField === 'meat'}}" class="settings-detail plan-chips">
+      <button wx:for="{{meatChoices}}" wx:key="value" bindtap="pickMeat" data-value="{{item.value}}" class="plan-chip {{planOptions.meatRatio === item.value ? 'plan-chip-picked' : ''}}" aria-pressed="{{planOptions.meatRatio === item.value}}">{{item.label}}</button>
+    </view>
+    <button class="settings-row" data-field="flavors" bindtap="toggleSettingsField" aria-expanded="{{settingsField === 'flavors'}}">
+      <view class="icon icon-pencil" aria-hidden="true"></view><text>口味忌口</text>
+      <text class="settings-value">{{planTasteLabel}}</text><view class="settings-chevron" aria-hidden="true"></view>
+    </button>
+    <view wx:if="{{settingsField === 'flavors'}}" class="settings-detail settings-taste-detail">
+      <input
+        class="settings-taste-input"
+        value="{{planOptions.tasteAvoidText}}"
+        maxlength="120"
+        placeholder="如：微辣，不吃香菜、内脏、香菇、胡萝卜"
+        bindinput="editPlanTasteText"
+        aria-label="口味忌口"
+      />
+      <view class="settings-taste-chips">
+        <button
+          wx:for="{{tasteQuickChips}}"
+          wx:key="*this"
+          class="settings-quick-chip"
+          data-chip="{{item}}"
+          bindtap="appendPlanTasteChip"
+        >＋{{item}}</button>
+      </view>
+      <text class="settings-taste-tip">支持自由输入，点我推荐和 5 日计划将自动筛掉所填忌口食材</text>
+    </view>
+    <button class="settings-row" data-field="difficulty" bindtap="toggleSettingsField" aria-expanded="{{settingsField === 'difficulty'}}">
+      <view class="icon icon-plan" aria-hidden="true"></view><text>难度上限</text>
+      <text class="settings-value">{{planOptions.maxComp}} 星</text><view class="settings-chevron" aria-hidden="true"></view>
+    </button>
+    <view wx:if="{{settingsField === 'difficulty'}}" class="settings-detail">
+      <view class="stepper settings-stepper">
+        <button bindtap="adjustPlanNumber" data-key="maxComp" data-delta="{{-1}}" disabled="{{planOptions.maxComp <= 1}}" aria-label="降低难度">−</button>
+        <text>{{planOptions.maxComp}} 星</text>
+        <button bindtap="adjustPlanNumber" data-key="maxComp" data-delta="{{1}}" disabled="{{planOptions.maxComp >= 5}}" aria-label="提高难度">＋</button>
+      </view>
+    </view>
+  </view>
+
+  <view class="settings-group">
+    <button class="settings-row" data-panel="weekly" bindtap="openSettingsPanel">
+      <view class="icon icon-plan" aria-hidden="true"></view><text>5 日计划</text>
+      <view class="settings-tail settings-chevron" aria-hidden="true"></view>
+    </button>
+    <button class="settings-row" bindtap="openSurveyFromSettings">
+      <view class="icon icon-pencil" aria-hidden="true"></view><text>饮食偏好调查</text>
+      <text class="settings-value">重新设置</text><view class="settings-chevron" aria-hidden="true"></view>
+    </button>
+    <button class="settings-row" bindtap="openWelcomePage">
+      <view class="icon icon-menu" aria-hidden="true"></view><text>查看欢迎页</text>
+      <view class="settings-tail settings-chevron" aria-hidden="true"></view>
+    </button>
+  </view>
+
+  <view class="settings-group settings-account">
+    <block wx:if="{{signedIn}}">
+      <button class="settings-row" bindtap="requestSignOut" disabled="{{accountBusy || roomBusy}}">退出登录</button>
+      <button class="settings-row settings-danger" bindtap="requestAccountDeletion" disabled="{{accountBusy || roomBusy}}">删除账号</button>
+    </block>
+    <button wx:else class="settings-row" bindtap="signIn" disabled="{{accountBusy}}">登录</button>
+  </view>
+</block>
+
+<view wx:elif="{{settingsPanel === 'profile'}}" class="surface form-card settings-profile-editor">
+  <button class="settings-avatar-edit" bindtap="chooseProfileAvatar" disabled="{{accountBusy}}" aria-label="更换头像">
+    <image wx:if="{{profileAvatarDraft}}" class="settings-avatar" src="{{profileAvatarDraft}}" mode="aspectFill" />
+    <view wx:else class="settings-avatar settings-avatar-placeholder" aria-hidden="true">☺</view>
+    <text>更换头像</text>
+  </button>
+  <view class="field">
+    <text class="field-label">昵称</text>
+    <input class="field-input" value="{{profileNameDraft}}" bindinput="editProfileName" maxlength="20" placeholder="输入昵称" />
+  </view>
+  <button class="primary" bindtap="saveProfile" loading="{{accountBusy}}" disabled="{{accountBusy}}">保存资料</button>
+  <view wx:if="{{profileMessage}}" class="message" aria-role="status">{{profileMessage}}</view>
+</view>
+
+<block wx:elif="{{settingsPanel === 'manage'}}">
+  <view class="menu-manager-head">
+    <text class="menu-manager-label">菜单</text>
+    <button class="text-button menu-manager-picker" bindtap="openMenuSwitcher" disabled="{{roomBusy}}">
+      <text>选择菜单</text><view class="home-menu-chevron" aria-hidden="true"></view>
+    </button>
+  </view>
+  <view class="settings-group menu-manager-group">
+    <button wx:if="{{room && room.owned}}" class="settings-row" data-panel="renameMenu" bindtap="openSettingsPanel" disabled="{{roomBusy}}" aria-label="编辑菜单名">
+      <text>菜单名</text><text class="settings-value menu-manager-name">{{room.name}}</text><view class="settings-chevron" aria-hidden="true"></view>
+    </button>
+    <view wx:else class="settings-row">
+      <text>菜单名</text><text class="settings-value menu-manager-name">{{room ? room.name : '我的菜单'}}</text>
+    </view>
+  </view>
+
+  <text class="menu-manager-label">成员</text>
+  <view class="settings-group menu-manager-group">
+    <block wx:if="{{room}}">
+      <view wx:for="{{room.members}}" wx:key="id" class="settings-row menu-manager-member">
+        <image wx:if="{{item.id === room.selfId && avatarPath}}" class="menu-manager-avatar" src="{{avatarPath}}" mode="aspectFill" />
+        <view wx:else class="menu-manager-avatar menu-manager-initial avatar-{{index % 4}}" aria-hidden="true">{{item.initial}}</view>
+        <text class="menu-manager-member-name">{{item.name}}{{item.id === room.selfId ? '（我）' : ''}}</text>
+        <text class="settings-value menu-manager-role">{{index === 0 ? '管理员' : '成员'}}</text>
+      </view>
+    </block>
+    <view wx:else class="settings-row menu-manager-member">
+      <image wx:if="{{avatarPath}}" class="menu-manager-avatar" src="{{avatarPath}}" mode="aspectFill" />
+      <view wx:else class="menu-manager-avatar menu-manager-initial" aria-hidden="true">{{nickname ? nickname[0] : '我'}}</view>
+      <text class="menu-manager-member-name">{{nickname || '我'}}</text><text class="settings-value menu-manager-role">管理员</text>
+    </view>
+  </view>
+
+  <view class="menu-manager-actions">
+    <button wx:if="{{!room || room.owned}}" class="primary menu-manager-invite" bindtap="openMenuInvitation" disabled="{{roomBusy}}">邀请</button>
+    <button class="secondary menu-manager-create" data-panel="createMenu" bindtap="openSettingsPanel" disabled="{{roomBusy}}">创建新菜单</button>
+    <button wx:if="{{room && room.owned}}" class="text-button menu-manager-delete" bindtap="requestMenuDeletion" disabled="{{roomBusy}}">删除菜单</button>
+  </view>
+  <view wx:if="{{roomMessage}}" class="message" aria-role="status">{{roomMessage}}</view>
+</block>
+
+<view wx:elif="{{settingsPanel === 'createMenu' || settingsPanel === 'renameMenu'}}" class="surface form-card">
+  <view wx:if="{{settingsPanel === 'createMenu' && !nicknameSaved}}" class="field">
+    <text class="field-label">我的昵称</text>
+    <input class="field-input" data-field="nickname" value="{{nickname}}" maxlength="20" placeholder="输入昵称" bindinput="editRoomField" />
+  </view>
+  <view class="field">
+    <text class="field-label">菜单名</text>
+    <input class="field-input" data-field="roomName" value="{{roomName}}" maxlength="36" placeholder="例如 周末餐单" bindinput="editRoomField" />
+  </view>
+  <button wx:if="{{settingsPanel === 'createMenu'}}" class="primary menu-manager-invite" bindtap="createManagedMenu" loading="{{roomBusy}}" disabled="{{roomBusy}}">创建菜单</button>
+  <button wx:else class="primary menu-manager-invite" bindtap="renameManagedMenu" loading="{{roomBusy}}" disabled="{{roomBusy}}">保存</button>
+  <view wx:if="{{roomMessage}}" class="message" aria-role="status">{{roomMessage}}</view>
+</view>
+
+<block wx:elif="{{settingsPanel === 'menuInvite'}}">
+  <view wx:if="{{room}}" class="surface form-card">
+    <view class="card-title">{{room.name}}</view>
+    <view class="invite-code" bindtap="copyInvite">邀请码 <text>{{room.code}}</text> <text class="copy-label">复制</text></view>
+    <button class="primary menu-manager-invite" open-type="share" data-invite="{{true}}">微信分享</button>
+  </view>
+  <view wx:else class="surface form-card">
+    <view wx:if="{{!nicknameSaved}}" class="field">
+      <text class="field-label">我的昵称</text>
+      <input class="field-input" data-field="nickname" value="{{nickname}}" maxlength="20" placeholder="输入昵称" bindinput="editRoomField" />
+    </view>
+    <view class="muted-note menu-manager-share-note">开启共享后，可发送微信邀请或邀请码。</view>
+    <button class="primary menu-manager-invite" bindtap="createRoom" loading="{{roomBusy}}" disabled="{{roomBusy}}">开启共享</button>
+  </view>
+  <view wx:if="{{roomMessage}}" class="message" aria-role="status">{{roomMessage}}</view>
+</block>
+
+<view wx:elif="{{settingsPanel === 'join'}}" class="surface form-card">
+  <view wx:if="{{!nicknameSaved}}" class="field">
+    <text class="field-label">我的昵称</text>
+    <input class="field-input" data-field="nickname" value="{{nickname}}" maxlength="20" placeholder="大家怎么称呼你？" bindinput="editRoomField" />
+  </view>
+  <view class="field">
+    <text class="field-label">邀请码</text>
+    <input class="field-input invite-input" data-field="invite" value="{{invite}}" maxlength="8" placeholder="输入 8 位邀请码" bindinput="editRoomField" />
+  </view>
+  <button class="primary" bindtap="joinRoom" disabled="{{roomBusy}}" loading="{{roomBusy}}">加入菜单</button>
+  <view wx:if="{{roomMessage}}" class="message" aria-role="status">{{roomMessage}}</view>
+</view>
+
+<block wx:elif="{{settingsPanel === 'weekly'}}">
+  <include src="./planner.wxml" />
+</block>

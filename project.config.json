@@ -1,0 +1,15 @@
+{
+  "description": "晚上吃啥儿 · 菜谱、共享菜单和买菜比价",
+  "compileType": "miniprogram",
+  "miniprogramRoot": "miniprogram/",
+  "cloudfunctionRoot": "cloudfunctions/",
+  "appid": "wxbeb437b2860618f9",
+  "libVersion": "3.7.12",
+  "projectname": "晚上吃啥儿",
+  "setting": {
+    "es6": true,
+    "minified": true,
+    "postcss": true,
+    "urlCheck": true
+  }
+}

@@ -1,0 +1,42 @@
+<template name="dishRow">
+  <view
+    class="swipe-dish {{item.photo || list === 'planner' ? 'swipe-dish-full' : 'swipe-dish-compact'}} {{swipeOpen === list + ':' + rowId ? 'swipe-dish-open' : ''}} {{list === 'planner' ? 'planned-dish' : ''}}"
+    data-key="{{list + ':' + rowId}}"
+    aria-label="{{item.title}}"
+    bindtouchstart="startDishSwipe"
+    bindtouchend="finishDishSwipe"
+    bindtouchcancel="cancelDishSwipe"
+    bindlongpress="revealDishDelete"
+  >
+    <button
+      wx:if="{{swipeOpen === list + ':' + rowId}}"
+      class="dish-delete"
+      aria-label="删除{{item.title}}"
+      data-list="{{list}}"
+      data-id="{{rowId}}"
+      catchtap="deleteListedDish"
+    >删除</button>
+    <view
+      class="dish-row {{item.photo || list === 'planner' ? '' : 'dish-row-compact'}} {{list === 'menu' || list === 'library' ? 'dish-row-editable' : ''}}"
+      data-list="{{list}}"
+      data-id="{{rowId}}"
+      bindtap="editListedDish"
+    >
+      <image wx:if="{{item.photo}}" class="dish-photo" mode="aspectFill" src="{{item.photo}}" />
+      <view class="dish-copy">
+        <view class="dish-line">
+          <text class="dish-title">{{item.title}}</text>
+          <button wx:if="{{list === 'menu' && !item.photo}}" class="dish-pin dish-pin-compact {{item.pinned ? 'dish-pin-active' : ''}}" data-id="{{rowId}}" catchtap="toggleDishPin" aria-pressed="{{item.pinned === true}}" aria-label="{{(item.pinned ? '取消置顶' : '置顶') + item.title}}" disabled="{{menuBusy}}"><text aria-hidden="true">{{item.pinned ? '🌟' : '☆'}}</text></button>
+        </view>
+        <view wx:if="{{(list === 'menu' || list === 'library' || list === 'planner') && item.remark}}" class="dish-sub dish-remark">{{item.remark}}</view>
+        <view wx:elif="{{item.quickPack && item.quickPack.selected}}" class="dish-sub">{{item.quickPack.keyword + ' × ' + item.quickPack.amount + '包'}}</view>
+        <view wx:elif="{{item.hint}}" class="dish-sub">配料：{{item.hint}}</view>
+      </view>
+      <button wx:if="{{list === 'menu' && item.photo}}" class="dish-pin {{item.pinned ? 'dish-pin-active' : ''}}" data-id="{{rowId}}" catchtap="toggleDishPin" aria-pressed="{{item.pinned === true}}" aria-label="{{(item.pinned ? '取消置顶' : '置顶') + item.title}}" disabled="{{menuBusy}}"><text aria-hidden="true">{{item.pinned ? '🌟' : '☆'}}</text></button>
+      <view wx:elif="{{list === 'planner'}}" class="planned-dish-actions">
+        <button wx:if="{{item.recipeId}}" class="plan-swap" data-id="{{item.id}}" catchtap="swapPlannerDish">换一道</button>
+        <button wx:if="{{item.quickPack}}" class="plan-pack" data-id="{{item.id}}" catchtap="toggleQuickPack">{{item.quickPack.selected ? '自备食材' : '改用净菜包'}}</button>
+      </view>
+    </view>
+  </view>
+</template>

@@ -1,0 +1,9 @@
+{
+  "name": "menu-room",
+  "version": "1.0.0",
+  "main": "index.js",
+  "private": true,
+  "dependencies": {
+    "wx-server-sdk": "~3.0.0"
+  }
+}

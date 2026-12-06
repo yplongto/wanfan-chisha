@@ -1,0 +1,166 @@
+<block wx:if="{{tab === 'welcome'}}">
+  <view class="onboarding-shell">
+    <view class="onboarding-card welcome-card">
+      <view class="welcome-top">
+        <view class="onboarding-trio" aria-hidden="true">
+          <image class="trio-fridge" src="/assets/figma/tab-fridge-active.png" mode="aspectFit" />
+          <image class="trio-bowl" src="/assets/figma/tab-bowl-active.png" mode="aspectFit" />
+          <image class="trio-recipes" src="/assets/figma/tab-recipes-active.png" mode="aspectFit" />
+        </view>
+
+        <view class="welcome-subtitle">
+          <text class="welcome-subtitle-line">不要再问我</text>
+          <text class="welcome-subtitle-line">今天吃啥～</text>
+        </view>
+      </view>
+
+      <view class="welcome-points">
+        <text class="welcome-point">1、为定制自己每日菜单吧</text>
+        <text class="welcome-point">2、不想思考，冰箱有啥吃啥</text>
+        <text class="welcome-point">3、记录厨艺高光时刻</text>
+        <text class="welcome-point">4、买菜不用在比价</text>
+      </view>
+
+      <button class="welcome-go-btn" bindtap="startFromWelcome">Let’s go！</button>
+    </view>
+  </view>
+</block>
+
+<block wx:elif="{{tab === 'survey'}}">
+  <view class="onboarding-shell survey-shell">
+    <view class="onboarding-card survey-card">
+      <view class="survey-body">
+        <view class="onboarding-trio onboarding-trio-sm" aria-hidden="true">
+          <image class="trio-fridge" src="/assets/figma/tab-fridge-active.png" mode="aspectFit" />
+          <image class="trio-bowl" src="/assets/figma/tab-bowl-active.png" mode="aspectFit" />
+          <image class="trio-recipes" src="/assets/figma/tab-recipes-active.png" mode="aspectFit" />
+        </view>
+
+        <view class="survey-meta-row">
+          <text class="survey-helper">{{surveySelectedCount ? '已设置 ' + surveySelectedCount + ' 项偏好' : '按今天的想法选，稍后也能修改'}}</text>
+          <button wx:if="{{surveySelectedCount}}" class="survey-reset-link" bindtap="resetSurvey">重置</button>
+        </view>
+
+        <view class="survey-groups">
+          <view class="survey-group">
+            <text class="survey-label">你现在是几人食？</text>
+            <view class="survey-pill-grid">
+              <button
+                wx:for="{{surveyPeopleOptions}}"
+                wx:key="*this"
+                class="survey-pill {{surveyPeople === item ? 'survey-pill-active' : ''}}"
+                data-field="people"
+                data-value="{{item}}"
+                bindtap="pickSurveyOption"
+                aria-pressed="{{surveyPeople === item}}"
+              >{{item}}</button>
+            </view>
+          </view>
+
+          <view class="survey-group">
+            <text class="survey-label">荤素的偏好是</text>
+            <view class="survey-pill-grid survey-pill-grid-5">
+              <button
+                wx:for="{{surveyDietOptions}}"
+                wx:key="*this"
+                class="survey-pill {{surveyDiet === item ? 'survey-pill-active' : ''}}"
+                data-field="diet"
+                data-value="{{item}}"
+                bindtap="pickSurveyOption"
+                aria-pressed="{{surveyDiet === item}}"
+              >{{item}}</button>
+            </view>
+          </view>
+
+          <view class="survey-group">
+            <text class="survey-label">口味忌口</text>
+            <input
+              class="survey-taste-input"
+              value="{{surveyTasteText}}"
+              maxlength="120"
+              placeholder="如：微辣，不吃香菜、内脏、香菇、胡萝卜"
+              bindinput="editSurveyTasteText"
+              aria-label="口味忌口"
+            />
+            <view class="survey-taste-chips">
+              <button
+                wx:for="{{tasteQuickChips}}"
+                wx:key="*this"
+                class="survey-quick-chip"
+                data-chip="{{item}}"
+                bindtap="appendSurveyTasteChip"
+              >＋{{item}}</button>
+            </view>
+          </view>
+
+          <view class="survey-group">
+            <text class="survey-label">做菜的难度</text>
+            <view class="survey-pill-grid">
+              <button
+                wx:for="{{surveyDifficultyOptions}}"
+                wx:key="*this"
+                class="survey-pill {{surveyDifficulty === item ? 'survey-pill-active' : ''}}"
+                data-field="difficulty"
+                data-value="{{item}}"
+                bindtap="pickSurveyOption"
+                aria-pressed="{{surveyDifficulty === item}}"
+              >{{item}}</button>
+            </view>
+          </view>
+
+          <view class="survey-group">
+            <text class="survey-label">单餐的预算</text>
+            <view class="survey-pill-grid">
+              <button
+                wx:for="{{surveyBudgetOptions}}"
+                wx:key="*this"
+                class="survey-pill {{surveyBudget === item ? 'survey-pill-active' : ''}}"
+                data-field="budget"
+                data-value="{{item}}"
+                bindtap="pickSurveyOption"
+                aria-pressed="{{surveyBudget === item}}"
+              >{{item}}</button>
+            </view>
+          </view>
+        </view>
+      </view>
+
+      <view class="survey-actions">
+        <button class="survey-submit-btn" bindtap="submitSurvey">选好了，看看吃什么</button>
+        <button class="survey-skip-btn" bindtap="skipOnboardingSurvey">直接跳过</button>
+      </view>
+    </view>
+  </view>
+
+  <view wx:if="{{surveyConfirmOpen}}" class="survey-mask survey-mask-center" bindtap="closeSurveyConfirm">
+    <view class="survey-confirm-modal" catchtap="stopTap" aria-role="dialog" aria-modal="true" aria-label="偏好已确认">
+      <text class="survey-confirm-title">偏好已确认</text>
+      <text class="survey-confirm-sub">本次推荐将参考以下条件，自动避开忌口食材</text>
+
+      <view class="survey-confirm-rows">
+        <view class="survey-confirm-row">
+          <text class="survey-confirm-k">用餐人数</text>
+          <text class="survey-confirm-v">{{surveyConfirmSummary.people}}</text>
+        </view>
+        <view class="survey-confirm-row">
+          <text class="survey-confirm-k">荤素偏好</text>
+          <text class="survey-confirm-v">{{surveyConfirmSummary.diet}}</text>
+        </view>
+        <view class="survey-confirm-row">
+          <text class="survey-confirm-k">口味忌口</text>
+          <text class="survey-confirm-v">{{surveyConfirmSummary.taste}}</text>
+        </view>
+        <view class="survey-confirm-row">
+          <text class="survey-confirm-k">做菜难度</text>
+          <text class="survey-confirm-v">{{surveyConfirmSummary.difficulty}}</text>
+        </view>
+        <view class="survey-confirm-row">
+          <text class="survey-confirm-k">单餐预算</text>
+          <text class="survey-confirm-v">{{surveyConfirmSummary.budget}}</text>
+        </view>
+      </view>
+
+      <button class="survey-confirm-ok" bindtap="finishOnboardingSurvey">知道了</button>
+    </view>
+  </view>
+</block>

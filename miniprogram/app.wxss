@@ -1,0 +1,42 @@
+@import "./assets/chill-round-m.wxss";
+
+page {
+  --page-bg: #ffffff;
+  --tray-bg: #faf4ef;
+  --panel-bg: #ffffff;
+  --pill-bg: #fcfaf9;
+  --ink: #3c3939;
+  --espresso: #4b2510;
+  --muted-ink: #939393;
+  --sub-ink: rgba(60, 57, 57, .46);
+  --line: #ede6de;
+  --tangerine: #b84021;
+  --peach: #fae9df;
+  --green: #304e38;
+  --sage: #e8efe1;
+  --shadow-card: 0 4rpx 20rpx rgba(75, 37, 16, .04);
+  --display-font: "ChillRoundM", -apple-system, BlinkMacSystemFont, "PingFang SC", sans-serif;
+  background: var(--page-bg);
+  color: var(--ink);
+  font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", sans-serif;
+  font-size: 30rpx;
+  line-height: 1.5;
+  overflow-x: hidden;
+}
+view, text, button, input, textarea, image, scroll-view { box-sizing: border-box; }
+button {
+  width: auto;
+  min-width: 0;
+  min-height: 0;
+  margin: 0;
+  padding: 0;
+  border-radius: 0;
+  color: inherit;
+  background: transparent;
+  line-height: inherit;
+  font: inherit;
+  font-weight: inherit;
+  text-align: inherit;
+}
+button::after { border: 0; }
+button[disabled] { opacity: .5; }
