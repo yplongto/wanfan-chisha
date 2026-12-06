@@ -6,19 +6,20 @@
   "versionCode": "100",
   "transformPx": false,
   "mp-weixin": {
-    "appid": "wx_replace_with_your_miniprogram_appid",
+    "appid": "",
     "setting": {
       "urlCheck": false,
       "es6": true,
       "minified": true
     },
     "usingComponents": true,
+    "__usePrivacyCheck__": true,
     "lazyCodeLoading": "requiredComponents",
     "permission": {
       "scope.userLocation": {
-        "desc": "用于根据您所在城市商圈校准生鲜参考菜价与就近买菜优惠"
+        "desc": "用于定位或选取商圈，校准生鲜参考菜价与就近买菜优惠"
       }
     },
-    "requiredPrivateInfos": ["getLocation"]
+    "requiredPrivateInfos": ["getLocation", "chooseLocation"]
   }
 }

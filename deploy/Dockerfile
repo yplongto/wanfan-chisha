@@ -1,27 +1,31 @@
 FROM python:3.12-slim
 
 LABEL org.opencontainers.image.title="wanfan-chisha-api" \
-      org.opencontainers.image.description="晚饭吃啥 (wanfan-chisha) V1.0 — 快引擎 + 多号池大模型调度网关后端服务"
+      org.opencontainers.image.description="晚饭吃啥 (wanfan-chisha) FastAPI 后端服务"
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
-    APP_ENV=production \
-    PORT=8000 \
-    DB_PATH=/app/data/wanfan_chisha.db
+    DB_PATH=/app/data/wanfan_chisha.db \
+    FORWARDED_ALLOW_IPS=""
 
 WORKDIR /app
 
-COPY backend/pyproject.toml /app/pyproject.toml
-COPY backend/app /app/app
-COPY backend/scripts /app/scripts
+# 依赖由 pyproject.toml 声明。保留 app/static 与 app/data 中的运行时资源。
+COPY backend/pyproject.toml ./
+COPY backend/app/ ./app/
+RUN pip install --no-cache-dir . \
+    && groupadd --gid 10001 app \
+    && useradd --uid 10001 --gid app --no-create-home --shell /usr/sbin/nologin app \
+    && install -d -m 0750 -o app -g app /app/data
 
-RUN pip install --no-cache-dir . && mkdir -p /app/data
+COPY backend/scripts/ ./scripts/
 
 VOLUME ["/app/data"]
-
 EXPOSE 8000
+USER 10001:10001
 
-HEALTHCHECK --interval=20s --timeout=5s --retries=3 \
-    CMD python3 -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health')"
+HEALTHCHECK --interval=20s --timeout=5s --start-period=5s --retries=3 \
+    CMD ["python3", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=3)"]
 
-CMD ["sh", "-c", "uvicorn app.main:app --host 0.0.0.0 --port ${PORT:-8000}"]
+# Store 已启用 WAL，并在进程内串行化写入。单 worker 共用一个 Store。
+CMD ["python3", "-m", "uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000", "--workers", "1"]

@@ -122,6 +122,8 @@ flowchart TD
 
 ## 3. 核心 RESTful API 契约速览
 
+「多菜单与好友协同」分组为设计契约，菜单字段与同步规则见下方设计小节。
+
 | 领域分类 | HTTP 方法与路径 | 请求 / 响应核心模型 (`schemas.py`) | 说明 |
 | :--- | :--- | :--- | :--- |
 | **系统与监控** | `GET /` | `text/html` | 零构建内嵌 Web H5 交互预览工作台 |
@@ -131,6 +133,15 @@ flowchart TD
 | **快引擎排菜** | `GET /api/v1/recipes` | `list[Recipe]` | 查询全量开源与私域结构化菜谱库 |
 | **快引擎排菜** | `POST /api/v1/plans/generate` | `MealPlanRequest` → `MealPlanResponse` | 多约束排菜、冰箱命中加权、非线性算量与分锅预警 |
 | **快引擎排菜** | `POST /api/v1/plans/swap` | `SwapDishRequest` → `PlannedDish` | 同品类排除式单菜“换一换” |
+| **多菜单与好友协同** | `GET/POST /api/v1/menus` | `list[MenuSummary]` / `MenuCreateRequest` → `MenuDetail` | 列出本人默认/自建及已加入的菜单，或新建菜单 |
+| **多菜单与好友协同** | `GET/PATCH/PUT/DELETE /api/v1/menus/{menu_id}` | `MenuDetail` / `MenuUpdateRequest` → `MenuDetail` / `{"ok": true}` | 查看详情、编辑菜单（`PUT` 兼容微信小程序 `uni.request`）或房主删除非默认菜单 |
+| **多菜单与好友协同** | `POST /api/v1/menus/join` | `MenuJoinRequest` → `MenuDetail` | 凭 6 位邀请码加入成为 `editor`，重复加入幂等返回详情 |
+| **多菜单与好友协同** | `POST /api/v1/menus/{menu_id}/leave` | 可选 `expected_version` → `{"ok": true}` | `editor` 主动退出已加入菜单 |
+| **多菜单与好友协同** | `DELETE /api/v1/menus/{menu_id}/members/{member_openid}` | 可选 `expected_version` → `MenuDetail` | `owner` 移除成员并自动轮换邀请码，防止旧码重新加入 |
+| **多菜单与好友协同** | `POST /api/v1/menus/{menu_id}/invite-code/reset` | 可选 `expected_version` → `MenuDetail` | `owner` 手动重置邀请码，旧码随即失效 |
+| **多菜单与好友协同** | `POST /api/v1/menus/{menu_id}/dishes` / `DELETE /api/v1/menus/{menu_id}/dishes/{recipe_id}` | `MenuDishAddRequest` → `MenuDetail` | 向当前菜单加菜或移除指定菜品 |
+| **多菜单与好友协同** | `POST /api/v1/menus/{menu_id}/dishes/swap` | `MenuDishSwapRequest` → `MenuDetail` | 替换菜单中某道菜（支持指定菜谱或快引擎自动换菜） |
+| **多菜单与好友协同** | `POST /api/v1/menus/{menu_id}/dishes/{recipe_id}/vote` | `MenuDishVoteRequest` → `MenuDetail` | 切换本人对指定菜品的「想吃」投票并可附带口味备注 |
 | **统筹与买菜** | `POST /api/v1/timeline` | `TimelineRequest` → `OrchestratedTimelineResponse` | 多菜并行拓扑时间轴与省时分钟数计算 |
 | **统筹与买菜** | `POST /api/v1/grocery` | `GroceryListRequest` → `GroceryListResponse` | 合并采购清单、冰箱抵扣金额与生鲜三平台比价接力 |
 | **智引擎网关** | `GET/PUT /api/v1/llm/config` | `LLMConfigUpdate` → `LLMConfigStatus` | 查看或在线热切换大模型厂商、模型名与 API Key |
@@ -139,6 +150,13 @@ flowchart TD
 | **智引擎网关** | `POST /api/v1/ai/ask` | `AIChefAskRequest` → `AIChefAskResponse` | 厨房实时烹饪技巧与翻车补救问答 |
 | **偏好与手账** | `GET/PUT /api/v1/preferences` | `UserPreferences` | 按用户 OpenID 读写默认人数、忌口与冰箱常驻食材 |
 | **偏好与手账** | `GET/POST /api/v1/logs` | `CookingLogCreate` → `CookingLogSummary` | 记录做菜打卡并累计测算比点外卖节省金额 |
+
+### 3.1 多菜单管理与好友协同编辑
+
+- **数据模型**由四张 SQLite 表组成：`collab_menus` 保存菜单 `title`、创建者、默认标记、用餐人数、邀请码与 `version`；`collab_menu_members` 按 `(menu_id, openid)` 保存昵称与角色（`owner` / `editor`）；`collab_menu_dishes` 按 `(menu_id, recipe_id)` 保存菜品顺序、添加人、成员投票数组与单菜备注；`collab_menu_activities` 记录最近操作动态。详情响应（`MenuDetail`）实时按菜单人数与当前查看者的冰箱库存及实测校准价动态计算每道菜分量、总价与串/并行耗时。
+- **默认个人菜单**在用户首次拉取 `GET /api/v1/menus` 时按 OpenID 事务幂等创建，每人始终保留一份默认菜单（不允许删除），同时支持新建多份菜单并在「默认 / 自建 / 加入的好友菜单」之间一键切换。
+- **邀请、权限与生产安全边界**：成员身份在生产环境依赖微信云托管（CloudRun）网关注入的可信 `x-wx-openid`（公网直连部署时不得向不可信客户端透传外部伪造的 `x-wx-openid`）。非成员访问/修改菜单均返回 `403`；好友凭 6 位邀请码或微信分享卡片加入后成为 `editor`，可与 `owner` 一同加菜、换菜、删菜、调整人数/菜单与投票；删除非默认菜单、手动重置邀请码和移除成员为 `owner` 专属权限，且移除成员时会在同一事务内自动轮换邀请码防止旧码重新加入。
+- **乐观并发与全端联动**：写接口支持传入 `expected_version`，在 SQLite `BEGIN IMMEDIATE` 事务内原子校验版本、写入变更、追加动态并递增 `version`，冲突时返回 `409 Conflict` 引导客户端刷新。多人菜单在线预览时会自动轮询检测版本变化并实时联动重算「做菜」并行时间轴与「买菜」清单。
 
 ---
 

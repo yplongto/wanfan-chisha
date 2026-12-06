@@ -15,7 +15,7 @@
     {
       "path": "pages/cooking/index",
       "style": {
-        "navigationBarTitleText": "做菜步骤"
+        "navigationBarTitleText": "食材配比"
       }
     },
     {
@@ -31,39 +31,21 @@
       }
     }
   ],
-  "subPackages": [
-    {
-      "root": "subpackages/journal",
-      "pages": []
-    },
-    {
-      "root": "subpackages/analytics",
-      "pages": []
-    }
-  ],
   "globalStyle": {
     "navigationBarTextStyle": "black",
     "navigationBarTitleText": "晚饭吃啥",
-    "navigationBarBackgroundColor": "#F7F7F5",
-    "backgroundColor": "#F7F7F5"
+    "navigationBarBackgroundColor": "#F5F7F6",
+    "backgroundColor": "#F5F7F6"
   },
   "tabBar": {
-    "color": "#8E8E93",
-    "selectedColor": "#1F1F1F",
+    "color": "#94A3B8",
+    "selectedColor": "#16A34A",
     "backgroundColor": "#FFFFFF",
-    "borderStyle": "black",
+    "borderStyle": "white",
     "list": [
       {
         "pagePath": "pages/index/index",
-        "text": "吃啥"
-      },
-      {
-        "pagePath": "pages/fridge/index",
-        "text": "我的冰箱"
-      },
-      {
-        "pagePath": "pages/cooking/index",
-        "text": "做菜"
+        "text": "菜单"
       },
       {
         "pagePath": "pages/grocery/index",

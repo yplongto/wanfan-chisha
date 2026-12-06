@@ -9,10 +9,10 @@ onLaunch(() => {
 </script>
 
 <style>
-/* 晚饭吃啥 V1.0 全局烹饪美学色板与 iOS/Android 安全区底座 */
+/* 全局色板与安全区 */
 page {
-  background-color: #faf8f4;
-  color: #1c1917;
+  background-color: #f5f7f6;
+  color: #1e293b;
   font-size: 28rpx;
   line-height: 1.55;
   font-family: -apple-system, BlinkMacSystemFont, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif;
@@ -29,8 +29,8 @@ page {
   border-radius: 24rpx;
   padding: 28rpx;
   margin-bottom: 24rpx;
-  border: 1rpx solid #ece8df;
-  box-shadow: 0 6rpx 24rpx rgba(28, 25, 23, 0.04);
+  border: 1rpx solid #e6ece8;
+  box-shadow: 0 4rpx 16rpx rgba(30, 41, 59, 0.03);
 }
 
 .row-between {
@@ -47,7 +47,7 @@ page {
 }
 
 .btn-primary {
-  background: #d65a31;
+  background: #2f855a;
   color: #ffffff;
   border-radius: 999rpx;
   font-weight: 600;
@@ -57,8 +57,8 @@ page {
 }
 
 .btn-secondary {
-  background: #f3efe6;
-  color: #1c1917;
+  background: #eff5f1;
+  color: #1e293b;
   border-radius: 999rpx;
   font-weight: 600;
   font-size: 26rpx;
@@ -67,7 +67,7 @@ page {
 }
 
 .btn-sage {
-  background: #2d6a4f;
+  background: #2f855a;
   color: #ffffff;
   border-radius: 999rpx;
   font-weight: 600;
@@ -79,11 +79,11 @@ page {
 .section-title {
   font-size: 31rpx;
   font-weight: 700;
-  color: #1c1917;
+  color: #1e293b;
 }
 
 .muted-text {
   font-size: 24rpx;
-  color: #78716c;
+  color: #64748b;
 }
 </style>

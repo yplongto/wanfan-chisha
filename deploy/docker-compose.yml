@@ -1,33 +1,63 @@
 name: wanfan-chisha
 
 services:
+  sqlite-volume-init:
+    image: python:3.12-slim
+    # 旧镜像以 root 写入；迁移目录及 SQLite 文件的属主，保留历史数据。
+    user: "0:0"
+    network_mode: none
+    command: ["chown", "-hR", "10001:10001", "/app/data"]
+    volumes:
+      - app_data:/app/data
+
   wanfan-chisha-api:
     build:
       context: ..
       dockerfile: deploy/Dockerfile
     image: wanfan-chisha-api:v1.0
     container_name: wanfan-chisha-api
+    # 本地 H5 使用请求头传递身份，仅发布到回环地址。
     ports:
-      - "${PORT:-8000}:8000"
-    env_file:
-      - path: ../.env
-        required: false
+      - "127.0.0.1:${PORT:-8000}:8000"
+    # 可从 shell 或 compose --env-file .env 注入。此处只传递应用读取的变量。
+    # 镜像中的 Uvicorn 默认使用空的 FORWARDED_ALLOW_IPS 信任列表。
     environment:
-      APP_ENV: ${APP_ENV:-production}
-      PORT: 8000
+      # 固定在命名卷内，数据库与 WAL 文件一起持久化。
       DB_PATH: /app/data/wanfan_chisha.db
-      LLM_PROVIDER: ${LLM_PROVIDER:-deepseek}
-      LLM_BASE_URL: ${LLM_BASE_URL:-https://api.deepseek.com/v1}
+      # 高德 Web 服务 Key 优先，AMAP_API_KEY 为兼容名称。
+      AMAP_WEB_SERVICE_KEY: ${AMAP_WEB_SERVICE_KEY:-}
+      AMAP_API_KEY: ${AMAP_API_KEY:-}
+      # 留空使用应用选定的供应商和预设。供应商 Key 优先于通用 Key。
+      LLM_PROVIDER: ${LLM_PROVIDER:-}
+      LLM_FAILOVER_CHAIN: ${LLM_FAILOVER_CHAIN:-}
+      LLM_BASE_URL: ${LLM_BASE_URL:-}
+      LLM_FAST_MODEL: ${LLM_FAST_MODEL:-}
+      LLM_VISION_MODEL: ${LLM_VISION_MODEL:-}
       LLM_API_KEY: ${LLM_API_KEY:-}
-      LLM_FAST_MODEL: ${LLM_FAST_MODEL:-deepseek-chat}
-      LLM_VISION_MODEL: ${LLM_VISION_MODEL:-qwen-vl-plus}
-      LLM_TIMEOUT_SECONDS: ${LLM_TIMEOUT_SECONDS:-10}
-      XIAOXIANG_WX_APPID: ${XIAOXIANG_WX_APPID:-wx9fe2a6e64c9b2e13}
-      DINGDONG_WX_APPID: ${DINGDONG_WX_APPID:-wx1e113254eda17715}
+      # 使用号池时设置容器可达的 URL；未设置时由应用提供预设值。
+      AGY_POOL_BASE_URL:
+      AGY_POOL_MODEL:
+      AGY_POOL_API_KEY: ${AGY_POOL_API_KEY:-}
+      CODEX_POOL_BASE_URL:
+      CODEX_POOL_MODEL:
+      CODEX_POOL_API_KEY: ${CODEX_POOL_API_KEY:-}
+      DEEPSEEK_API_KEY: ${DEEPSEEK_API_KEY:-}
+      QWEN_API_KEY: ${QWEN_API_KEY:-}
+      DASHSCOPE_API_KEY: ${DASHSCOPE_API_KEY:-}
+      DOUBAO_API_KEY: ${DOUBAO_API_KEY:-}
+      ARK_API_KEY: ${ARK_API_KEY:-}
+      ZHIPU_API_KEY: ${ZHIPU_API_KEY:-}
+      KIMI_API_KEY: ${KIMI_API_KEY:-}
+      MOONSHOT_API_KEY: ${MOONSHOT_API_KEY:-}
+      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+      OLLAMA_API_KEY: ${OLLAMA_API_KEY:-}
     volumes:
       - app_data:/app/data
+    depends_on:
+      sqlite-volume-init:
+        condition: service_completed_successfully
     healthcheck:
-      test: ["CMD", "python3", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health')"]
+      test: ["CMD", "python3", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=3)"]
       interval: 20s
       timeout: 5s
       retries: 3
@@ -35,12 +65,12 @@ services:
     restart: unless-stopped
 
   nginx:
-    image: nginx:1.27-alpine
+    image: nginx:1.30.8-alpine
     container_name: wanfan-chisha-gateway
     profiles:
       - gateway
     ports:
-      - "${GATEWAY_PORT:-80}:80"
+      - "127.0.0.1:${GATEWAY_PORT:-80}:80"
     volumes:
       - ./nginx.conf:/etc/nginx/conf.d/default.conf:ro
     depends_on:

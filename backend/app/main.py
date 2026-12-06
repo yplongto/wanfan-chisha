@@ -1,63 +1,169 @@
 from __future__ import annotations
 
+import base64
+import binascii
+import hmac
+import logging
 import os
+import sqlite3
 import time
+from collections import Counter, defaultdict
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
+from unicodedata import category
 
-from fastapi import FastAPI, HTTPException, Query, Request
+from fastapi import APIRouter, Depends, FastAPI, HTTPException, Query, Request
+from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
+from pydantic import Field
 
+from app.collector import CHINA_CITIES, resolve_location_context, search_location_pois, search_nearby_markets, sync_live_market_prices, sync_open_recipe_sources
 from app.engine import (
     SCENE_PRESETS,
+    LocatedSwapDishRequest as EngineLocatedSwapDishRequest,
+    _dietary_tags,
+    _dish_value,
+    _estimate_dish_protein,
+    _grocery_stock,
+    _load_seed_recipes,
+    _matches_dietary_goal,
+    _recipe_catalog,
+    _scale_recipe,
+    _shopping_prices,
+    _social_ratings,
+    _source_label,
+    _take_fridge_stock,
+    best_value_dishes,
+    build_city_price_index,
+    build_frequent_grocery_items,
+    build_price_radar,
+    build_recipe_detail,
     build_timeline,
+    compare_dish_across_platforms,
+    describe_default_menu,
+    draw_blind_box,
+    find_budget_swaps,
     generate_plan,
     get_all_recipes,
+    get_cpi_metadata,
+    get_seasonal_highlights,
     merge_grocery,
+    optimize_meal_budget,
+    rate_recipe,
     scale_recipe,
     swap_dish,
 )
 from app.llm import LLMOrchestrator
+from app.pricing import SHOPPING_PLATFORMS, _unit_info, build_agent_cart_export, parse_receipt_text
 from app.schemas import (
+    AMapConfigStatus,
+    AMapConfigUpdate,
+    AgentCartTaskExport,
+    AgentCartTaskRequest,
     AIChefAskRequest,
     AIChefAskResponse,
     AIFridgeRecipeRequest,
     AIFridgeRecipeResponse,
     AIInspireRequest,
     AIInspireResponse,
+    BatchPriceCalibrationRequest,
+    BatchPriceCalibrationResponse,
+    BestValueDishesResponse,
+    BlindBoxRequest,
+    BlindBoxResponse,
+    BudgetSwapResponse,
+    CityPriceIndexResponse,
+    CityProfile,
     CookingLog,
     CookingLogCreate,
     CookingLogSummary,
+    DailySavingsPoint,
+    DietaryGoal,
     DishCategory,
+    DishCompareRequest,
+    DishCompareResponse,
+    DynamicDataStatus,
+    DynamicSyncResponse,
+    FavoriteRecipeItem,
+    FavoriteUpsertRequest,
+    FrequentGroceryResponse,
     FridgeBatchResponse,
+    FridgeBatchUpsertRequest,
+    FridgeBatchUpsertResponse,
     FridgeItem,
     FridgeItemCreate,
     FridgeItemPatch,
     FridgeScanImageRequest,
     FridgeTextParseRequest,
+    GroceryCheckinRequest,
     GroceryListRequest,
     GroceryListResponse,
     LLMConfigStatus,
     LLMConfigUpdate,
+    LocationContextResponse,
+    LocationPOIItem,
+    MealBudgetOptimizeRequest,
+    MealBudgetOptimizeResponse,
     MealPlanRequest,
     MealPlanResponse,
+    MenuCreateRequest,
+    MenuDetail,
+    MenuDishAddRequest,
+    MenuDishEntry,
+    MenuDishSwapRequest,
+    MenuDishVoteRequest,
+    MenuJoinRequest,
+    MenuSummary,
+    MenuUpdateRequest,
+    NearbyMarketItem,
     OrchestratedTimelineResponse,
     PlannedDish,
+    PriceObservation,
+    PriceObservationCreate,
+    PriceRadarResponse,
+    PrivateRecipeCreate,
+    ProfileDataClearRequest,
+    ProfileDataClearResponse,
+    ReceiptParseRequest,
+    ReceiptParseResponse,
     Recipe,
+    RecipeDetailResponse,
+    RecipeNoteImportRequest,
+    RecipeNoteImportResponse,
+    RecipeSortBy,
+    RecommendSourceId,
+    RecommendationSource,
     RuntimeMetrics,
+    SavedBasketCreate,
+    SavedBasketItem,
+    SavingsReportResponse,
     ScenePreset,
+    SeasonalHighlightsResponse,
     SourceType,
     SwapDishRequest,
+    SyncDataRequest,
     TimelineRequest,
+    TopCookedDish,
     UserPreferences,
 )
-from app.store import Store
+from app.store import (
+    CustomRecipePermissionError, FridgeItemValidationError, MenuConflictError, MenuError, MenuNotFoundError,
+    MenuPermissionError, MenuSnapshot, MenuValidationError, Store,
+)
 
 APP_DIR = Path(__file__).resolve().parent
 STATIC_DIR = APP_DIR / "static"
 BOOT_TIME = time.monotonic()
+_IDENTITY_REQUIRED_PATHS = (
+    "/api/v1/fridge", "/api/v1/favorites", "/api/v1/menus", "/api/v1/recipes/private", "/api/v1/recipes/import-note",
+    "/api/v1/preferences", "/api/v1/prices/calibrations", "/api/v1/prices/calibrate", "/api/v1/prices/trends", "/api/v1/prices/receipt-parse",
+    "/api/v1/cooking-logs", "/api/v1/logs", "/api/v1/analytics/savings-report", "/api/v1/baskets", "/api/v1/profile/data",
+    "/api/v1/grocery/frequent-items", "/api/v1/grocery/checkin-fridge", "/api/v1/ai/fridge-recipe", "/api/v1/data/sync",
+)
 
 app = FastAPI(
     title="晚饭吃啥 (wanfan-chisha) 智能家庭餐饮决策与大模型调度 API",
@@ -75,6 +181,8 @@ app.add_middleware(
 
 app.state.store = None
 app.state.llm = None
+app.state.affiliate_price_adapter = None
+app.state.collector_transport = None
 app.state.total_requests = 0
 app.state.error_requests = 0
 app.state.total_latency_ms = 0.0
@@ -87,27 +195,60 @@ def _current_db_path() -> str:
     )
 
 
-def get_runtime(request: Request) -> tuple[Store, LLMOrchestrator, str]:
+def _get_store(request: Request) -> Store:
     target_db = _current_db_path()
     store: Store | None = request.app.state.store
     if store is None or store.db_path != target_db:
+        new_store = Store(target_db)
         if store is not None:
             store.close()
-        store = Store(target_db)
-        request.app.state.store = store
+        request.app.state.store = store = new_store
+        request.app.state.llm = None
+    return store
+
+
+def get_runtime(request: Request, *, menu_id: str | None = None) -> tuple[Store, LLMOrchestrator, str]:
+    store = _get_store(request)
+    if request.app.state.llm is None:
         request.app.state.llm = LLMOrchestrator(store=store)
-    elif request.app.state.llm is None:
-        request.app.state.llm = LLMOrchestrator(store=store)
-    openid = getattr(request.state, "openid", None) or request.headers.get("x-wx-openid", "dev_local_openid")
+    openid = request.state.openid
+    store.set_recipe_catalog_scope(openid, menu_id if menu_id is not None else request.path_params.get("menu_id"))
     return store, request.app.state.llm, openid
+
+
+def _auth_required() -> bool:
+    return os.getenv("WANFAN_REQUIRE_AUTH", "").strip().casefold() in {"true", "1"}
+
+
+def _require_admin(request: Request) -> None:
+    token = os.getenv("WANFAN_ADMIN_TOKEN", "")
+    require_auth = _auth_required()
+    authorized = hmac.compare_digest(request.headers.get("X-Admin-Token", "").encode(), token.encode()) if token else not require_auth
+    if not authorized:
+        raise HTTPException(status_code=403, detail="无权修改全局配置")
+    if require_auth and not request.state.openid:
+        raise HTTPException(status_code=401, detail="请先登录")
 
 
 @app.middleware("http")
 async def observability_and_identity_middleware(request: Request, call_next):
     t0 = time.perf_counter()
-    request.state.openid = request.headers.get("x-wx-openid", "dev_local_openid")
+    require_auth = _auth_required()
+    raw_openid = request.headers.get("x-wx-openid", "")
+    if require_auth and raw_openid:
+        gateway_token = os.getenv("WANFAN_TRUSTED_GATEWAY_TOKEN") or os.getenv("WANFAN_GATEWAY_SECRET")
+        if gateway_token and not hmac.compare_digest(request.headers.get("X-Gateway-Token", "").encode(), gateway_token.encode()):
+            raw_openid = ""
+    clean_openid = "".join(char for char in raw_openid if category(char) != "Cc").strip()[:128]
+    request.state.openid = clean_openid or ("" if require_auth else "dev_local_openid")
     try:
-        response = await call_next(request)
+        path = request.url.path.rstrip("/")
+        if require_auth and not clean_openid and request.method != "OPTIONS" and any(
+            path == prefix or path.startswith(prefix + "/") for prefix in _IDENTITY_REQUIRED_PATHS
+        ):
+            response = JSONResponse(status_code=401, content={"detail": "请先登录"})
+        else:
+            response = await call_next(request)
     except Exception:
         request.app.state.total_requests += 1
         request.app.state.error_requests += 1
@@ -120,9 +261,28 @@ async def observability_and_identity_middleware(request: Request, call_next):
         request.app.state.error_requests += 1
     request.app.state.total_latency_ms += elapsed_ms
 
-    response.headers["X-User-OpenID-Mode"] = "cloudrun" if "x-wx-openid" in request.headers else "local-dev"
+    response.headers["X-User-OpenID-Mode"] = "cloudrun" if clean_openid else ("anonymous" if require_auth else "local-dev")
     response.headers["X-Process-Time-Ms"] = f"{elapsed_ms:.2f}"
     return response
+
+
+@app.exception_handler(RequestValidationError)
+async def handle_request_validation_error(request: Request, exc: RequestValidationError) -> JSONResponse:
+    detail = []
+    for error in exc.errors():
+        loc = error["loc"]
+        # Pydantic includes user-supplied mapping keys in error locations.
+        if len(loc) > 2 and loc[0] == "body":
+            field = loc[1]
+            if field in {"ingredient_substitutions", "recipe_day_map"} or (field == "platform_coupons" and loc[2] not in SHOPPING_PLATFORMS):
+                loc = loc[:2]
+        detail.append({"loc": loc, "msg": error["msg"], "type": error["type"]})
+    return JSONResponse(status_code=422, content={"detail": detail})
+
+
+@app.exception_handler(CustomRecipePermissionError)
+async def handle_custom_recipe_permission_error(request: Request, exc: CustomRecipePermissionError) -> JSONResponse:
+    return JSONResponse(status_code=403, content={"detail": str(exc)})
 
 
 if STATIC_DIR.exists():
@@ -139,6 +299,10 @@ def serve_root():
 
 @app.get("/health", tags=["System"])
 def health_check(request: Request) -> dict[str, str]:
+    try:
+        _get_store(request).check_readable()
+    except (OSError, sqlite3.Error) as exc:
+        raise HTTPException(status_code=503, detail="SQLite 存储暂不可用") from exc
     return {
         "status": "ok",
         "service": "wanfan-chisha-backend",
@@ -158,7 +322,7 @@ def get_metrics(request: Request) -> RuntimeMetrics:
         total_requests=total_req,
         error_requests=int(request.app.state.error_requests),
         avg_latency_ms=avg_lat,
-        recipe_count=len(get_all_recipes(store)),
+        recipe_count=len(_recipe_catalog(store)),
         cooking_logs_count=store.count_all_cooking_logs(),
         llm_stats=llm.get_stats(),
     )
@@ -167,54 +331,101 @@ def get_metrics(request: Request) -> RuntimeMetrics:
 # ==================== 我的冰箱 (My Fridge) ====================
 
 @app.get("/api/v1/fridge", response_model=list[FridgeItem], tags=["My Fridge"])
-def list_fridge(request: Request) -> list[FridgeItem]:
+def list_fridge(request: Request, menu_id: str | None = Query(default=None)) -> list[FridgeItem]:
     store, _, openid = get_runtime(request)
-    return store.list_fridge_items(openid)
+    return store.list_fridge_items(openid, menu_id=menu_id)
 
 
 @app.post("/api/v1/fridge", response_model=FridgeItem, tags=["My Fridge"])
-def add_fridge_item(item_in: FridgeItemCreate, request: Request) -> FridgeItem:
+def add_fridge_item(item_in: FridgeItemCreate, request: Request, menu_id: str | None = Query(default=None)) -> FridgeItem:
     store, _, openid = get_runtime(request)
-    return store.upsert_fridge_item(openid, item_in)
+    return store.upsert_fridge_item(openid, item_in, menu_id=menu_id)
+
+
+@app.post("/api/v1/fridge/batch", response_model=FridgeBatchUpsertResponse, tags=["My Fridge"])
+def add_fridge_batch(req: FridgeBatchUpsertRequest, request: Request) -> FridgeBatchUpsertResponse:
+    store, _, openid = get_runtime(request)
+    added, items = store.upsert_fridge_batch(openid, req.items)
+    return FridgeBatchUpsertResponse(added_count=len(added), items=items)
 
 
 @app.patch("/api/v1/fridge/{item_id}", response_model=FridgeItem | None, tags=["My Fridge"])
-def update_fridge_item(item_id: int, patch: FridgeItemPatch, request: Request) -> FridgeItem | None:
+@app.put("/api/v1/fridge/{item_id}", response_model=FridgeItem | None, include_in_schema=False)
+def update_fridge_item(item_id: int, patch: FridgeItemPatch, request: Request, menu_id: str | None = Query(default=None)) -> FridgeItem | None:
     store, _, openid = get_runtime(request)
-    return store.patch_fridge_item(openid, item_id, patch)
+    return store.patch_fridge_item(openid, item_id, patch, menu_id=menu_id)
 
 
 @app.delete("/api/v1/fridge/{item_id}", tags=["My Fridge"])
-def remove_fridge_item(item_id: int, request: Request) -> dict[str, bool]:
+def remove_fridge_item(item_id: int, request: Request, menu_id: str | None = Query(default=None)) -> dict[str, bool]:
     store, _, openid = get_runtime(request)
-    deleted = store.delete_fridge_item(openid, item_id)
+    deleted = store.delete_fridge_item(openid, item_id, menu_id=menu_id)
     if not deleted:
         raise HTTPException(status_code=404, detail="冰箱中未找到该食材")
     return {"ok": True}
 
 
 @app.post("/api/v1/fridge/quick-text", response_model=FridgeBatchResponse, tags=["My Fridge"])
-def add_fridge_by_text(req: FridgeTextParseRequest, request: Request) -> FridgeBatchResponse:
+def add_fridge_by_text(req: FridgeTextParseRequest, request: Request, menu_id: str | None = Query(default=None)) -> FridgeBatchResponse:
     store, llm, openid = get_runtime(request)
+    menu_id = menu_id if menu_id is not None else req.menu_id
     parsed = llm.parse_fridge_text(req.text)
-    added = [store.upsert_fridge_item(openid, p) for p in parsed]
-    all_items = store.list_fridge_items(openid)
+    added, items = store.upsert_fridge_batch(openid, [p.model_copy(update={"nickname": req.nickname}) for p in parsed], menu_id=menu_id)
     return FridgeBatchResponse(
         added=added,
-        items=all_items,
+        items=items,
         dispatch_mode="rule_parser",
         message=f"已录入 {len(added)} 项食材" if added else "未能识别出食材名称，请按‘番茄 3颗’格式输入",
     )
 
 
+def _validated_image_data_uri(image_base64: str | None) -> str | None:
+    payload = (image_base64 or "").strip()
+    declared_type = None
+    if payload[:5].lower() == "data:":
+        header, _, payload = payload.partition(",")
+        declared_type, suffix, remainder = header[5:].lower().partition(";base64")
+        if not suffix or remainder:
+            return None
+    try:
+        image = base64.b64decode(payload, validate=True)
+    except (binascii.Error, ValueError):
+        return None
+    if image.startswith(b"\xff\xd8\xff"):
+        mime_type = "image/jpeg"
+    elif image.startswith(b"\x89PNG\r\n\x1a\n"):
+        mime_type = "image/png"
+    elif image.startswith((b"GIF87a", b"GIF89a")):
+        mime_type = "image/gif"
+    elif image.startswith(b"RIFF") and image[8:12] == b"WEBP":
+        mime_type = "image/webp"
+    else:
+        return None
+    if declared_type is not None and declared_type != mime_type and (declared_type, mime_type) != ("image/jpg", "image/jpeg"):
+        return None
+    return f"data:{mime_type};base64,{payload}"
+
+
 @app.post("/api/v1/fridge/scan-image", response_model=FridgeBatchResponse, tags=["My Fridge"])
-def scan_fridge_photo(req: FridgeScanImageRequest, request: Request) -> FridgeBatchResponse:
+def scan_fridge_photo(req: FridgeScanImageRequest, request: Request, menu_id: str | None = Query(default=None)) -> FridgeBatchResponse:
     store, llm, openid = get_runtime(request)
-    parsed, msg, mode = llm.scan_fridge_image(req.image_base64, req.note, store)
-    added = [store.upsert_fridge_item(openid, p) for p in parsed] if req.auto_save else []
+    menu_id = menu_id if menu_id is not None else req.menu_id
+    if menu_id is not None:
+        store.is_default_menu(menu_id, openid)
+    image = _validated_image_data_uri(req.image_base64)
+    if image is None:
+        return FridgeBatchResponse(added=[], items=[], dispatch_mode="smart_fallback", message="未收到有效图片，请重新拍照或手动录入")
+    parsed, msg, mode = llm.scan_fridge_image(image, req.note)
+    if not parsed or mode != "live_llm":
+        return FridgeBatchResponse(added=[], items=[], dispatch_mode=mode, message=msg)
+    if req.auto_save:
+        incoming = [p.model_copy(update={"nickname": req.nickname}) for p in parsed]
+        added, items = store.upsert_fridge_batch(openid, incoming, menu_id=menu_id)
+    else:
+        added, items = [], store.list_fridge_items(openid, menu_id=menu_id)
     return FridgeBatchResponse(
         added=added,
-        items=store.list_fridge_items(openid),
+        items=items,
         dispatch_mode=mode,
         message=msg,
     )
@@ -227,17 +438,78 @@ def list_presets() -> list[ScenePreset]:
     return SCENE_PRESETS
 
 
+def _recipe_minutes(recipe: Recipe) -> float:
+    return sum(step.duration_minutes for step in recipe.steps)
+
+
+def _recipe_reference_cost(recipe: Recipe) -> float:
+    return sum(item.amount * item.ref_price_per_unit for item in recipe.ingredients if not item.is_pantry_staple)
+
+
+def _recipe_reference_cost_key(recipe: Recipe) -> tuple[bool, float]:
+    cost = _recipe_reference_cost(recipe)
+    return cost == 0, cost
+
+
+def _recipe_discovery_dish(recipe: Recipe, *, include_nutrition: bool) -> SimpleNamespace:
+    # Supply the engine's scoring inputs at base servings without building checkout quotes.
+    dish = SimpleNamespace(
+        name=recipe.name, category=recipe.category, catalog_category=recipe.catalog_category, flavor_tags=recipe.flavor_tags,
+        servings=recipe.base_servings, total_calories=recipe.calories_per_base_serving * recipe.base_servings,
+        total_time_minutes=round(_recipe_minutes(recipe), 1), prep_complexity=recipe.prep_complexity, cook_complexity=recipe.cook_complexity,
+        taste_score=recipe.taste_score, source_label=_source_label(recipe), source_url=recipe.source_url, estimated_protein_grams=0.0,
+    )
+    if include_nutrition:
+        dish.ingredients = []
+        for item in recipe.ingredients:
+            _, unit_factor = _unit_info(item.unit)
+            dish.ingredients.append(SimpleNamespace(
+                ingredient_id=item.ingredient_id, name=item.name, category=item.category, unit=item.unit,
+                scaled_amount=round(item.amount * unit_factor, 1) / unit_factor,
+            ))
+        dish.estimated_protein_grams = _estimate_dish_protein(dish)
+        dish.dietary_tags = _dietary_tags(dish)
+    return dish
+
+
+def _matches_recipe_source(dish: SimpleNamespace, source: RecommendSourceId) -> bool:
+    # The engine scores every dish for all three communities before adding any open-source provenance.
+    ratings = _social_ratings(dish)[:3]
+    best_score = max(rating.score for rating in ratings)
+    label = dish.source_label.strip()
+    return any(
+        rating.source == source and (label.startswith(rating.source_name) or rating.score == best_score >= 85)
+        for rating in ratings
+    )
+
+
 @app.get("/api/v1/recipes", response_model=list[Recipe], tags=["Recipes & Presets"])
 def list_recipes(
     request: Request,
     category: DishCategory | None = None,
     lunchbox_only: bool = False,
     q: str | None = None,
+    catalog_category: str | None = None,
+    limit: int | None = Query(default=None, ge=1, le=500),
+    source_type: SourceType | None = None,
+    max_minutes: int | None = Query(default=None, ge=1, le=240),
+    cuisine: str | None = None,
+    sort_by: RecipeSortBy = Query(default="default", description="high_protein 按菜谱基准份量的预估蛋白质克数降序排列"),
+    offset: int = Query(default=0, ge=0, le=5000),
+    max_cost: float | None = Query(default=None, gt=0, le=500, allow_inf_nan=False),
+    dietary_goal: DietaryGoal | None = Query(default=None),
+    recommend_source: RecommendSourceId | None = Query(default=None, description="匹配平台来源标签，或该平台预估推荐度为三平台最高（含并列）且至少 85 分"),
 ) -> list[Recipe]:
     store, _, _ = get_runtime(request)
-    recipes = get_all_recipes(store)
+    recipes = list(_recipe_catalog(store))
     if category is not None:
         recipes = [r for r in recipes if r.category == category]
+    if source_type is not None:
+        recipes = [r for r in recipes if r.source_type == source_type]
+    if catalog_category is not None:
+        recipes = [r for r in recipes if r.catalog_category == catalog_category.strip()]
+    if cuisine is not None:
+        recipes = [r for r in recipes if r.cuisine == cuisine.strip()]
     if lunchbox_only:
         recipes = [r for r in recipes if r.lunchbox_friendly]
     if q:
@@ -248,14 +520,219 @@ def list_recipes(
             or any(kw in t for t in r.flavor_tags)
             or any(kw in ing.name for ing in r.ingredients)
         ]
-    return recipes
+    if max_minutes is not None:
+        recipes = [r for r in recipes if r.steps and _recipe_minutes(r) <= max_minutes]
+    if max_cost is not None:
+        max_cost = round(max_cost, 2)
+        recipes = [r for r in recipes if 0 < (cost := _recipe_reference_cost(r)) and round(cost, 2) <= max_cost]
+
+    goal = dietary_goal or "all"
+    sort_by_protein = sort_by == "high_protein"
+    if goal != "all" or recommend_source is not None or sort_by_protein:
+        include_nutrition = goal not in {"all", "solo_quick"} or sort_by_protein
+        matches = []
+        for recipe in recipes:
+            dish = _recipe_discovery_dish(recipe, include_nutrition=include_nutrition)
+            if goal != "all" and not _matches_dietary_goal(dish, goal):
+                continue
+            if recommend_source is not None and not _matches_recipe_source(dish, recommend_source):
+                continue
+            matches.append((recipe, dish.estimated_protein_grams))
+        if sort_by_protein:
+            matches.sort(key=lambda match: match[1], reverse=True)
+        recipes = [recipe for recipe, _ in matches]
+
+    if sort_by == "fastest":
+        recipes.sort(key=_recipe_minutes)
+    elif sort_by == "tastiest":
+        recipes.sort(key=lambda recipe: recipe.taste_score, reverse=True)
+    elif sort_by == "cheapest":
+        recipes.sort(key=_recipe_reference_cost_key)
+    end = offset + limit if limit is not None else None
+    return [rate_recipe(recipe).model_copy(deep=True) for recipe in recipes[offset:end]]
+
+
+@app.get("/api/v1/recipes/best-value", response_model=BestValueDishesResponse, tags=["Recipes & Presets"])
+def api_best_value_dishes(
+    request: Request,
+    menu_id: str | None = Query(default=None),
+    servings: int = Query(default=2, ge=1, le=8),
+    budget_max: float | None = Query(default=None, ge=0, le=5000, allow_inf_nan=False, description="整道菜预计结算金额上限，含基础运费，0 表示无需采购"),
+    city: str | None = None,
+    district: str | None = None,
+    poi_name: str | None = None,
+    lat: float | None = Query(default=None, ge=-90.0, le=90.0, allow_inf_nan=False),
+    lng: float | None = Query(default=None, ge=-180.0, le=180.0, allow_inf_nan=False),
+    source_filter: RecommendationSource | None = Query(default=None, description="社区筛选保留预估推荐度至少 85 分的菜品，开源来源按菜谱出处筛选"),
+    limit: int = Query(default=12, ge=1, le=500),
+    dietary_goal: DietaryGoal = Query(default="all"),
+    seasonal_only: bool = Query(default=False),
+) -> BestValueDishesResponse:
+    store, _, openid = get_runtime(request, menu_id=menu_id)
+    req = GroceryListRequest(recipe_ids=[], menu_id=menu_id, servings=servings, city=city, district=district, poi_name=poi_name, lat=lat, lng=lng)
+    return best_value_dishes(
+        req, budget_max, source_filter, limit, store, openid, request.app.state.affiliate_price_adapter,
+        dietary_goal=dietary_goal, seasonal_only=seasonal_only,
+    )
+
+
+@app.get("/api/v1/seasonal/highlights", response_model=SeasonalHighlightsResponse, tags=["Recipes & Presets"])
+def api_seasonal_highlights(
+    request: Request,
+    menu_id: str | None = Query(default=None),
+    month: int | None = Query(default=None, ge=1, le=12),
+    servings: int = Query(default=2, ge=1, le=8),
+    city: str | None = None,
+    district: str | None = None,
+    poi_name: str | None = None,
+    lat: float | None = Query(default=None, ge=-90.0, le=90.0, allow_inf_nan=False),
+    lng: float | None = Query(default=None, ge=-180.0, le=180.0, allow_inf_nan=False),
+    limit: int = Query(default=8, ge=1, le=500),
+) -> SeasonalHighlightsResponse:
+    store, _, openid = get_runtime(request, menu_id=menu_id)
+    return get_seasonal_highlights(
+        month, servings, city, district, poi_name, lat, lng, limit, store, openid, affiliate_adapter=request.app.state.affiliate_price_adapter,
+        menu_id=menu_id,
+    )
+
+
+@app.post("/api/v1/recipes/{recipe_id}/compare", response_model=DishCompareResponse, tags=["Recipes & Presets"])
+def api_compare_dish(recipe_id: str, req: DishCompareRequest, request: Request) -> DishCompareResponse:
+    store, _, openid = get_runtime(request, menu_id=req.menu_id)
+    comparison = compare_dish_across_platforms(
+        recipe_id, req, store, openid, request.app.state.affiliate_price_adapter,
+    )
+    if comparison is None:
+        raise HTTPException(status_code=404, detail="未找到该菜谱")
+    return comparison
+
+
+@app.get("/api/v1/recipes/{recipe_id}/budget-swaps", response_model=BudgetSwapResponse, tags=["Recipes & Presets"])
+def api_budget_swaps(
+    recipe_id: str,
+    request: Request,
+    servings: int = Query(default=2, ge=1, le=8),
+    city: str | None = None,
+    district: str | None = None,
+    poi_name: str | None = None,
+    lat: float | None = Query(default=None, ge=-90.0, le=90.0, allow_inf_nan=False),
+    lng: float | None = Query(default=None, ge=-180.0, le=180.0, allow_inf_nan=False),
+    menu_id: str | None = None,
+    exclude_recipe_ids: str = "",
+    limit: int = Query(default=3, ge=1, le=6),
+) -> BudgetSwapResponse:
+    store, _, openid = get_runtime(request, menu_id=menu_id)
+    req = GroceryListRequest(recipe_ids=[], menu_id=menu_id, servings=servings, city=city, district=district, poi_name=poi_name, lat=lat, lng=lng)
+    exclusions = {recipe.strip() for recipe in exclude_recipe_ids.split(",") if recipe.strip()}
+    response = find_budget_swaps(
+        recipe_id, req, store, openid, exclude_recipe_ids=exclusions, limit=limit, affiliate_adapter=request.app.state.affiliate_price_adapter,
+    )
+    if response is None:
+        raise HTTPException(status_code=404, detail="未找到该菜谱")
+    return response
 
 
 @app.post("/api/v1/recipes/private", response_model=Recipe, tags=["Recipes & Presets"])
-def create_private_recipe(recipe: Recipe, request: Request) -> Recipe:
-    store, _, _ = get_runtime(request)
+def create_private_recipe(recipe: PrivateRecipeCreate, request: Request) -> Recipe:
+    store, _, openid = get_runtime(request)
     private_recipe = recipe.model_copy(update={"source_type": SourceType.PRIVATE})
-    return store.save_custom_recipe(private_recipe)
+    return store.save_custom_recipe(private_recipe, owner_openid=openid)
+
+
+@app.post("/api/v1/recipes/import-note", response_model=RecipeNoteImportResponse, tags=["Recipes & Presets"])
+def api_import_recipe_note(req: RecipeNoteImportRequest, request: Request) -> RecipeNoteImportResponse:
+    store, llm, openid = get_runtime(request)
+    try:
+        return llm.import_recipe_note(req, store, openid)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.get("/api/v1/recipes/private", response_model=list[Recipe], tags=["Recipes & Presets"])
+def list_private_recipes(request: Request) -> list[Recipe]:
+    store, _, openid = get_runtime(request)
+    return store.list_custom_recipes(openid)
+
+
+@app.delete("/api/v1/recipes/private/{recipe_id}", tags=["Recipes & Presets"])
+def delete_private_recipe(recipe_id: str, request: Request) -> dict[str, bool]:
+    store, _, openid = get_runtime(request)
+    if not store.delete_custom_recipe(recipe_id, openid):
+        raise HTTPException(status_code=404, detail="未找到该私房菜谱")
+    return {"ok": True}
+
+
+@app.get("/api/v1/recipes/{recipe_id}", response_model=RecipeDetailResponse, tags=["Recipes & Presets"])
+def api_recipe_detail(
+    recipe_id: str,
+    request: Request,
+    servings: int = Query(default=2, ge=1, le=8),
+    city: str | None = None,
+    menu_id: str | None = None,
+) -> RecipeDetailResponse:
+    store, _, openid = get_runtime(request, menu_id=menu_id)
+    detail = build_recipe_detail(recipe_id, servings, city, menu_id, openid, store)
+    if detail is None:
+        raise HTTPException(status_code=404, detail="未找到该菜谱")
+    return detail
+
+
+# ==================== Favorites ====================
+
+def _favorite_items(
+    store: Store, openid: str, favorites: list[tuple[sqlite3.Row, Recipe]], city: str | None = None,
+) -> list[FavoriteRecipeItem]:
+    if not favorites:
+        return []
+    req = GroceryListRequest(recipe_ids=[], city=city, pantry_ingredients=[])
+    with store.read_cache_snapshot():
+        fridge, pantry = _grocery_stock(req, store, openid)
+        prices = _shopping_prices(req, store, openid)
+        cooked_counts = store.get_cooked_recipe_counts(openid)
+
+    items = []
+    for favorite, recipe in favorites:
+        dish = _scale_recipe(recipe, req.servings, prices.city_factor, price_overrides=prices.overrides)
+        remaining_stock = {item.id: item.amount for item in fridge}
+        stocked = [_take_fridge_stock(ingredient, fridge, remaining_stock, pantry)[0] for ingredient in dish.ingredients]
+        value, _ = _dish_value(dish, stocked, prices, include_next_day=True)
+        items.append(FavoriteRecipeItem(
+            **dict(favorite), name=recipe.name, cuisine=recipe.cuisine, catalog_category=dish.catalog_category,
+            total_minutes=round(dish.total_time_minutes), cooked_count=cooked_counts.get(recipe.id, 0),
+            estimated_dish_cost=value.cheapest_dish_cost or 0.0, cheapest_platform_name=value.cheapest_platform_name,
+        ))
+    return items
+
+
+@app.get("/api/v1/favorites", response_model=list[FavoriteRecipeItem], tags=["Favorites"])
+def list_favorites(request: Request, city: str | None = None, signature_only: bool = False) -> list[FavoriteRecipeItem]:
+    store, _, openid = get_runtime(request)
+    rows = [row for row in store.list_favorites(openid) if not signature_only or row["is_signature"]]
+    if not rows:
+        return []
+    recipes = {recipe.id: recipe for recipe in _recipe_catalog(store)}
+    favorites = [(row, recipes[row["recipe_id"]]) for row in rows if row["recipe_id"] in recipes]
+    return _favorite_items(store, openid, favorites, city)
+
+
+@app.post("/api/v1/favorites/{recipe_id}", response_model=FavoriteRecipeItem, tags=["Favorites"])
+def upsert_favorite(recipe_id: str, req: FavoriteUpsertRequest, request: Request) -> FavoriteRecipeItem:
+    store, _, openid = get_runtime(request)
+    # Serialize visibility checks and writes with private recipe deletion.
+    with store._menu_transaction():
+        recipe = next((recipe for recipe in _recipe_catalog(store) if recipe.id == recipe_id), None)
+        if recipe is None:
+            raise HTTPException(status_code=404, detail="未找到该菜谱")
+        favorite = store.upsert_favorite(openid, recipe_id, req.is_signature, req.note)
+    return _favorite_items(store, openid, [(favorite, recipe)])[0]
+
+
+@app.delete("/api/v1/favorites/{recipe_id}", tags=["Favorites"])
+def delete_favorite(recipe_id: str, request: Request) -> dict[str, bool]:
+    store, _, openid = get_runtime(request)
+    if not store.delete_favorite(openid, recipe_id):
+        raise HTTPException(status_code=404, detail="未找到该收藏")
+    return {"ok": True}
 
 
 # ==================== Preferences & Location ====================
@@ -272,39 +749,131 @@ def update_user_preferences(prefs: UserPreferences, request: Request) -> UserPre
     return store.save_preferences(openid, prefs)
 
 
-@app.get("/api/v1/location/factor", tags=["Preferences"])
-@app.get("/api/v1/location/price-factor", include_in_schema=False)
+@app.delete("/api/v1/profile/data", response_model=ProfileDataClearResponse, tags=["Profile"])
+@app.post("/api/v1/profile/data/clear", response_model=ProfileDataClearResponse, tags=["Profile"])
+def clear_profile_data(request: Request, req: ProfileDataClearRequest | None = None) -> ProfileDataClearResponse:
+    if req is None or not req.confirm:
+        raise HTTPException(status_code=400, detail="请确认后再执行清除操作")
+    store, _, openid = get_runtime(request)
+    counts = store.clear_user_data(openid)
+    # Omit empty optional counts from the legacy response shape.
+    if counts["preferences"] == 0:
+        del counts["preferences"]
+    if request.method == "DELETE" and counts["favorites"] == 0:
+        del counts["favorites"]
+    return ProfileDataClearResponse(deleted_counts=counts)
+
+
+@app.get("/api/v1/location/cities", response_model=list[CityProfile], tags=["Preferences"])
+def list_location_cities() -> list[CityProfile]:
+    return list(CHINA_CITIES.values())
+
+
+@app.get("/api/v1/location/search-poi", response_model=list[LocationPOIItem], tags=["Preferences"])
+def search_location_poi(request: Request, keywords: str = Query(..., min_length=1, max_length=80), city: str | None = None) -> list[LocationPOIItem]:
+    store, _, _ = get_runtime(request)
+    return search_location_pois(keywords, city=city, store=store, transport=request.app.state.collector_transport)
+
+
+@app.get("/api/v1/location/nearby-markets", response_model=list[NearbyMarketItem], tags=["Preferences"])
+def list_nearby_markets(
+    request: Request,
+    lat: float | None = Query(default=None, ge=-90.0, le=90.0, allow_inf_nan=False),
+    lng: float | None = Query(default=None, ge=-180.0, le=180.0, allow_inf_nan=False),
+    city: str | None = None,
+    district: str | None = None,
+    radius: int = Query(default=3000, ge=500, le=10000),
+) -> list[NearbyMarketItem]:
+    store, _, _ = get_runtime(request)
+    return search_nearby_markets(lat, lng, city, district, radius, store=store, transport=request.app.state.collector_transport)
+
+
+@app.get("/api/v1/location/amap-config", response_model=AMapConfigStatus, tags=["Preferences"])
+def get_amap_config(request: Request) -> AMapConfigStatus:
+    store, _, _ = get_runtime(request)
+    key = store.get_amap_api_key()
+    if not key:
+        return AMapConfigStatus(has_api_key=False)
+    masked = f"{key[:4]}****{key[-4:]}" if len(key) > 8 else "****"
+    return AMapConfigStatus(has_api_key=True, masked_key=masked, provider_mode="amap_official")
+
+
+@app.put("/api/v1/location/amap-config", response_model=AMapConfigStatus, tags=["Preferences"], dependencies=[Depends(_require_admin)])
+def update_amap_config(req: AMapConfigUpdate, request: Request) -> AMapConfigStatus:
+    store, _, _ = get_runtime(request)
+    store.set_amap_api_key(req.api_key)
+    return get_amap_config(request)
+
+
+@app.get("/api/v1/location/factor", response_model=LocationContextResponse, tags=["Preferences"])
+@app.get("/api/v1/location/price-factor", response_model=LocationContextResponse, include_in_schema=False)
 def get_location_factor(
-    lat: float | None = Query(default=None),
-    lng: float | None = Query(default=None),
+    request: Request,
+    lat: float | None = Query(default=None, ge=-90.0, le=90.0, allow_inf_nan=False),
+    lng: float | None = Query(default=None, ge=-180.0, le=180.0, allow_inf_nan=False),
     city: str | None = Query(default=None),
-) -> dict[str, Any]:
-    city_name = "标准城市生活圈"
-    factor = 1.0
-    if city:
-        c = city.strip()
-        if any(k in c for k in ("上海", "深圳")):
-            city_name, factor = f"{c}核心生活圈", 1.18
-        elif "北京" in c:
-            city_name, factor = "北京市生活圈", 1.16
-        elif any(k in c for k in ("杭州", "广州", "苏州")):
-            city_name, factor = f"{c}生活圈", 1.10
-        elif any(k in c for k in ("成都", "重庆", "长沙", "武汉", "西安")):
-            city_name, factor = f"{c}生活圈", 0.92
-    elif lat is not None and lng is not None:
-        if 30.7 <= lat <= 31.9 and 120.8 <= lng <= 122.2:
-            city_name, factor = "上海生活圈", 1.18
-        elif 39.4 <= lat <= 41.1 and 115.4 <= lng <= 117.5:
-            city_name, factor = "北京生活圈", 1.16
-        elif 22.4 <= lat <= 22.9 and 113.7 <= lng <= 114.6:
-            city_name, factor = "深圳生活圈", 1.18
-        elif 22.9 <= lat <= 23.6 and 113.0 <= lng <= 113.8:
-            city_name, factor = "广州生活圈", 1.10
-        elif 29.8 <= lat <= 30.6 and 119.8 <= lng <= 120.6:
-            city_name, factor = "杭州生活圈", 1.12
-        elif 30.3 <= lat <= 31.0 and 103.7 <= lng <= 104.5:
-            city_name, factor = "成都生活圈", 0.92
-    return {"city_name": city_name, "city_factor": factor, "city_tier_factor": factor}
+    live: bool = Query(default=True),
+    poi_name: str | None = None,
+    district: str | None = None,
+) -> LocationContextResponse:
+    store, _, _ = get_runtime(request)
+    city_label = (city or "").strip()
+    public_city = city_label.casefold() in CHINA_CITIES or any(
+        city_label in (profile.name, f"{profile.name}市") for profile in CHINA_CITIES.values()
+    )
+    if public_city and lat is None and lng is None and not (poi_name or district):
+        # Known city-center weather remains available to all users.
+        store.set_recipe_catalog_scope("")
+    return resolve_location_context(
+        lat=lat, lng=lng, city=city, store=store, live_network=live, transport=request.app.state.collector_transport, poi_name=poi_name, district=district,
+    )
+
+
+@app.get("/api/v1/location/city-price-index", response_model=CityPriceIndexResponse, tags=["Preferences"])
+def get_city_price_index(
+    request: Request,
+    city: str | None = None,
+    district: str | None = None,
+    poi_name: str | None = None,
+    lat: float | None = Query(default=None, ge=-90, le=90, allow_inf_nan=False),
+    lng: float | None = Query(default=None, ge=-180, le=180, allow_inf_nan=False),
+) -> CityPriceIndexResponse:
+    store, _, openid = get_runtime(request)
+    return build_city_price_index(city, district, poi_name, lat, lng, openid, store)
+
+
+def _dynamic_data_status(store: Store) -> DynamicDataStatus:
+    recipes = _recipe_catalog(store)
+    cpi, period = get_cpi_metadata(store)
+    source_counts = store.count_synced_recipes_by_source()
+    return DynamicDataStatus(
+        total_recipes=len(recipes), seed_recipes=len(_load_seed_recipes()), synced_oss_recipes=sum(source_counts.values()),
+        private_recipes=len(store.list_custom_recipes()), category_counts=dict(Counter(recipe.catalog_category for recipe in recipes)),
+        source_counts=source_counts,
+        last_recipe_sync_at=store.last_recipe_sync_time(), market_benchmarks=store.list_market_snapshots(), cpi_yoy_pct=cpi,
+        cpi_period=period, last_market_sync_at=store.last_market_sync_time(),
+    )
+
+
+@app.get("/api/v1/data/status", response_model=DynamicDataStatus, tags=["Dynamic Data"])
+def get_dynamic_data_status(request: Request) -> DynamicDataStatus:
+    store, _, _ = get_runtime(request)
+    return _dynamic_data_status(store)
+
+
+@app.post("/api/v1/data/sync", response_model=DynamicSyncResponse, tags=["Dynamic Data"])
+def sync_dynamic_data(req: SyncDataRequest, request: Request) -> DynamicSyncResponse:
+    store, _, _ = get_runtime(request)
+    transport = request.app.state.collector_transport
+    synced = sync_open_recipe_sources(
+        store, max_recipes=req.max_recipes, categories=req.categories, sources=req.sources, transport=transport,
+    ) if req.sync_recipes else 0
+    market = sync_live_market_prices(store, transport=transport)[0] if req.sync_market else 0
+    status = _dynamic_data_status(store)
+    return DynamicSyncResponse(
+        synced_recipes_added_or_updated=synced, total_recipes=status.total_recipes, market_items_updated=market,
+        message=f"已更新 {synced} 道开源菜谱和 {market} 项行情数据。", status=status,
+    )
 
 
 # ==================== Meal Planning, Timeline & Grocery ====================
@@ -312,34 +881,404 @@ def get_location_factor(
 @app.post("/api/v1/plans/generate", response_model=MealPlanResponse, tags=["Core Engine"])
 @app.post("/api/v1/meal-plans/generate", response_model=MealPlanResponse, include_in_schema=False)
 def api_generate_plan(req: MealPlanRequest, request: Request) -> MealPlanResponse:
-    store, _, openid = get_runtime(request)
+    store, _, openid = get_runtime(request, menu_id=req.menu_id)
     return generate_plan(req, store, openid=openid)
+
+
+@app.post("/api/v1/plans/blind-box", response_model=BlindBoxResponse, tags=["Core Engine"])
+def api_draw_blind_box(req: BlindBoxRequest, request: Request) -> BlindBoxResponse:
+    store, _, openid = get_runtime(request, menu_id=req.menu_id)
+    return draw_blind_box(req, store, openid=openid, affiliate_adapter=request.app.state.affiliate_price_adapter)
+
+
+@app.post("/api/v1/plans/optimize-budget", response_model=MealBudgetOptimizeResponse, tags=["Core Engine"])
+def api_optimize_meal_budget(req: MealBudgetOptimizeRequest, request: Request) -> MealBudgetOptimizeResponse:
+    store, _, openid = get_runtime(request, menu_id=req.menu_id)
+    return optimize_meal_budget(req, openid, store, affiliate_adapter=request.app.state.affiliate_price_adapter)
+
+
+class LocatedSwapDishRequest(EngineLocatedSwapDishRequest):
+    lat: float | None = Field(default=None, ge=-90.0, le=90.0, allow_inf_nan=False)
+    lng: float | None = Field(default=None, ge=-180.0, le=180.0, allow_inf_nan=False)
 
 
 @app.post("/api/v1/plans/swap", response_model=PlannedDish, tags=["Core Engine"])
 @app.post("/api/v1/meal-plans/swap", response_model=PlannedDish, include_in_schema=False)
-def api_swap_dish(req: SwapDishRequest, request: Request) -> PlannedDish:
-    store, _, openid = get_runtime(request)
+def api_swap_dish(req: LocatedSwapDishRequest, request: Request) -> PlannedDish:
+    store, _, openid = get_runtime(request, menu_id=req.menu_id)
     return swap_dish(req, store, openid=openid)
 
 
 @app.post("/api/v1/timeline", response_model=OrchestratedTimelineResponse, tags=["Core Engine"])
 @app.post("/api/v1/cooking/timeline", response_model=OrchestratedTimelineResponse, include_in_schema=False)
 def api_build_timeline(req: TimelineRequest, request: Request) -> OrchestratedTimelineResponse:
-    store, _, _ = get_runtime(request)
+    store, _, openid = get_runtime(request, menu_id=req.menu_id)
+    if req.menu_id is not None:
+        store.is_default_menu(req.menu_id, openid)
     return build_timeline(req, store)
 
 
 @app.post("/api/v1/grocery", response_model=GroceryListResponse, tags=["Core Engine"])
+@app.post("/api/v1/grocery/list", response_model=GroceryListResponse, include_in_schema=False)
 @app.post("/api/v1/grocery-list/merge", response_model=GroceryListResponse, include_in_schema=False)
 def api_merge_grocery(req: GroceryListRequest, request: Request) -> GroceryListResponse:
+    store, _, openid = get_runtime(request, menu_id=req.menu_id)
+    return merge_grocery(req, store, openid=openid, affiliate_adapter=request.app.state.affiliate_price_adapter)
+
+
+@app.get("/api/v1/grocery/frequent-items", response_model=FrequentGroceryResponse, tags=["Core Engine"])
+def api_frequent_grocery_items(
+    request: Request,
+    city: str | None = None,
+    menu_id: str | None = None,
+    limit: int = Query(default=12, ge=1, le=24),
+) -> FrequentGroceryResponse:
+    store, _, openid = get_runtime(request, menu_id=menu_id)
+    return build_frequent_grocery_items(city, menu_id, openid, store, limit)
+
+
+@app.post("/api/v1/grocery/checkin-fridge", response_model=FridgeBatchResponse, tags=["Core Engine"])
+def api_grocery_checkin_fridge(req: GroceryCheckinRequest, request: Request) -> FridgeBatchResponse:
     store, _, openid = get_runtime(request)
-    return merge_grocery(req, store, openid=openid)
+    purchases = [FridgeItemCreate(**item.model_dump(), nickname=req.nickname) for item in req.items]
+    added, items = store.upsert_fridge_batch(openid, purchases, menu_id=req.menu_id)
+    destination = "菜单共享冰箱" if req.menu_id else "我的冰箱"
+    return FridgeBatchResponse(added=added, items=items, message=f"已将 {len(added)} 项已购食材放入{destination}")
+
+
+@app.post("/api/v1/grocery/export-agent-task", response_model=AgentCartTaskExport, tags=["Core Engine"])
+def api_export_agent_task(req: AgentCartTaskRequest, request: Request) -> AgentCartTaskExport:
+    quote_req = req.model_copy(update={"include_next_day": True}) if SHOPPING_PLATFORMS[req.target_platform].fulfillment_mode == "next_day_pickup" else req
+    grocery = api_merge_grocery(quote_req, request)
+    return build_agent_cart_export(req, grocery)
+
+
+# ==================== Collaborative Menus ====================
+
+menu_router = APIRouter(prefix="/api/v1/menus", tags=["Collaborative Menus"])
+
+_MENU_ERROR_STATUS = {
+    MenuNotFoundError: 404,
+    MenuPermissionError: 403,
+    MenuValidationError: 400,
+    FridgeItemValidationError: 422,
+    MenuConflictError: 409,
+}
+
+
+@app.exception_handler(MenuError)
+async def handle_menu_error(request: Request, exc: MenuError) -> JSONResponse:
+    return JSONResponse(status_code=_MENU_ERROR_STATUS[type(exc)], content={"detail": str(exc)})
+
+
+def _menu_recipe_catalog(store: Store) -> dict[str, Recipe]:
+    return {recipe.id: recipe for recipe in get_all_recipes(store)}
+
+
+def _menu_detail(store: Store, openid: str, snapshot: MenuSnapshot, recipes: dict[str, Recipe] | None = None) -> MenuDetail:
+    detail = MenuDetail(**snapshot.summary.model_dump(), members=snapshot.members, activities=snapshot.activities)
+    detail.fridge_items = store.list_fridge_items(openid, menu_id=detail.id)
+    detail.fridge_item_count = len(detail.fridge_items)
+    if not snapshot.dishes:
+        return detail
+
+    store.set_recipe_catalog_scope(openid, detail.id)
+    if recipes is None or any(entry["recipe_id"] not in recipes for entry in snapshot.dishes):
+        recipes = _menu_recipe_catalog(store)
+    servings = detail.servings
+    entries = [entry for entry in snapshot.dishes if entry["recipe_id"] in recipes]
+    selected = [recipes[entry["recipe_id"]] for entry in entries]
+    dishes = describe_default_menu(selected, servings, store, openid, list(recipes.values()), menu_id=detail.id, fridge_items=detail.fridge_items)
+    detail.dishes = [MenuDishEntry(**entry, dish=dish) for entry, dish in zip(entries, dishes)]
+    detail.dish_count = len(detail.dishes)
+
+    # Menu snapshots can contain more dishes than a client may submit to the timeline endpoint.
+    timeline_request = TimelineRequest.model_construct(recipe_ids=[entry.recipe_id for entry in detail.dishes], servings=servings)
+    timeline = build_timeline(timeline_request, store)
+    detail.total_estimated_cost = round(sum(entry.dish.estimated_dish_cost for entry in detail.dishes), 2)
+    detail.cost_per_person = round(detail.total_estimated_cost / servings, 2)
+    detail.total_calories = sum(entry.dish.total_calories for entry in detail.dishes)
+    detail.calories_per_person = round(detail.total_calories / servings)
+    detail.serial_time_minutes = timeline.serial_total_minutes
+    detail.orchestrated_time_minutes = timeline.orchestrated_total_minutes
+    detail.fridge_hits = list(dict.fromkeys(item for entry in detail.dishes for item in entry.dish.fridge_matched_items))
+    return detail
+
+
+@menu_router.get("", response_model=list[MenuSummary])
+def list_menus(request: Request) -> list[MenuSummary]:
+    store, _, openid = get_runtime(request)
+    menus = store.list_user_menus(openid)
+    if menus and menus[0].is_default and menus[0].my_role == "owner":
+        return menus
+    plan = generate_plan(MealPlanRequest(), store, openid=openid)
+    default_menu = MenuCreateRequest(
+        title="我的默认菜单", servings=plan.servings, recipe_ids=[dish.recipe_id for dish in plan.days[0].dishes],
+    )
+    store.ensure_default_menu(openid, default_menu, _menu_recipe_catalog(store))
+    return store.list_user_menus(openid)
+
+
+@menu_router.post("", response_model=MenuDetail)
+def create_menu(req: MenuCreateRequest, request: Request) -> MenuDetail:
+    store, _, openid = get_runtime(request)
+    recipes = _menu_recipe_catalog(store)
+    return _menu_detail(store, openid, store.create_menu(openid, req, recipes), recipes)
+
+
+@menu_router.post("/join", response_model=MenuDetail)
+def join_menu(req: MenuJoinRequest, request: Request) -> MenuDetail:
+    store, _, openid = get_runtime(request)
+    return _menu_detail(store, openid, store.join_menu(openid, req))
+
+
+@menu_router.get("/{menu_id}", response_model=MenuDetail)
+def get_menu(menu_id: str, request: Request) -> MenuDetail:
+    store, _, openid = get_runtime(request)
+    return _menu_detail(store, openid, store.get_user_menu(menu_id, openid))
+
+
+@menu_router.get("/{menu_id}/fridge", response_model=list[FridgeItem])
+def list_menu_fridge(menu_id: str, request: Request) -> list[FridgeItem]:
+    return list_fridge(request, menu_id=menu_id)
+
+
+@menu_router.post("/{menu_id}/fridge", response_model=FridgeItem)
+def add_menu_fridge_item(menu_id: str, item_in: FridgeItemCreate, request: Request) -> FridgeItem:
+    return add_fridge_item(item_in, request, menu_id=menu_id)
+
+
+@menu_router.post("/{menu_id}/fridge/batch", response_model=FridgeBatchUpsertResponse)
+def add_menu_fridge_batch(menu_id: str, req: FridgeBatchUpsertRequest, request: Request) -> FridgeBatchUpsertResponse:
+    store, _, openid = get_runtime(request, menu_id=menu_id)
+    added, items = store.upsert_fridge_batch(openid, req.items, menu_id=menu_id)
+    return FridgeBatchUpsertResponse(added_count=len(added), items=items)
+
+
+@menu_router.patch("/{menu_id}/fridge/{item_id}", response_model=FridgeItem | None)
+@menu_router.put("/{menu_id}/fridge/{item_id}", response_model=FridgeItem | None, include_in_schema=False)
+def update_menu_fridge_item(menu_id: str, item_id: int, patch: FridgeItemPatch, request: Request) -> FridgeItem | None:
+    return update_fridge_item(item_id, patch, request, menu_id=menu_id)
+
+
+@menu_router.delete("/{menu_id}/fridge/{item_id}")
+def remove_menu_fridge_item(menu_id: str, item_id: int, request: Request) -> dict[str, bool]:
+    return remove_fridge_item(item_id, request, menu_id=menu_id)
+
+
+@menu_router.post("/{menu_id}/fridge/quick-text", response_model=FridgeBatchResponse)
+def add_menu_fridge_by_text(menu_id: str, req: FridgeTextParseRequest, request: Request) -> FridgeBatchResponse:
+    return add_fridge_by_text(req, request, menu_id=menu_id)
+
+
+@menu_router.post("/{menu_id}/fridge/scan-image", response_model=FridgeBatchResponse)
+def scan_menu_fridge_photo(menu_id: str, req: FridgeScanImageRequest, request: Request) -> FridgeBatchResponse:
+    return scan_fridge_photo(req, request, menu_id=menu_id)
+
+
+@menu_router.patch("/{menu_id}", response_model=MenuDetail)
+@menu_router.put("/{menu_id}", response_model=MenuDetail, include_in_schema=False)
+def update_menu(menu_id: str, req: MenuUpdateRequest, request: Request) -> MenuDetail:
+    store, _, openid = get_runtime(request)
+    recipes = _menu_recipe_catalog(store)
+    return _menu_detail(store, openid, store.update_menu(menu_id, openid, req, recipes), recipes)
+
+
+@menu_router.delete("/{menu_id}", response_model=dict[str, bool])
+def delete_menu(menu_id: str, request: Request, expected_version: int | None = None) -> dict[str, bool]:
+    store, _, openid = get_runtime(request)
+    store.delete_menu(menu_id, openid, expected_version)
+    return {"ok": True}
+
+
+@menu_router.post("/{menu_id}/leave", response_model=dict[str, bool])
+def leave_menu(menu_id: str, request: Request, expected_version: int | None = None) -> dict[str, bool]:
+    store, _, openid = get_runtime(request)
+    store.leave_menu(menu_id, openid, expected_version)
+    return {"ok": True}
+
+
+@menu_router.delete("/{menu_id}/members/{member_openid}", response_model=MenuDetail)
+def remove_menu_member(menu_id: str, member_openid: str, request: Request, expected_version: int | None = None) -> MenuDetail:
+    store, _, openid = get_runtime(request)
+    return _menu_detail(store, openid, store.remove_menu_member(menu_id, openid, member_openid, expected_version))
+
+
+@menu_router.post("/{menu_id}/invite-code/reset", response_model=MenuDetail)
+def reset_menu_invite_code(menu_id: str, request: Request, expected_version: int | None = None) -> MenuDetail:
+    store, _, openid = get_runtime(request)
+    return _menu_detail(store, openid, store.reset_menu_invite_code(menu_id, openid, expected_version))
+
+
+@menu_router.post("/{menu_id}/dishes", response_model=MenuDetail)
+def add_menu_dish(menu_id: str, req: MenuDishAddRequest, request: Request) -> MenuDetail:
+    store, _, openid = get_runtime(request)
+    recipes = _menu_recipe_catalog(store)
+    return _menu_detail(store, openid, store.add_menu_dish(menu_id, openid, req, recipes), recipes)
+
+
+@menu_router.post("/{menu_id}/dishes/swap", response_model=MenuDetail)
+def swap_menu_dish(menu_id: str, req: MenuDishSwapRequest, request: Request) -> MenuDetail:
+    store, _, openid = get_runtime(request)
+    recipes = _menu_recipe_catalog(store)
+
+    def recommend(servings: int, existing_ids: list[str]) -> str:
+        swap = SwapDishRequest(
+            current_recipe_id=req.current_recipe_id, exclude_recipe_ids=existing_ids, servings=servings, lunchbox_only=req.lunchbox_only, menu_id=menu_id,
+        )
+        return swap_dish(swap, store, openid=openid).recipe_id
+
+    snapshot = store.swap_menu_dish(menu_id, openid, req, recipes, recommend)
+    return _menu_detail(store, openid, snapshot, recipes)
+
+
+@menu_router.delete("/{menu_id}/dishes/{recipe_id}", response_model=MenuDetail)
+def delete_menu_dish(menu_id: str, recipe_id: str, request: Request, expected_version: int | None = None) -> MenuDetail:
+    store, _, openid = get_runtime(request)
+    recipes = _menu_recipe_catalog(store)
+    return _menu_detail(store, openid, store.delete_menu_dish(menu_id, openid, recipe_id, recipes, expected_version), recipes)
+
+
+@menu_router.post("/{menu_id}/dishes/{recipe_id}/vote", response_model=MenuDetail)
+def vote_menu_dish(
+    menu_id: str, recipe_id: str, request: Request, req: MenuDishVoteRequest | None = None, expected_version: int | None = None,
+) -> MenuDetail:
+    store, _, openid = get_runtime(request)
+    recipes = _menu_recipe_catalog(store)
+    snapshot = store.vote_menu_dish(menu_id, openid, recipe_id, req or MenuDishVoteRequest(), recipes, expected_version)
+    return _menu_detail(store, openid, snapshot, recipes)
+
+
+app.include_router(menu_router)
+
+
+# ==================== Saved Baskets ====================
+
+_BUILTIN_BASKETS = (
+    SavedBasketItem(
+        id="builtin_budget_classics", name="💰 两人¥28下饭经典篮", servings=2,
+        recipe_ids=["oss_hongshaorou", "oss_shousibaocai", "oss_fanqiedoufujuntang"],
+        note="红烧肉配手撕包菜和番茄豆腐汤。", is_builtin=True,
+    ),
+    SavedBasketItem(
+        id="builtin_high_protein", name="💪 极省高蛋白健身篮", servings=2,
+        recipe_ids=["oss_gongbaojiding", "oss_mapodoufu", "oss_jiucaichaodan"],
+        note="鸡肉、豆腐和鸡蛋搭配，补充蛋白质。", is_builtin=True,
+    ),
+    SavedBasketItem(
+        id="builtin_quick_15m", name="⚡ 15分钟双人快手篮", servings=2,
+        recipe_ids=["priv_huotuichaofan", "oss_youmaicai"],
+        note="快手焖饭配蒜蓉油麦菜，适合工作日。", is_builtin=True,
+    ),
+)
+
+
+def _saved_basket_details(recipe_ids: list[str], servings: int, recipes: dict[str, Recipe]) -> dict[str, list[str] | float]:
+    # A saved basket can outlive a catalog recipe.
+    dishes = [scale_recipe(recipes[recipe_id], servings) for recipe_id in recipe_ids if recipe_id in recipes]
+    return {
+        "dish_names": [dish.name for dish in dishes],
+        "estimated_cost": round(sum((dish.estimated_dish_cost for dish in dishes), start=0.0), 2),
+    }
+
+
+@app.get("/api/v1/baskets", response_model=list[SavedBasketItem], tags=["Saved Baskets"])
+def list_baskets(request: Request) -> list[SavedBasketItem]:
+    store, _, openid = get_runtime(request)
+    recipes = {recipe.id: recipe for recipe in get_all_recipes(store)}
+    baskets = [*store.list_saved_baskets(openid), *_BUILTIN_BASKETS]
+    return [basket.model_copy(update=_saved_basket_details(basket.recipe_ids, basket.servings, recipes)) for basket in baskets]
+
+
+@app.post("/api/v1/baskets", response_model=SavedBasketItem, tags=["Saved Baskets"])
+def create_basket(req: SavedBasketCreate, request: Request) -> SavedBasketItem:
+    store, _, openid = get_runtime(request)
+    recipes = {recipe.id: recipe for recipe in get_all_recipes(store)}
+    for recipe_id in req.recipe_ids:
+        if recipe_id not in recipes:
+            raise HTTPException(status_code=400, detail=f"菜谱不存在：{recipe_id}")
+    details = _saved_basket_details(req.recipe_ids, req.servings, recipes)
+    return store.create_saved_basket(openid, req).model_copy(update=details)
+
+
+@app.delete("/api/v1/baskets/{basket_id}", tags=["Saved Baskets"])
+def delete_basket(basket_id: str, request: Request) -> dict[str, bool]:
+    if any(basket.id == basket_id for basket in _BUILTIN_BASKETS):
+        raise HTTPException(status_code=400, detail="内置菜篮不可删除")
+    store, _, openid = get_runtime(request)
+    if not store.delete_saved_basket(openid, basket_id):
+        raise HTTPException(status_code=404, detail="未找到该菜篮")
+    return {"ok": True}
+
+
+# ==================== Grocery Price Calibration ====================
+
+@app.get("/api/v1/prices/calibrations", response_model=list[PriceObservation], tags=["Prices"])
+def list_price_calibrations(request: Request) -> list[PriceObservation]:
+    store, _, openid = get_runtime(request)
+    return store.list_price_observations(openid)
+
+
+@app.get("/api/v1/prices/trends", response_model=list[PriceObservation], tags=["Prices"])
+def list_price_trends(request: Request, limit: int = Query(default=30, ge=1, le=100)) -> list[PriceObservation]:
+    store, _, openid = get_runtime(request)
+    return store.list_price_observations(openid, limit=limit)
+
+
+@app.get("/api/v1/prices/radar", response_model=PriceRadarResponse, tags=["Prices"])
+def get_price_radar(
+    request: Request, city: str | None = None, month: int | None = Query(default=None, ge=1, le=12), limit: int = Query(default=8, ge=1, le=16),
+) -> PriceRadarResponse:
+    store, _, openid = get_runtime(request)
+    return build_price_radar(city, openid, store, month=month, limit=limit)
+
+
+@app.post("/api/v1/prices/calibrations", response_model=PriceObservation, tags=["Prices"])
+@app.post("/api/v1/prices/calibrate", response_model=PriceObservation, include_in_schema=False)
+def save_price_calibration(obs: PriceObservationCreate, request: Request) -> PriceObservation:
+    store, _, openid = get_runtime(request)
+    return store.upsert_price_observation(openid, obs)
+
+
+@app.post("/api/v1/prices/calibrate/batch", response_model=BatchPriceCalibrationResponse, tags=["Prices"])
+def save_batch_price_calibrations(req: BatchPriceCalibrationRequest, request: Request) -> BatchPriceCalibrationResponse:
+    """保存用户实测包装价，沿用单条校准的用户和平台范围。单条保存失败时继续处理其他项。"""
+    store, _, openid = get_runtime(request)
+    saved = []
+    for index, item in enumerate(req.items):
+        try:
+            saved.append(store.upsert_price_observation(openid, item))
+        except (sqlite3.Error, ValueError) as exc:
+            logging.getLogger(__name__).warning("Price calibration failed at item %d (%s)", index, type(exc).__name__)
+    return BatchPriceCalibrationResponse(calibrated_count=len(saved), items=saved)
+
+
+@app.delete("/api/v1/prices/calibrations/{obs_id}", tags=["Prices"])
+def delete_price_calibration(obs_id: int, request: Request) -> dict[str, bool]:
+    store, _, openid = get_runtime(request)
+    if not store.delete_price_observation(openid, obs_id):
+        raise HTTPException(status_code=404, detail="未找到该价格校准记录")
+    return {"ok": True}
+
+
+@app.post("/api/v1/prices/receipt-parse", response_model=ReceiptParseResponse, tags=["Prices"])
+def api_parse_receipt(req: ReceiptParseRequest, request: Request) -> ReceiptParseResponse:
+    store, _, openid = get_runtime(request)
+    platform, parsed = parse_receipt_text(req.text, req.platform_id)
+    saved = store.upsert_price_observations(openid, parsed) if req.auto_save and parsed else []
+    message = f"已保存 {len(saved)} 项价格" if saved else f"识别出 {len(parsed)} 项价格，请核对后保存。"
+    if not parsed:
+        message = "未识别到食材价格，请提供品名、包装规格和实付金额。"
+    return ReceiptParseResponse(platform_id=platform, parsed=parsed, saved=saved, message=message)
 
 
 # ==================== Cooking Logs ====================
 
+_CHINA_TIME = timezone(timedelta(hours=8))
+
+
 @app.get("/api/v1/logs", response_model=CookingLogSummary, tags=["Cooking Logs"])
+@app.get("/api/v1/cooking-logs", response_model=CookingLogSummary, tags=["Cooking Logs"])
 def get_cooking_logs(request: Request) -> CookingLogSummary:
     store, _, openid = get_runtime(request)
     return store.get_cooking_summary(openid)
@@ -348,7 +1287,9 @@ def get_cooking_logs(request: Request) -> CookingLogSummary:
 @app.post("/api/v1/logs", response_model=CookingLog, tags=["Cooking Logs"])
 def add_cooking_log(log_in: CookingLogCreate, request: Request) -> CookingLog:
     store, _, openid = get_runtime(request)
-    if log_in.consume_fridge and log_in.recipe_ids:
+
+    def resolve_usages() -> list[tuple[str, float, str]]:
+        store.set_recipe_catalog_scope(openid, log_in.menu_id)
         by_id = {r.id: r for r in get_all_recipes(store)}
         usages: list[tuple[str, float, str]] = []
         for rid in log_in.recipe_ids:
@@ -357,9 +1298,77 @@ def add_cooking_log(log_in: CookingLogCreate, request: Request) -> CookingLog:
                 for si in scaled.ingredients:
                     if not si.is_pantry_staple:
                         usages.append((si.name, si.scaled_amount, si.unit))
-        if usages:
-            store.consume_fridge_ingredients(openid, usages)
-    return store.add_cooking_log(openid, log_in)
+        return usages
+
+    return store.add_cooking_log(openid, log_in, resolve_usages=resolve_usages if log_in.recipe_ids else None)
+
+
+@app.get("/api/v1/analytics/savings-report", response_model=SavingsReportResponse, tags=["Analytics"])
+def get_savings_report(request: Request, days: int = Query(default=7, ge=7, le=30)) -> SavingsReportResponse:
+    store, _, openid = get_runtime(request)
+    today = datetime.now(_CHINA_TIME).date()
+    chart_start = today - timedelta(days=days - 1)
+    month_dates = [today - timedelta(days=offset) for offset in range(29, -1, -1)]
+    points_by_date = {day: DailySavingsPoint(date=day.isoformat(), label=day.strftime("%m/%d")) for day in month_dates}
+    dish_ratings: dict[str, list[int]] = defaultdict(list)
+
+    # SQLite LIMIT -1 includes every check-in, even when the ledger's recent list is full.
+    for log in store.list_cooking_logs(openid, limit=-1):
+        logged_at = datetime.fromisoformat(log.created_at)
+        if logged_at.tzinfo is None:
+            logged_at = logged_at.replace(tzinfo=timezone.utc)
+        log_date = logged_at.astimezone(_CHINA_TIME).date()
+        point = points_by_date.get(log_date)
+        if point is None:
+            continue
+        # Match Store.get_cooking_summary's takeout estimate for logged meals.
+        takeout_cost = max(log.total_cost * 2.1, log.servings * 28.0)
+        point.meals += 1
+        point.self_cook_cost += log.total_cost
+        point.estimated_takeout_cost += takeout_cost
+        point.saved_amount += max(0.0, takeout_cost - log.total_cost)
+        if log_date >= chart_start:
+            for dish_name in set(log.dish_names):
+                dish_ratings[dish_name].append(log.rating)
+
+    month_points = list(points_by_date.values())
+    week_points = month_points[-7:]
+    chart_points = month_points[-days:]
+    weekly_meals = sum(point.meals for point in week_points)
+    weekly_saved = round(sum(point.saved_amount for point in week_points), 2)
+    chart_meals = sum(point.meals for point in chart_points)
+    chart_spent = sum(point.self_cook_cost for point in chart_points)
+
+    headline = "完成首顿开饭打卡，自动点亮你的 7 日省钱柱状图！"
+    if weekly_meals:
+        coffee_cups = int(weekly_saved // 30)
+        equivalent = f"相当于多赚 {coffee_cups} 杯精品咖啡！" if coffee_cups else "给咖啡基金添了一笔！"
+        headline = f"近 7 天自炊 {weekly_meals} 顿，比点外卖多省 ¥{weekly_saved:.2f}，{equivalent}"
+
+    top_dishes = sorted(dish_ratings.items(), key=lambda item: (-len(item[1]), item[0]))[:3]
+    return SavingsReportResponse(
+        days=days,
+        weekly_meals=weekly_meals,
+        weekly_spent=round(sum(point.self_cook_cost for point in week_points), 2),
+        weekly_saved=weekly_saved,
+        monthly_meals=sum(point.meals for point in month_points),
+        monthly_spent=round(sum(point.self_cook_cost for point in month_points), 2),
+        monthly_saved=round(sum(point.saved_amount for point in month_points), 2),
+        avg_cost_per_meal=round(chart_spent / chart_meals, 2) if chart_meals else 0.0,
+        fun_headline=headline,
+        daily_points=[
+            point.model_copy(update={
+                "self_cook_cost": round(point.self_cook_cost, 2),
+                "estimated_takeout_cost": round(point.estimated_takeout_cost, 2),
+                "saved_amount": round(point.saved_amount, 2),
+            })
+            for point in chart_points
+        ],
+        top_cooked_dishes=[
+            TopCookedDish(dish_name=name, count=len(ratings), avg_rating=round(sum(ratings) / len(ratings), 2))
+            for name, ratings in top_dishes
+        ],
+    )
 
 
 # ==================== LLM Gateway & AI Chef ====================
@@ -370,10 +1379,13 @@ def get_llm_config(request: Request) -> LLMConfigStatus:
     return llm.get_status()
 
 
-@app.put("/api/v1/llm/config", response_model=LLMConfigStatus, tags=["LLM Gateway"])
+@app.put("/api/v1/llm/config", response_model=LLMConfigStatus, tags=["LLM Gateway"], dependencies=[Depends(_require_admin)])
 def update_llm_config(cfg: LLMConfigUpdate, request: Request) -> LLMConfigStatus:
     store, llm, _ = get_runtime(request)
-    return llm.update_config(cfg, store=store)
+    try:
+        return llm.update_config(cfg, store=store)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
 @app.get("/api/v1/llm/pools", tags=["LLM Gateway"])
@@ -384,14 +1396,14 @@ def get_llm_pools(request: Request) -> dict[str, Any]:
 
 @app.post("/api/v1/ai/inspire", response_model=AIInspireResponse, tags=["AI Chef"])
 def ai_inspire(req: AIInspireRequest, request: Request) -> AIInspireResponse:
-    store, llm, openid = get_runtime(request)
-    return llm.inspire_meal_plan(req, store=store, openid=openid)
+    store, llm, openid = get_runtime(request, menu_id=req.menu_id)
+    return llm.inspire_meal_plan(req, store=store, openid=openid, affiliate_adapter=request.app.state.affiliate_price_adapter)
 
 
 @app.post("/api/v1/ai/fridge-recipe", response_model=AIFridgeRecipeResponse, tags=["AI Chef"])
 def ai_fridge_recipe(req: AIFridgeRecipeRequest, request: Request) -> AIFridgeRecipeResponse:
-    store, llm, _ = get_runtime(request)
-    return llm.create_fridge_recipe(req, store=store)
+    store, llm, openid = get_runtime(request)
+    return llm.create_fridge_recipe(req, store=store, openid=openid)
 
 
 @app.post("/api/v1/ai/ask", response_model=AIChefAskResponse, tags=["AI Chef"])
