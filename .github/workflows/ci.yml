@@ -28,16 +28,16 @@ jobs:
           python -m pip install --upgrade pip
           pip install -e ".[dev]"
 
-      - name: Run unit & contract tests
+      - name: Run backend unit, contract & security tests
         working-directory: backend
-        run: pytest -v
+        run: python -m pytest -v tests
 
       - name: Validate private YAML recipe ETL dry-run
         working-directory: backend
         run: python scripts/etl_recipes.py --private app/data/private_recipe_template.yaml --dry-run
 
   miniapp-typecheck:
-    name: "Job 2: Miniapp Vue 3 + TypeScript Check"
+    name: "Job 2: Miniapp Type Check & WeChat Build"
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -56,8 +56,65 @@ jobs:
         working-directory: miniapp
         run: npm run type-check
 
+      - name: Build WeChat Mini Program
+        working-directory: miniapp
+        run: npm run build:mp-weixin
+
+      - name: Enforce WeChat main package size below 1800 KB
+        working-directory: miniapp
+        run: |
+          node <<'NODE'
+          const { readdirSync, readFileSync, statSync } = require('node:fs');
+          const { join, resolve } = require('node:path');
+          const buildDir = resolve('dist/build/mp-weixin');
+          const manifest = JSON.parse(readFileSync(join(buildDir, 'app.json'), 'utf8'));
+          const subpackageDirs = new Set((manifest.subPackages ?? manifest.subpackages ?? [])
+            .map(({ root }) => resolve(buildDir, root)));
+          const limitBytes = 1800 * 1024;
+
+          function mainPackageBytes(directory) {
+            let bytes = 0;
+            for (const entry of readdirSync(directory, { withFileTypes: true })) {
+              const path = join(directory, entry.name);
+              if (entry.isDirectory() && !subpackageDirs.has(path)) {
+                bytes += mainPackageBytes(path);
+              } else if (entry.isFile()) {
+                bytes += statSync(path).size;
+              }
+            }
+            return bytes;
+          }
+
+          const bytes = mainPackageBytes(buildDir);
+          console.log(`WeChat main package: ${(bytes / 1024).toFixed(2)} KB (${bytes} bytes)`);
+          if (bytes >= limitBytes) {
+            throw new Error('WeChat main package must be below 1800 KB (1,843,200 bytes).');
+          }
+          NODE
+
+      - name: Check Web H5 inline JavaScript syntax
+        run: |
+          node <<'NODE'
+          const { spawnSync } = require('node:child_process');
+          const { readFileSync } = require('node:fs');
+          const path = 'backend/app/static/index.html';
+          const html = readFileSync(path, 'utf8');
+          const scripts = [...html.matchAll(/<script\b([^>]*)>([\s\S]*?)<\/script\s*>/gi)]
+            .filter(([, attributes]) => !/\ssrc\s*=/i.test(attributes));
+          if (!scripts.length) throw new Error(`No inline scripts found in ${path}`);
+
+          for (const [index, [, attributes, source]] of scripts.entries()) {
+            const moduleScript = /\stype\s*=\s*["']?module\b/i.test(attributes);
+            const args = moduleScript ? ['--check', '--input-type=module'] : ['--check'];
+            const result = spawnSync(process.execPath, args, { input: source, stdio: ['pipe', 'inherit', 'inherit'] });
+            if (result.error) throw result.error;
+            if (result.status !== 0) throw new Error(`Invalid inline script ${index + 1} in ${path}`);
+          }
+          console.log(`Checked ${scripts.length} inline script(s) in ${path}`);
+          NODE
+
   docker-e2e-verification:
-    name: "Job 3: Docker Build & 8-Scenario E2E Verification"
+    name: "Job 3: Docker Build & E2E Verification"
     runs-on: ubuntu-latest
     needs: [backend-unit-and-etl, miniapp-typecheck]
     steps:
@@ -89,7 +146,7 @@ jobs:
           docker logs wanfan-chisha-ci
           exit 1
 
-      - name: Run 8-scenario E2E verification & observability check
+      - name: Run E2E verification & observability check
         run: python3 scripts/verify_e2e_and_monitor.py --base-url http://127.0.0.1:8000
 
       - name: Dump container logs on failure
