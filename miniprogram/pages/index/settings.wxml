@@ -14,7 +14,7 @@
       <view class="icon icon-menu" aria-hidden="true"></view><text>管理菜单</text>
       <text class="settings-value">{{room ? room.name : '我的菜单'}}</text><view class="settings-chevron" aria-hidden="true"></view>
     </button>
-    <button class="settings-row" data-panel="join" bindtap="openSettingsPanel">
+    <button class="settings-row" bindtap="openJoinSheetFromSwitcher">
       <view class="icon icon-people" aria-hidden="true"></view><text>加入共享菜单</text>
       <view class="settings-tail settings-chevron" aria-hidden="true"></view>
     </button>
