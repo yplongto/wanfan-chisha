@@ -54,13 +54,18 @@
     </view>
 
     <view class="home-heading-wrap">
-      <view class="home-heading">
-        <button class="home-menu-switch" bindtap="openMenuSwitcher" aria-label="切换菜单" aria-expanded="{{menuSheet}}" aria-haspopup="dialog" disabled="{{roomBusy || saving || planSaving || deletingDish}}">
-          <image class="home-chevron-img" src="/assets/figma/chevron-down.png" mode="aspectFit" aria-hidden="true" />
-        </button>
-        <text class="page-title">{{room ? room.name : nicknameSaved && nickname ? nickname + '的菜单' : '我的菜单'}}</text>
+      <view class="home-heading-copy">
+        <view class="home-heading">
+          <button class="home-menu-switch" bindtap="openMenuSwitcher" aria-label="切换菜单" aria-expanded="{{menuSheet}}" aria-haspopup="dialog" disabled="{{roomBusy || saving || planSaving || deletingDish}}">
+            <image class="home-chevron-img" src="/assets/figma/chevron-down.png" mode="aspectFit" aria-hidden="true" />
+          </button>
+          <text class="page-title">{{room ? room.name : nicknameSaved && nickname ? nickname + '的菜单' : '我的菜单'}}</text>
+        </view>
+        <text class="page-count home-menu-count">{{isToday ? '今天的菜有' : menuDateLabel + '的菜有'}}（{{dishes.length}}）</text>
       </view>
-      <text class="page-count home-menu-count">{{isToday ? '今天的菜有' : menuDateLabel + '的菜有'}}（{{dishes.length}}）</text>
+      <button class="recipe-share-btn" data-source="menu" bindtap="openMenuShare" aria-label="分享我的菜单" disabled="{{roomBusy || planSaving || deletingDish}}">
+        <image class="share-svg" src="/assets/figma/action-share.png" mode="aspectFit" aria-hidden="true" />
+      </button>
     </view>
 
     <view class="stage-tray menu-tray">
@@ -119,7 +124,7 @@
         <text class="page-title">拿手菜单</text>
         <text class="page-count">拿手菜单有（{{recipeLibrary.length}}）</text>
       </view>
-      <button class="recipe-share-btn" bindtap="openMenuShare" aria-label="分享拿手菜单">
+      <button class="recipe-share-btn" data-source="recipes" bindtap="openMenuShare" aria-label="分享拿手菜单">
         <image class="share-svg" src="/assets/figma/action-share.png" mode="aspectFit" aria-hidden="true" />
       </button>
     </view>
@@ -156,7 +161,7 @@
       <view class="share-poster-stage">
         <view wx:if="{{menuShareLoading}}" class="share-poster-loading" aria-role="status">正在生成菜单图片…</view>
         <scroll-view wx:else class="share-poster-frame" scroll-y="{{true}}" style="height: {{menuShareHeight}}px;">
-          <image class="share-poster-image" src="{{menuShareImage}}" mode="widthFix" aria-label="拿手菜单图片" />
+          <image class="share-poster-image" src="{{menuShareImage}}" mode="widthFix" aria-label="菜单分享图片" />
         </scroll-view>
         <text wx:if="{{menuShareNotice}}" class="menu-share-notice">{{menuShareNotice}}</text>
       </view>

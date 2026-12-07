@@ -49,7 +49,7 @@ function settings(input = {}) {
   return {
     servings: Number.isInteger(servings) ? Math.min(8, Math.max(1, servings)) : 2,
     meatRatio: [-1, 0, 25, 50, 75, 100].includes(ratio) ? ratio : 50,
-    maxComp: Number.isInteger(complexity) ? Math.min(5, Math.max(1, complexity)) : 3,
+    maxComp: Number.isInteger(complexity) ? Math.min(5, Math.max(1, complexity)) : 5,
     budgetCents: Number.isFinite(budget) && budget > 0 ? Math.round(budget * 100) : Infinity,
     fridge: new Set((Array.isArray(input.fridgeNames) ? input.fridgeNames : []).map(canonicalName)),
     fridgeOnly: input.fridgeOnly === true,
@@ -93,7 +93,7 @@ function availableRecipes(options) {
   const sourceList = recipeLibraryFor(options.recipeSource)
   return sourceList.filter(recipe => {
     if (recipe.stapleOnly && !options.fridgeOnly) return false
-    if (recipe.complexity > options.maxComp || options.excludedTitles.has(recipe.title)) return false
+    if (options.excludedTitles.has(recipe.title)) return false
     if (options.fridgeOnly) {
       const required = recipe.items.map(([name]) => canonicalName(name)).filter(name => !isPantryIngredient(name))
       if (!required.length || !required.every(name => options.fridge.has(name))) return false

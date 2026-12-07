@@ -40,7 +40,11 @@ function shorten(context, line, width) {
   return characters.join('').trimEnd() + '…'
 }
 
-function formatPosterDate(now = new Date()) {
+function formatPosterDate(value = new Date()) {
+  if (typeof value === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(value)) {
+    return value.replace(/-/g, '／')
+  }
+  const now = value instanceof Date ? value : new Date()
   const y = now.getFullYear()
   const m = String(now.getMonth() + 1).padStart(2, '0')
   const d = String(now.getDate()).padStart(2, '0')
@@ -117,7 +121,7 @@ function drawHandDivider(context, x1, x2, y) {
   context.restore()
 }
 
-function paintMenuPoster(canvas, dishes, _nickname, assets = {}) {
+function paintMenuPoster(canvas, dishes, _nickname, assets = {}, posterDate = new Date()) {
   const context = canvas.getContext('2d')
   if (!context) throw new Error('无法打开图片画布。')
 
@@ -214,7 +218,7 @@ function paintMenuPoster(canvas, dishes, _nickname, assets = {}) {
   context.fillText('欢迎你来点菜', width / 2, dividerY + 20)
 
   lettering(context, 28, 400, palette.ink, dateFont)
-  context.fillText(formatPosterDate(new Date()), width / 2, dividerY + 62)
+  context.fillText(formatPosterDate(posterDate), width / 2, dividerY + 62)
 
   context.restore()
   return height / width
@@ -229,11 +233,14 @@ const menuShareData = {
 }
 
 const menuShareControls = {
-  openMenuShare() {
-    const { recipeLibrary, dishes, nickname, tab } = this.data
+  openMenuShare(event) {
+    const { recipeLibrary, dishes, nickname, tab, menuDate } = this.data
     if (tab === 'share') return
-    const sourceDishes = recipeLibrary.length ? recipeLibrary : dishes
-    const isFallback = !recipeLibrary.length && Boolean(dishes.length)
+    const source = event?.currentTarget?.dataset?.source || (tab === 'menu' ? 'menu' : 'recipes')
+    const isMenuSource = source === 'menu'
+    const sourceDishes = isMenuSource ? dishes : (recipeLibrary.length ? recipeLibrary : dishes)
+    const isFallback = !isMenuSource && !recipeLibrary.length && Boolean(dishes.length)
+    const posterDate = isMenuSource && menuDate ? menuDate : new Date()
     if (!sourceDishes.length) return wx.showToast({ title: '先添加一道菜再分享吧。', icon: 'none' })
     const request = {}
     this.menuShareRequest = request
@@ -267,7 +274,7 @@ const menuShareControls = {
             : Promise.resolve()
         ])
         if (this.menuShareRequest !== request) return
-        const ratio = paintMenuPoster(canvas, sourceDishes, nickname, { header, asterisk })
+        const ratio = paintMenuPoster(canvas, sourceDishes, nickname, { header, asterisk }, posterDate)
         const path = await new Promise((resolve, reject) => wx.canvasToTempFilePath({
           canvas, fileType: 'png',
           destWidth: canvas.width, destHeight: canvas.height,

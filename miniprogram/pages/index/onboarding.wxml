@@ -73,42 +73,6 @@
           </view>
 
           <view class="survey-group">
-            <text class="survey-label">口味忌口</text>
-            <input
-              class="survey-taste-input"
-              value="{{surveyTasteText}}"
-              maxlength="120"
-              placeholder="如：微辣，不吃香菜、内脏、香菇、胡萝卜"
-              bindinput="editSurveyTasteText"
-              aria-label="口味忌口"
-            />
-            <view class="survey-taste-chips">
-              <button
-                wx:for="{{tasteQuickChips}}"
-                wx:key="*this"
-                class="survey-quick-chip"
-                data-chip="{{item}}"
-                bindtap="appendSurveyTasteChip"
-              >＋{{item}}</button>
-            </view>
-          </view>
-
-          <view class="survey-group">
-            <text class="survey-label">做菜的难度</text>
-            <view class="survey-pill-grid">
-              <button
-                wx:for="{{surveyDifficultyOptions}}"
-                wx:key="*this"
-                class="survey-pill {{surveyDifficulty === item ? 'survey-pill-active' : ''}}"
-                data-field="difficulty"
-                data-value="{{item}}"
-                bindtap="pickSurveyOption"
-                aria-pressed="{{surveyDifficulty === item}}"
-              >{{item}}</button>
-            </view>
-          </view>
-
-          <view class="survey-group">
             <text class="survey-label">单餐的预算</text>
             <view class="survey-pill-grid">
               <button
@@ -120,6 +84,30 @@
                 bindtap="pickSurveyOption"
                 aria-pressed="{{surveyBudget === item}}"
               >{{item}}</button>
+            </view>
+          </view>
+
+          <view class="survey-group">
+            <view class="survey-label-row">
+              <text class="survey-label">口味忌口</text>
+              <text class="survey-label-opt">选填</text>
+            </view>
+            <input
+              class="survey-taste-input"
+              value="{{surveyTasteText}}"
+              maxlength="120"
+              placeholder="如：微辣，不吃香菜、内脏、香菇、胡萝卜"
+              bindinput="editSurveyTasteText"
+              aria-label="口味忌口（选填）"
+            />
+            <view class="survey-taste-chips">
+              <button
+                wx:for="{{tasteQuickChips}}"
+                wx:key="*this"
+                class="survey-quick-chip"
+                data-chip="{{item}}"
+                bindtap="appendSurveyTasteChip"
+              >＋{{item}}</button>
             </view>
           </view>
         </view>
@@ -147,16 +135,12 @@
           <text class="survey-confirm-v">{{surveyConfirmSummary.diet}}</text>
         </view>
         <view class="survey-confirm-row">
-          <text class="survey-confirm-k">口味忌口</text>
-          <text class="survey-confirm-v">{{surveyConfirmSummary.taste}}</text>
-        </view>
-        <view class="survey-confirm-row">
-          <text class="survey-confirm-k">做菜难度</text>
-          <text class="survey-confirm-v">{{surveyConfirmSummary.difficulty}}</text>
-        </view>
-        <view class="survey-confirm-row">
           <text class="survey-confirm-k">单餐预算</text>
           <text class="survey-confirm-v">{{surveyConfirmSummary.budget}}</text>
+        </view>
+        <view class="survey-confirm-row">
+          <text class="survey-confirm-k">口味忌口</text>
+          <text class="survey-confirm-v">{{surveyConfirmSummary.taste}}</text>
         </view>
       </view>
 

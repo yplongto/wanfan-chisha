@@ -1,6 +1,5 @@
 const SURVEY_PEOPLE_OPTIONS = ['1人', '2人', '3–4人', '5人+']
 const SURVEY_DIET_OPTIONS = ['不限', '均衡', '偏荤', '偏素', '全素']
-const SURVEY_DIFFICULTY_OPTIONS = ['不限', '新手', '家常', '挑战']
 const SURVEY_BUDGET_OPTIONS = ['不限', '20元内', '20–40元', '40元+']
 const TASTE_QUICK_CHIPS = ['不辣', '微辣', '不吃香菜', '不吃葱蒜', '不吃海鲜', '不吃内脏', '不吃香菇', '不吃胡萝卜']
 
@@ -175,30 +174,20 @@ function peopleLabelFromServings(servings) {
   return ''
 }
 
-function difficultyLabelFromComp(maxComp) {
-  const num = Number(maxComp)
-  if (num <= 2) return '新手'
-  if (num === 3) return '家常'
-  if (num >= 4) return '挑战'
-  return ''
-}
-
 function buildSurveyDerived(state) {
   const people = state.surveyPeople || ''
   const diet = state.surveyDiet || '均衡'
-  const tasteText = String(state.surveyTasteText || '').trim()
-  const difficulty = state.surveyDifficulty || ''
   const budget = state.surveyBudget || ''
-  const selectedCount = [people, diet, tasteText, difficulty, budget].filter(Boolean).length
+  const tasteText = String(state.surveyTasteText || '').trim()
+  const selectedCount = [people, diet, budget, tasteText].filter(Boolean).length
   return {
     surveyTasteSummary: tasteText,
     surveySelectedCount: selectedCount,
     surveyConfirmSummary: {
       people: people || '不限',
       diet: diet || '均衡',
-      taste: tasteText || '不限',
-      difficulty: difficulty || '不限',
-      budget: budget || '不限'
+      budget: budget || '不限',
+      taste: tasteText || '不限'
     }
   }
 }
@@ -212,9 +201,8 @@ function surveyFromLocal(local = {}) {
   const base = {
     surveyPeople: saved.people || (opts.servings != null ? peopleLabelFromServings(opts.servings) : ''),
     surveyDiet: saved.diet || (opts.meatRatio != null ? meatLabelForRatio(opts.meatRatio) : '均衡'),
-    surveyTasteText: tasteText,
-    surveyDifficulty: saved.difficulty || (opts.maxComp != null ? difficultyLabelFromComp(opts.maxComp) : ''),
-    surveyBudget: saved.budget || (opts.budgetTier ? normalizeBudgetTier(opts.budgetTier, opts.budget) : '')
+    surveyBudget: saved.budget || (opts.budgetTier ? normalizeBudgetTier(opts.budgetTier, opts.budget) : ''),
+    surveyTasteText: tasteText
   }
   return {
     ...base,
@@ -234,7 +222,13 @@ function mapSurveyToPlanOptions(state, currentPlanOptions = {}) {
   // 荤素偏好（默认均衡）
   next.meatRatio = meatRatioForLabel(state.surveyDiet || '均衡')
 
-  // 口味忌口（自由输入智能解析）
+  // 单餐预算
+  if (state.surveyBudget) {
+    next.budgetTier = state.surveyBudget
+    next.budget = budgetValueForTier(state.surveyBudget)
+  }
+
+  // 口味忌口（选填，自由输入智能解析）
   const parsed = parseTasteAvoidText(state.surveyTasteText || '')
   next.tasteAvoidText = parsed.tasteAvoidText
   next.avoidSpicy = parsed.avoidSpicy
@@ -242,16 +236,8 @@ function mapSurveyToPlanOptions(state, currentPlanOptions = {}) {
   next.avoidKeywords = parsed.avoidKeywords
   next.excludeSeafood = parsed.excludeSeafood
 
-  // 做菜难度
-  if (state.surveyDifficulty === '新手') next.maxComp = 2
-  else if (state.surveyDifficulty === '家常') next.maxComp = 3
-  else if (state.surveyDifficulty === '挑战' || state.surveyDifficulty === '不限') next.maxComp = 5
-
-  // 单餐预算
-  if (state.surveyBudget) {
-    next.budgetTier = state.surveyBudget
-    next.budget = budgetValueForTier(state.surveyBudget)
-  }
+  // 已移除做菜难度筛选，统一不限复杂度
+  next.maxComp = 5
 
   return next
 }
@@ -260,39 +246,32 @@ function syncSurveyPrefsFromPlan(planOptions = {}, existingPrefs = {}) {
   const nextBudget = normalizeBudgetTier(planOptions.budgetTier, planOptions.budget)
   const nextDiet = meatLabelForRatio(planOptions.meatRatio)
   const nextPeople = peopleLabelFromServings(planOptions.servings)
-  const nextDifficulty = existingPrefs.difficulty === '不限' && planOptions.maxComp === 5
-    ? '不限'
-    : difficultyLabelFromComp(planOptions.maxComp)
   const nextTasteText = legacyTasteTextFromPlan(planOptions)
   return {
     people: nextPeople || existingPrefs.people || '',
     diet: nextDiet,
-    tasteText: nextTasteText,
-    difficulty: nextDifficulty || existingPrefs.difficulty || '',
-    budget: nextBudget
+    budget: nextBudget,
+    tasteText: nextTasteText
   }
 }
 
 const onboardingData = {
   surveyPeopleOptions: SURVEY_PEOPLE_OPTIONS,
   surveyDietOptions: SURVEY_DIET_OPTIONS,
-  surveyDifficultyOptions: SURVEY_DIFFICULTY_OPTIONS,
   surveyBudgetOptions: SURVEY_BUDGET_OPTIONS,
   tasteQuickChips: TASTE_QUICK_CHIPS,
   surveyPeople: '',
   surveyDiet: '均衡',
-  surveyTasteText: '',
-  surveyDifficulty: '',
   surveyBudget: '',
+  surveyTasteText: '',
   surveyTasteSummary: '',
   surveySelectedCount: 1,
   surveyConfirmOpen: false,
   surveyConfirmSummary: {
     people: '不限',
     diet: '均衡',
-    taste: '不限',
-    difficulty: '不限',
-    budget: '不限'
+    budget: '不限',
+    taste: '不限'
   }
 }
 
@@ -345,7 +324,6 @@ const onboardingControls = {
     const map = {
       people: 'surveyPeople',
       diet: 'surveyDiet',
-      difficulty: 'surveyDifficulty',
       budget: 'surveyBudget'
     }
     const key = map[field]
@@ -356,9 +334,8 @@ const onboardingControls = {
     const nextState = {
       surveyPeople: this.data.surveyPeople,
       surveyDiet: this.data.surveyDiet,
-      surveyTasteText: this.data.surveyTasteText,
-      surveyDifficulty: this.data.surveyDifficulty,
       surveyBudget: this.data.surveyBudget,
+      surveyTasteText: this.data.surveyTasteText,
       [key]: nextVal
     }
     this.setData({
@@ -372,9 +349,8 @@ const onboardingControls = {
     const nextState = {
       surveyPeople: this.data.surveyPeople,
       surveyDiet: this.data.surveyDiet,
-      surveyTasteText,
-      surveyDifficulty: this.data.surveyDifficulty,
-      surveyBudget: this.data.surveyBudget
+      surveyBudget: this.data.surveyBudget,
+      surveyTasteText
     }
     this.setData({
       surveyTasteText,
@@ -388,9 +364,8 @@ const onboardingControls = {
     const nextState = {
       surveyPeople: this.data.surveyPeople,
       surveyDiet: this.data.surveyDiet,
-      surveyTasteText,
-      surveyDifficulty: this.data.surveyDifficulty,
-      surveyBudget: this.data.surveyBudget
+      surveyBudget: this.data.surveyBudget,
+      surveyTasteText
     }
     this.setData({
       surveyTasteText,
@@ -402,9 +377,8 @@ const onboardingControls = {
     const blank = {
       surveyPeople: '',
       surveyDiet: '均衡',
-      surveyTasteText: '',
-      surveyDifficulty: '',
-      surveyBudget: ''
+      surveyBudget: '',
+      surveyTasteText: ''
     }
     this.setData({
       ...blank,
@@ -416,9 +390,8 @@ const onboardingControls = {
     const nextState = {
       surveyPeople: this.data.surveyPeople,
       surveyDiet: this.data.surveyDiet,
-      surveyTasteText: this.data.surveyTasteText,
-      surveyDifficulty: this.data.surveyDifficulty,
-      surveyBudget: this.data.surveyBudget
+      surveyBudget: this.data.surveyBudget,
+      surveyTasteText: this.data.surveyTasteText
     }
     this.setData({
       ...buildSurveyDerived(nextState),
@@ -434,9 +407,8 @@ const onboardingControls = {
     const surveyPrefs = {
       people: this.data.surveyPeople,
       diet: this.data.surveyDiet || '均衡',
-      tasteText: String(this.data.surveyTasteText || '').trim(),
-      difficulty: this.data.surveyDifficulty,
-      budget: this.data.surveyBudget
+      budget: this.data.surveyBudget,
+      tasteText: String(this.data.surveyTasteText || '').trim()
     }
     const mappedOptions = mapSurveyToPlanOptions(this.data, this.data.planOptions)
     this.saveLocal({ onboarded: true, surveyPrefs, planOptions: mappedOptions })
@@ -466,7 +438,6 @@ const onboardingControls = {
 module.exports = {
   SURVEY_PEOPLE_OPTIONS,
   SURVEY_DIET_OPTIONS,
-  SURVEY_DIFFICULTY_OPTIONS,
   SURVEY_BUDGET_OPTIONS,
   TASTE_QUICK_CHIPS,
   MEAT_CHOICES,

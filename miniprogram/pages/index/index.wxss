@@ -25,10 +25,11 @@
 .calendar-day-selected .calendar-number { color: #111111; font-weight: 600; }
 
 /* 首页标题栏（Figma 799:2984 / 799:2985） */
-.home-heading-wrap { margin: 6rpx 0 22rpx; }
-.home-heading { display: flex; align-items: center; gap: 22rpx; padding: 0 32rpx; margin: 0; }
+.home-heading-wrap { display: flex; align-items: flex-start; justify-content: space-between; gap: 24rpx; padding: 0 32rpx; margin: 6rpx 0 22rpx; }
+.home-heading-copy { display: flex; flex-direction: column; min-width: 0; flex: 1; }
+.home-heading { display: flex; align-items: center; gap: 22rpx; margin: 0; }
 .home-heading .page-title { min-width: 0; flex: 1; overflow-wrap: break-word; }
-.home-menu-count { padding: 0 32rpx; margin-top: 14rpx; }
+.home-menu-count { margin-top: 14rpx; }
 .home-menu-switch { display: flex; align-items: center; justify-content: center; flex: none; width: 52rpx; height: 52rpx; margin-left: -6rpx; background: transparent; }
 .home-chevron-img { width: 36rpx; height: 24rpx; display: block; }
 
