@@ -20,27 +20,36 @@ function lettering(context, size, weight, color, family = titleFont) {
   context.fillStyle = color
 }
 
-function wrap(context, text, width) {
-  const lines = []
-  let line = ''
-  for (const character of Array.from(text)) {
-    if (line && context.measureText(line + character).width > width) {
-      lines.push(line.trimEnd())
-      line = ''
-    }
-    if (line || character.trim()) line += character
+function cleanSingleLineText(text) {
+  return String(text || '').replace(/[\r\n]+/g, ' ').replace(/\s+/g, ' ').trim()
+}
+
+function fitSingleLine(context, rawText, maxWidth, maxChars) {
+  const clean = cleanSingleLineText(rawText)
+  if (!clean) return ''
+  const chars = Array.from(clean)
+  let truncated = false
+  let slice = chars
+  if (maxChars > 0 && chars.length > maxChars) {
+    slice = chars.slice(0, maxChars)
+    truncated = true
   }
-  if (line) lines.push(line.trimEnd())
-  return lines
+  let candidate = slice.join('').trimEnd()
+  if (!truncated && context.measureText(candidate).width <= maxWidth) {
+    return candidate
+  }
+  while (slice.length > 0 && context.measureText(slice.join('').trimEnd() + '…').width > maxWidth) {
+    slice.pop()
+  }
+  const head = slice.join('').trimEnd()
+  return head ? head + '…' : '…'
 }
 
-function shorten(context, line, width) {
-  const characters = Array.from(line)
-  while (characters.length && context.measureText(characters.join('') + '…').width > width) characters.pop()
-  return characters.join('').trimEnd() + '…'
-}
-
-function formatPosterDate(now = new Date()) {
+function formatPosterDate(value = new Date()) {
+  if (typeof value === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(value)) {
+    return value.replace(/-/g, '／')
+  }
+  const now = value instanceof Date ? value : new Date()
   const y = now.getFullYear()
   const m = String(now.getMonth() + 1).padStart(2, '0')
   const d = String(now.getDate()).padStart(2, '0')
@@ -70,15 +79,81 @@ function roundRectPath(context, x, y, w, h, r) {
 
 function loadCanvasImage(canvas, path) {
   return new Promise(resolve => {
-    const resolved = (typeof globalThis !== 'undefined' && globalThis.__figmaAssets && globalThis.__figmaAssets[path]) || path
+    const raw = String(path || '').trim()
+    if (!raw) return resolve(null)
+    const resolved = (typeof globalThis !== 'undefined' && globalThis.__figmaAssets && globalThis.__figmaAssets[raw]) || raw
     const img = typeof canvas.createImage === 'function'
       ? canvas.createImage()
       : (typeof Image === 'function' ? new Image() : null)
     if (!img) return resolve(null)
-    img.onload = () => resolve(img)
-    img.onerror = () => resolve(null)
+    let settled = false
+    const done = value => {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      resolve(value)
+    }
+    const timer = setTimeout(() => done(null), 2500)
+    if (/^https?:\/\//i.test(resolved) && typeof img.crossOrigin !== 'undefined') {
+      img.crossOrigin = 'anonymous'
+    }
+    img.onload = () => done(img)
+    img.onerror = () => done(null)
     img.src = resolved
   })
+}
+
+function drawCircularPhoto(context, img, x, y, size) {
+  const iw = img.width || img.naturalWidth || 0
+  const ih = img.height || img.naturalHeight || 0
+  const r = size / 2
+  const cx = x + r
+  const cy = y + r
+  context.save()
+  context.beginPath()
+  context.arc(cx, cy, r, 0, Math.PI * 2)
+  context.closePath()
+  context.fillStyle = '#ffffff'
+  context.fill()
+  context.clip()
+  if (iw > 0 && ih > 0) {
+    const side = Math.min(iw, ih)
+    const sx = (iw - side) / 2
+    const sy = (ih - side) / 2
+    context.drawImage(img, sx, sy, side, side, x, y, size, size)
+  } else {
+    context.drawImage(img, x, y, size, size)
+  }
+  context.restore()
+
+  context.save()
+  context.beginPath()
+  context.arc(cx, cy, r - 0.6, 0, Math.PI * 2)
+  context.strokeStyle = 'rgba(75, 37, 16, 0.12)'
+  context.lineWidth = 1.4
+  context.stroke()
+  context.restore()
+}
+
+function drawNoPhotoBadge(context, x, y, size, asterisk) {
+  const r = size / 2
+  const cx = x + r
+  const cy = y + r
+  context.save()
+  context.beginPath()
+  context.arc(cx, cy, r, 0, Math.PI * 2)
+  context.fillStyle = '#ffffff'
+  context.fill()
+  context.strokeStyle = 'rgba(75, 37, 16, 0.1)'
+  context.lineWidth = 1.4
+  context.stroke()
+  context.restore()
+  const iconSize = Math.round(size * 0.36)
+  if (asterisk) {
+    context.drawImage(asterisk, cx - iconSize / 2, cy - iconSize / 2, iconSize, iconSize)
+  } else {
+    drawFallbackAsterisk(context, cx, cy, iconSize * 0.38)
+  }
 }
 
 function drawFallbackAsterisk(context, cx, cy, r) {
@@ -117,35 +192,48 @@ function drawHandDivider(context, x1, x2, y) {
   context.restore()
 }
 
-function paintMenuPoster(canvas, dishes, _nickname, assets = {}) {
+function paintMenuPoster(canvas, dishes, _nickname, assets = {}, posterDate = new Date()) {
   const context = canvas.getContext('2d')
   if (!context) throw new Error('无法打开图片画布。')
 
+  const photoMap = assets.dishPhotos || {}
+  const hasAnyPhoto = dishes.some(dish => Boolean(dish.photo && photoMap[dish.photo]))
   const columns = dishes.length > 16 ? 2 : 1
-  const padX = 48
-  const gutter = 40
-  const colW = columns === 1 ? 424 : 350
+  const padX = hasAnyPhoto ? 44 : 48
+  const gutter = hasAnyPhoto ? 34 : 40
+  const colW = columns === 1 ? (hasAnyPhoto ? 452 : 424) : (hasAnyPhoto ? 370 : 350)
   const width = padX * 2 + columns * colW + (columns - 1) * gutter
   const headerTop = 42
   const headerW = 236
   const listTop = 174
-  const textOffsetX = 42
+  const photoSize = hasAnyPhoto ? (columns === 1 ? 68 : 58) : 0
+  const photoGap = hasAnyPhoto ? (columns === 1 ? 18 : 14) : 0
+  const textOffsetX = hasAnyPhoto ? (photoSize + photoGap) : 42
   const textWidth = colW - textOffsetX
+  const titleSize = columns === 1 ? (hasAnyPhoto ? 26 : 28) : (hasAnyPhoto ? 24 : 25)
+  const subSize = columns === 1 ? (hasAnyPhoto ? 17 : 18) : 16
+  const titleMaxChars = columns === 1 ? 12 : 10
+  const subMaxChars = columns === 1 ? 18 : 14
+  const titleLineH = Math.round(titleSize * 1.25)
+  const subGap = 8
+  const subLineH = Math.round(subSize * 1.25)
+  const rowGap = hasAnyPhoto ? (columns === 1 ? 22 : 18) : 26
   const footerHeight = 148
 
   const rows = dishes.map(dish => {
-    lettering(context, 28, 400, palette.ink, titleFont)
-    const titleLines = wrap(context, dish.title || '', textWidth)
-    lettering(context, 18, 400, palette.muted, titleFont)
-    const rawSub = dishSubtitle(dish)
-    const subWrapped = rawSub ? wrap(context, rawSub, textWidth) : []
-    const subLines = subWrapped.length > 2 ? [subWrapped[0], shorten(context, subWrapped[1], textWidth)] : subWrapped
-    const titleH = titleLines.length * 36
-    const subH = subLines.length ? 10 + subLines.length * 25 : 0
+    lettering(context, titleSize, 400, palette.ink, titleFont)
+    const titleText = fitSingleLine(context, dish.title || '', textWidth, titleMaxChars)
+    lettering(context, subSize, 400, palette.muted, titleFont)
+    const subText = fitSingleLine(context, dishSubtitle(dish), textWidth, subMaxChars)
+    const textBlockH = subText ? (titleLineH + subGap + subLineH) : titleLineH
+    const contentH = hasAnyPhoto ? Math.max(photoSize, textBlockH) : textBlockH
     return {
-      titleLines,
-      subLines,
-      height: titleH + subH + 28
+      photoImg: dish.photo ? (photoMap[dish.photo] || null) : null,
+      titleText,
+      subText,
+      textBlockH,
+      contentH,
+      height: contentH + rowGap
     }
   })
 
@@ -177,28 +265,39 @@ function paintMenuPoster(canvas, dishes, _nickname, assets = {}) {
     drawFallbackHeader(context, width, headerTop)
   }
 
-  // 菜品列表（红色手绘星号 + 粗体菜名 + 浅灰说明）
+  // 菜品列表（圆形实拍菜品图 / 无图星号圆章 + 单行菜名 + 单行备注）
   context.textAlign = 'left'
   context.textBaseline = 'top'
   for (const [column, group] of layout.entries()) {
     const x = padX + column * (colW + gutter)
     let y = listTop
     for (const row of group) {
-      if (assets.asterisk) {
-        context.drawImage(assets.asterisk, x, y + 6, 22, 22)
+      if (hasAnyPhoto) {
+        const photoY = y + (row.contentH - photoSize) / 2
+        if (row.photoImg) {
+          drawCircularPhoto(context, row.photoImg, x, photoY, photoSize)
+        } else {
+          drawNoPhotoBadge(context, x, photoY, photoSize, assets.asterisk)
+        }
+        const textStartY = y + (row.contentH - row.textBlockH) / 2
+        lettering(context, titleSize, 400, palette.ink, titleFont)
+        context.fillText(row.titleText, x + textOffsetX, textStartY)
+        if (row.subText) {
+          lettering(context, subSize, 400, palette.muted, titleFont)
+          context.fillText(row.subText, x + textOffsetX, textStartY + titleLineH + subGap)
+        }
       } else {
-        drawFallbackAsterisk(context, x + 11, y + 17, 8)
-      }
-      lettering(context, 28, 400, palette.ink, titleFont)
-      row.titleLines.forEach((line, idx) => {
-        context.fillText(line, x + textOffsetX, y + idx * 36)
-      })
-      if (row.subLines.length) {
-        lettering(context, 18, 400, palette.muted, titleFont)
-        const subY = y + row.titleLines.length * 36 + 10
-        row.subLines.forEach((line, idx) => {
-          context.fillText(line, x + textOffsetX, subY + idx * 25)
-        })
+        if (assets.asterisk) {
+          context.drawImage(assets.asterisk, x, y + 6, 22, 22)
+        } else {
+          drawFallbackAsterisk(context, x + 11, y + 17, 8)
+        }
+        lettering(context, titleSize, 400, palette.ink, titleFont)
+        context.fillText(row.titleText, x + textOffsetX, y)
+        if (row.subText) {
+          lettering(context, subSize, 400, palette.muted, titleFont)
+          context.fillText(row.subText, x + textOffsetX, y + titleLineH + subGap)
+        }
       }
       y += row.height
     }
@@ -214,7 +313,7 @@ function paintMenuPoster(canvas, dishes, _nickname, assets = {}) {
   context.fillText('欢迎你来点菜', width / 2, dividerY + 20)
 
   lettering(context, 28, 400, palette.ink, dateFont)
-  context.fillText(formatPosterDate(new Date()), width / 2, dividerY + 62)
+  context.fillText(formatPosterDate(posterDate), width / 2, dividerY + 62)
 
   context.restore()
   return height / width
@@ -229,11 +328,14 @@ const menuShareData = {
 }
 
 const menuShareControls = {
-  openMenuShare() {
-    const { recipeLibrary, dishes, nickname, tab } = this.data
+  openMenuShare(event) {
+    const { recipeLibrary, dishes, nickname, tab, menuDate } = this.data
     if (tab === 'share') return
-    const sourceDishes = recipeLibrary.length ? recipeLibrary : dishes
-    const isFallback = !recipeLibrary.length && Boolean(dishes.length)
+    const source = event?.currentTarget?.dataset?.source || (tab === 'menu' ? 'menu' : 'recipes')
+    const isMenuSource = source === 'menu'
+    const sourceDishes = isMenuSource ? dishes : (recipeLibrary.length ? recipeLibrary : dishes)
+    const isFallback = !isMenuSource && !recipeLibrary.length && Boolean(dishes.length)
+    const posterDate = isMenuSource && menuDate ? menuDate : new Date()
     if (!sourceDishes.length) return wx.showToast({ title: '先添加一道菜再分享吧。', icon: 'none' })
     const request = {}
     this.menuShareRequest = request
@@ -253,9 +355,11 @@ const menuShareControls = {
         const canvas = await new Promise(resolve => wx.createSelectorQuery()
           .select('#menu-share-canvas').fields({ node: true }, result => resolve(result?.node)).exec())
         if (this.menuShareRequest !== request || !canvas) return
-        const [header, asterisk] = await Promise.all([
+        const uniquePhotos = [...new Set(sourceDishes.map(dish => String(dish.photo || '').trim()).filter(Boolean))]
+        const [header, asterisk, ...loadedPhotos] = await Promise.all([
           loadCanvasImage(canvas, HEADER_ASSET),
           loadCanvasImage(canvas, ASTERISK_ASSET),
+          ...uniquePhotos.map(photoPath => loadCanvasImage(canvas, photoPath)),
           typeof document !== 'undefined' && document.fonts && typeof document.fonts.load === 'function'
             ? Promise.race([
               Promise.all([
@@ -267,7 +371,11 @@ const menuShareControls = {
             : Promise.resolve()
         ])
         if (this.menuShareRequest !== request) return
-        const ratio = paintMenuPoster(canvas, sourceDishes, nickname, { header, asterisk })
+        const dishPhotos = {}
+        uniquePhotos.forEach((photoPath, idx) => {
+          if (loadedPhotos[idx]) dishPhotos[photoPath] = loadedPhotos[idx]
+        })
+        const ratio = paintMenuPoster(canvas, sourceDishes, nickname, { header, asterisk, dishPhotos }, posterDate)
         const path = await new Promise((resolve, reject) => wx.canvasToTempFilePath({
           canvas, fileType: 'png',
           destWidth: canvas.width, destHeight: canvas.height,

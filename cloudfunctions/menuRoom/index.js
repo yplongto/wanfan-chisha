@@ -63,6 +63,7 @@ function cleanDish(value, generateId = false) {
   const id = value.id || (generateId ? randomBytes(16).toString('hex') : '')
   const remark = cleanText(value.remark, 300, '备注')
   const backendRecipeId = typeof value.backendRecipeId === 'string' ? value.backendRecipeId.trim().slice(0, 64) : ''
+  const photo = typeof value.photo === 'string' && value.photo.trim().length <= 2048 ? value.photo.trim() : ''
 
   return {
     id: checkDishId(id),
@@ -70,6 +71,7 @@ function cleanDish(value, generateId = false) {
     notes: cleanText(value.notes, 1500, '菜品说明'),
     ...(backendRecipeId ? { backendRecipeId } : {}),
     ...(remark ? { remark } : {}),
+    ...(photo ? { photo } : {}),
     ingredients: cleanList(value.ingredients, maxIngredients, '每道菜的食材').map(cleanIngredient),
     ...(value.planned === true ? { planned: true } : {}),
     ...(value.pinned === true ? { pinned: true } : {}),
@@ -431,15 +433,34 @@ async function joinRoom(code, openId, name) {
   const joining = newMember(openId, name)
   return changeRoom(code, openId, (room, member) => {
     if (member) return null
-    if (room.members.length >= (room.accountMenu ? 2 : maxMembers)) {
-      throw new RoomError('ROOM_FULL', '这个菜单已有人一起使用，无法再加入。')
+    if (room.members.length >= maxMembers) {
+      throw new RoomError('ROOM_FULL', `这个菜单最多支持 ${maxMembers} 人协作，无法再加入。`)
     }
     return { members: [...room.members, joining] }
   }, true)
 }
 
+async function previewRoom(code, openId, date) {
+  const { room, member } = await readRoom(db.collection(collection).doc(code), openId)
+  const dayKey = typeof date === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(date) ? date : ''
+  const dayDishes = room.accountMenu
+    ? (dayKey && Array.isArray(room.dayMenus?.[dayKey]) ? room.dayMenus[dayKey] : Object.values(room.dayMenus || {}).flat())
+    : (Array.isArray(room.dishes) ? room.dishes : [])
+  return {
+    code: room._id,
+    name: room.name,
+    ownerName: room.members[0]?.name || '好友',
+    memberCount: room.members.length,
+    members: room.members.map(({ id, name }) => ({ id, name })),
+    dishCount: dayDishes.length,
+    alreadyMember: Boolean(member),
+    accountMenu: Boolean(room.accountMenu)
+  }
+}
+
 function sameDish(first, second) {
   return first.title === second.title && first.notes === second.notes &&
+    (first.photo || '') === (second.photo || '') &&
     (first.remark || '') === (second.remark || '') &&
     (first.backendRecipeId || '') === (second.backendRecipeId || '') &&
     (first.planned === true) === (second.planned === true) &&
@@ -547,6 +568,8 @@ async function handle(event, openId) {
   const code = checkCode(event.code)
 
   switch (event.action) {
+    case 'preview':
+      return previewRoom(code, openId, event.date)
     case 'join':
       return joinRoom(code, openId, event.name)
     case 'get': {

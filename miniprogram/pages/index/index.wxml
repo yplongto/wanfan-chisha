@@ -55,13 +55,32 @@
     </view>
 
     <view class="home-heading-wrap">
-      <view class="home-heading">
-        <button class="home-menu-switch" bindtap="openMenuSwitcher" aria-label="切换菜单" aria-expanded="{{menuSheet}}" aria-haspopup="dialog" disabled="{{roomBusy || saving || planSaving || deletingDish}}">
-          <image class="home-chevron-img" src="/assets/figma/chevron-down.png" mode="aspectFit" aria-hidden="true" />
-        </button>
-        <text class="page-title">{{room ? room.name : nicknameSaved && nickname ? nickname + '的菜单' : '我的菜单'}}</text>
+      <view class="home-heading-copy">
+        <view class="home-heading">
+          <button class="home-menu-switch" bindtap="openMenuSwitcher" aria-label="切换菜单" aria-expanded="{{menuSheet}}" aria-haspopup="dialog" disabled="{{roomBusy || saving || planSaving || deletingDish}}">
+            <image class="home-chevron-img" src="/assets/figma/chevron-down.png" mode="aspectFit" aria-hidden="true" />
+          </button>
+          <text class="page-title">{{room ? room.name : nicknameSaved && nickname ? nickname + '的菜单' : '我的菜单'}}</text>
+        </view>
+        <text class="page-count home-menu-count">{{isToday ? '今天的菜有' : menuDateLabel + '的菜有'}}（{{dishes.length}}）</text>
       </view>
-      <text class="page-count home-menu-count">{{isToday ? '今天的菜有' : menuDateLabel + '的菜有'}}（{{dishes.length}}）</text>
+      <view class="home-heading-actions">
+        <button class="collab-pill-btn {{room ? 'collab-pill-active' : ''}}" bindtap="openCollabInviteSheet" aria-label="邀请好友共同编辑菜单" disabled="{{roomBusy || planSaving || deletingDish}}">
+          <block wx:if="{{room}}">
+            <view class="collab-avatar-stack" aria-hidden="true">
+              <text wx:for="{{room.members}}" wx:key="id" wx:if="{{index < 3}}" class="collab-mini-avatar avatar-{{index % 4}}">{{item.initial}}</text>
+            </view>
+            <text class="collab-pill-text">{{room.members.length}}人协作</text>
+          </block>
+          <block wx:else>
+            <text class="collab-pill-plus" aria-hidden="true">＋</text>
+            <text class="collab-pill-text">邀请编辑</text>
+          </block>
+        </button>
+        <button class="recipe-share-btn" data-source="menu" bindtap="openMenuShare" aria-label="分享我的菜单" disabled="{{roomBusy || planSaving || deletingDish}}">
+          <image class="share-svg" src="/assets/figma/action-share.png" mode="aspectFit" aria-hidden="true" />
+        </button>
+      </view>
     </view>
 
     <view class="stage-tray menu-tray">
@@ -121,7 +140,7 @@
         <text class="page-title">拿手菜单</text>
         <text class="page-count">拿手菜单有（{{recipeLibrary.length}}）</text>
       </view>
-      <button class="recipe-share-btn" bindtap="openMenuShare" aria-label="分享拿手菜单">
+      <button class="recipe-share-btn" data-source="recipes" bindtap="openMenuShare" aria-label="分享拿手菜单">
         <image class="share-svg" src="/assets/figma/action-share.png" mode="aspectFit" aria-hidden="true" />
       </button>
     </view>
@@ -159,7 +178,7 @@
       <view class="share-poster-stage">
         <view wx:if="{{menuShareLoading}}" class="share-poster-loading" aria-role="status">正在生成菜单图片…</view>
         <scroll-view wx:else class="share-poster-frame" scroll-y="{{true}}" style="height: {{menuShareHeight}}px;">
-          <image class="share-poster-image" src="{{menuShareImage}}" mode="widthFix" aria-label="拿手菜单图片" />
+          <image class="share-poster-image" src="{{menuShareImage}}" mode="widthFix" aria-label="菜单分享图片" />
         </scroll-view>
         <text wx:if="{{menuShareNotice}}" class="menu-share-notice">{{menuShareNotice}}</text>
       </view>
@@ -330,8 +349,144 @@
         </button>
         <button wx:for="{{savedRooms}}" wx:key="code" class="menu-switch-option {{room && room.code === item.code ? 'menu-switch-option-current' : ''}}" data-code="{{item.code}}" bindtap="openSavedRoom" aria-pressed="{{!!room && room.code === item.code}}" disabled="{{roomBusy}}">
           <text wx:if="{{room && room.code === item.code}}" class="menu-switch-check" aria-hidden="true">✓</text><text>{{item.name}}</text>
+          <text class="menu-switch-badge">协作</text>
         </button>
+        <view class="menu-switch-collab-row">
+          <button class="menu-switch-action-btn" bindtap="openCollabInviteFromSwitcher" disabled="{{roomBusy}}">＋ 邀请好友一起编辑</button>
+          <button class="menu-switch-action-btn menu-switch-action-outline" bindtap="openJoinSheetFromSwitcher" disabled="{{roomBusy}}">输入邀请码加入</button>
+        </view>
         <view wx:if="{{roomMessage}}" class="message" aria-role="status">{{roomMessage}}</view>
+      </view>
+    </scroll-view>
+  </view>
+</view>
+
+<view wx:if="{{inviteSheet}}" class="overlay collab-overlay" bindtap="closeCollabSheets">
+  <view class="sheet collab-sheet" catchtap="stopTap" aria-role="dialog" aria-modal="true" aria-label="邀请好友共同编辑菜单">
+    <view class="menu-switch-handle" aria-hidden="true"></view>
+    <view class="sheet-head">
+      <text class="section-title">邀请好友共同编辑</text>
+      <button class="close" bindtap="closeCollabSheets" aria-label="关闭">×</button>
+    </view>
+    <scroll-view class="sheet-scroll" scroll-y="{{true}}">
+      <view class="sheet-body collab-body">
+        <text class="collab-sub">好友接受邀请后即可一起加菜、修改和同步买菜清单</text>
+
+        <block wx:if="{{room}}">
+          <view class="collab-card">
+            <view class="collab-card-head">
+              <text class="collab-menu-name">{{room.name}}</text>
+              <text class="collab-perm-tag">可共同编辑</text>
+            </view>
+            <view class="collab-member-list">
+              <view wx:for="{{room.members}}" wx:key="id" class="collab-member-chip">
+                <text class="collab-chip-avatar avatar-{{index % 4}}">{{item.initial}}</text>
+                <text class="collab-chip-name">{{item.name}}{{item.id === room.selfId ? '（我）' : ''}}</text>
+                <text wx:if="{{index === 0}}" class="collab-chip-role">发起人</text>
+              </view>
+            </view>
+          </view>
+
+          <view class="collab-code-box">
+            <view class="collab-code-copy">
+              <text class="collab-code-label">协作邀请码</text>
+              <text class="collab-code-value">{{room.code}}</text>
+            </view>
+            <view class="collab-code-btns">
+              <button class="collab-small-btn" bindtap="copyInvite">复制码</button>
+              <button class="collab-small-btn collab-small-btn-strong" bindtap="copyInviteText">复制口令</button>
+            </view>
+          </view>
+
+          <button class="primary collab-primary-btn" open-type="share" data-invite="{{true}}">发送给微信好友 · 一起编辑</button>
+          <text wx:if="{{!cloudReady}}" class="collab-mode-note">当前为本机协作体验模式；配置云环境 ID 后可跨设备实时同步。</text>
+        </block>
+
+        <block wx:else>
+          <view class="collab-card collab-setup-card">
+            <view class="field collab-field">
+              <text class="field-label">你的昵称</text>
+              <input class="field-input" data-field="nickname" value="{{nickname}}" maxlength="20" placeholder="大家怎么称呼你？如 小林" bindinput="editRoomField" />
+            </view>
+            <view class="field collab-field">
+              <text class="field-label">协作菜单名称</text>
+              <input class="field-input" data-field="roomName" value="{{roomName}}" maxlength="36" placeholder="默认：我的菜单（可自定义）" bindinput="editRoomField" />
+            </view>
+            <text class="collab-setup-tip">开启后将同步当前菜单并生成专属邀请码，好友凭码或点击微信卡片即可加入编辑。</text>
+          </view>
+          <button class="primary collab-primary-btn" bindtap="startCollabSharing" loading="{{roomBusy}}" disabled="{{roomBusy}}">开启共享并生成邀请</button>
+        </block>
+
+        <view wx:if="{{roomMessage}}" class="message" aria-role="status">{{roomMessage}}</view>
+
+        <view class="collab-footer-links">
+          <button class="text-button collab-link-btn" bindtap="switchToJoinSheet" disabled="{{roomBusy}}">我有邀请码，加入好友菜单 →</button>
+        </view>
+      </view>
+    </scroll-view>
+  </view>
+</view>
+
+<view wx:if="{{joinSheet}}" class="overlay collab-overlay" bindtap="closeCollabSheets">
+  <view class="sheet collab-sheet" catchtap="stopTap" aria-role="dialog" aria-modal="true" aria-label="接受协作邀请">
+    <view class="menu-switch-handle" aria-hidden="true"></view>
+    <view class="sheet-head">
+      <text class="section-title">{{invitePreview ? '好友邀请你共同编辑' : '加入好友的协作菜单'}}</text>
+      <button class="close" bindtap="closeCollabSheets" aria-label="关闭">×</button>
+    </view>
+    <scroll-view class="sheet-scroll" scroll-y="{{true}}">
+      <view class="sheet-body collab-body">
+        <view class="collab-lookup-row">
+          <input
+            class="field-input collab-code-input"
+            data-field="invite"
+            value="{{invite}}"
+            maxlength="80"
+            placeholder="输入 8 位邀请码或粘贴邀请口令"
+            bindinput="editInviteInput"
+            aria-label="邀请码或邀请口令"
+          />
+          <button class="collab-lookup-btn" bindtap="lookupInvitePreview" loading="{{invitePreviewLoading}}" disabled="{{invitePreviewLoading || roomBusy}}">识别</button>
+        </view>
+
+        <view wx:if="{{!invitePreview && !invitePreviewLoading}}" class="collab-demo-row">
+          <text class="collab-demo-tip">想快速体验受邀加入流程？</text>
+          <button class="collab-demo-pill" bindtap="fillDemoInviteCode" disabled="{{roomBusy}}">试试示例邀请码 TABLE628</button>
+        </view>
+
+        <view wx:if="{{invitePreviewLoading}}" class="collab-preview-loading">正在读取协作菜单信息…</view>
+
+        <view wx:if="{{invitePreview}}" class="collab-preview-card">
+          <view class="collab-card-head">
+            <text class="collab-menu-name">{{invitePreview.name}}</text>
+            <text class="collab-perm-tag">可共同编辑</text>
+          </view>
+          <text class="collab-preview-meta">由 {{invitePreview.ownerName}} 发起 · {{invitePreview.memberCount}} 人协作 · 当前 {{invitePreview.dishCount}} 道菜</text>
+          <view class="collab-member-list">
+            <view wx:for="{{invitePreview.members}}" wx:key="id" class="collab-member-chip">
+              <text class="collab-chip-avatar avatar-{{index % 4}}">{{item.initial}}</text>
+              <text class="collab-chip-name">{{item.name}}</text>
+              <text wx:if="{{index === 0}}" class="collab-chip-role">发起人</text>
+            </view>
+          </view>
+          <text class="collab-perm-desc">加入后可共同加菜、编辑、删菜、置顶，并同步冰箱与买菜清单</text>
+        </view>
+
+        <view wx:if="{{invitePreview && !invitePreview.alreadyMember}}" class="field collab-field collab-nick-field">
+          <text class="field-label">你的协作昵称</text>
+          <input class="field-input" data-field="nickname" value="{{nickname}}" maxlength="20" placeholder="大家怎么称呼你？如 小林" bindinput="editRoomField" />
+        </view>
+
+        <view wx:if="{{invitePreviewError}}" class="message" aria-role="status">{{invitePreviewError}}</view>
+        <view wx:if="{{roomMessage}}" class="message" aria-role="status">{{roomMessage}}</view>
+
+        <button
+          wx:if="{{invitePreview}}"
+          class="primary collab-primary-btn"
+          bindtap="acceptInviteAndJoin"
+          loading="{{roomBusy}}"
+          disabled="{{roomBusy}}"
+        >{{invitePreview.alreadyMember ? '你已在菜单中 · 立即进入' : '接受邀请，加入共同编辑'}}</button>
       </view>
     </scroll-view>
   </view>

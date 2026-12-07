@@ -202,6 +202,11 @@ Page({
     selectedCount: 0,
     swipeOpen: '',
     menuSheet: false,
+    inviteSheet: false,
+    joinSheet: false,
+    invitePreview: null,
+    invitePreviewLoading: false,
+    invitePreviewError: '',
     deletingDish: false,
     editor: false,
     editingDishId: '',
@@ -250,7 +255,7 @@ Page({
     const statusHeight = windowInfo.statusBarHeight || 20
     const navHeight = capsule?.height ? Math.max(40, (capsule.top - statusHeight) * 2 + capsule.height) : 44
     const navRight = capsule?.left ? Math.max(88, windowInfo.windowWidth - capsule.left + 8) : 96
-    const invite = String(query.code || '').toUpperCase().replace(/[^0-9A-Z]/g, '').slice(0, 8)
+    const invite = rooms.extractInviteCode(query.code || '')
     const needOnboarding = !invite && !this.local.onboarded
     this.setData({
       statusHeight, navHeight, navRight,
@@ -260,12 +265,16 @@ Page({
       ...this.workspaceData(),
       ...surveyFromLocal(this.local),
       ...(needOnboarding ? { tab: 'welcome' } : {}),
-      ...(invite ? { invite, tab: 'settings', settingsPanel: signedIn ? 'join' : 'main', settingsTitle: signedIn ? settingsTitles.join : settingsTitles.main } : {})
+      ...(invite ? { invite, tab: 'menu', joinSheet: true } : {})
     })
     this.resetFridge()
     this.applyDishes(this.activeMenuDishes())
     this.refreshPlan()
-    if (!invite && signedIn && this.data.cloudReady && !this.local.usePersonalMenu) this.restoreRoom(this.local.roomCode)
+    if (invite && signedIn) {
+      this.previewInviteCode(invite)
+    } else if (!invite && signedIn && !this.local.usePersonalMenu) {
+      this.restoreRoom(this.local.roomCode)
+    }
     void this.probeBackendHealth()
     if (this.data.tab === 'settings' && this.data.settingsPanel === 'main') void this.loadBackendReports()
   },
@@ -310,9 +319,14 @@ Page({
 
   onShareAppMessage(event) {
     const room = this.data.room
-    return room && event?.target?.dataset?.invite
-      ? { title: `做我的饭搭子，一起来安排「${room.name}」`, path: `/pages/index/index?code=${encodeURIComponent(room.code)}` }
-      : { title: '晚上吃啥儿', path: '/pages/index/index' }
+    if (room && event?.target?.dataset?.invite) {
+      const host = this.data.nickname || room.ownerName || '好友'
+      return {
+        title: `${host}邀请你共同编辑菜单「${room.name}」`,
+        path: `/pages/index/index?code=${encodeURIComponent(room.code)}`
+      }
+    }
+    return { title: '今天吃啥 · 一起定晚饭菜单', path: '/pages/index/index' }
   },
 
   saveLocal(changes) {
@@ -560,6 +574,7 @@ Page({
     this.clearOffers()
     this.setData({
       signedIn, room: null, roomName: '', roomMessage: '', basketScope: 'menu', menuSheet: false,
+      inviteSheet: false, joinSheet: false, invitePreview: null, invitePreviewLoading: false, invitePreviewError: '',
       swipeOpen: '', quoteSheet: false, editor: false, draft: emptyDraft(), photo: '',
       profileAvatarDraft: '', profileNameDraft: '', profileMessage: '', settingsField: '',
       ...this.workspaceData()
@@ -569,7 +584,7 @@ Page({
     this.selectMenuDate(this.data.todayKey)
     this.refreshPlan({}, true)
     this.showSettingsPanel(signedIn && this.data.invite ? 'join' : 'main')
-    if (signedIn && this.data.cloudReady && !this.data.invite && !this.local.usePersonalMenu) this.restoreRoom(this.local.roomCode)
+    if (signedIn && !this.data.invite && !this.local.usePersonalMenu) this.restoreRoom(this.local.roomCode)
     return true
   },
 
@@ -597,10 +612,11 @@ Page({
   async deleteAccount() {
     if (!this.data.signedIn || this.data.accountBusy || this.data.roomBusy || this.fridgeWrite) return
     const { avatarPath, cloudReady, savedRooms } = this.data
-    if (!cloudReady && (this.local.roomCode || savedRooms.length)) return toast('请连接微信云开发后再删除共享资料。')
+    const cloudMode = rooms.isCloudEnabled()
+    if (cloudMode && !cloudReady && (this.local.roomCode || savedRooms.length)) return toast('请连接微信云开发后再删除共享资料。')
     this.setData({ accountBusy: true, roomBusy: true })
     try {
-      if (cloudReady) await rooms.deleteAccount()
+      if (cloudReady || !cloudMode) await rooms.deleteAccount()
       wx.removeStorageSync(STORAGE)
       if (avatarPath) wx.getFileSystemManager?.()?.removeSavedFile({ filePath: avatarPath })
       if (this.changeSession(false)) toast('账号已删除')
@@ -1091,9 +1107,8 @@ Page({
   },
 
   async createRoom() {
-    const { cloudReady, nickname, roomName } = this.data
+    const { nickname, roomName } = this.data
     if (!this.data.signedIn || this.data.roomBusy || this.data.saving) return
-    if (!cloudReady) return toast('共享菜单需要启用微信云开发。')
     if (!nickname.trim()) return this.setData({ roomMessage: '请填写你的昵称。' })
     await this.enterRoom(() => rooms.createRoom({
       hostName: nickname.trim(),
@@ -1106,7 +1121,7 @@ Page({
   },
 
   async fetchSavedMenus() {
-    if (!this.data.signedIn || !this.data.cloudReady || this.menuCatalogLoading) return
+    if (!this.data.signedIn || this.menuCatalogLoading) return
     const version = this.roomVersion
     this.menuCatalogLoading = true
     try {
@@ -1133,10 +1148,185 @@ Page({
     this.showSettingsPanel('menuInvite')
   },
 
+  openCollabInviteSheet() {
+    if (this.data.roomBusy || this.data.planSaving || this.data.deletingDish) return
+    if (!this.data.signedIn) return toast('请先在设置中登录后使用共享菜单。')
+    this.cancelDishSwipe()
+    const defaultName = this.data.room?.name || (this.data.nickname ? `${this.data.nickname}的菜单` : '我的菜单')
+    this.setData({
+      inviteSheet: true,
+      joinSheet: false,
+      menuSheet: false,
+      swipeOpen: '',
+      roomMessage: '',
+      roomName: this.data.roomName || defaultName
+    })
+  },
+
+  openCollabInviteFromSwitcher() {
+    this.setData({ menuSheet: false })
+    this.openCollabInviteSheet()
+  },
+
+  openJoinSheetFromSwitcher() {
+    this.setData({ menuSheet: false })
+    this.openJoinInviteSheet('')
+  },
+
+  openJoinInviteSheet(presetCode = '') {
+    if (this.data.roomBusy) return
+    if (!this.data.signedIn) return toast('请先在设置中登录后加入共享菜单。')
+    const code = rooms.extractInviteCode(presetCode)
+    this.cancelDishSwipe()
+    this.setData({
+      joinSheet: true,
+      inviteSheet: false,
+      menuSheet: false,
+      swipeOpen: '',
+      invite: code,
+      invitePreview: null,
+      invitePreviewLoading: false,
+      invitePreviewError: '',
+      roomMessage: ''
+    })
+    if (code.length === 8) this.previewInviteCode(code)
+  },
+
+  switchToJoinSheet() {
+    this.openJoinInviteSheet('')
+  },
+
+  closeCollabSheets() {
+    if (this.data.roomBusy) return
+    this.setData({
+      inviteSheet: false,
+      joinSheet: false,
+      invitePreviewLoading: false,
+      invitePreviewError: '',
+      roomMessage: ''
+    })
+  },
+
+  async startCollabSharing() {
+    if (!this.data.signedIn || this.data.roomBusy || this.data.saving) return
+    const hostName = (this.data.nickname || '').trim() || '我'
+    const menuName = (this.data.roomName || '').trim() || (hostName === '我' ? '我的菜单' : `${hostName}的菜单`)
+    const ok = await this.enterRoom(() => rooms.createRoom({
+      hostName,
+      name: menuName,
+      accountMenu: true,
+      dayMenus: Object.fromEntries(Object.entries(this.local.dayMenus).map(([date, dishes]) => [
+        date, dishes.filter(dish => !dish.sample || dish.pinned === true)
+      ]))
+    }))
+    if (ok) {
+      if (!this.data.nickname.trim()) {
+        this.saveLocal({ nickname: hostName })
+        this.setData({ nickname: hostName, nicknameSaved: true })
+      }
+      toast('已开启共享，可邀请好友加入')
+    }
+  },
+
+  copyInviteText() {
+    const room = this.data.room
+    if (!room) return
+    const host = this.data.nickname || room.ownerName || '我'
+    const shareUrl = typeof window !== 'undefined' && window.location && /^https?:/.test(window.location.href)
+      ? `${window.location.origin}${window.location.pathname}?code=${encodeURIComponent(room.code)}`
+      : ''
+    const text = shareUrl
+      ? `【今天吃啥】${host}邀请你共同编辑菜单「${room.name}」，点击链接加入：${shareUrl} （或输入邀请码 ${room.code}）`
+      : `【今天吃啥】${host}邀请你共同编辑菜单「${room.name}」，打开「今天吃啥」输入邀请码 ${room.code} 即可一起点菜！`
+    wx.setClipboardData({
+      data: text,
+      success: () => toast('已复制邀请口令，发给好友即可加入')
+    })
+  },
+
+  editInviteInput(event) {
+    const raw = String(event.detail.value || '')
+    const extracted = rooms.extractInviteCode(raw)
+    const display = extracted.length === 8 ? extracted : raw.toUpperCase().replace(/[^0-9A-Z]/g, '').slice(0, 8)
+    this.setData({
+      invite: display,
+      invitePreviewError: '',
+      roomMessage: '',
+      ...(display.length < 8 ? { invitePreview: null } : {})
+    })
+    if (display.length === 8) this.previewInviteCode(display)
+  },
+
+  fillDemoInviteCode() {
+    this.setData({ invite: rooms.DEMO_INVITE, invitePreviewError: '', roomMessage: '' })
+    this.previewInviteCode(rooms.DEMO_INVITE)
+  },
+
+  lookupInvitePreview() {
+    const code = rooms.extractInviteCode(this.data.invite)
+    if (code.length !== 8) {
+      return this.setData({ invitePreviewError: '请输入完整的 8 位邀请码（或粘贴邀请口令）。', invitePreview: null })
+    }
+    this.setData({ invite: code })
+    this.previewInviteCode(code)
+  },
+
+  async previewInviteCode(rawCode) {
+    const code = rooms.extractInviteCode(rawCode)
+    if (code.length !== 8) return
+    const req = {}
+    this.invitePreviewReq = req
+    const keepPreview = this.data.invitePreview && this.data.invitePreview.code === code
+    this.setData({
+      invitePreviewLoading: true,
+      invitePreviewError: '',
+      roomMessage: '',
+      ...(keepPreview ? {} : { invitePreview: null })
+    })
+    try {
+      const info = await rooms.previewRoom({ code, date: this.data.menuDate })
+      if (this.invitePreviewReq !== req) return
+      const decorated = {
+        ...info,
+        members: (info.members || []).map(m => ({ ...m, initial: Array.from(m.name || '友')[0] || '友' }))
+      }
+      this.setData({ invitePreview: decorated, invitePreviewLoading: false, invitePreviewError: '' })
+    } catch (error) {
+      if (this.invitePreviewReq !== req) return
+      this.setData({
+        invitePreview: null,
+        invitePreviewLoading: false,
+        invitePreviewError: error.message || '没有找到对应的共享菜单，请确认邀请码。'
+      })
+    }
+  },
+
+  async acceptInviteAndJoin() {
+    const preview = this.data.invitePreview
+    if (!preview || this.data.invitePreviewLoading || this.data.roomBusy || this.data.saving) return
+    if (preview.alreadyMember) {
+      if (await this.enterRoom(() => rooms.getRoom(preview.code))) {
+        this.setData({ joinSheet: false, invite: '', invitePreview: null, invitePreviewError: '' })
+        if (this.data.tab !== 'menu') this.switchTab({ currentTarget: { dataset: { tab: 'menu' } } })
+        toast(`已切换到「${preview.name}」`)
+      }
+      return
+    }
+    const nick = (this.data.nickname || '').trim() || '饭搭子'
+    if (await this.enterRoom(() => rooms.joinRoom({ code: preview.code, name: nick }))) {
+      if (!this.data.nickname.trim()) {
+        this.saveLocal({ nickname: nick })
+        this.setData({ nickname: nick, nicknameSaved: true })
+      }
+      this.setData({ joinSheet: false, invite: '', invitePreview: null, invitePreviewError: '' })
+      if (this.data.tab !== 'menu') this.switchTab({ currentTarget: { dataset: { tab: 'menu' } } })
+      toast(`已加入「${preview.name}」，可以一起点菜啦`)
+    }
+  },
+
   async createManagedMenu() {
-    const { signedIn, cloudReady, roomBusy, nickname, roomName } = this.data
+    const { signedIn, roomBusy, nickname, roomName } = this.data
     if (!signedIn || roomBusy) return
-    if (!cloudReady) return this.setData({ roomMessage: '连接微信云开发后即可创建新菜单。' })
     const name = roomName.trim()
     if (!name || !nickname.trim()) return this.setData({ roomMessage: '请填写菜单名和昵称。' })
     if (await this.enterRoom(() => rooms.createMenu({ name, hostName: nickname.trim() }))) this.showSettingsPanel('manage')
@@ -1186,11 +1376,11 @@ Page({
   },
 
   async joinRoom() {
-    const { cloudReady, nickname, invite } = this.data
+    const { nickname, invite } = this.data
     if (!this.data.signedIn || this.data.roomBusy || this.data.saving) return
-    if (!cloudReady) return toast('共享菜单需要启用微信云开发。')
-    if (!nickname.trim() || !invite.trim()) return this.setData({ roomMessage: '请填写你的昵称和邀请码。' })
-    if (await this.enterRoom(() => rooms.joinRoom({ code: invite.trim(), name: nickname.trim() }))) {
+    const code = rooms.extractInviteCode(invite)
+    if (!nickname.trim() || code.length !== 8) return this.setData({ roomMessage: '请填写你的昵称和 8 位邀请码。' })
+    if (await this.enterRoom(() => rooms.joinRoom({ code, name: nickname.trim() }))) {
       this.setData({ invite: '' })
       if (this.data.tab === 'settings') this.showSettingsPanel('manage')
     }

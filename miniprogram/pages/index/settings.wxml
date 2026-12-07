@@ -16,7 +16,7 @@
       <view class="icon icon-menu" aria-hidden="true"></view><text>管理菜单</text>
       <text class="settings-value">{{room ? room.name : '我的菜单'}}</text><view class="settings-chevron" aria-hidden="true"></view>
     </button>
-    <button class="settings-row" data-panel="join" bindtap="openSettingsPanel">
+    <button class="settings-row" bindtap="openJoinSheetFromSwitcher">
       <view class="icon icon-people" aria-hidden="true"></view><text>加入共享菜单</text>
       <view class="settings-tail settings-chevron" aria-hidden="true"></view>
     </button>
@@ -34,13 +34,6 @@
         <button bindtap="adjustPlanNumber" data-key="servings" data-delta="{{1}}" disabled="{{planOptions.servings >= 8}}" aria-label="增加人数">＋</button>
       </view>
     </view>
-    <button class="settings-row" data-field="budget" bindtap="toggleSettingsField" aria-expanded="{{settingsField === 'budget'}}">
-      <view class="icon icon-bag" aria-hidden="true"></view><text>单餐预算</text>
-      <text class="settings-value">{{planBudgetLabel}}</text><view class="settings-chevron" aria-hidden="true"></view>
-    </button>
-    <view wx:if="{{settingsField === 'budget'}}" class="settings-detail plan-chips">
-      <button wx:for="{{budgetChoices}}" wx:key="label" bindtap="pickBudgetTier" data-value="{{item.label}}" class="plan-chip {{planOptions.budgetTier === item.label ? 'plan-chip-picked' : ''}}" aria-pressed="{{planOptions.budgetTier === item.label}}">{{item.label}}</button>
-    </view>
     <button class="settings-row" data-field="meat" bindtap="toggleSettingsField" aria-expanded="{{settingsField === 'meat'}}">
       <view class="icon icon-plan" aria-hidden="true"></view><text>荤素偏好</text>
       <text class="settings-value">{{planMeatLabel}}</text><view class="settings-chevron" aria-hidden="true"></view>
@@ -48,8 +41,15 @@
     <view wx:if="{{settingsField === 'meat'}}" class="settings-detail plan-chips">
       <button wx:for="{{meatChoices}}" wx:key="value" bindtap="pickMeat" data-value="{{item.value}}" class="plan-chip {{planOptions.meatRatio === item.value ? 'plan-chip-picked' : ''}}" aria-pressed="{{planOptions.meatRatio === item.value}}">{{item.label}}</button>
     </view>
+    <button class="settings-row" data-field="budget" bindtap="toggleSettingsField" aria-expanded="{{settingsField === 'budget'}}">
+      <view class="icon icon-bag" aria-hidden="true"></view><text>单餐预算</text>
+      <text class="settings-value">{{planBudgetLabel}}</text><view class="settings-chevron" aria-hidden="true"></view>
+    </button>
+    <view wx:if="{{settingsField === 'budget'}}" class="settings-detail plan-chips">
+      <button wx:for="{{budgetChoices}}" wx:key="label" bindtap="pickBudgetTier" data-value="{{item.label}}" class="plan-chip {{planOptions.budgetTier === item.label ? 'plan-chip-picked' : ''}}" aria-pressed="{{planOptions.budgetTier === item.label}}">{{item.label}}</button>
+    </view>
     <button class="settings-row" data-field="flavors" bindtap="toggleSettingsField" aria-expanded="{{settingsField === 'flavors'}}">
-      <view class="icon icon-pencil" aria-hidden="true"></view><text>口味忌口</text>
+      <view class="icon icon-pencil" aria-hidden="true"></view><text>口味忌口</text><text class="settings-optional">选填</text>
       <text class="settings-value">{{planTasteLabel}}</text><view class="settings-chevron" aria-hidden="true"></view>
     </button>
     <view wx:if="{{settingsField === 'flavors'}}" class="settings-detail settings-taste-detail">
@@ -59,7 +59,7 @@
         maxlength="120"
         placeholder="如：微辣，不吃香菜、内脏、香菇、胡萝卜"
         bindinput="editPlanTasteText"
-        aria-label="口味忌口"
+        aria-label="口味忌口（选填）"
       />
       <view class="settings-taste-chips">
         <button
@@ -70,18 +70,7 @@
           bindtap="appendPlanTasteChip"
         >＋{{item}}</button>
       </view>
-      <text class="settings-taste-tip">支持自由输入，点我推荐和 5 日计划将自动筛掉所填忌口食材</text>
-    </view>
-    <button class="settings-row" data-field="difficulty" bindtap="toggleSettingsField" aria-expanded="{{settingsField === 'difficulty'}}">
-      <view class="icon icon-plan" aria-hidden="true"></view><text>难度上限</text>
-      <text class="settings-value">{{planOptions.maxComp}} 星</text><view class="settings-chevron" aria-hidden="true"></view>
-    </button>
-    <view wx:if="{{settingsField === 'difficulty'}}" class="settings-detail">
-      <view class="stepper settings-stepper">
-        <button bindtap="adjustPlanNumber" data-key="maxComp" data-delta="{{-1}}" disabled="{{planOptions.maxComp <= 1}}" aria-label="降低难度">−</button>
-        <text>{{planOptions.maxComp}} 星</text>
-        <button bindtap="adjustPlanNumber" data-key="maxComp" data-delta="{{1}}" disabled="{{planOptions.maxComp >= 5}}" aria-label="提高难度">＋</button>
-      </view>
+      <text class="settings-taste-tip">选填，支持自由输入，点我推荐和 5 日计划将自动筛掉所填忌口食材</text>
     </view>
   </view>
 

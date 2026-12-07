@@ -1,4 +1,4 @@
-.fullstack-entry-tray { margin-top: 24rpx; }
+.stage-tray.fullstack-entry-tray { margin-top: 24rpx; }
 .fullstack-entry-tray .menu-entry-card { min-height: 108rpx; background: var(--panel-bg); }
 .fullstack-entry-tray .menu-entry-label { font: 32rpx/1.2 var(--display-font); white-space: normal; text-align: center; color: var(--espresso); }
 .fullstack-settings-summary { display: flex; flex-wrap: wrap; gap: 10rpx 20rpx; padding: 0 26rpx 22rpx; color: var(--green); font-size: 25rpx; }

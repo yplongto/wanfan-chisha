@@ -371,7 +371,8 @@ const fullstackControls = {
       if (room) {
         while (context.pending.length) {
           const dish = context.pending[0]
-          await this.mutateRoom(() => rooms.updateDish({ code: room.code, date, dish }))
+          // 本地协作会保留未传的字段，换菜时清除原菜照片。
+          await this.mutateRoom(() => rooms.updateDish({ code: room.code, date, dish: { ...dish, photo: '' } }))
           context.pending.shift()
         }
       } else {

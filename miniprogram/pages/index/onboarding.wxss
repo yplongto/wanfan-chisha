@@ -181,6 +181,13 @@
   margin-top: 0;
 }
 
+.survey-label-row {
+  display: flex;
+  align-items: center;
+  gap: 12rpx;
+  margin-bottom: 14rpx;
+}
+
 .survey-label {
   display: block;
   margin-bottom: 14rpx;
@@ -190,6 +197,24 @@
   color: var(--ink);
   font-weight: 400;
   font-synthesis: none;
+}
+
+.survey-label-row .survey-label {
+  margin-bottom: 0;
+}
+
+.survey-label-opt {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 36rpx;
+  padding: 0 14rpx;
+  border-radius: 999rpx;
+  background: rgba(99, 56, 31, 0.08);
+  color: #7b6656;
+  font-size: 21rpx;
+  line-height: 1;
+  font-weight: 500;
 }
 
 .survey-pill-grid {
