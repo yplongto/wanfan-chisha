@@ -21,7 +21,7 @@
         <text class="welcome-point">4、买菜不用在比价</text>
       </view>
 
-      <button class="welcome-go-btn" bindtap="startFromWelcome">Let’s go！</button>
+      <button class="welcome-go-btn" bindtap="startFromWelcome">Let’s go～</button>
     </view>
   </view>
 </block>

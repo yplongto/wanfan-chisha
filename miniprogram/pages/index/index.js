@@ -9,6 +9,69 @@ const { shoppingControlsData, shoppingControls } = require('../../utils/shopping
 const { menuShareData, menuShareControls } = require('../../utils/menu-poster')
 const { onboardingData, onboardingControls, surveyFromLocal } = require('../../utils/onboarding')
 const { fullstackData, fullstackControls } = require('../../utils/fullstack-controls')
+const { allRecipes, getIngredientInfo } = require('../../utils/planner-recipes')
+
+const DISH_SEARCH_QUICK_TERMS = ['红烧', '番茄', '鸡', '牛肉', '豆腐', '汤']
+
+function searchRecommendRecipes(rawQuery) {
+  const clean = String(rawQuery || '').trim()
+  if (!clean) return { total: 0, results: [] }
+  const terms = clean.toLowerCase().split(/[\s,，、；;]+/).filter(Boolean)
+  if (!terms.length) return { total: 0, results: [] }
+  const scored = []
+  for (const recipe of allRecipes) {
+    const title = String(recipe.title || '')
+    const titleLower = title.toLowerCase()
+    const ingNames = (recipe.items || []).map(([name]) => name)
+    const metaParts = [recipe.dishType, recipe.flavor, recipe.cuisine, recipe.highlight, ...(recipe.tags || []), ...ingNames].filter(Boolean)
+    const haystack = `${title} ${metaParts.join(' ')}`.toLowerCase()
+    if (!terms.every(term => haystack.includes(term))) continue
+    let score = 0
+    for (const term of terms) {
+      if (titleLower === term) score += 100
+      else if (titleLower.startsWith(term)) score += 60
+      else if (titleLower.includes(term)) score += 40
+      else if (ingNames.some(name => name.toLowerCase().includes(term))) score += 20
+      else score += 10
+    }
+    const meta = [recipe.flavor || recipe.dishType, ingNames.slice(0, 4).join('、')].filter(Boolean).join(' · ')
+    scored.push({
+      score,
+      item: {
+        id: recipe.id,
+        title: recipe.title,
+        photo: recipe.photo || '',
+        meta
+      }
+    })
+  }
+  scored.sort((a, b) => b.score - a.score || a.item.title.length - b.item.title.length)
+  return {
+    total: scored.length,
+    results: scored.slice(0, 15).map(entry => entry.item)
+  }
+}
+
+function recipeToDraftData(recipe) {
+  const ingredients = (recipe.items || []).map(([name, amount]) => {
+    const info = getIngredientInfo(name)
+    return {
+      rowId: id(),
+      name,
+      amount: amount ?? '',
+      unit: info?.unit || '克'
+    }
+  })
+  const notes = (recipe.steps || []).map((s, idx) => `${idx + 1}. ${s.text}`).join('\n')
+  return {
+    title: recipe.title,
+    remark: '',
+    notes,
+    ingredients,
+    photo: recipe.photo || '',
+    steps: (recipe.steps || []).map(s => ({ ...s }))
+  }
+}
 
 const STORAGE = 'dinner-menu-v1'
 const GUEST_STORAGE = 'dinner-guest-v1'
@@ -202,8 +265,10 @@ Page({
     selectedCount: 0,
     swipeOpen: '',
     menuSheet: false,
+    shareActionSheet: false,
     inviteSheet: false,
     joinSheet: false,
+    collabCoverPhoto: '',
     invitePreview: null,
     invitePreviewLoading: false,
     invitePreviewError: '',
@@ -216,6 +281,10 @@ Page({
     editorMode: 'text',
     draft: emptyDraft(),
     photo: '',
+    dishSearchQuery: '',
+    dishSearchResults: [],
+    dishSearchTotal: 0,
+    dishSearchQuickTerms: DISH_SEARCH_QUICK_TERMS,
     analyzing: false,
     saving: false,
     editorMessage: '',
@@ -411,8 +480,10 @@ Page({
       this.clearOffers()
     }
     const displayed = dishes.slice().sort((a, b) => Number(b.pinned === true) - Number(a.pinned === true)).map(displayDish)
+    const coverDish = displayed.find(item => item && item.photo)
     this.setData({
       dishes: displayed,
+      collabCoverPhoto: coverDish ? coverDish.photo : '',
       recipeLibrary: this.local.dishes.filter(dish => !dish.planned).map(displayDish),
       weekDates: this.decorateWeekDates(),
       ...selection
@@ -574,7 +645,7 @@ Page({
     this.clearOffers()
     this.setData({
       signedIn, room: null, roomName: '', roomMessage: '', basketScope: 'menu', menuSheet: false,
-      inviteSheet: false, joinSheet: false, invitePreview: null, invitePreviewLoading: false, invitePreviewError: '',
+      shareActionSheet: false, inviteSheet: false, joinSheet: false, invitePreview: null, invitePreviewLoading: false, invitePreviewError: '',
       swipeOpen: '', quoteSheet: false, editor: false, draft: emptyDraft(), photo: '',
       profileAvatarDraft: '', profileNameDraft: '', profileMessage: '', settingsField: '',
       ...this.workspaceData()
@@ -661,6 +732,9 @@ Page({
       draft: emptyDraft(),
       swipeOpen: '',
       photo: '',
+      dishSearchQuery: '',
+      dishSearchResults: [],
+      dishSearchTotal: 0,
       editorMessage: ''
     })
   },
@@ -679,6 +753,9 @@ Page({
       draft: emptyDraft(),
       swipeOpen: '',
       photo: '',
+      dishSearchQuery: '',
+      dishSearchResults: [],
+      dishSearchTotal: 0,
       editorMessage: ''
     })
     if (photo) this.choosePhoto()
@@ -696,6 +773,9 @@ Page({
       draft: emptyDraft(),
       swipeOpen: '',
       photo: '',
+      dishSearchQuery: '',
+      dishSearchResults: [],
+      dishSearchTotal: 0,
       editorMessage: ''
     })
   },
@@ -794,7 +874,68 @@ Page({
 
   closeEditor() {
     if (this.data.saving || this.data.analyzing || this.data.fridgeBusy) return
-    this.setData({ editor: false, editingDishId: '', editorMode: 'text', photo: '', fridgeRemark: '', editorMessage: '', fridgeMessage: '' })
+    this.setData({
+      editor: false, editingDishId: '', editorMode: 'text', photo: '',
+      dishSearchQuery: '', dishSearchResults: [], dishSearchTotal: 0,
+      fridgeRemark: '', editorMessage: '', fridgeMessage: ''
+    })
+  },
+
+  editDishSearch(event) {
+    const dishSearchQuery = event.detail.value
+    const { total, results } = searchRecommendRecipes(dishSearchQuery)
+    this.setData({ dishSearchQuery, dishSearchResults: results, dishSearchTotal: total, editorMessage: '' })
+  },
+
+  pickDishSearchTerm(event) {
+    const dishSearchQuery = String(event.currentTarget.dataset.term || '').trim()
+    const { total, results } = searchRecommendRecipes(dishSearchQuery)
+    this.setData({ dishSearchQuery, dishSearchResults: results, dishSearchTotal: total, editorMessage: '' })
+  },
+
+  clearDishSearch() {
+    this.setData({ dishSearchQuery: '', dishSearchResults: [], dishSearchTotal: 0 })
+  },
+
+  fillDishFromSearch(event) {
+    const recipe = allRecipes.find(item => item.id === event.currentTarget.dataset.id)
+    if (!recipe) return
+    const next = recipeToDraftData(recipe)
+    this.setData({
+      draft: {
+        title: next.title,
+        remark: next.remark,
+        notes: next.notes,
+        ingredients: next.ingredients
+      },
+      photo: next.photo,
+      dishSearchQuery: '',
+      dishSearchResults: [],
+      dishSearchTotal: 0,
+      editorMessage: ''
+    })
+    toast(`已填入「${recipe.title}」，可补充备注后保存`)
+  },
+
+  async quickAddDishFromSearch(event) {
+    if (this.data.saving || this.data.analyzing || this.data.roomBusy) return
+    const recipe = allRecipes.find(item => item.id === event.currentTarget.dataset.id)
+    if (!recipe) return
+    const next = recipeToDraftData(recipe)
+    this.setData({
+      draft: {
+        title: next.title,
+        remark: next.remark,
+        notes: next.notes,
+        ingredients: next.ingredients
+      },
+      photo: next.photo,
+      dishSearchQuery: '',
+      dishSearchResults: [],
+      dishSearchTotal: 0,
+      editorMessage: ''
+    })
+    await this.saveDish()
   },
 
   submitQuickDish(event) {
@@ -1148,12 +1289,36 @@ Page({
     this.showSettingsPanel('menuInvite')
   },
 
-  openCollabInviteSheet() {
+  openShareActionSheet() {
     if (this.data.roomBusy || this.data.planSaving || this.data.deletingDish) return
-    if (!this.data.signedIn) return toast('请先在设置中登录后使用共享菜单。')
+    this.cancelDishSwipe()
+    this.setData({
+      shareActionSheet: true,
+      inviteSheet: false,
+      joinSheet: false,
+      menuSheet: false,
+      swipeOpen: '',
+      roomMessage: ''
+    })
+  },
+
+  chooseShareCollab() {
+    this.setData({ shareActionSheet: false })
+    this.openCollabInviteSheet()
+  },
+
+  chooseSharePoster() {
+    this.setData({ shareActionSheet: false })
+    this.openMenuShare({ currentTarget: { dataset: { source: 'menu' } } })
+  },
+
+  async openCollabInviteSheet() {
+    if (this.data.roomBusy || this.data.planSaving || this.data.deletingDish) return
+    if (!this.data.signedIn) return toast('请先在设置中登录后使用共同编辑。')
     this.cancelDishSwipe()
     const defaultName = this.data.room?.name || (this.data.nickname ? `${this.data.nickname}的菜单` : '我的菜单')
     this.setData({
+      shareActionSheet: false,
       inviteSheet: true,
       joinSheet: false,
       menuSheet: false,
@@ -1161,6 +1326,38 @@ Page({
       roomMessage: '',
       roomName: this.data.roomName || defaultName
     })
+    if (!this.data.room) {
+      await this.ensureCollabRoomReady(true)
+    }
+  },
+
+  async ensureCollabRoomReady(silent = false) {
+    if (this.data.room) return true
+    if (!this.data.signedIn || this.data.roomBusy || this.data.saving) return false
+    const hostName = (this.data.nickname || '').trim() || '我'
+    const menuName = (this.data.roomName || '').trim() || (hostName === '我' ? '我的菜单' : `${hostName}的菜单`)
+    const ok = await this.enterRoom(() => rooms.createRoom({
+      hostName,
+      name: menuName,
+      accountMenu: true,
+      dayMenus: Object.fromEntries(Object.entries(this.local.dayMenus).map(([date, dishes]) => [
+        date, dishes.filter(dish => !dish.sample || dish.pinned === true)
+      ]))
+    }))
+    if (ok && !this.data.nickname.trim()) {
+      this.saveLocal({ nickname: hostName })
+      this.setData({ nickname: hostName, nicknameSaved: true })
+    }
+    if (ok && !silent) toast('已生成专属协作邀请')
+    return ok
+  },
+
+  async copyInviteLinkAction() {
+    if (!this.data.room) {
+      const ready = await this.ensureCollabRoomReady(true)
+      if (!ready) return
+    }
+    this.copyInviteText()
   },
 
   openCollabInviteFromSwitcher() {
@@ -1169,7 +1366,7 @@ Page({
   },
 
   openJoinSheetFromSwitcher() {
-    this.setData({ menuSheet: false })
+    this.setData({ menuSheet: false, shareActionSheet: false })
     this.openJoinInviteSheet('')
   },
 
@@ -1179,6 +1376,7 @@ Page({
     const code = rooms.extractInviteCode(presetCode)
     this.cancelDishSwipe()
     this.setData({
+      shareActionSheet: false,
       joinSheet: true,
       inviteSheet: false,
       menuSheet: false,
@@ -1199,6 +1397,7 @@ Page({
   closeCollabSheets() {
     if (this.data.roomBusy) return
     this.setData({
+      shareActionSheet: false,
       inviteSheet: false,
       joinSheet: false,
       invitePreviewLoading: false,
@@ -1208,24 +1407,7 @@ Page({
   },
 
   async startCollabSharing() {
-    if (!this.data.signedIn || this.data.roomBusy || this.data.saving) return
-    const hostName = (this.data.nickname || '').trim() || '我'
-    const menuName = (this.data.roomName || '').trim() || (hostName === '我' ? '我的菜单' : `${hostName}的菜单`)
-    const ok = await this.enterRoom(() => rooms.createRoom({
-      hostName,
-      name: menuName,
-      accountMenu: true,
-      dayMenus: Object.fromEntries(Object.entries(this.local.dayMenus).map(([date, dishes]) => [
-        date, dishes.filter(dish => !dish.sample || dish.pinned === true)
-      ]))
-    }))
-    if (ok) {
-      if (!this.data.nickname.trim()) {
-        this.saveLocal({ nickname: hostName })
-        this.setData({ nickname: hostName, nicknameSaved: true })
-      }
-      toast('已开启共享，可邀请好友加入')
-    }
+    await this.ensureCollabRoomReady(false)
   },
 
   copyInviteText() {

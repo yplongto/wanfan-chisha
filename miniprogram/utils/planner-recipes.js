@@ -52,6 +52,7 @@ const ingredients = {
 }
 
 const { hzDishRows } = require('./hz-dishes')
+const { xhsDishRows } = require('./xhs-dishes')
 
 const SEAFOOD_RE = /鱼|虾|蟹|贝|蛤|蛏|螺|鱿|鲍|蚝|海鲜|海米|鳗|鳝|鲈|鲫|鲳|鲷|鳊|鳕|鳙|鳜|带鱼|草鱼|石斑|多宝|比目|罗非|龙利|银鱼|凤尾|竹荚|干贝|西施舌/
 const SEA_VEG_RE = /海带|紫菜|海苔|裙带菜/
@@ -188,7 +189,7 @@ function pickHzDishPhoto(title, dishType, ingStr, method, flavor) {
 }
 
 function buildHzRecipe(row) {
-  const [rawId, title, dishType, ingStr, method, flavor, brand] = row
+  const [rawId, title, dishType, ingStr, method, flavor, brand, highlight = '', photoKey = ''] = row
   const rawNames = String(ingStr || '').split(/[、，,]/).map(s => s.trim()).filter(Boolean)
   const names = rawNames.length ? rawNames : [title]
   const infos = names.map(name => ({ name, info: getIngredientInfo(name) }))
@@ -210,32 +211,36 @@ function buildHzRecipe(row) {
   const methodDesc = `${method || '家常'}制 · ${flavor || '咸鲜'}口味`
   const steps = [
     step('prep', 5, `准备主要食材：${ingredientText}，洗净切配备用。`),
-    step(['炖', '焖', '蒸', '煮', '烧', '卤', '焗'].includes(method) ? 'parallel_cook' : 'active_fry',
+    step(['炖', '焖', '蒸', '煮', '烧', '卤', '焗', '烤'].includes(method) ? 'parallel_cook' : 'active_fry',
       ['炖', '焖', '卤'].includes(method) ? 20 : 8,
       `采用${methodDesc}，按家常火候烹饪至入味熟透即可出锅。`)
   ]
 
+  const isXhs = brand === '小红书热门'
+  const idPrefix = isXhs ? '' : 'hz-'
+  const resolvedPhoto = photoKey ? PHOTO_DISH(photoKey) : PHOTO_DISH(String(rawId).toLowerCase())
+
   return {
-    id: 'hz-' + String(rawId).toLowerCase(),
+    id: idPrefix + String(rawId).toLowerCase(),
     title,
-    // 300 道精选家常菜全部 1 对 1 绑定独立盘装俯拍 WebP 配图，零重复
-    photo: PHOTO_DISH(String(rawId).toLowerCase()),
-    cuisine: brand ? `杭州快餐 · ${brand}` : '杭州中式快餐',
+    photo: resolvedPhoto,
+    cuisine: isXhs ? '小红书热门家常菜' : (brand ? `杭州快餐 · ${brand}` : '杭州中式快餐'),
     dishType,
     method,
     flavor,
+    highlight,
     category,
     complexity: mapHzComplexity(method),
     tags: mapHzTags(dishType, method, flavor),
     items,
     steps,
     stapleOnly,
-    source: 'hz'
+    source: isXhs ? 'xhs' : 'hz'
   }
 }
 
 const step = (phase, minutes, text, timer = 0) => ({ phase, minutes, text, timer })
-const hzRecipes = hzDishRows.map(buildHzRecipe)
+const hzRecipes = [...hzDishRows, ...xhsDishRows].map(buildHzRecipe)
 const hzTitleSet = new Set(hzRecipes.map(item => item.title))
 
 // Ingredient quantities are for two servings.
