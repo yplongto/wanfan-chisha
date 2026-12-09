@@ -1,3 +1,4 @@
+const api = require('./backend-client')
 const LOCAL_ROOMS_KEY = 'wanfan_local_collab_rooms_v1'
 const LOCAL_FRIDGES_KEY = 'wanfan_local_collab_fridges_v1'
 const ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789'
@@ -315,19 +316,29 @@ function callLocalRoom(action, data = {}) {
   return saveRoom(room)
 }
 
+function isRemoteEnabled() {
+  return isCloudEnabled() || api.isConfigured()
+}
+
 async function callRoom(action, data) {
-  if (!isCloudEnabled()) {
+  let result
+  if (isCloudEnabled()) {
+    try {
+      const response = await wx.cloud.callFunction({ name: 'menuRoom', data: { ...data, action } })
+      result = response?.result
+    } catch (_) {
+      throw makeRoomError('ROOM_UNAVAILABLE', '暂时无法连接共享菜单，请稍后重试。')
+    }
+  } else if (api.isConfigured()) {
+    try {
+      result = await api.collabRoom({ ...data, action })
+    } catch (error) {
+      throw makeRoomError('ROOM_UNAVAILABLE', error?.message || '暂时无法连接共享菜单，请稍后重试。')
+    }
+  } else {
     return callLocalRoom(action, data)
   }
 
-  let response
-  try {
-    response = await wx.cloud.callFunction({ name: 'menuRoom', data: { ...data, action } })
-  } catch (_) {
-    throw makeRoomError('ROOM_UNAVAILABLE', '暂时无法连接共享菜单，请稍后重试。')
-  }
-
-  const result = response?.result
   if (!result || !('room' in result) || result.error) {
     throw makeRoomError(result?.code || 'ROOM_UNAVAILABLE', result?.error || '无法读取共享菜单。')
   }
@@ -338,6 +349,7 @@ module.exports = {
   DEMO_INVITE,
   extractInviteCode,
   isCloudEnabled,
+  isRemoteEnabled,
   createRoom: data => callRoom('create', data),
   createMenu: data => callRoom('createMenu', data),
   listMenus: () => callRoom('listMenus', {}),

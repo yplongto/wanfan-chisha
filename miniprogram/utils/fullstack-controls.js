@@ -74,10 +74,11 @@ const fullstackData = {
 const fullstackControls = {
   async probeBackendHealth(force = false) {
     const base = api.getApiBaseUrl()
+    const ok = api.isConfigured()
     const token = {}
     this.backendHealthToken = token
-    this.setData({ backendAddress: base, backendConfigured: Boolean(base), backendHealth: null, backendChecking: Boolean(base) })
-    if (!base) return
+    this.setData({ backendAddress: base, backendConfigured: ok, backendHealth: null, backendChecking: ok })
+    if (!ok) return
     const health = await api.checkHealth(force).catch(error => ({ ok: false, error: message(error) }))
     if (token !== this.backendHealthToken) return
     this.setData({ backendHealth: health, backendChecking: false })
@@ -85,9 +86,9 @@ const fullstackControls = {
 
     const [metrics, cities] = await Promise.all([
       health.recipesCount == null || health.llmReady == null
-        ? api.request({ path: '/api/v1/metrics', timeout: 3000 }).catch(() => null) : null,
+        ? api.request({ path: '/api/v1/metrics', timeout: 8000 }).catch(() => null) : null,
       health.cityCount == null
-        ? api.request({ path: '/api/v1/location/cities', timeout: 3000 }).catch(() => null) : null
+        ? api.request({ path: '/api/v1/location/cities', timeout: 8000 }).catch(() => null) : null
     ])
     if (token !== this.backendHealthToken) return
     if (Array.isArray(cities)) this.backendCityGroups = groupsOfCities(cities)

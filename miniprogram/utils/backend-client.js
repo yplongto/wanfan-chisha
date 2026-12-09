@@ -4,7 +4,9 @@ const BASE_URL_KEY = 'wanfan_api_base_url'
 const DEVICE_ID_KEY = 'wanfan_device_id'
 const HEALTH_TTL = 30000
 const API = '/api/v1'
-const baseUrlPattern = /^(?:https:\/\/[a-z0-9.-]+|https?:\/\/(?:localhost|127\.0\.0\.1|\[::1\]))(?::\d{1,5})?(?:\/[^\s?#\\]*)?$/i
+const privateIpv4 = '(?:10\\.(?:\\d{1,2}|1\\d\\d|2[0-4]\\d|25[0-5])|172\\.(?:1[6-9]|2\\d|3[0-1])|192\\.168)(?:\\.(?:\\d{1,2}|1\\d\\d|2[0-4]\\d|25[0-5])){2}'
+const localHost = `(?:localhost|127\\.0\\.0\\.1|\\[::1\\]|[a-z0-9-]+\\.local|${privateIpv4})`
+const baseUrlPattern = new RegExp(`^(?:https:\\/\\/[a-z0-9.-]+|https?:\\/\\/${localHost})(?::\\d{1,5})?(?:\\/[^\\s?#\\\\]*)?$`, 'i')
 const healthProbes = new Map()
 let healthCache
 let deviceId
@@ -29,7 +31,7 @@ function getApiBaseUrl() {
 function setApiBaseUrl(url) {
   const normalized = normalizeBaseUrl(url)
   if (typeof url !== 'string' || (url.trim() && !normalized)) {
-    throw new Error('请输入本地 HTTP 或合法域名的 HTTPS 服务地址。')
+    throw new Error('请输入本机/局域网 HTTP 或合法域名的 HTTPS 服务地址。')
   }
   wx.setStorageSync(BASE_URL_KEY, normalized)
   healthCache = undefined
@@ -197,7 +199,7 @@ function checkHealth(force = false) {
     return Promise.resolve(healthCache.result)
   }
 
-  const probe = send(target, { path: '/health', timeout: 1500 })
+  const probe = send(target, { path: '/health', timeout: 10000 })
     .then(body => result(body), error => result(null, error.message))
     .then(health => {
       const currentTarget = getTransportTarget()
@@ -239,5 +241,6 @@ module.exports = {
   getSavingsReport: days => get('/analytics/savings-report', { days }),
   listFridge: () => get('/fridge'),
   batchAddFridge: items => post('/fridge/batch', { items }),
-  patchFridgeItem: (itemId, payload) => request({ path: `${API}/fridge/${encodeURIComponent(itemId)}`, method: 'PATCH', data: payload })
+  patchFridgeItem: (itemId, payload) => request({ path: `${API}/fridge/${encodeURIComponent(itemId)}`, method: 'PATCH', data: payload }),
+  collabRoom: payload => post('/collab/room', payload)
 }

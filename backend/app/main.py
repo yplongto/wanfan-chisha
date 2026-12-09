@@ -3,6 +3,7 @@ from __future__ import annotations
 import base64
 import binascii
 import hmac
+import json
 import logging
 import os
 import sqlite3
@@ -14,13 +15,14 @@ from types import SimpleNamespace
 from typing import Any
 from unicodedata import category
 
-from fastapi import APIRouter, Depends, FastAPI, HTTPException, Query, Request
+from fastapi import APIRouter, Body, Depends, FastAPI, HTTPException, Query, Request, Response
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import Field
 
+from app.collab_rooms import handle_collab_action
 from app.collector import CHINA_CITIES, resolve_location_context, search_location_pois, search_nearby_markets, sync_live_market_prices, sync_open_recipe_sources
 from app.engine import (
     SCENE_PRESETS,
@@ -163,6 +165,7 @@ _IDENTITY_REQUIRED_PATHS = (
     "/api/v1/preferences", "/api/v1/prices/calibrations", "/api/v1/prices/calibrate", "/api/v1/prices/trends", "/api/v1/prices/receipt-parse",
     "/api/v1/cooking-logs", "/api/v1/logs", "/api/v1/analytics/savings-report", "/api/v1/baskets", "/api/v1/profile/data",
     "/api/v1/grocery/frequent-items", "/api/v1/grocery/checkin-fridge", "/api/v1/ai/fridge-recipe", "/api/v1/data/sync",
+    "/api/v1/collab/room",
 )
 
 app = FastAPI(
@@ -1175,6 +1178,13 @@ def vote_menu_dish(
 
 
 app.include_router(menu_router)
+
+
+@app.post("/api/v1/collab/room", tags=["Collaborative Menus"])
+def collab_room(request: Request, payload: Any = Body(default=None)) -> Response:
+    result = handle_collab_action(_get_store(request).db_path, request.state.openid, payload)
+    # A cloud-function UTF-16 slice can end on one half of a surrogate pair.
+    return Response(content=json.dumps(result, ensure_ascii=True), media_type="application/json")
 
 
 # ==================== Saved Baskets ====================

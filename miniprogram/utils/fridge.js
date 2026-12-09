@@ -96,7 +96,7 @@ const fridgeData = {
 
 const fridgeControls = {
   usesCloudFridge() {
-    return this.data.signedIn && this.data.cloudReady
+    return this.data.signedIn && (this.data.cloudReady || (Boolean(this.data.room) && rooms.isRemoteEnabled()))
   },
 
   canEditFridge() {

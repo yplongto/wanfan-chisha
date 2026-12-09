@@ -3,13 +3,13 @@
   "compileType": "miniprogram",
   "miniprogramRoot": "miniprogram/",
   "cloudfunctionRoot": "cloudfunctions/",
-  "appid": "wxbeb437b2860618f9",
+  "appid": "wx1a77ab4913792a08",
   "libVersion": "3.7.12",
   "projectname": "晚上吃啥儿",
   "setting": {
     "es6": true,
     "minified": true,
     "postcss": true,
-    "urlCheck": true
+    "urlCheck": false
   }
 }
