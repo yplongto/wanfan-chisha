@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import base64
 import hashlib
 import json
 import logging
@@ -12,16 +13,25 @@ from contextlib import closing
 from datetime import date, datetime, timezone
 from typing import Any
 
+from app.ingredient_icons import load_ingredient_icon_b64, match_ingredient_media_ref
+
 
 _ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
 _MAX_DISHES = 50
+_MAX_RECIPES = 120
 _MAX_MEMBERS = 30
 _MAX_FRIDGE_ITEMS = 80
+_MAX_MEDIA_BYTES = 320 * 1024
+_MAX_MEDIA_BASE64_LENGTH = 4 * ((_MAX_MEDIA_BYTES + 2) // 3)
+_MEDIA_PREFIX = "collab-media://"
+_MEDIA_ID_PATTERN = re.compile(r"(?:ing_[a-z0-9_]{1,32}|m_[a-f0-9]{16,32})")
+_MEDIA_TYPES = ("image/jpeg", "image/png", "image/webp")
 _PHASES = ("prep", "active_fry", "parallel_cook", "wait", "marinate")
 _JS_WHITESPACE = "\x09\x0a\x0b\x0c\x0d\x20\xa0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a\u2028\u2029\u202f\u205f\u3000\ufeff"
 _DAY_PATTERN = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}")
 _WRITE_ACTIONS = (
     "create", "createMenu", "renameMenu", "deleteMenu", "deleteAccount", "join", "changeFridge", "add", "update", "setPinned", "applyPlan", "remove",
+    "addRecipe", "updateRecipe", "removeRecipe",
 )
 _LOG = logging.getLogger(__name__)
 
@@ -140,6 +150,15 @@ def _check_dish_id(value: Any) -> str:
     return value
 
 
+def _clean_photo(value: Any) -> str:
+    photo = value.strip(_JS_WHITESPACE) if isinstance(value, str) else ""
+    if not photo or len(_utf16(photo)) > 4096:
+        return ""
+    if photo.startswith(_MEDIA_PREFIX):
+        return photo if _MEDIA_ID_PATTERN.fullmatch(photo[len(_MEDIA_PREFIX):]) else ""
+    return photo if re.fullmatch(r"(?:cloud://|/assets/|https://)[^\s]+", photo) else ""
+
+
 def _clean_dish(value: Any, *, generate_id: bool = False) -> Json:
     dish = value if isinstance(value, dict) else {}
     title = _clean_text(dish.get("title"), 60, "菜名")
@@ -150,14 +169,13 @@ def _clean_dish(value: Any, *, generate_id: bool = False) -> Json:
         dish_id = secrets.token_hex(16) if generate_id else ""
     remark = _clean_text(dish.get("remark"), 300, "备注")
     recipe_id = dish.get("backendRecipeId")
-    photo = dish.get("photo")
-    photo = photo.strip(_JS_WHITESPACE) if isinstance(photo, str) else ""
+    photo = _clean_photo(dish.get("photo"))
     cleaned = {"id": _check_dish_id(dish_id), "title": title, "notes": _clean_text(dish.get("notes"), 1500, "菜品说明")}
     if isinstance(recipe_id, str) and (recipe_id := _slice_text(recipe_id, 64)):
         cleaned["backendRecipeId"] = recipe_id
     if remark:
         cleaned["remark"] = remark
-    if photo and len(_utf16(photo)) <= 4096:
+    if photo:
         cleaned["photo"] = photo
     cleaned["ingredients"] = [_clean_ingredient(item) for item in _clean_list(dish.get("ingredients"), 40, "每道菜的食材")]
     for flag in ("planned", "pinned"):
@@ -172,11 +190,23 @@ def _new_dish(dish: Json, member: Json) -> Json:
     return {**dish, "authorId": member["id"], "authorName": member["name"], "version": 1}
 
 
-def _clean_menu_dishes(value: Any, member: Json) -> list[Json]:
-    dishes = [_new_dish(_clean_dish(dish, generate_id=True), member) for dish in _clean_list(value, _MAX_DISHES, "菜单菜品")]
+def _clean_menu_dishes(value: Any, member: Json, *, recipes: bool = False) -> list[Json]:
+    limit, label = (_MAX_RECIPES, "共享拿手菜") if recipes else (_MAX_DISHES, "菜单菜品")
+    dishes = [_new_dish(_clean_dish(dish, generate_id=True), member) for dish in _clean_list(value, limit, label)]
     if len({dish["id"] for dish in dishes}) != len(dishes):
         raise _invalid("菜单含有重复的菜品编号。")
     return dishes
+
+
+def _public_dishes(dishes: list[Json]) -> list[Json]:
+    cleaned = []
+    for dish in dishes:
+        if "photo" in dish and (photo := _clean_photo(dish["photo"])) != dish["photo"]:
+            dish = {key: value for key, value in dish.items() if key != "photo"}
+            if photo:
+                dish["photo"] = photo
+        cleaned.append(dish)
+    return cleaned
 
 
 def _check_code(value: Any) -> str:
@@ -208,6 +238,8 @@ def _clean_fridge_items(value: Any, *, require_date: bool) -> list[Json]:
         remark = item.get("remark")
         if isinstance(remark, str) and (remark := _slice_text(remark, 200)):
             ingredient["remark"] = remark
+        if photo := _clean_photo(item.get("photo")):
+            ingredient["photo"] = photo
         stored_date = item.get("storedDate")
         if require_date or (stored_date is not None and stored_date != ""):
             ingredient["storedDate"] = _check_day(stored_date)
@@ -215,11 +247,16 @@ def _clean_fridge_items(value: Any, *, require_date: bool) -> list[Json]:
     return items
 
 
+def _with_fridge_photo(item: Json) -> Json:
+    return {**item, "photo": _clean_photo(item.get("photo")) or match_ingredient_media_ref(item["name"])}
+
+
 def _same_dish(first: Json, second: Json) -> bool:
     return (
         first["title"] == second["title"]
         and first["notes"] == second["notes"]
-        and all(first.get(key, "") == second.get(key, "") for key in ("photo", "remark", "backendRecipeId"))
+        and _clean_photo(first.get("photo")) == _clean_photo(second.get("photo"))
+        and all(first.get(key, "") == second.get(key, "") for key in ("remark", "backendRecipeId"))
         and (first.get("planned") is True) == (second.get("planned") is True)
         and _json(first["ingredients"]) == _json(second["ingredients"])
         and _json(first.get("steps", [])) == _json(second.get("steps", []))
@@ -231,9 +268,10 @@ def _check_version(dish: Json, expected: Any) -> None:
         raise RoomError("DISH_CONFLICT", "这道菜刚被其他成员修改，请关闭编辑后重新打开。")
 
 
-def _check_menu_size(size: int) -> None:
-    if size > _MAX_DISHES:
-        raise RoomError("MENU_FULL", f"共享菜单最多添加 {_MAX_DISHES} 道菜。")
+def _check_menu_size(size: int, *, recipes: bool = False) -> None:
+    limit, label = (_MAX_RECIPES, "共享拿手菜") if recipes else (_MAX_DISHES, "共享菜单")
+    if size > limit:
+        raise RoomError("MENU_FULL", f"{label}最多添加 {limit} 道菜。")
 
 
 def _fridge_key(scope: str, identity: str) -> str:
@@ -293,16 +331,19 @@ class _Rooms:
         return [{"id": member["id"], "name": member["name"]} for member in room["members"]]
 
     def _public_room(self, code: str, room: Json, member: Json) -> Json:
-        return {
+        public = {
             "code": code,
             "name": room["name"],
             "members": self._public_members(room),
-            "dishes": room["dishes"],
-            **({"accountMenu": True, "dayMenus": room["dayMenus"]} if room.get("accountMenu") else {}),
+            "dishes": _public_dishes(room["dishes"]),
+            "recipes": _public_dishes(room.get("recipes", [])),
             "ownerId": room["members"][0]["id"],
             "selfId": member["id"],
             "revision": room["revision"],
         }
+        if room.get("accountMenu"):
+            public.update(accountMenu=True, dayMenus={day: _public_dishes(dishes) for day, dishes in room["dayMenus"].items()})
+        return public
 
     def _change_room(self, code: str, room: Json, member: Json, **change: Any) -> Json:
         if change:
@@ -322,7 +363,8 @@ class _Rooms:
     def _create(self, event: Json, *, independent: bool) -> Json:
         member = self._new_member(event.get("hostName"))
         name = _clean_text(event.get("name"), 36, "菜单名称", f"{member['name']}的菜单")
-        room = {"name": name, "members": [member], "dishes": [], "revision": 1}
+        recipes = _clean_menu_dishes(event.get("recipes"), member, recipes=True)
+        room = {"name": name, "members": [member], "dishes": [], "recipes": recipes, "revision": 1}
         if not independent and event.get("accountMenu") is True:
             value = event.get("dayMenus")
             if not isinstance(value, dict):
@@ -422,6 +464,7 @@ class _Rooms:
                     continue
                 room["members"] = [member for member in members if member["id"] != member_id]
                 room["dishes"] = [dish for dish in room["dishes"] if dish["authorId"] != member_id]
+                room["recipes"] = [recipe for recipe in room.get("recipes", []) if recipe["authorId"] != member_id]
                 if room.get("accountMenu"):
                     for day, dishes in room["dayMenus"].items():
                         room["dayMenus"][day] = [dish for dish in dishes if dish["authorId"] != member_id]
@@ -444,7 +487,11 @@ class _Rooms:
 
     def _fridge(self, key: str) -> Json:
         row = self.db.execute("SELECT payload FROM collab_fridges WHERE fridge_key = ?", (key,)).fetchone()
-        return json.loads(row[0]) if row else {"items": [], "revision": 0}
+        if row is None:
+            return {"items": [], "revision": 0}
+        snapshot = json.loads(row[0])
+        snapshot["items"] = [_with_fridge_photo(item) for item in snapshot["items"]]
+        return snapshot
 
     def _save_fridge(self, key: str, items: list[Json], revision: int) -> Json:
         snapshot = {"items": items, "revision": revision}
@@ -460,7 +507,7 @@ class _Rooms:
         snapshot = self._fridge(key)
         if snapshot["revision"] or not _has_personal_seed(event):
             return snapshot
-        items = _clean_fridge_items(event["seed"], require_date=False)
+        items = [_with_fridge_photo(item) for item in _clean_fridge_items(event["seed"], require_date=False)]
         return self._save_fridge(key, list({item["name"]: item for item in items}.values()), 1)
 
     def _change_fridge(self, event: Json) -> Json:
@@ -478,18 +525,22 @@ class _Rooms:
             known = by_name.get(item["name"], {})
             stored = known if item["amount"] is None and known.get("amount") else item
             remark = item.get("remark") or known.get("remark")
-            by_name[item["name"]] = {**stored, "storedDate": item["storedDate"], **({"remark": remark} if remark else {})}
+            photo = item.get("photo") or known.get("photo") or match_ingredient_media_ref(item["name"])
+            by_name[item["name"]] = {**stored, "storedDate": item["storedDate"], "photo": photo, **({"remark": remark} if remark else {})}
         if removed:
             by_name.pop(removed, None)
         if len(by_name) > _MAX_FRIDGE_ITEMS:
             raise RoomError("FRIDGE_FULL", "冰箱最多记录 80 种食材，移除一项后再添加。")
         items = list(by_name.values())
-        return current if _json(items) == _json(current["items"]) else self._save_fridge(key, items, current["revision"] + 1)
+        return current if items == current["items"] else self._save_fridge(key, items, current["revision"] + 1)
 
-    def _change_dishes(self, code: str, day: Any, change: DishChange) -> Json:
+    def _change_dishes(self, code: str, day: Any, change: DishChange, *, recipes: bool = False) -> Json:
         room, member = self._read_room(code)
         member = self._require_member(member)
-        if room.get("accountMenu"):
+        if recipes:
+            dishes = change(room.get("recipes", []), member)
+            patch = {} if dishes is None else {"recipes": dishes}
+        elif room.get("accountMenu"):
             key = _check_day(day)
             dishes = change(room["dayMenus"].get(key, []), member)
             patch = {} if dishes is None else {"dayMenus": {**room["dayMenus"], key: dishes}}
@@ -498,7 +549,7 @@ class _Rooms:
             patch = {} if dishes is None else {"dishes": dishes}
         return self._change_room(code, room, member, **patch)
 
-    def _add(self, code: str, event: Json) -> Json:
+    def _add(self, code: str, event: Json, *, recipes: bool = False) -> Json:
         dish = _clean_dish(event.get("dish"), generate_id=True)
 
         def change(dishes: list[Json], member: Json) -> list[Json] | None:
@@ -507,12 +558,12 @@ class _Rooms:
                 if existing["authorId"] == member["id"] and _same_dish(existing, dish):
                     return None
                 raise RoomError("DISH_EXISTS", "已有相同编号的菜品，请重新添加。")
-            _check_menu_size(len(dishes) + 1)
+            _check_menu_size(len(dishes) + 1, recipes=recipes)
             return [*dishes, _new_dish(dish, member)]
 
-        return self._change_dishes(code, event.get("date"), change)
+        return self._change_dishes(code, event.get("date"), change, recipes=recipes)
 
-    def _update(self, code: str, event: Json) -> Json:
+    def _update(self, code: str, event: Json, *, recipes: bool = False) -> Json:
         raw = event.get("dish")
         dish = _clean_dish(raw)
 
@@ -535,7 +586,7 @@ class _Rooms:
             }
             return [updated if item["id"] == dish["id"] else item for item in dishes]
 
-        return self._change_dishes(code, event.get("date"), change)
+        return self._change_dishes(code, event.get("date"), change, recipes=recipes)
 
     def _set_pinned(self, code: str, event: Json) -> Json:
         dish_id = _check_dish_id(event.get("dishId"))
@@ -580,7 +631,7 @@ class _Rooms:
 
         return self._change_dishes(code, event.get("date"), change)
 
-    def _remove(self, code: str, event: Json) -> Json:
+    def _remove(self, code: str, event: Json, *, recipes: bool = False) -> Json:
         dish_id = _check_dish_id(event.get("dishId"))
 
         def change(dishes: list[Json], member: Json) -> list[Json] | None:
@@ -590,7 +641,7 @@ class _Rooms:
             _check_version(existing, event.get("version"))
             return [dish for dish in dishes if dish["id"] != dish_id]
 
-        return self._change_dishes(code, event.get("date"), change)
+        return self._change_dishes(code, event.get("date"), change, recipes=recipes)
 
     def handle(self, event: Json) -> Json | list[Json] | None:
         action = event.get("action")
@@ -624,16 +675,16 @@ class _Rooms:
             case "deleteMenu":
                 self._delete_menu(code)
                 return None
-            case "add":
-                return self._add(code, event)
-            case "update":
-                return self._update(code, event)
+            case "add" | "addRecipe":
+                return self._add(code, event, recipes=action == "addRecipe")
+            case "update" | "updateRecipe":
+                return self._update(code, event, recipes=action == "updateRecipe")
             case "setPinned":
                 return self._set_pinned(code, event)
             case "applyPlan":
                 return self._apply_plan(code, event)
-            case "remove":
-                return self._remove(code, event)
+            case "remove" | "removeRecipe":
+                return self._remove(code, event, recipes=action == "removeRecipe")
             case _:
                 raise RoomError("INVALID_ACTION", "无法识别的菜单操作。")
 
@@ -661,3 +712,120 @@ def handle_collab_action(db_path: str, openid: str, payload: dict) -> dict:
             return {"room": None, "code": "ROOM_BUSY", "error": "其他成员正在修改菜单，请重试。"}
         _LOG.error("Collaborative menu database operation failed: %s", getattr(error, "sqlite_errorname", type(error).__name__))
         return {"room": None, "code": "ROOM_UNAVAILABLE", "error": "共享菜单暂时不可用，请稍后重试。"}
+
+
+def _ensure_media_table(db: sqlite3.Connection) -> None:
+    db.execute(
+        """CREATE TABLE IF NOT EXISTS collab_media (
+               media_id TEXT PRIMARY KEY,
+               mime TEXT NOT NULL,
+               data_base64 TEXT NOT NULL,
+               size_bytes INTEGER NOT NULL,
+               owner_id TEXT NOT NULL,
+               created_at TEXT NOT NULL
+           )"""
+    )
+    db.execute(
+        """CREATE TABLE IF NOT EXISTS collab_media_owners (
+               media_id TEXT NOT NULL,
+               openid TEXT NOT NULL,
+               PRIMARY KEY (media_id, openid)
+           )"""
+    )
+
+
+def _matches_image_header(mime: str, data: bytes) -> bool:
+    if mime == "image/jpeg":
+        return data.startswith(b"\xff\xd8\xff")
+    if mime == "image/png":
+        return data.startswith(b"\x89PNG\r\n\x1a\n")
+    return data.startswith(b"RIFF") and data[8:12] == b"WEBP"
+
+
+def upload_collab_media(db_path: str, openid: str, payload: dict) -> dict:
+    if not isinstance(payload, dict):
+        raise ValueError("请提供图片上传数据。")
+    mime = payload.get("mime")
+    if mime not in _MEDIA_TYPES:
+        raise ValueError("请选择 JPEG、PNG 或 WebP 图片。")
+    encoded = payload.get("data_base64")
+    if not isinstance(encoded, str):
+        raise ValueError("图片数据必须是有效的 Base64。")
+    if len(encoded) > _MAX_MEDIA_BASE64_LENGTH:
+        raise ValueError("图片大小必须在 1 字节到 320 KB 之间。")
+    try:
+        data = base64.b64decode(encoded, validate=True)
+    except ValueError as error:
+        raise ValueError("图片数据必须是有效的 Base64。") from error
+    size = len(data)
+    if not 1 <= size <= _MAX_MEDIA_BYTES:
+        raise ValueError("图片大小必须在 1 字节到 320 KB 之间。")
+    if not _matches_image_header(mime, data):
+        raise ValueError("图片内容与声明的格式不符。")
+
+    media_id = f"m_{hashlib.sha256(data).hexdigest()[:20]}"
+    with closing(sqlite3.connect(db_path)) as db, db:
+        _ensure_media_table(db)
+        db.execute(
+            """INSERT INTO collab_media (media_id, mime, data_base64, size_bytes, owner_id, created_at)
+               VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(media_id) DO NOTHING""",
+            (media_id, mime, base64.b64encode(data).decode("ascii"), size, openid, datetime.now(timezone.utc).isoformat()),
+        )
+        if openid:
+            db.execute("INSERT OR IGNORE INTO collab_media_owners (media_id, openid) VALUES (?, ?)", (media_id, openid))
+    return {"media_id": media_id, "ref": f"{_MEDIA_PREFIX}{media_id}", "mime": mime, "size_bytes": size}
+
+
+def _can_read_user_media(db: sqlite3.Connection, openid: str, owner_id: str, media_id: str, ref: str) -> bool:
+    if not openid or owner_id == openid:
+        return True
+    if db.execute("SELECT 1 FROM collab_media_owners WHERE media_id = ? AND openid = ?", (media_id, openid)).fetchone():
+        return True
+    identity = hashlib.sha256(f"dinner-member:{openid}".encode()).hexdigest()
+    has_rooms = db.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'collab_rooms'").fetchone()
+    if not has_rooms:
+        return False
+    has_fridges = bool(db.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'collab_fridges'").fetchone())
+    room_rows = db.execute("SELECT code, payload FROM collab_rooms WHERE payload LIKE ?", (f"%{identity}%",)).fetchall()
+    member_room_codes: list[str] = []
+    for code, raw in room_rows:
+        try:
+            room = json.loads(raw)
+        except json.JSONDecodeError:
+            continue
+        if room.get("retired"):
+            continue
+        members = room.get("members") if isinstance(room.get("members"), list) else []
+        if not any(isinstance(m, dict) and m.get("identity") == identity for m in members):
+            continue
+        if ref in raw:
+            return True
+        member_room_codes.append(code)
+    if has_fridges:
+        for code in member_room_codes:
+            fridge_row = db.execute("SELECT payload FROM collab_fridges WHERE fridge_key = ?", (_fridge_key("room", code),)).fetchone()
+            if fridge_row and ref in fridge_row[0]:
+                return True
+    return False
+
+
+def get_collab_media(db_path: str, media_id: str, openid: str | None = None) -> dict | None:
+    if not isinstance(media_id, str) or not _MEDIA_ID_PATTERN.fullmatch(media_id):
+        return None
+    ref = f"{_MEDIA_PREFIX}{media_id}"
+    if media_id.startswith("ing_"):
+        media = load_ingredient_icon_b64(media_id.removeprefix("ing_"))
+    else:
+        with closing(sqlite3.connect(db_path)) as db:
+            _ensure_media_table(db)
+            row = db.execute("SELECT mime, data_base64, owner_id FROM collab_media WHERE media_id = ?", (media_id,)).fetchone()
+            if row is None:
+                return None
+            mime, data_base64, owner_id = row
+            if openid is not None and not _can_read_user_media(db, openid, owner_id, media_id, ref):
+                return None
+            media = (mime, data_base64)
+    if media is None:
+        return None
+    mime, data_base64 = media
+    return {"media_id": media_id, "ref": ref, "mime": mime, "data_base64": data_base64}

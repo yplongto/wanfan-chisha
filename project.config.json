@@ -8,7 +8,10 @@
   "projectname": "晚上吃啥儿",
   "setting": {
     "es6": true,
+    "enhance": true,
     "minified": true,
+    "minifyWXSS": true,
+    "minifyWXML": true,
     "postcss": true,
     "urlCheck": false
   }

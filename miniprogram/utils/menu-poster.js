@@ -3,6 +3,7 @@ const titleFont = chillFont
 const serifFont = chillFont
 const dateFont = chillFont
 
+const mediaSync = require('./media-sync')
 const HEADER_ASSET = '/assets/figma/poster-header.png'
 const ASTERISK_ASSET = '/assets/figma/poster-asterisk.png'
 
@@ -355,7 +356,16 @@ const menuShareControls = {
         const canvas = await new Promise(resolve => wx.createSelectorQuery()
           .select('#menu-share-canvas').fields({ node: true }, result => resolve(result?.node)).exec())
         if (this.menuShareRequest !== request || !canvas) return
-        const uniquePhotos = [...new Set(sourceDishes.map(dish => String(dish.photo || '').trim()).filter(Boolean))]
+        const resolvedDishes = await Promise.all(sourceDishes.map(async dish => {
+          const photo = String(dish.photo || '').trim()
+          if (photo) return dish
+          const ref = String(dish.photoRef || '').trim()
+          if (!mediaSync.isMediaRef(ref)) return dish
+          const local = await mediaSync.resolveMediaRef(ref).catch(() => '')
+          return local ? { ...dish, photo: local } : dish
+        }))
+        if (this.menuShareRequest !== request) return
+        const uniquePhotos = [...new Set(resolvedDishes.map(dish => String(dish.photo || '').trim()).filter(Boolean))]
         const [header, asterisk, ...loadedPhotos] = await Promise.all([
           loadCanvasImage(canvas, HEADER_ASSET),
           loadCanvasImage(canvas, ASTERISK_ASSET),
@@ -375,7 +385,7 @@ const menuShareControls = {
         uniquePhotos.forEach((photoPath, idx) => {
           if (loadedPhotos[idx]) dishPhotos[photoPath] = loadedPhotos[idx]
         })
-        const ratio = paintMenuPoster(canvas, sourceDishes, nickname, { header, asterisk, dishPhotos }, posterDate)
+        const ratio = paintMenuPoster(canvas, resolvedDishes, nickname, { header, asterisk, dishPhotos }, posterDate)
         const path = await new Promise((resolve, reject) => wx.canvasToTempFilePath({
           canvas, fileType: 'png',
           destWidth: canvas.width, destHeight: canvas.height,

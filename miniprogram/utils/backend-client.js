@@ -242,5 +242,7 @@ module.exports = {
   listFridge: () => get('/fridge'),
   batchAddFridge: items => post('/fridge/batch', { items }),
   patchFridgeItem: (itemId, payload) => request({ path: `${API}/fridge/${encodeURIComponent(itemId)}`, method: 'PATCH', data: payload }),
-  collabRoom: payload => post('/collab/room', payload)
+  collabRoom: payload => post('/collab/room', payload),
+  uploadCollabMedia: payload => post('/collab/media', payload),
+  getCollabMedia: mediaId => get(`/collab/media/${encodeURIComponent(mediaId)}`)
 }

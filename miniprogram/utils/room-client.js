@@ -137,7 +137,7 @@ function callLocalRoom(action, data = {}) {
   const ownerIdOf = room => room.ownerId || room.members[0]?.id
   const pack = room => {
     const { independent, ...rest } = room
-    return deepCopy({ ...rest, ownerId: ownerIdOf(room), selfId: LOCAL_SELF_ID })
+    return deepCopy({ ...rest, recipes: room.recipes || [], ownerId: ownerIdOf(room), selfId: LOCAL_SELF_ID })
   }
   const saveRoom = room => {
     rooms[room.code] = room
@@ -188,6 +188,7 @@ function callLocalRoom(action, data = {}) {
         rooms[room.code] = { retired: true }
       } else {
         room.members = room.members.filter(m => m.id !== LOCAL_SELF_ID)
+        room.recipes = (room.recipes || []).filter(dish => dish.authorId !== LOCAL_SELF_ID)
         room.revision = (room.revision || 1) + 1
       }
     }
@@ -214,6 +215,7 @@ function callLocalRoom(action, data = {}) {
       members: [{ id: LOCAL_SELF_ID, name: hostName }],
       ownerId: LOCAL_SELF_ID,
       dishes: independent ? [] : annotateList(data.dishes),
+      recipes: annotateList(data.recipes),
       accountMenu: true,
       dayMenus,
       ...(independent ? { independent: true } : {}),
@@ -281,16 +283,30 @@ function callLocalRoom(action, data = {}) {
   }
 
   const dateKey = data.date || todayKeyString()
-  let dishes = room.accountMenu ? (room.dayMenus[dateKey] || []) : (room.dishes || [])
+  const recipes = action.endsWith('Recipe')
+  if (recipes) action = action.slice(0, -6)
+  let dishes = recipes ? (room.recipes || []) : room.accountMenu ? (room.dayMenus[dateKey] || []) : (room.dishes || [])
+  if (recipes && action !== 'add') {
+    const target = dishes.find(item => item.id === (data.dish?.id || data.dishId))
+    const version = data.dish?.version ?? data.version
+    if (!target && action === 'update') throw makeRoomError('DISH_MISSING', '这道菜已被移除，请关闭编辑。')
+    if (!target) return pack(room)
+    if (version != null && target.version !== version) {
+      throw makeRoomError('DISH_CONFLICT', '这道菜刚被其他成员修改，请关闭编辑后重新打开。')
+    }
+  }
 
   if (action === 'add') {
     if (!dishes.some(item => item.id === data.dish?.id)) {
       dishes = [...dishes, annotateLocalDish(data.dish, member.name)]
     }
   } else if (action === 'update') {
-    dishes = dishes.map(item => item.id === data.dish?.id
-      ? { ...item, ...data.dish, pinned: item.pinned === true, authorId: item.authorId, authorName: item.authorName, version: (item.version || 1) + 1 }
-      : item)
+    dishes = dishes.map(item => {
+      if (item.id !== data.dish?.id) return item
+      const next = { ...item, ...data.dish, pinned: item.pinned === true, authorId: item.authorId, authorName: item.authorName, version: (item.version || 1) + 1 }
+      if (!data.dish.photo) delete next.photo
+      return next
+    })
   } else if (action === 'remove') {
     dishes = dishes.filter(item => item.id !== data.dishId)
   } else if (action === 'setPinned') {
@@ -310,7 +326,8 @@ function callLocalRoom(action, data = {}) {
     dishes = kept
   }
 
-  if (room.accountMenu) room.dayMenus[dateKey] = dishes
+  if (recipes) room.recipes = dishes
+  else if (room.accountMenu) room.dayMenus[dateKey] = dishes
   else room.dishes = dishes
   room.revision = (room.revision || 1) + 1
   return saveRoom(room)
@@ -364,6 +381,9 @@ module.exports = {
   changeFridge: data => callRoom('changeFridge', data),
   addDish: data => callRoom('add', data),
   updateDish: data => callRoom('update', data),
+  addRecipe: data => callRoom('addRecipe', data),
+  updateRecipe: data => callRoom('updateRecipe', data),
+  removeRecipe: data => callRoom('removeRecipe', data),
   setPinned: data => callRoom('setPinned', data),
   applyPlan: data => callRoom('applyPlan', data),
   removeDish: data => callRoom('remove', data)

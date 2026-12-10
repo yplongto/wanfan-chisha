@@ -261,7 +261,10 @@ const fullstackControls = {
   saveFullstackRecipe(event) {
     const { fullstackRecipe: recipe, fullstackBusy } = this.data
     if (!recipe || fullstackBusy) return
-    if (this.useFullstackDraft(recipe, event.currentTarget.dataset.menu === true)) return this.saveDish()
+    const menuOnly = event.currentTarget.dataset.menu === true
+    if (!this.useFullstackDraft(recipe, menuOnly)) return
+    if (!menuOnly) this.setData({ editorTarget: 'recipes', editorPersonal: true })
+    return this.saveDish()
   },
 
   editFullstackBudget(event) {

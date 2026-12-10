@@ -1,5 +1,7 @@
 const { analyzeText, normalizeIngredients } = require('./ingredients')
 const rooms = require('./room-client')
+const api = require('./backend-client')
+const mediaSync = require('./media-sync')
 
 const quickFoods = ['鸡蛋4个', '番茄3颗', '青菜250g', '牛腩350g', '嫩豆腐300g']
 const foodGroups = [
@@ -96,7 +98,7 @@ const fridgeData = {
 
 const fridgeControls = {
   usesCloudFridge() {
-    return this.data.signedIn && (this.data.cloudReady || (Boolean(this.data.room) && rooms.isRemoteEnabled()))
+    return this.data.signedIn && (this.data.cloudReady || Boolean(this.data.room))
   },
 
   canEditFridge() {
@@ -151,8 +153,18 @@ const fridgeControls = {
   fridgeDateData(today, items = this.data.fridgeItems, selected = this.data.fridgeStoredDate) {
     const keepDate = selected !== this.data.todayKey && daysStored(selected, today) !== null
     const fridgeStoredDate = keepDate ? selected : today
+    const scope = this.fridgeScope
+    const view = this.fridgePhotoView = {}
+    const rows = inventoryDisplay(Array.isArray(items) ? items : [], today)
+    const fridgeItems = mediaSync.hydratePhotoItems(rows.map(item => ({
+      ...item, photo: item.photoRef || item.photo || mediaSync.matchIngredientMediaRef(item.name)
+    })), () => {
+      if (scope === this.fridgeScope && view === this.fridgePhotoView && this.data.fridgeStatus === 'ready') {
+        this.setData({ fridgeItems: this.fridgeDateData(this.data.todayKey).fridgeItems })
+      }
+    })
     return {
-      fridgeItems: inventoryDisplay(Array.isArray(items) ? items : [], today),
+      fridgeItems,
       fridgeStoredDate,
       fridgeDateLabel: this.fridgeDateLabel(fridgeStoredDate, today)
     }
@@ -202,14 +214,29 @@ const fridgeControls = {
     return this.addFridgeItems(readFridgeText(event.currentTarget.dataset.food))
   },
 
-  addFridgeItems(added, photo = '', remark = '') {
+  async addFridgeItems(added, photo = '', remark = '') {
+    if (!this.canEditFridge() || this.fridgeWrite) return false
+    const scope = this.fridgeScope
+    const storedDate = this.data.fridgeStoredDate
+    if (photo) {
+      this.setData({ fridgeBusy: true, fridgeMessage: '' })
+      try {
+        photo = await mediaSync.preparePhotoForSync(photo, this.usesCloudFridge() || api.isConfigured())
+      } catch (error) {
+        if (scope === this.fridgeScope) this.setData({ fridgeMessage: error.message })
+        return false
+      } finally {
+        if (scope === this.fridgeScope) this.setData({ fridgeBusy: false })
+      }
+      if (scope !== this.fridgeScope) return false
+    }
     const cleanRemark = String(remark || '').trim().slice(0, 200)
     return this.changeFridge({
       added: added.map(({ name, amount, unit, remark: itemRemark }) => {
         const note = String(itemRemark || cleanRemark || '').trim().slice(0, 200)
         return {
-          name, amount, unit, storedDate: this.data.fridgeStoredDate,
-          ...(photo ? { photo } : {}),
+          name, amount, unit, storedDate,
+          photo: photo || mediaSync.matchIngredientMediaRef(name),
           ...(note ? { remark: note } : {})
         }
       })
@@ -308,7 +335,7 @@ const fridgeControls = {
 
   async confirmFridgePhoto() {
     const scope = this.fridgeScope
-    if (this.data.fridgeCandidates.length && await this.addFridgeItems(this.data.fridgeCandidates) && scope === this.fridgeScope) this.clearFridgePhoto()
+    if (this.data.fridgeCandidates.length && await this.addFridgeItems(this.data.fridgeCandidates, this.data.fridgePhoto, this.data.fridgeRemark) && scope === this.fridgeScope) this.clearFridgePhoto()
   }
 }
 

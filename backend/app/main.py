@@ -22,7 +22,7 @@ from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import Field
 
-from app.collab_rooms import handle_collab_action
+from app.collab_rooms import get_collab_media, handle_collab_action, upload_collab_media
 from app.collector import CHINA_CITIES, resolve_location_context, search_location_pois, search_nearby_markets, sync_live_market_prices, sync_open_recipe_sources
 from app.engine import (
     SCENE_PRESETS,
@@ -165,7 +165,7 @@ _IDENTITY_REQUIRED_PATHS = (
     "/api/v1/preferences", "/api/v1/prices/calibrations", "/api/v1/prices/calibrate", "/api/v1/prices/trends", "/api/v1/prices/receipt-parse",
     "/api/v1/cooking-logs", "/api/v1/logs", "/api/v1/analytics/savings-report", "/api/v1/baskets", "/api/v1/profile/data",
     "/api/v1/grocery/frequent-items", "/api/v1/grocery/checkin-fridge", "/api/v1/ai/fridge-recipe", "/api/v1/data/sync",
-    "/api/v1/collab/room",
+    "/api/v1/collab/room", "/api/v1/collab/media",
 )
 
 app = FastAPI(
@@ -1185,6 +1185,43 @@ def collab_room(request: Request, payload: Any = Body(default=None)) -> Response
     result = handle_collab_action(_get_store(request).db_path, request.state.openid, payload)
     # A cloud-function UTF-16 slice can end on one half of a surrogate pair.
     return Response(content=json.dumps(result, ensure_ascii=True), media_type="application/json")
+
+
+_MAX_COLLAB_MEDIA_REQUEST_BYTES = 512 * 1024
+
+
+@app.post("/api/v1/collab/media", tags=["Collaborative Menus"])
+async def collab_media_upload(request: Request) -> dict:
+    content_length = request.headers.get("content-length")
+    if content_length is not None:
+        try:
+            if int(content_length) > _MAX_COLLAB_MEDIA_REQUEST_BYTES:
+                raise HTTPException(status_code=413, detail="上传图片请求过大，请压缩后再试。")
+        except ValueError:
+            pass
+    chunks: list[bytes] = []
+    total = 0
+    async for chunk in request.stream():
+        total += len(chunk)
+        if total > _MAX_COLLAB_MEDIA_REQUEST_BYTES:
+            raise HTTPException(status_code=413, detail="上传图片请求过大，请压缩后再试。")
+        chunks.append(chunk)
+    try:
+        payload = json.loads(b"".join(chunks).decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as error:
+        raise HTTPException(status_code=422, detail="请提供有效的图片上传 JSON 数据。") from error
+    try:
+        return upload_collab_media(_get_store(request).db_path, request.state.openid, payload)
+    except ValueError as error:
+        raise HTTPException(status_code=422, detail=str(error)) from error
+
+
+@app.get("/api/v1/collab/media/{media_id}", tags=["Collaborative Menus"])
+def collab_media_get(request: Request, media_id: str) -> dict:
+    media = get_collab_media(_get_store(request).db_path, media_id, openid=request.state.openid)
+    if media is None:
+        raise HTTPException(status_code=404, detail="找不到这张图片。")
+    return media
 
 
 # ==================== Saved Baskets ====================

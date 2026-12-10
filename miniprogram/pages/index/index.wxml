@@ -130,6 +130,8 @@
       </button>
     </view>
 
+    <view wx:if="{{room}}" class="basket-source fridge-room-banner"><text>{{room.name}} · 共享拿手菜</text></view>
+
     <view class="stage-tray recipe-tray">
       <block wx:if="{{recipeLibrary.length}}">
         <view class="menu-dish-list">
@@ -639,8 +641,8 @@
               <input class="capture-title-input dish-name-input" data-field="title" value="{{draft.title}}" disabled="{{saving}}" maxlength="40" placeholder="如：番茄炒蛋" bindinput="editDraft" focus="{{editor && editorTarget !== 'fridge' && editorMode === 'text' && !dishSearchQuery}}" confirm-type="done" bindconfirm="submitQuickDish" aria-label="菜名" />
               <view class="capture-divider"></view>
               <textarea class="capture-remark-input capture-remark-area" data-field="remark" value="{{draft.remark}}" disabled="{{saving}}" maxlength="300" placeholder="备注" bindinput="editDraft" aria-label="备注" />
-              <view wx:if="{{photo}}" class="capture-attached-photo">
-                <image class="capture-thumb" mode="aspectFill" src="{{photo}}" />
+              <view wx:if="{{photo || photoRef}}" class="capture-attached-photo">
+                <image wx:if="{{photo}}" class="capture-thumb" mode="aspectFill" src="{{photo}}" />
                 <view class="capture-thumb-copy">
                   <text class="capture-thumb-title">已附菜品照片</text>
                   <text class="capture-thumb-sub">{{editorTarget === 'recipes' ? '保存后将展示在拿手菜单' : editorTarget === 'planner' ? '保存后将展示在 5 日计划' : '保存后将展示在今日菜单'}}</text>
@@ -653,8 +655,8 @@
 
           <block wx:else>
             <view class="capture-camera-stage">
-              <view wx:if="{{photo}}" class="capture-photo-frame">
-                <image class="capture-photo-preview" mode="aspectFill" src="{{photo}}" />
+              <view wx:if="{{photo || photoRef}}" class="capture-photo-frame">
+                <image wx:if="{{photo}}" class="capture-photo-preview" mode="aspectFill" src="{{photo}}" />
                 <view class="capture-photo-bar">
                   <button class="capture-photo-chip" bindtap="choosePhoto" disabled="{{saving}}">重拍 / 换图</button>
                   <button class="capture-photo-chip capture-photo-chip-muted" bindtap="removePhoto" disabled="{{saving}}">移除</button>

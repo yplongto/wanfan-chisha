@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import base64
+import hashlib
 import json
 import re
 import sqlite3
@@ -12,11 +14,14 @@ from threading import Barrier
 import pytest
 from fastapi.testclient import TestClient
 
+from app.ingredient_icons import load_ingredient_icon_b64, match_ingredient_slug
 from app.main import app
 from app.store import Store
 
 
 PATH = "/api/v1/collab/room"
+MEDIA_PATH = "/api/v1/collab/media"
+ICON_DIR = Path(__file__).resolve().parents[1] / "app" / "data" / "ingredient_icons"
 A = "user_a"
 B = "user_b"
 DAY = "2026-12-09"
@@ -54,6 +59,16 @@ def error(client: TestClient, user: str, action: str, expected_code: str, **payl
     assert result["room"] is None and result["code"] == expected_code and result["error"]
 
 
+def media_payload(mime: str, data: bytes) -> dict:
+    return {"mime": mime, "data_base64": base64.b64encode(data).decode("ascii")}
+
+
+def upload_icon(client: TestClient, user: str, slug: str) -> dict:
+    response = client.post(MEDIA_PATH, headers={"X-Wx-Openid": user}, json=media_payload("image/png", (ICON_DIR / f"{slug}.png").read_bytes()))
+    assert response.status_code == 200
+    return response.json()
+
+
 def test_room_membership_dish_editing_and_plan(client: TestClient) -> None:
     created = room(client, A, "create", hostName="  小甲  ")
     code = created["code"]
@@ -62,7 +77,7 @@ def test_room_membership_dish_editing_and_plan(client: TestClient) -> None:
     assert re.fullmatch(r"[a-f0-9]{32}", owner_id)
     assert created == {
         "code": code, "name": "小甲的菜单", "members": [{"id": owner_id, "name": "小甲"}],
-        "dishes": [], "ownerId": owner_id, "selfId": owner_id, "revision": 1,
+        "dishes": [], "recipes": [], "ownerId": owner_id, "selfId": owner_id, "revision": 1,
     }
     assert room(client, B, "preview", code=f" {code.lower()} ") == {
         "code": code, "name": "小甲的菜单", "ownerName": "小甲", "memberCount": 1, "members": created["members"],
@@ -80,7 +95,7 @@ def test_room_membership_dish_editing_and_plan(client: TestClient) -> None:
     error(client, B, "join", "INVALID_INPUT", code=code, name="")
 
     tofu = {
-        "id": "tofu", "title": " 葱烧豆腐 ", "photo": " /a.jpg ", "remark": " 少油 ", "notes": " 煎豆腐 ",
+        "id": "tofu", "title": " 葱烧豆腐 ", "photo": " /assets/a.jpg ", "remark": " 少油 ", "notes": " 煎豆腐 ",
         "backendRecipeId": " recipe-tofu ", "ingredients": [{"name": " 豆腐 ", "amount": "0x10", "unit": " 克 ", "secret": 1}],
         "steps": [{"text": " 煎 ", "phase": "active_fry", "minutes": 300, "timer": 15000, "secret": 2},
                   {"text": "装盘", "phase": "invalid", "minutes": "3", "timer": True}],
@@ -88,7 +103,7 @@ def test_room_membership_dish_editing_and_plan(client: TestClient) -> None:
     }
     added = room(client, A, "add", code=code, dish=tofu, date="普通菜单忽略日期")
     assert added["dishes"] == [{
-        "id": "tofu", "title": "葱烧豆腐", "notes": "煎豆腐", "photo": "/a.jpg", "remark": "少油", "backendRecipeId": "recipe-tofu",
+        "id": "tofu", "title": "葱烧豆腐", "notes": "煎豆腐", "photo": "/assets/a.jpg", "remark": "少油", "backendRecipeId": "recipe-tofu",
         "ingredients": [{"name": "豆腐", "amount": 16, "unit": "克"}],
         "steps": [{"text": "煎", "phase": "active_fry", "minutes": 240, "timer": 14400},
                   {"text": "装盘", "phase": "", "minutes": 0, "timer": 0}],
@@ -102,13 +117,13 @@ def test_room_membership_dish_editing_and_plan(client: TestClient) -> None:
     assert room(client, A, "get", code=code)["dishes"] == both["dishes"]
 
     patch = {key: value for key, value in tofu.items() if key not in {"remark", "backendRecipeId"}}
-    patch.update(title="香煎豆腐", photo="/b.jpg", version=1, pinned=True)
+    patch.update(title="香煎豆腐", photo="/assets/b.jpg", version=1, pinned=True)
     edited = room(client, B, "update", code=code, dish=patch)
     current = edited["dishes"][0]
-    assert current == {**added["dishes"][0], "title": "香煎豆腐", "photo": "/b.jpg", "version": 2, "pinned": False}
+    assert current == {**added["dishes"][0], "title": "香煎豆腐", "photo": "/assets/b.jpg", "version": 2, "pinned": False}
     assert room(client, B, "update", code=code, dish=patch) == edited
-    error(client, A, "update", "DISH_CONFLICT", code=code, dish={**patch, "photo": "/stale.jpg"})
-    error(client, A, "update", "DISH_CONFLICT", code=code, dish={**patch, "photo": "/stale.jpg", "version": "2"})
+    error(client, A, "update", "DISH_CONFLICT", code=code, dish={**patch, "photo": "/assets/stale.jpg"})
+    error(client, A, "update", "DISH_CONFLICT", code=code, dish={**patch, "photo": "/assets/stale.jpg", "version": "2"})
     error(client, A, "setPinned", "DISH_CONFLICT", code=code, dishId="tofu", pinned=True, version=1)
     pinned = room(client, A, "setPinned", code=code, dishId="egg", pinned=True, version=1)
     assert [dish["id"] for dish in pinned["dishes"]] == ["egg", "tofu"]
@@ -135,7 +150,7 @@ def test_room_membership_dish_editing_and_plan(client: TestClient) -> None:
 def test_daily_and_independent_menus(client: TestClient) -> None:
     independent = room(client, A, "createMenu", hostName="甲", name="  独立菜单 ", dayMenus={DAY: [{"title": "忽略"}]})
     independent_code = independent["code"]
-    assert independent["accountMenu"] is True and independent["dayMenus"] == {} and independent["dishes"] == []
+    assert independent["accountMenu"] is True and independent["dayMenus"] == {} and independent["dishes"] == [] and independent["recipes"] == []
     assert "independent" not in independent
     assert room(client, A, "getOwnedMenu") is None
     initial = {DAY: [{"id": "one", "title": "今日菜"}], NEXT_DAY: [{"id": "one", "title": "明日菜"}]}
@@ -195,16 +210,16 @@ def test_shared_fridge_merge_validation_and_personal_seed(client: TestClient) ->
     room(client, B, "join", code=code, name="乙")
     assert room(client, A, "getFridge", seed=[]) == empty
     seed = room(client, A, "getFridge", seed=[{"name": "蘑菇"}, {"name": "蘑菇", "amount": 2}])
-    assert seed == {"items": [{"name": "蘑菇", "amount": 2, "unit": ""}], "revision": 1}
+    assert seed == {"items": [{"name": "蘑菇", "amount": 2, "unit": "", "photo": "collab-media://ing_mushroom"}], "revision": 1}
     assert room(client, A, "getFridge", seed={"invalid": True}) == seed
     assert room(client, B, "getFridge") == empty
     assert room(client, B, "changeFridge", code=code, removed="不存在") == empty
     item = {"name": "米", "unit": "克", "amount": 200, "storedDate": DAY, "remark": "新米"}
     first = room(client, A, "changeFridge", code=code, added=[item])
-    assert first == {"items": [item], "revision": 1}
+    assert first == {"items": [{**item, "photo": "collab-media://ing_rice"}], "revision": 1}
     assert room(client, B, "getFridge", code=code) == first
     changed = room(client, B, "changeFridge", code=code, added=[{"name": "米", "unit": "斤", "storedDate": NEXT_DAY}])
-    assert changed == {"items": [{**item, "storedDate": NEXT_DAY}], "revision": 2}
+    assert changed == {"items": [{**first["items"][0], "storedDate": NEXT_DAY}], "revision": 2}
     assert room(client, A, "changeFridge", code=code, added=[{"name": "米", "storedDate": NEXT_DAY}]) == changed
     assert room(client, A, "getFridge", code=code) == changed
     error(client, B, "changeFridge", "INVALID_INPUT", code=code, added=[{"name": "葱"}])
@@ -257,10 +272,11 @@ def test_delete_account_removes_author_data_and_transfers_plain_room(client: Tes
     owned = room(client, A, "create", hostName="甲", accountMenu=True, dayMenus={})["code"]
     room(client, B, "join", code=owned, name="乙")
     room(client, A, "changeFridge", code=owned, added=[{"name": "删除", "storedDate": DAY}])
-    other = room(client, B, "createMenu", hostName="乙")["code"]
+    other = room(client, B, "createMenu", hostName="乙", recipes=[{"id": "b", "title": "乙拿手菜"}])["code"]
     room(client, A, "join", code=other, name="甲")
     room(client, A, "add", code=other, date=DAY, dish={"id": "a", "title": "甲菜"})
     room(client, B, "add", code=other, date=DAY, dish={"id": "b", "title": "乙菜"})
+    room(client, A, "addRecipe", code=other, dish={"id": "a", "title": "甲拿手菜"})
     room(client, A, "getFridge", seed=[{"name": "甲私有"}])
     room(client, B, "getFridge", seed=[{"name": "乙私有"}])
 
@@ -278,7 +294,9 @@ def test_delete_account_removes_author_data_and_transfers_plain_room(client: Tes
     assert [dish["id"] for dish in transferred["dishes"]] == ["b"]
     assert transferred["revision"] == 4
     assert room(client, B, "getFridge", code=plain)["items"][0]["name"] == "保留"
-    assert [dish["id"] for dish in room(client, B, "get", code=other)["dayMenus"][DAY]] == ["b"]
+    other_room = room(client, B, "get", code=other)
+    assert [dish["id"] for dish in other_room["dayMenus"][DAY]] == ["b"]
+    assert [recipe["id"] for recipe in other_room["recipes"]] == ["b"]
     with closing(sqlite3.connect(app.state.store.db_path)) as db:
         assert db.execute("SELECT COUNT(*) FROM collab_fridges").fetchone() == (2,)
         assert all(A not in payload and B not in payload for (payload,) in db.execute("SELECT payload FROM collab_rooms"))
@@ -342,3 +360,180 @@ def test_authentication_uses_existing_trusted_gateway_check(client: TestClient, 
     )
     assert response.status_code == 200
     assert response.json() == {"room": []}
+
+
+def test_media_upload_deduplication_and_cross_user_read(client: TestClient) -> None:
+    png = (ICON_DIR / "tomato.png").read_bytes()
+    media_id = "m_" + hashlib.sha256(png).hexdigest()[:20]
+    uploaded = upload_icon(client, A, "tomato")
+    assert uploaded == {"media_id": media_id, "ref": f"collab-media://{media_id}", "mime": "image/png", "size_bytes": len(png)}
+    assert upload_icon(client, B, "tomato") == uploaded
+    with closing(sqlite3.connect(app.state.store.db_path)) as db:
+        assert db.execute("SELECT media_id, owner_id FROM collab_media").fetchall() == [(media_id, A)]
+
+    for item in (media_id, "ing_tomato"):
+        path = f"{MEDIA_PATH}/{item}"
+        response = client.get(path, headers={"X-Wx-Openid": B})
+        assert response.status_code == 200
+        assert response.json() == {"media_id": item, "ref": f"collab-media://{item}", **media_payload("image/png", png)}
+        assert client.get(path).status_code == 401
+    # Outsider who neither uploaded nor belongs to any room referencing this user media gets 404 (built-in ing_ stays readable).
+    assert client.get(f"{MEDIA_PATH}/{media_id}", headers={"X-Wx-Openid": "outsider_openid"}).status_code == 404
+    assert client.get(f"{MEDIA_PATH}/ing_tomato", headers={"X-Wx-Openid": "outsider_openid"}).status_code == 200
+    assert client.post(MEDIA_PATH, json=media_payload("image/png", png)).status_code == 401
+    # Oversized raw HTTP body (> 512 KiB) rejected with 413 before JSON decoding.
+    oversized = b'{"mime":"image/png","data_base64":"' + b"A" * (520 * 1024) + b'"}'
+    assert client.post(MEDIA_PATH, headers={"X-Wx-Openid": A, "content-type": "application/json"}, content=oversized).status_code == 413
+    for missing in ("ing_not_found", "ing_tomato.png", "ing_TOMATO", "m_1234", "m_" + "0" * 20):
+        assert client.get(f"{MEDIA_PATH}/{missing}", headers={"X-Wx-Openid": B}).status_code == 404
+    assert load_ingredient_icon_b64("../ingredient_icons/tomato") is None
+
+
+@pytest.mark.parametrize("payload", [
+    pytest.param([], id="invalid-payload"),
+    pytest.param(media_payload("image/gif", b"GIF89a"), id="unsupported-mime"),
+    pytest.param({"mime": "image/png", "data_base64": "not@base64"}, id="invalid-base64"),
+    pytest.param(media_payload("image/png", b""), id="empty-image"),
+    pytest.param(media_payload("image/png", b"plain text"), id="non-image"),
+    pytest.param(media_payload("image/webp", b"RIFF\0\0\0\0WAVE"), id="invalid-webp-header"),
+    pytest.param(media_payload("image/jpeg", b"\x89PNG\r\n\x1a\n"), id="mismatched-mime"),
+])
+def test_media_rejects_invalid_uploads(client: TestClient, payload: dict | list) -> None:
+    response = client.post(MEDIA_PATH, headers={"X-Wx-Openid": A}, json=payload)
+    assert response.status_code == 422
+
+
+def test_media_enforces_320_kib_upload_limit(client: TestClient) -> None:
+    headers = {"X-Wx-Openid": A}
+    data = (ICON_DIR / "tomato.png").read_bytes().ljust(320 * 1024, b"\0")
+    accepted = client.post(MEDIA_PATH, headers=headers, json=media_payload("image/png", data))
+    assert accepted.status_code == 200 and accepted.json()["size_bytes"] == 320 * 1024
+    for extra in (1, 4):
+        assert client.post(MEDIA_PATH, headers=headers, json=media_payload("image/png", data + b"\0" * extra)).status_code == 422
+
+
+def test_dish_photo_is_shared_replaced_and_removed(client: TestClient) -> None:
+    code = room(client, A, "create", hostName="甲")["code"]
+    room(client, B, "join", code=code, name="乙")
+    first = upload_icon(client, A, "tomato")
+    added = room(client, A, "add", code=code, dish={"id": "dish", "title": "番茄炒蛋", "photo": first["ref"]})
+    dish = added["dishes"][0]
+    assert dish["photo"] == first["ref"]
+    assert room(client, B, "get", code=code)["dishes"] == [dish]
+    assert client.get(f"{MEDIA_PATH}/{first['media_id']}", headers={"X-Wx-Openid": B}).status_code == 200
+
+    second = upload_icon(client, B, "egg")
+    updated = room(client, B, "update", code=code, dish={**dish, "photo": second["ref"]})
+    assert updated["revision"] == added["revision"] + 1
+    edited = updated["dishes"][0]
+    assert edited["version"] == 2 and edited["photo"] == second["ref"]
+    assert room(client, A, "get", code=code)["dishes"] == [edited]
+    assert client.get(f"{MEDIA_PATH}/{second['media_id']}", headers={"X-Wx-Openid": A}).status_code == 200
+    removed = room(client, B, "update", code=code, dish={**edited, "photo": ""})
+    assert removed["revision"] == updated["revision"] + 1
+    assert removed["dishes"][0]["version"] == 3 and "photo" not in removed["dishes"][0]
+    assert room(client, A, "get", code=code)["dishes"] == removed["dishes"]
+
+
+def test_photo_urls_are_limited_to_shareable_refs(client: TestClient) -> None:
+    allowed = ["cloud://storage/image.png", "/assets/image.jpg", "https://images.example.com/dish.png", "collab-media://ing_tomato"]
+    discarded = ["wxfile://tmp/a.jpg", "http://tmp/b.png", "collab-media://ing_tomato.png", "collab-media://m_1234", "file:///tmp/pic.png"]
+    created = room(client, A, "create", hostName="甲", dishes=[{"title": "菜", "photo": photo} for photo in allowed + discarded])
+    assert [dish.get("photo") for dish in created["dishes"]] == allowed + [None] * len(discarded)
+
+    code = created["code"]
+    with closing(sqlite3.connect(app.state.store.db_path)) as db, db:
+        payload = json.loads(db.execute("SELECT payload FROM collab_rooms WHERE code = ?", (code,)).fetchone()[0])
+        del payload["recipes"]
+        payload["dishes"][-1]["photo"] = "wxfile://tmp/legacy.jpg"
+        db.execute("UPDATE collab_rooms SET payload = ? WHERE code = ?", (json.dumps(payload), code))
+    assert room(client, A, "get", code=code) == created
+    updated = room(client, A, "addRecipe", code=code, dish={"id": "first", "title": "旧房间的第一道拿手菜"})
+    assert [recipe["id"] for recipe in updated["recipes"]] == ["first"]
+
+
+@pytest.mark.parametrize(("name", "slug"), [
+    ("小白菜", "greens"), ("胡萝卜丝", "carrot"), ("小米辣", "pepper"), ("番茄酱", "seasoning"), ("蚝油", "seasoning"),
+    ("猪排骨", "ribs"), ("油麦菜", "greens"), ("鲜鱿鱼", "shrimp"), ("未知食材", "default"),
+])
+def test_ingredient_icon_prefers_specific_keywords(name: str, slug: str) -> None:
+    assert match_ingredient_slug(name) == slug
+
+
+def test_shared_fridge_fills_old_and_new_photos_and_keeps_custom_upload(client: TestClient) -> None:
+    code = room(client, A, "create", hostName="甲")["code"]
+    room(client, B, "join", code=code, name="乙")
+    item = {"name": "小白菜", "amount": 200, "storedDate": DAY}
+    added = room(client, A, "changeFridge", code=code, added=[{**item, "photo": "wxfile://tmp/cabbage.jpg"}])
+    assert added["items"][0]["photo"] == "collab-media://ing_greens"
+    assert room(client, B, "getFridge", code=code) == added
+
+    old_snapshot = {"items": [{**item, "photo": "http://tmp/cabbage.jpg"}, {"name": "圣女果", "storedDate": DAY}], "revision": 1}
+    with closing(sqlite3.connect(app.state.store.db_path)) as db, db:
+        db.execute("UPDATE collab_fridges SET payload = ?", (json.dumps(old_snapshot),))
+    snapshot = room(client, B, "getFridge", code=code)
+    assert snapshot == {
+        "items": [{**item, "photo": "collab-media://ing_greens"}, {"name": "圣女果", "storedDate": DAY, "photo": "collab-media://ing_tomato"}],
+        "revision": 1,
+    }
+    assert room(client, A, "getFridge", code=code) == snapshot
+    custom_photo = upload_icon(client, B, "greens")["ref"]
+    changed = room(client, B, "changeFridge", code=code, added=[{"name": "小白菜", "storedDate": DAY, "photo": custom_photo}])
+    assert changed["items"][0] == {**item, "photo": custom_photo}
+    assert changed["revision"] == 2
+    assert room(client, A, "getFridge", code=code) == changed
+    assert room(client, A, "changeFridge", code=code, added=[{"name": "小白菜", "storedDate": DAY}]) == changed
+
+
+def test_shared_recipes_are_versioned_and_isolated_by_room(client: TestClient) -> None:
+    seeded = {"id": "shared", "title": "原始拿手菜", "authorName": "忽略", "version": 5}
+    first = room(client, A, "create", hostName="甲", recipes=[seeded])
+    other = room(client, B, "createMenu", hostName="乙", recipes=[{**seeded, "title": "另一房间"}])
+    assert first["recipes"][0] == {
+        "id": "shared", "title": seeded["title"], "notes": "", "ingredients": [], "authorId": first["selfId"], "authorName": "甲", "version": 1,
+    }
+    code = first["code"]
+    dish = {
+        "id": "new", "title": "番茄炒蛋", "photo": "collab-media://ing_tomato", "remark": "少盐", "backendRecipeId": "tomato-egg",
+        "ingredients": [{"name": "番茄", "amount": 2, "unit": "个"}], "steps": [{"text": "炒蛋"}],
+    }
+    error(client, B, "addRecipe", "ROOM_FORBIDDEN", code=code, dish=dish)
+    error(client, B, "updateRecipe", "ROOM_FORBIDDEN", code=code, dish=dish)
+    error(client, B, "removeRecipe", "ROOM_FORBIDDEN", code=code, dishId="new")
+    joined = room(client, B, "join", code=code, name="乙")
+    added = room(client, B, "addRecipe", code=code, dish=dish)
+    assert added["revision"] == joined["revision"] + 1
+    assert added["dishes"] == []
+    assert added["recipes"][-1] == {
+        **dish, "notes": "", "steps": [{"text": "炒蛋", "phase": "", "minutes": 0, "timer": 0}],
+        "authorId": joined["selfId"], "authorName": "乙", "version": 1,
+    }
+    assert room(client, B, "addRecipe", code=code, dish=dish) == added
+    assert room(client, A, "get", code=code)["recipes"] == added["recipes"]
+
+    edit = {key: value for key, value in dish.items() if key not in {"remark", "backendRecipeId"}}
+    edit.update(photo=upload_icon(client, A, "egg")["ref"], version=1)
+    updated = room(client, A, "updateRecipe", code=code, dish=edit)
+    assert updated["revision"] == added["revision"] + 1
+    assert updated["recipes"][-1] == {**added["recipes"][-1], "photo": edit["photo"], "pinned": False, "version": 2}
+    assert room(client, A, "updateRecipe", code=code, dish=edit) == updated
+    assert room(client, B, "get", code=code)["recipes"] == updated["recipes"]
+    error(client, B, "updateRecipe", "DISH_CONFLICT", code=code, dish={**edit, "backendRecipeId": "stale"})
+    error(client, B, "removeRecipe", "DISH_CONFLICT", code=code, dishId="new", version=1)
+
+    removed = room(client, B, "removeRecipe", code=code, dishId="new", version=2)
+    assert removed["revision"] == updated["revision"] + 1
+    assert room(client, A, "get", code=code)["recipes"] == first["recipes"]
+    assert room(client, B, "removeRecipe", code=code, dishId="new", version=2) == removed
+    assert room(client, B, "get", code=other["code"]) == other
+
+
+def test_shared_recipes_capacity_is_independent_of_daily_dishes(client: TestClient) -> None:
+    recipes = [{"title": f"拿手菜{i}"} for i in range(120)]
+    extra = {"id": "extra", "title": "新增"}
+    error(client, A, "createMenu", "INVALID_INPUT", hostName="甲", recipes=[*recipes, extra])
+    created = room(client, A, "createMenu", hostName="甲", recipes=recipes)
+    assert len({recipe["id"] for recipe in created["recipes"]}) == 120
+    error(client, A, "addRecipe", "MENU_FULL", code=created["code"], dish=extra)
+    daily = room(client, A, "add", code=created["code"], date=DAY, dish=extra)
+    assert daily["dayMenus"][DAY][0]["id"] == "extra" and daily["recipes"] == created["recipes"]
