@@ -42,7 +42,15 @@ const keywords = Object.entries({
 const isMediaRef = v => typeof v === 'string' && /^collab-media:\/\/(?:m_[a-f0-9]{16,32}|ing_[a-z0-9_]{1,32})$/.test(v)
 const matchIngredientMediaRef = name => prefix + 'ing_' + (keywords.find(([word]) => String(name).includes(word))?.[1] || 'default')
 const cachePath = id => `${wx.env.USER_DATA_PATH}/cm_${id}.${id.startsWith('ing_') ? 'png' : 'jpg'}`
-const tooLarge = data => Math.floor(data.replace(/=+$/, '').length * 3 / 4) > 260 * 1024
+const singleLimit = 76000
+const chunkLength = 56000
+
+function detectMime(data) {
+  if (data.startsWith('/9j/')) return 'image/jpeg'
+  if (data.startsWith('iVBOR')) return 'image/png'
+  if (data.startsWith('UklGR')) return 'image/webp'
+  return ''
+}
 
 function getCachedPath(ref) {
   if (!isMediaRef(ref)) return ''
@@ -64,7 +72,7 @@ function cachePhoto(ref, data) {
   return path
 }
 
-async function encodeJpeg(src) {
+async function encodeJpeg(src, keepSmaller) {
   const canvas = wx.createOffscreenCanvas({ type: '2d' })
   const image = canvas.createImage()
   await new Promise((resolve, reject) => {
@@ -72,38 +80,79 @@ async function encodeJpeg(src) {
     image.onerror = reject
     image.src = src
   })
-  const scale = Math.min(1, 640 / Math.max(image.width, image.height))
-  canvas.width = Math.max(1, Math.round(image.width * scale))
-  canvas.height = Math.max(1, Math.round(image.height * scale))
-  canvas.getContext('2d').drawImage(image, 0, 0, canvas.width, canvas.height)
-  const encode = quality => canvas.toDataURL('image/jpeg', quality).split(',')[1]
-  let data = encode(0.68)
-  if (tooLarge(data)) data = encode(0.42)
-  return tooLarge(data) ? encode(0.25) : data
+  for (const [width, quality] of [[540, 0.62], [460, 0.46], [380, 0.34]]) {
+    const scale = Math.min(1, width / Math.max(image.width, image.height))
+    canvas.width = Math.max(1, Math.round(image.width * scale))
+    canvas.height = Math.max(1, Math.round(image.height * scale))
+    canvas.getContext('2d').drawImage(image, 0, 0, canvas.width, canvas.height)
+    try {
+      if (keepSmaller(canvas.toDataURL('image/jpeg', quality).split(',')[1])) break
+    } catch (_) {}
+  }
+}
+
+async function uploadMedia(payload) {
+  try {
+    return await api.uploadCollabMedia(payload)
+  } catch (error) {
+    if (error.status >= 400 && error.status < 500) throw error
+    await new Promise(resolve => setTimeout(resolve, 180))
+    return api.uploadCollabMedia(payload)
+  }
 }
 
 async function preparePhotoForSync(photo, remoteEnabled) {
   if (!photo) return ''
   if (/^(?:\/assets\/|collab-media:\/\/|cloud:\/\/|https:\/\/)/.test(photo) || !remoteEnabled || !api.isConfigured()) return photo
-  const readCompressed = quality => new Promise((success, fail) => wx.compressImage({ src: photo, quality, compressedWidth: 640, success, fail }))
-    .then(({ tempFilePath }) => wx.getFileSystemManager().readFileSync(tempFilePath, 'base64'))
-    .catch(error => {
-      if (!wx.createOffscreenCanvas) throw error
-      return ''
-    })
   try {
-    let data_base64 = await readCompressed(68)
-    if (tooLarge(data_base64)) data_base64 = await readCompressed(42)
-    if (tooLarge(data_base64)) data_base64 = await readCompressed(25)
-    if ((!data_base64.startsWith('/9j/') || tooLarge(data_base64)) && wx.createOffscreenCanvas) data_base64 = await encodeJpeg(photo)
-    if (tooLarge(data_base64)) throw new Error('图片过大，请换一张较小的照片。')
-    const { ref } = await api.uploadCollabMedia({ mime: 'image/jpeg', data_base64 })
+    let data_base64 = ''
+    const keepSmaller = data => {
+      if (data && (!data_base64 || data.length < data_base64.length) && detectMime(data) && /^[A-Za-z0-9+/]+={0,2}$/.test(data) && data.length % 4 === 0) data_base64 = data
+      return data_base64 && data_base64.length <= singleLimit
+    }
+    const read = path => wx.getFileSystemManager().readFileSync(path, 'base64')
+    let useWidth = true
+    if (wx.compressImage) for (const [compressedWidth, quality] of [[540, 55], [440, 40], [360, 28]]) {
+      const compress = size => new Promise((success, fail) => wx.compressImage({ src: photo, quality, ...size, success, fail }))
+      try {
+        const { tempFilePath } = await (useWidth ? compress({ compressedWidth }).catch(() => {
+          useWidth = false
+          return compress()
+        }) : compress())
+        if (keepSmaller(read(tempFilePath))) break
+      } catch (_) {}
+    }
+    if (data_base64.length === 0 || data_base64.length > singleLimit) {
+      if (wx.createOffscreenCanvas) await encodeJpeg(photo, keepSmaller).catch(() => {})
+      try { if (!data_base64 || data_base64.length > singleLimit) keepSmaller(read(photo)) } catch (_) {}
+    }
+    const mime = detectMime(data_base64)
+    if (!mime) throw new Error('请选择 JPEG、PNG 或 WebP 图片。')
+    if (Math.floor(data_base64.replace(/=+$/, '').length * 3 / 4) > 320 * 1024) throw new Error('图片过大，请换一张较小的照片。')
+    let result
+    if (data_base64.length <= singleLimit) result = await uploadMedia({ mime, data_base64 })
+    else {
+      const upload_id = 'u_' + Date.now().toString(36) + Math.random().toString(36).slice(2, 10)
+      const total_chunks = Math.ceil(data_base64.length / chunkLength)
+      for (let chunk_index = 0; chunk_index < total_chunks; chunk_index++) {
+        const start = chunk_index * chunkLength
+        result = await uploadMedia({ upload_id, chunk_index, total_chunks, mime, data_base64: data_base64.slice(start, start + chunkLength) })
+      }
+    }
+    const { ref } = result || {}
     if (!isMediaRef(ref) || !ref.startsWith(prefix + 'm_')) throw new Error('服务未返回有效的照片引用。')
     try { cachePhoto(ref, data_base64) } catch (_) {}
     return ref
   } catch (error) {
     throw new Error('照片上传失败：' + (error.message || '请换一张照片后重试。'))
   }
+}
+
+async function savePhoto(photo, remoteEnabled) {
+  const path = await preparePhotoForSync(photo, remoteEnabled)
+  if (!path || /^(?:\/assets\/|collab-media:|cloud:|https:|blob:|data:)/.test(path)) return path
+  return new Promise((success, fail) => wx.getFileSystemManager().saveFile({ tempFilePath: path, success, fail }))
+    .then(result => result.savedFilePath, () => path)
 }
 
 async function resolveMediaRef(ref) {
@@ -133,4 +182,4 @@ function hydratePhotoItems(items, onResolved) {
   return result
 }
 
-module.exports = { isMediaRef, matchIngredientMediaRef, getCachedPath, preparePhotoForSync, resolveMediaRef, hydratePhotoItems }
+module.exports = { isMediaRef, matchIngredientMediaRef, getCachedPath, preparePhotoForSync, savePhoto, resolveMediaRef, hydratePhotoItems }

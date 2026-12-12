@@ -1,10 +1,12 @@
 <view class="subtab-header">
   <view class="subtab-heading-copy">
-    <text class="page-title">{{room ? '菜单冰箱' : '我的冰箱'}}</text>
+    <view class="rename-heading" data-target="fridge" bindtap="openRenameSheet">
+      <text class="page-title">{{displayFridgeName}}</text><view wx:if="{{!room || room.canEdit}}" class="capture-date-pencil" aria-hidden="true"></view>
+    </view>
     <text class="page-count">冰箱现在有（{{fridgeItems.length}}）</text>
   </view>
 </view>
-<view wx:if="{{room}}" class="basket-source fridge-room-banner"><text>{{room.name}} · 共享库存</text></view>
+<view wx:if="{{room}}" class="basket-source fridge-room-banner"><text>{{room.canEdit ? displayMenuName + ' · 共享库存' : readOnlyHint}}</text></view>
 
 <view class="stage-tray fridge-tray">
   <view wx:if="{{fridgeStatus !== 'ready'}}" class="tray-empty-wrap" aria-role="status">
@@ -14,16 +16,16 @@
 
   <block wx:elif="{{fridgeItems.length}}">
     <view class="fridge-card-list">
-      <view class="fridge-item-card {{item.photo ? 'fridge-item-full' : 'fridge-item-compact'}}" wx:for="{{fridgeItems}}" wx:key="name">
+      <view class="fridge-item-card {{item.photo ? 'fridge-item-full' : 'fridge-item-compact'}}" wx:for="{{fridgeItems}}" wx:key="name" bindtap="editFridgeItem" data-name="{{item.name}}">
         <image wx:if="{{item.photo}}" class="dish-photo" mode="aspectFill" src="{{item.photo}}" />
         <view class="dish-copy">
           <view class="fridge-item-head">
             <text class="dish-title">{{item.name}}{{item.quantity ? ' ' + item.quantity : ''}}</text>
-            <button wx:if="{{!item.photo}}" class="fridge-used-mini" bindtap="removeFridgeItem" data-name="{{item.name}}" aria-label="{{item.name + '用完'}}" disabled="{{fridgeBusy}}">用完</button>
+            <button wx:if="{{!item.photo}}" class="fridge-used-mini" catchtap="removeFridgeItem" data-name="{{item.name}}" aria-label="{{item.name + '用完'}}" disabled="{{fridgeBusy}}">用完</button>
           </view>
           <text wx:if="{{item.remark}}" class="dish-sub fridge-item-sub">{{item.remark}}</text>
         </view>
-        <button wx:if="{{item.photo}}" class="fridge-used-btn" bindtap="removeFridgeItem" data-name="{{item.name}}" aria-label="{{item.name + '用完'}}" disabled="{{fridgeBusy}}">用完</button>
+        <button wx:if="{{item.photo}}" class="fridge-used-btn" catchtap="removeFridgeItem" data-name="{{item.name}}" aria-label="{{item.name + '用完'}}" disabled="{{fridgeBusy}}">用完</button>
       </view>
     </view>
 

@@ -12,6 +12,49 @@ const maxMembers = 30
 const maxIngredients = 40
 const maxFridgeItems = 80
 const cookingPhases = ['prep', 'active_fry', 'parallel_cook', 'wait', 'marinate']
+const nameLabels = { name: '菜单名称', fridgeName: '冰箱名称', recipesName: '拿手菜单名称' }
+
+// Keep the same default ingredient photos as the CloudRun collaboration API.
+const keywords = Object.entries({
+  tomato: '番茄 西红柿 圣女果',
+  egg: '鸡蛋 鸭蛋 鹌鹑蛋 皮蛋 咸蛋 蛋',
+  greens: '青菜 油菜 生菜 菠菜 空心菜 上海青 小白菜 油麦菜 茼蒿 芥蓝 菜心 韭菜 苋菜',
+  cabbage: '白菜 娃娃菜 包菜 卷心菜 甘蓝',
+  broccoli: '西兰花 西蓝花 花菜 菜花',
+  pork: '五花肉 猪肉 里脊 肉末 肉丝 瘦肉 培根 火腿 香肠 腊肉',
+  ribs: '排骨 猪蹄 筒骨',
+  beef: '牛腩 牛肉 肥牛 牛腱 牛排 羊肉 羊排',
+  chicken: '鸡胸 鸡腿 鸡翅 鸡肉 鸭肉 鸡爪',
+  fish: '鱼 鲈鱼 三文鱼 鳕鱼 带鱼 鲫鱼 草鱼 黄鱼',
+  shrimp: '虾 虾仁 蟹 蛤 贝 鱿鱼 生蚝 扇贝 海鲜',
+  tofu: '豆腐 豆干 豆皮 腐竹 千张 素鸡',
+  potato: '土豆 马铃薯 红薯 地瓜 紫薯 芋头',
+  carrot: '胡萝卜',
+  radish: '白萝卜 青萝卜 萝卜',
+  eggplant: '茄子',
+  cucumber: '黄瓜 青瓜 丝瓜 苦瓜',
+  melon: '冬瓜 西葫芦 葫芦 佛手瓜',
+  pumpkin: '南瓜',
+  corn: '玉米',
+  mushroom: '香菇 金针菇 平菇 杏鲍菇 口蘑 木耳 银耳 菌 菇 蘑菇',
+  pepper: '青椒 彩椒 红椒 辣椒 小米辣 小米椒 尖椒 灯笼椒 线椒 泡椒',
+  onion: '洋葱',
+  scallion: '小葱 大葱 葱 大蒜 蒜 生姜 姜 香菜 芹菜 西芹',
+  beans: '豆角 四季豆 荷兰豆 毛豆 豌豆 豆芽 黄豆 蚕豆 豇豆',
+  lotus: '莲藕 藕 山药 竹笋 春笋 冬笋 莴笋 芦笋',
+  noodle: '面条 挂面 拉面 意面 米粉 粉丝 粉条 河粉 年糕 宽粉',
+  rice: '大米 米饭 小米 黑米 糙米 燕麦 杂粮 糯米 米',
+  dumpling: '饺子 水饺 馄饨 云吞 包子 馒头 汤圆 烧卖',
+  milk: '牛奶 酸奶 奶酪 芝士 奶油 黄油 豆浆 炼乳',
+  fruit: '苹果 香蕉 橙子 柠檬 草莓 葡萄 梨 桃 蓝莓 猕猴桃 西瓜 芒果 橘子 柚子 水果',
+  seasoning: '盐 酱油 生抽 老抽 蚝油 醋 料酒 糖 冰糖 油 花椒 八角 豆瓣酱 番茄酱 火锅底料 沙拉酱 芝麻酱 淀粉 调料'
+}).flatMap(([slug, words]) => words.split(' ').map(word => [word, slug]))
+  .sort(([a], [b]) => b.length - a.length)
+
+function withFridgePhoto(item) {
+  const slug = keywords.find(([word]) => item.name.includes(word))?.[1] || 'default'
+  return { ...item, photo: item.photo || 'collab-media://ing_' + slug }
+}
 
 class RoomError extends Error {
   constructor(code, message) {
@@ -34,6 +77,11 @@ function cleanList(value, maxLength, label) {
     throw new RoomError('INVALID_INPUT', `${label}最多可填 ${maxLength} 项。`)
   }
   return value
+}
+
+function cleanNames(event) {
+  return Object.fromEntries(Object.entries(nameLabels).filter(([key]) => event[key] !== undefined)
+    .map(([key, label]) => [key, cleanText(event[key], 36, label)]))
 }
 
 function cleanIngredient(value) {
@@ -126,11 +174,16 @@ function publicPhotos(items) {
   })
 }
 
+const memberCanEdit = (room, member) => Boolean(member && (member.id === room.members[0].id || member.canEdit !== false))
+const publicMembers = room => room.members.map(({ id, name, canEdit }, i) => ({ id, name, canEdit: i === 0 || canEdit !== false }))
+const publicNames = room => ({ name: room.name, fridgeName: room.fridgeName || '', recipesName: room.recipesName || '' })
+
 function publicRoom(room, member) {
   return {
     code: room._id,
-    name: room.name,
-    members: room.members.map(({ id, name }) => ({ id, name })),
+    ...publicNames(room),
+    members: publicMembers(room),
+    canEdit: memberCanEdit(room, member),
     dishes: publicPhotos(room.dishes),
     recipes: publicPhotos(room.recipes || []),
     ...(room.accountMenu ? {
@@ -210,13 +263,13 @@ async function getOwnedMenu(openId) {
   return existing ? publicRoom(existing, existing.members[0]) : null
 }
 
-async function createAccountMenu(event, openId, member, name) {
+async function createAccountMenu(event, openId, member, names) {
   const dayMenus = cleanDayMenus(event.dayMenus, member)
   const recipes = cleanMenuDishes(event.recipes, member, true)
   for (let attempt = 0; attempt < 3; attempt += 1) {
     const { code, existing } = await findAccountSlot(openId)
     if (existing) return publicRoom(existing, existing.members[0])
-    const room = { _id: code, name, members: [member], dishes: [], recipes, accountMenu: true, dayMenus, revision: 1 }
+    const room = { _id: code, ...names, members: [member], dishes: [], recipes, accountMenu: true, dayMenus, revision: 1 }
     try {
       await db.collection(collection).add({ data: room })
       return publicRoom(room, member)
@@ -244,17 +297,19 @@ async function createRandomRoom(data, member) {
 
 async function createRoom(event, openId) {
   const member = newMember(openId, event.hostName)
-  const name = cleanText(event.name, 36, '菜单名称', `${member.name}的菜单`)
-  if (event.accountMenu === true) return createAccountMenu(event, openId, member, name)
+  const names = cleanNames(event)
+  names.name ||= `${member.name}的菜单`
+  if (event.accountMenu === true) return createAccountMenu(event, openId, member, names)
   const dishes = cleanMenuDishes(event.dishes, member)
-  return createRandomRoom({ name, dishes, recipes: cleanMenuDishes(event.recipes, member, true) }, member)
+  return createRandomRoom({ ...names, dishes, recipes: cleanMenuDishes(event.recipes, member, true) }, member)
 }
 
 async function createMenu(event, openId) {
   const member = newMember(openId, event.hostName)
-  const name = cleanText(event.name, 36, '菜单名称', `${member.name}的菜单`)
+  const names = cleanNames(event)
+  names.name ||= `${member.name}的菜单`
   const recipes = cleanMenuDishes(event.recipes, member, true)
-  return createRandomRoom({ name, accountMenu: true, dayMenus: {}, dishes: [], recipes }, member)
+  return createRandomRoom({ ...names, accountMenu: true, dayMenus: {}, dishes: [], recipes }, member)
 }
 
 async function listMenus(openId) {
@@ -269,7 +324,8 @@ async function listMenus(openId) {
       .limit(pageSize)
       .get()
     menus.push(...page.map(room => ({
-      code: room._id, name: room.name, owned: room.members[0].openId === openId
+      code: room._id, name: room.name, owned: room.members[0].openId === openId,
+      canEdit: memberCanEdit(room, room.members.find(member => member.openId === openId))
     })))
     if (page.length < pageSize) return menus
     after = page[page.length - 1]._id
@@ -289,6 +345,11 @@ function checkMember(member) {
 
 function checkOwner(room, member) {
   if (!member || room.members[0].id !== member.id) throw new RoomError('ROOM_FORBIDDEN', '只有菜单管理员可以执行此操作。')
+}
+
+function checkEditor(room, member) {
+  checkMember(member)
+  if (!memberCanEdit(room, member)) throw new RoomError('ROOM_FORBIDDEN', '你当前仅有查看权限，无法修改共享菜单。')
 }
 
 async function runRoomTransaction(applyChange) {
@@ -323,16 +384,17 @@ function fridgeDocument(database, scope, identity) {
   return database.collection(fridgeCollection).doc(key)
 }
 
-async function resolveFridge(database, code, openId) {
+async function resolveFridge(database, code, openId, editing = false) {
   if (code == null || code === '') return fridgeDocument(database, 'personal', openId)
   const roomCode = checkCode(code)
-  const { member } = await readRoom(database.collection(collection).doc(roomCode), openId)
-  checkMember(member)
+  const { room, member } = await readRoom(database.collection(collection).doc(roomCode), openId)
+  if (editing) checkEditor(room, member)
+  else checkMember(member)
   return fridgeDocument(database, 'menu', roomCode)
 }
 
 function fridgeSnapshot(data) {
-  return data ? { items: publicPhotos(data.items), revision: data.revision } : { items: [], revision: 0 }
+  return data ? { items: publicPhotos(data.items).map(withFridgePhoto), revision: data.revision } : { items: [], revision: 0 }
 }
 
 async function getFridge(event, openId) {
@@ -345,7 +407,7 @@ async function getFridge(event, openId) {
     const document = fridgeDocument(transaction, 'personal', openId)
     const { data } = await document.get()
     if (data) return fridgeSnapshot(data)
-    const items = [...new Map(cleanFridgeItems(event.seed, false).map(item => [item.name, item])).values()]
+    const items = [...new Map(cleanFridgeItems(event.seed, false).map(item => [item.name, withFridgePhoto(item)])).values()]
     const next = { items, revision: 1 }
     await document.set({ data: next })
     return next
@@ -353,27 +415,43 @@ async function getFridge(event, openId) {
 }
 
 async function changeFridge(event, openId) {
-  const adding = event.added !== undefined
-  if (adding === (event.removed !== undefined)) throw new RoomError('INVALID_INPUT', '请选择放入或移除食材。')
-  const added = adding ? cleanFridgeItems(event.added, true) : []
-  const removed = adding ? '' : cleanText(event.removed, 36, '食材名')
-  if (!added.length && !removed) throw new RoomError('INVALID_INPUT', '请填写要放入或移除的食材。')
-
   return runRoomTransaction(async transaction => {
-    const document = await resolveFridge(transaction, event.code, openId)
+    const document = await resolveFridge(transaction, event.code, openId, true)
+    if (['added', 'removed', 'updated'].filter(key => event[key] !== undefined).length !== 1) {
+      throw new RoomError('INVALID_INPUT', '请选择放入、修改或移除食材。')
+    }
     const { data } = await document.get()
     const current = fridgeSnapshot(data)
-    const byName = new Map(current.items.map(item => [item.name, item]))
-    for (const item of added) {
-      const known = byName.get(item.name)
-      const stored = item.amount == null && known?.amount ? known : item
-      const remark = item.remark || known?.remark || ''
-      const photo = item.photo || known?.photo
-      byName.set(item.name, { ...stored, storedDate: item.storedDate, ...(remark ? { remark } : {}), ...(photo ? { photo } : {}) })
+    let items
+    if (event.updated !== undefined) {
+      const { updated } = event
+      if (!updated || typeof updated !== 'object' || Array.isArray(updated)) throw new RoomError('INVALID_INPUT', '请提供有效的食材修改数据。')
+      const original = cleanText(updated.originalName, 36, '原食材名')
+      if (!original) throw new RoomError('INVALID_INPUT', '请填写原食材名。')
+      const [item] = cleanFridgeItems([updated.item], true)
+      const index = current.items.findIndex(item => item.name === original)
+      if (index < 0) throw new RoomError('FRIDGE_ITEM_MISSING', '这项食材已被移除。')
+      if (item.name !== original && current.items.some(entry => entry.name === item.name)) {
+        throw new RoomError('FRIDGE_ITEM_EXISTS', '冰箱里已有同名食材，请更换名称。')
+      }
+      items = current.items.slice()
+      items[index] = withFridgePhoto(item)
+    } else {
+      const added = event.added === undefined ? [] : cleanFridgeItems(event.added, true)
+      const removed = cleanText(event.removed, 36, '食材名')
+      if (!added.length && !removed) throw new RoomError('INVALID_INPUT', '请填写要放入或移除的食材。')
+      const byName = new Map(current.items.map(item => [item.name, item]))
+      for (const item of added) {
+        const known = byName.get(item.name)
+        const stored = item.amount == null && known?.amount ? known : item
+        const remark = item.remark || known?.remark || ''
+        const photo = item.photo || known?.photo
+        byName.set(item.name, withFridgePhoto({ ...stored, storedDate: item.storedDate, ...(remark ? { remark } : {}), photo }))
+      }
+      if (removed) byName.delete(removed)
+      if (byName.size > maxFridgeItems) throw new RoomError('FRIDGE_FULL', '冰箱最多记录 80 种食材，移除一项后再添加。')
+      items = [...byName.values()]
     }
-    if (removed) byName.delete(removed)
-    if (byName.size > maxFridgeItems) throw new RoomError('FRIDGE_FULL', '冰箱最多记录 80 种食材，移除一项后再添加。')
-    const items = [...byName.values()]
     if (JSON.stringify(current.items) === JSON.stringify(items)) return current
     const next = { items, revision: current.revision + 1 }
     await document.set({ data: next })
@@ -391,12 +469,27 @@ async function deleteFridge(transaction, scope, identity) {
   }
 }
 
-async function renameMenu(code, openId, value) {
-  const name = cleanText(value, 36, '菜单名称')
-  if (!name) throw new RoomError('INVALID_INPUT', '请填写菜单名称。')
+async function renameMenu(code, openId, event) {
+  return changeRoom(code, openId, (room, member) => {
+    checkEditor(room, member)
+    const names = cleanNames(event)
+    if (!Object.keys(names).length) throw new RoomError('INVALID_INPUT', '请填写要修改的名称。')
+    if (names.name === '') throw new RoomError('INVALID_INPUT', '请填写菜单名称。')
+    const changed = Object.entries(names).filter(([key, value]) => (room[key] || '') !== value)
+    return changed.length ? Object.fromEntries(changed) : null
+  })
+}
+
+function setMemberPermission(code, openId, { memberId, canEdit }) {
   return changeRoom(code, openId, (room, member) => {
     checkOwner(room, member)
-    return room.name === name ? null : { name }
+    if (typeof canEdit !== 'boolean') throw new RoomError('INVALID_INPUT', '请指定成员编辑权限。')
+    if (typeof memberId !== 'string' || !memberId.trim()) throw new RoomError('INVALID_INPUT', '请选择要修改权限的成员。')
+    const target = room.members.find(entry => entry.id === memberId)
+    if (!target) throw new RoomError('INVALID_INPUT', '没有找到该成员。')
+    if (target.id === member.id) throw new RoomError('INVALID_INPUT', '菜单管理员始终拥有编辑权限。')
+    if (memberCanEdit(room, target) === canEdit) return null
+    return { members: room.members.map(entry => entry === target ? { ...entry, canEdit } : entry) }
   })
 }
 
@@ -449,6 +542,7 @@ async function deleteAccount(openId) {
 
 function changeMenuDay(code, openId, date, applyChange, recipes = false) {
   return changeRoom(code, openId, (room, member) => {
+    checkEditor(room, member)
     if (recipes) {
       const change = applyChange({ ...room, dishes: room.recipes || [] }, member)
       return change ? { recipes: change.dishes } : null
@@ -479,10 +573,10 @@ async function previewRoom(code, openId, date) {
     : (Array.isArray(room.dishes) ? room.dishes : [])
   return {
     code: room._id,
-    name: room.name,
+    ...publicNames(room),
     ownerName: room.members[0]?.name || '好友',
     memberCount: room.members.length,
-    members: room.members.map(({ id, name }) => ({ id, name })),
+    members: publicMembers(room),
     dishCount: dayDishes.length,
     alreadyMember: Boolean(member),
     accountMenu: Boolean(room.accountMenu)
@@ -500,8 +594,8 @@ function sameDish(first, second) {
 }
 
 async function addDish(code, openId, dish, date, recipes) {
-  const input = cleanDish(dish, true)
   return changeMenuDay(code, openId, date, (room, member) => {
+    const input = cleanDish(dish, true)
     const existing = room.dishes.find(item => item.id === input.id)
     if (existing) {
       if (existing.authorId === member.id && sameDish(existing, input)) return null
@@ -514,11 +608,11 @@ async function addDish(code, openId, dish, date, recipes) {
 }
 
 async function applyPlan(code, openId, dishes, date) {
-  const planned = cleanList(dishes, 8, '排菜结果').map(dish => ({ ...cleanDish(dish), planned: true }))
-  if (!planned.length || new Set(planned.map(dish => dish.id)).size !== planned.length) {
-    throw new RoomError('INVALID_INPUT', '排菜结果为空或菜品编号重复，请重新排菜。')
-  }
   return changeMenuDay(code, openId, date, (room, member) => {
+    const planned = cleanList(dishes, 8, '排菜结果').map(dish => ({ ...cleanDish(dish), planned: true }))
+    if (!planned.length || new Set(planned.map(dish => dish.id)).size !== planned.length) {
+      throw new RoomError('INVALID_INPUT', '排菜结果为空或菜品编号重复，请重新排菜。')
+    }
     const kept = room.dishes.filter(dish => dish.pinned === true || dish.authorId !== member.id || !dish.planned)
     const keptIds = new Set(kept.map(dish => dish.id))
     const names = new Set(kept.map(dish => dish.title))
@@ -543,9 +637,9 @@ function checkVersion(dish, expected) {
 }
 
 async function setPinned(code, openId, value, pinned, version, date) {
-  const id = checkDishId(value)
-  if (typeof pinned !== 'boolean') throw new RoomError('INVALID_INPUT', '请选择是否置顶。')
   return changeMenuDay(code, openId, date, room => {
+    const id = checkDishId(value)
+    if (typeof pinned !== 'boolean') throw new RoomError('INVALID_INPUT', '请选择是否置顶。')
     const existing = room.dishes.find(item => item.id === id)
     if (!existing) throw new RoomError('DISH_MISSING', '这道菜已被移除。')
     if ((existing.pinned === true) === pinned) return null
@@ -557,8 +651,8 @@ async function setPinned(code, openId, value, pinned, version, date) {
 }
 
 async function updateDish(code, openId, dish, date, recipes) {
-  const input = cleanDish(dish)
   return changeMenuDay(code, openId, date, room => {
+    const input = cleanDish(dish)
     const existing = room.dishes.find(item => item.id === input.id)
     if (!existing) throw new RoomError('DISH_MISSING', '这道菜已被移除，请关闭编辑。')
     let next = dish.remark === undefined && existing.remark ? { ...input, remark: existing.remark } : input
@@ -580,8 +674,8 @@ async function updateDish(code, openId, dish, date, recipes) {
 }
 
 async function removeDish(code, openId, value, version, date, recipes) {
-  const id = checkDishId(value)
   return changeMenuDay(code, openId, date, room => {
+    const id = checkDishId(value)
     const existing = room.dishes.find(dish => dish.id === id)
     if (!existing) return null
     checkVersion(existing, version)
@@ -617,7 +711,9 @@ async function handle(event, openId) {
     case 'setPinned':
       return setPinned(code, openId, event.dishId, event.pinned, event.version, event.date)
     case 'renameMenu':
-      return renameMenu(code, openId, event.name)
+      return renameMenu(code, openId, event)
+    case 'setMemberPermission':
+      return setMemberPermission(code, openId, event)
     case 'deleteMenu':
       return deleteMenu(code, openId)
     case 'update':
@@ -640,8 +736,8 @@ exports.main = async (event = {}) => {
     }
     return { room: await handle(event, OPENID) }
   } catch (error) {
-    if (error instanceof RoomError) return { code: error.code, error: error.message }
+    if (error instanceof RoomError) return { room: null, code: error.code, error: error.message }
     console.error('menuRoom database operation failed:', error?.errCode || error?.code || error?.name)
-    return { code: 'ROOM_UNAVAILABLE', error: '共享菜单暂时不可用，请稍后重试。' }
+    return { room: null, code: 'ROOM_UNAVAILABLE', error: '共享菜单暂时不可用，请稍后重试。' }
   }
 }

@@ -250,9 +250,9 @@ const fullstackControls = {
   },
 
   useFullstackDraft(dish, menuOnly) {
-    if (menuLocked(this.data)) return false
+    if (!this.requireMenuEditor() || menuLocked(this.data)) return false
     this.closeFullstack()
-    if (menuOnly && !this.data.isToday) this.selectMenuDate(this.data.todayKey)
+    if (menuOnly && this.data.room && !this.data.room.accountMenu && !this.data.isToday) this.selectMenuDate(this.data.todayKey)
     this.openAddDish({ currentTarget: { dataset: { menuOnly } } })
     this.setData({ draft: draftFromDish(dish) })
     return true
@@ -263,7 +263,7 @@ const fullstackControls = {
     if (!recipe || fullstackBusy) return
     const menuOnly = event.currentTarget.dataset.menu === true
     if (!this.useFullstackDraft(recipe, menuOnly)) return
-    if (!menuOnly) this.setData({ editorTarget: 'recipes', editorPersonal: true })
+    if (!menuOnly) this.setData({ editorTarget: 'recipes' })
     return this.saveDish()
   },
 
@@ -287,12 +287,13 @@ const fullstackControls = {
   },
 
   async applyFullstackBox() {
+    if (!this.requireMenuEditor()) return
     const { fullstackBox, fullstackBusy, fullstackWriting } = this.data
     if (fullstackBusy || fullstackWriting || menuLocked(this.data) || !fullstackBox?.dishes.length) return
     this.setData({ fullstackWriting: true })
     let applied
     try {
-      if (!this.data.isToday) this.selectMenuDate(this.data.todayKey)
+      if (this.data.room && !this.data.room.accountMenu && !this.data.isToday) this.selectMenuDate(this.data.todayKey)
       applied = await this.applyMenuPlan(fullstackBox.dishes)
     } finally {
       this.setData({ fullstackWriting: false })
@@ -341,6 +342,7 @@ const fullstackControls = {
   },
 
   async applyFullstackOptimization() {
+    if (!this.requireMenuEditor()) return
     const context = this.fullstackOptimizationContext
     if (!context || this.data.fullstackBusy || this.data.fullstackWriting || menuLocked(this.data)) return
     const entries = context.entries.filter(({ dish, to }) => dish.backendRecipeId !== to)

@@ -138,7 +138,10 @@ function send(target, { path, method = 'GET', query, data, timeout = 15000 }) {
           else reject(apiError(body, statusCode))
         },
         fail(error) {
-          reject(new Error(/timeout/i.test(error?.errMsg || '') ? '后端请求超时。' : '云托管服务暂不可用。'))
+          const detail = `${error?.errCode || ''} ${error?.errMsg || ''}`
+          if (/timeout/i.test(detail)) return reject(new Error('后端请求超时。'))
+          if (/-606001|100\s*ki?b|exceed|too large|body.*limit|size/i.test(detail)) return reject(apiError({ detail: '请求内容过大，请稍后重试。' }, 413))
+          reject(new Error('云托管服务暂不可用，请检查网络后重试。'))
         }
       })
       return
@@ -214,7 +217,7 @@ function checkHealth(force = false) {
 }
 
 const get = (path, query) => request({ path: API + path, query })
-const post = (path, data) => request({ path: API + path, method: 'POST', data })
+const post = (path, data, timeout) => request({ path: API + path, method: 'POST', data, timeout })
 
 module.exports = {
   getApiBaseUrl,
@@ -243,6 +246,6 @@ module.exports = {
   batchAddFridge: items => post('/fridge/batch', { items }),
   patchFridgeItem: (itemId, payload) => request({ path: `${API}/fridge/${encodeURIComponent(itemId)}`, method: 'PATCH', data: payload }),
   collabRoom: payload => post('/collab/room', payload),
-  uploadCollabMedia: payload => post('/collab/media', payload),
+  uploadCollabMedia: data => post('/collab/media', data, 30000),
   getCollabMedia: mediaId => get(`/collab/media/${encodeURIComponent(mediaId)}`)
 }

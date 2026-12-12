@@ -240,6 +240,7 @@ const plannerControls = {
   },
 
   planForMenu(overrides, emptyMessage) {
+    if (!this.requireMenuEditor()) return
     const room = this.currentMenuRoom()
     const dishes = this.activeMenuDishes()
     const kept = dishes.filter(dish => dish.pinned === true || (room
@@ -265,6 +266,7 @@ const plannerControls = {
   },
 
   async applyMenuPlan(choices, emptyMessage = '没有符合当前设置的菜品。') {
+    if (!this.requireMenuEditor()) return
     const { tab, planSaving, roomBusy, saving, deletingDish } = this.data
     if (planSaving || roomBusy || saving || deletingDish) return
     if (!choices?.length) {

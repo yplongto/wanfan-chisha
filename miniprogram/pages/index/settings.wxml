@@ -14,7 +14,7 @@
   <view wx:if="{{signedIn}}" class="settings-group">
     <button class="settings-row" data-panel="manage" bindtap="openSettingsPanel">
       <view class="icon icon-menu" aria-hidden="true"></view><text>管理菜单</text>
-      <text class="settings-value">{{room ? room.name : '我的菜单'}}</text><view class="settings-chevron" aria-hidden="true"></view>
+      <text class="settings-value">{{displayMenuName}}</text><view class="settings-chevron" aria-hidden="true"></view>
     </button>
     <button class="settings-row" bindtap="openJoinSheetFromSwitcher">
       <view class="icon icon-people" aria-hidden="true"></view><text>加入共享菜单</text>
@@ -123,12 +123,11 @@
     </button>
   </view>
   <view class="settings-group menu-manager-group">
-    <button wx:if="{{room && room.owned}}" class="settings-row" data-panel="renameMenu" bindtap="openSettingsPanel" disabled="{{roomBusy}}" aria-label="编辑菜单名">
-      <text>菜单名</text><text class="settings-value menu-manager-name">{{room.name}}</text><view class="settings-chevron" aria-hidden="true"></view>
+    <button wx:for="{{renameTargets}}" wx:key="*this" class="settings-row" data-target="{{item}}" bindtap="openRenameSheet" disabled="{{roomBusy}}">
+      <text>{{item === 'menu' ? '菜单名' : item === 'fridge' ? '冰箱名称' : '拿手菜单名'}}</text>
+      <text class="settings-value menu-manager-name">{{item === 'menu' ? displayMenuName : item === 'fridge' ? displayFridgeName : displayRecipesName}}</text>
+      <view wx:if="{{!room || room.canEdit}}" class="settings-chevron" aria-hidden="true"></view>
     </button>
-    <view wx:else class="settings-row">
-      <text>菜单名</text><text class="settings-value menu-manager-name">{{room ? room.name : '我的菜单'}}</text>
-    </view>
   </view>
 
   <text class="menu-manager-label">成员</text>
@@ -138,7 +137,8 @@
         <image wx:if="{{item.id === room.selfId && avatarPath}}" class="menu-manager-avatar" src="{{avatarPath}}" mode="aspectFill" />
         <view wx:else class="menu-manager-avatar menu-manager-initial avatar-{{index % 4}}" aria-hidden="true">{{item.initial}}</view>
         <text class="menu-manager-member-name">{{item.name}}{{item.id === room.selfId ? '（我）' : ''}}</text>
-        <text class="settings-value menu-manager-role">{{index === 0 ? '管理员' : '成员'}}</text>
+        <button wx:if="{{room.owned && index > 0}}" class="collab-chip-role" bindtap="toggleMemberPermission" data-id="{{item.id}}" disabled="{{roomBusy}}">{{item.canEdit ? '可编辑' : '仅查看'}}</button>
+        <text wx:else class="settings-value menu-manager-role">{{index === 0 ? '管理员' : item.canEdit ? '可编辑' : '仅查看'}}</text>
       </view>
     </block>
     <view wx:else class="settings-row menu-manager-member">
@@ -166,13 +166,13 @@
     <input class="field-input" data-field="roomName" value="{{roomName}}" maxlength="36" placeholder="例如 周末餐单" bindinput="editRoomField" />
   </view>
   <button wx:if="{{settingsPanel === 'createMenu'}}" class="primary menu-manager-invite" bindtap="createManagedMenu" loading="{{roomBusy}}" disabled="{{roomBusy}}">创建菜单</button>
-  <button wx:else class="primary menu-manager-invite" bindtap="renameManagedMenu" loading="{{roomBusy}}" disabled="{{roomBusy}}">保存</button>
+  <button wx:else class="primary menu-manager-invite" bindtap="saveMenuName" loading="{{roomBusy}}" disabled="{{roomBusy}}">保存</button>
   <view wx:if="{{roomMessage}}" class="message" aria-role="status">{{roomMessage}}</view>
 </view>
 
 <block wx:elif="{{settingsPanel === 'menuInvite'}}">
   <view wx:if="{{room}}" class="surface form-card">
-    <view class="card-title">{{room.name}}</view>
+    <view class="card-title">{{displayMenuName}}</view>
     <view class="invite-code" bindtap="copyInvite">邀请码 <text>{{room.code}}</text> <text class="copy-label">复制</text></view>
     <button class="primary menu-manager-invite" open-type="share" data-invite="{{true}}">微信分享</button>
   </view>

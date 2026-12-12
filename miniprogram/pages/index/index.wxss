@@ -119,6 +119,10 @@
 .subtab-header { display: flex; align-items: flex-start; justify-content: space-between; gap: 24rpx; padding: 10rpx 32rpx 26rpx; }
 .subtab-heading-copy { display: flex; flex-direction: column; min-width: 0; flex: 1; }
 .page-title { display: block; font-size: 64rpx; line-height: 1.08; color: var(--ink); letter-spacing: 0; }
+.rename-heading { display: flex; align-items: center; gap: 12rpx; min-width: 0; }
+.rename-heading .page-title { overflow-wrap: anywhere; }
+.rename-heading .capture-date-pencil { flex: 0 0 24rpx; }
+.rename-save { width: 100%; margin-top: 20rpx; }
 .page-count { display: block; margin-top: 18rpx; font-size: 32rpx; line-height: 1.3; font-weight: 500; color: var(--muted-ink); opacity: .8; }
 .recipe-share-btn { flex: none; width: 88rpx; height: 88rpx; margin-top: 2rpx; margin-right: -14rpx; border-radius: 50%; display: flex; align-items: center; justify-content: center; transition: transform 120ms ease, background-color 120ms ease; }
 .recipe-share-btn:active { transform: scale(.94); background: var(--tray-bg); }
