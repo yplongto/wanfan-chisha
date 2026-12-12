@@ -1189,7 +1189,7 @@ def collab_room(request: Request, payload: Any = Body(default=None)) -> Response
     return Response(content=json.dumps(result, ensure_ascii=True), media_type="application/json")
 
 
-_MAX_COLLAB_MEDIA_REQUEST_BYTES = 512 * 1024
+_MAX_COLLAB_MEDIA_REQUEST_BYTES = 768 * 1024
 
 
 async def _read_collab_photo_payload(request: Request) -> Any:

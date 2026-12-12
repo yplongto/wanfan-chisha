@@ -13,8 +13,8 @@ _KEYWORDS_BY_SLUG = {
     "fried_egg": "煎蛋 荷包蛋",
     "egg": "鸡蛋 鸭蛋 鹌鹑蛋 皮蛋 咸蛋 蛋",
     "spinach": "菠菜",
-    "salad": "沙拉菜 混合生菜",
-    "greens": "青菜 油菜 生菜 空心菜 上海青 小白菜 油麦菜 茼蒿 芥蓝 菜心 韭菜 苋菜",
+    "salad": "沙拉菜 混合生菜 盘子",
+    "greens": "青菜 油菜 生菜 空心菜 上海青 小白菜 油麦菜 茼蒿 芥蓝 菜心 韭菜 苋菜 榨菜",
     "cabbage": "大白菜 白菜 娃娃菜",
     "round_cabbage": "包菜 卷心菜 甘蓝 紫甘蓝",
     "broccoli": "西兰花 西蓝花 花菜 菜花",
@@ -70,17 +70,17 @@ _KEYWORDS_BY_SLUG = {
     "avocado": "牛油果",
     "spaghetti": "意面 意大利面",
     "ramen": "拉面 方便面",
-    "noodle": "面条 挂面 米粉 粉丝 粉条 河粉 宽粉",
+    "noodle": "面条 挂面 米粉 粉丝 粉条 河粉 宽粉 筷子",
     "rice_cake": "年糕 魔芋",
-    "rice": "大米 米饭 小米 黑米 糙米 燕麦 杂粮 糯米 米",
+    "rice": "大米 米饭 小米 黑米 糙米 燕麦 杂粮 糯米 米 碗 锅 勺子",
     "dumpling": "饺子 水饺 馄饨 云吞 包子 馒头 汤圆 烧卖",
     "croissant": "牛角包 可颂",
-    "flatbread": "手抓饼 煎饼 烙饼 饼",
+    "flatbread": "手抓饼 煎饼 烙饼 饼 菜板",
     "bread": "吐司 面包",
     "yogurt": "酸奶",
     "cheese": "奶酪 芝士",
     "butter": "黄油 奶油",
-    "milk_box": "盒装奶 豆浆 饮料",
+    "milk_box": "盒装奶 豆浆 豆奶 椰奶 椰汁 果汁 饮料 茶饮料 抽纸 面巾纸 湿巾 厨房纸 厨房用纸 保鲜膜 锡纸 铝箔 烘焙纸 垃圾袋 密封袋 保鲜袋 一次性手套",
     "milk": "牛奶 炼乳",
     "green_apple": "青苹果",
     "apple": "苹果 水果",
@@ -104,25 +104,22 @@ _KEYWORDS_BY_SLUG = {
     "chestnut": "板栗 栗子",
     "honey": "蜂蜜",
     "salt": "盐 糖 冰糖 花椒 八角 淀粉",
-    "cooking_oil": "食用油 花生油 橄榄油 菜籽油 香油 油",
-    "sauce_jar": "番茄酱 豆瓣酱 蚝油 老干妈 沙拉酱 芝麻酱 酱",
+    "cooking_oil": "食用油 花生油 橄榄油 菜籽油 玉米油 葵花籽油 香油 芝麻油 辣椒油 洗洁精 洗发水 洗衣液 矿泉水 油",
+    "sauce_jar": "番茄酱 豆瓣酱 蚝油 老干妈 辣椒酱 沙拉酱 花生酱 芝麻酱 甜面酱 黄豆酱 果酱 腐乳 酱 调料罐 保鲜盒 水杯 保温杯 咖啡 牙膏 洗碗块",
     "hotpot": "火锅底料 汤底",
-    "canned": "午餐肉 罐头",
+    "canned": "午餐肉 罐头 可乐 雪碧 啤酒",
     "seasoning": "酱油 生抽 老抽 醋 料酒 调料",
 }
-# Longer, more specific words take precedence over generic substrings.
-_KEYWORDS = sorted(
-    ((keyword, slug) for slug, words in _KEYWORDS_BY_SLUG.items() for keyword in words.split()),
-    key=lambda entry: len(entry[0]),
-    reverse=True,
+# A product suffix breaks ties between equally long keywords, as in 草莓果酱.
+_KEYWORDS = tuple(
+    (keyword, slug) for slug, words in _KEYWORDS_BY_SLUG.items() for keyword in words.split()
 )
 
 
 def match_ingredient_slug(name: str) -> str:
-    for keyword, slug in _KEYWORDS:
-        if keyword in name:
-            return slug
-    return "default"
+    matches = ((keyword, slug) for keyword, slug in _KEYWORDS if keyword in name)
+    _, slug = max(matches, key=lambda match: (len(match[0]), name.endswith(match[0])), default=("", "default"))
+    return slug
 
 
 def match_ingredient_media_ref(name: str) -> str:

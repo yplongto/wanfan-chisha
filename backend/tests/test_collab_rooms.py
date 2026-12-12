@@ -13,6 +13,7 @@ from io import BytesIO
 from pathlib import Path
 from threading import Barrier
 
+import numpy as np
 import pytest
 from fastapi.testclient import TestClient
 from PIL import Image, ImageDraw
@@ -552,8 +553,8 @@ def test_media_upload_deduplication_and_cross_user_read(client: TestClient) -> N
     assert client.get(f"{MEDIA_PATH}/{media_id}", headers={"X-Wx-Openid": "outsider_openid"}).status_code == 404
     assert client.get(f"{MEDIA_PATH}/ing_tomato", headers={"X-Wx-Openid": "outsider_openid"}).status_code == 200
     assert client.post(MEDIA_PATH, json=media_payload("image/png", png)).status_code == 401
-    # Oversized raw HTTP body (> 512 KiB) rejected with 413 before JSON decoding.
-    oversized = b'{"mime":"image/png","data_base64":"' + b"A" * (520 * 1024) + b'"}'
+    # The raw HTTP body limit is checked before decoding the JSON.
+    oversized = b'{"mime":"image/png","data_base64":"' + b"A" * (768 * 1024) + b'"}'
     assert client.post(MEDIA_PATH, headers={"X-Wx-Openid": A, "content-type": "application/json"}, content=oversized).status_code == 413
     for missing in ("ing_not_found", "ing_tomato.png", "ing_TOMATO", "m_1234", "m_" + "0" * 20):
         assert client.get(f"{MEDIA_PATH}/{missing}", headers={"X-Wx-Openid": B}).status_code == 404
@@ -574,11 +575,11 @@ def test_media_rejects_invalid_uploads(client: TestClient, payload: dict | list)
     assert response.status_code == 422
 
 
-def test_media_enforces_320_kib_upload_limit(client: TestClient) -> None:
+def test_media_enforces_520_kib_upload_limit(client: TestClient) -> None:
     headers = {"X-Wx-Openid": A}
-    data = (ICON_DIR / "tomato.png").read_bytes().ljust(320 * 1024, b"\0")
+    data = (ICON_DIR / "tomato.png").read_bytes().ljust(520 * 1024, b"\0")
     accepted = client.post(MEDIA_PATH, headers=headers, json=media_payload("image/png", data))
-    assert accepted.status_code == 200 and accepted.json()["size_bytes"] == 320 * 1024
+    assert accepted.status_code == 200 and accepted.json()["size_bytes"] == 520 * 1024
     for extra in (1, 4):
         assert client.post(MEDIA_PATH, headers=headers, json=media_payload("image/png", data + b"\0" * extra)).status_code == 422
 
@@ -613,7 +614,7 @@ def test_media_chunks_accept_duplicates_and_out_of_order_then_deduplicate(client
 
 @pytest.mark.parametrize("invalid_fields", [
     {"upload_id": None}, {"upload_id": "short"}, {"upload_id": "x" * 65}, {"upload_id": "unsafe/id"},
-    {"mime": "image/gif"}, {"total_chunks": True}, {"total_chunks": 0}, {"total_chunks": 13}, {"total_chunks": 2.0},
+    {"mime": "image/gif"}, {"total_chunks": True}, {"total_chunks": 0}, {"total_chunks": 17}, {"total_chunks": 2.0},
     {"chunk_index": False}, {"chunk_index": -1}, {"chunk_index": 2}, {"chunk_index": "0"},
     {"data_base64": ""}, {"data_base64": 1}, {"data_base64": "A" * 80001}, {"data_base64": "not@base64"},
 ])
@@ -623,16 +624,24 @@ def test_media_rejects_invalid_chunk_inputs(client: TestClient, invalid_fields: 
     assert response.status_code == 422
 
 
-@pytest.mark.parametrize(("mime", "extra_bytes", "expected_status"), [
-    ("image/jpeg", None, 422), ("image/png", 0, 200), ("image/png", 1, 422), ("image/png", 4, 422),
+@pytest.mark.parametrize(("mime", "extra_bytes", "maximum_chunks", "expected_status"), [
+    ("image/jpeg", None, False, 422), ("image/png", 0, False, 200), ("image/png", 0, True, 200),
+    ("image/png", 1, False, 422), ("image/png", 4, False, 422),
 ])
-def test_media_chunks_enforce_assembled_image_limits(client: TestClient, mime: str, extra_bytes: int | None, expected_status: int) -> None:
+def test_media_chunks_enforce_assembled_image_limits(
+    client: TestClient, mime: str, extra_bytes: int | None, maximum_chunks: bool, expected_status: int,
+) -> None:
     data = (ICON_DIR / "tomato.png").read_bytes()
     if extra_bytes is not None:
-        data = data.ljust(320 * 1024 + extra_bytes, b"\0")
+        data = data.ljust(520 * 1024 + extra_bytes, b"\0")
     encoded = media_payload(mime, data)["data_base64"]
-    chunk_size = min(80000, len(encoded) // 2)
+    chunk_size = (len(encoded) + 15) // 16 if maximum_chunks else min(56_000, len(encoded) // 2)
     chunks = media_chunks(mime, "batch_123", [encoded[offset:offset + chunk_size] for offset in range(0, len(encoded), chunk_size)])
+    if maximum_chunks:
+        assert len(chunks) == 16
+    elif expected_status == 200:
+        assert len(chunks) == 13
+    assert all(len(json.dumps(chunk).encode()) < 100_000 for chunk in chunks)
     headers = {"X-Wx-Openid": A}
     for chunk in chunks[:-1]:
         partial = client.post(MEDIA_PATH, headers=headers, json=chunk)
@@ -640,7 +649,9 @@ def test_media_chunks_enforce_assembled_image_limits(client: TestClient, mime: s
     complete = client.post(MEDIA_PATH, headers=headers, json=chunks[-1])
     assert complete.status_code == expected_status
     if expected_status == 200:
-        assert complete.json()["size_bytes"] == len(data)
+        assert complete.json()["size_bytes"] == 520 * 1024
+        stored = client.get(f"{MEDIA_PATH}/{complete.json()['media_id']}", headers=headers)
+        assert stored.json()["data_base64"] == encoded
     with closing(sqlite3.connect(app.state.store.db_path)) as db:
         assert db.execute("SELECT COUNT(*) FROM collab_media_chunks").fetchone() == (0,)
         assert db.execute("SELECT COUNT(*) FROM collab_media").fetchone() == (int(expected_status == 200),)
@@ -746,6 +757,11 @@ def test_photo_urls_are_limited_to_shareable_refs(client: TestClient) -> None:
     ("番茄酱", "sauce_jar"), ("蚝油", "sauce_jar"), ("酱油", "seasoning"), ("炒菜用花生油", "cooking_oil"),
     ("猪排骨", "ribs"), ("羊排", "bone_meat"), ("牛排", "steak"), ("荷包蛋", "fried_egg"), ("油麦菜", "greens"),
     ("鲜鱿鱼", "squid"), ("小龙虾", "lobster"), ("鱼丸", "fishball"), ("青苹果", "green_apple"), ("未知食材", "default"),
+    ("花生酱", "sauce_jar"), ("芝麻酱", "sauce_jar"), ("老干妈", "sauce_jar"), ("辣椒酱", "sauce_jar"),
+    ("甜面酱", "sauce_jar"), ("黄豆酱", "sauce_jar"), ("草莓果酱", "sauce_jar"), ("腐乳", "sauce_jar"),
+    ("可乐", "canned"), ("雪碧", "canned"), ("橙子果汁", "milk_box"), ("茶饮料", "milk_box"),
+    ("咖啡", "sauce_jar"), ("矿泉水", "cooking_oil"), ("啤酒", "canned"),
+    ("柠檬洗洁精", "cooking_oil"), ("保鲜膜", "milk_box"), ("厨房用纸", "milk_box"), ("牙膏", "sauce_jar"),
 ])
 def test_ingredient_icon_prefers_specific_keywords(name: str, slug: str) -> None:
     assert match_ingredient_slug(name) == slug
@@ -894,9 +910,9 @@ def test_media_cutout_upload_and_replay_after_legacy_schema_upgrade(client: Test
     saved = single.json()
     assert saved["mime"] == "image/png" and saved["cutout"] is True
     raw = base64.b64decode(saved["data_base64"], validate=True)
-    assert saved["size_bytes"] == len(raw) <= 260 * 1024
+    assert saved["size_bytes"] == len(raw) <= 460 * 1024
     with Image.open(BytesIO(raw)) as cutout:
-        assert cutout.mode == "RGBA" and cutout.width == cutout.height <= 420
+        assert cutout.mode == "RGBA" and cutout.size == (640, 640)
         assert cutout.getchannel("A").getextrema() == (0, 255)
 
     first, last = media_chunks("image/jpeg", "cutout_photo", [encoded[:mid], encoded[mid:]])
@@ -906,6 +922,26 @@ def test_media_cutout_upload_and_replay_after_legacy_schema_upgrade(client: Test
     assert client.post(MEDIA_PATH, headers=headers, json=last).json() == saved
     stored = client.get(f"{MEDIA_PATH}/{saved['media_id']}", headers=headers).json()
     assert (stored["data_base64"], stored["mime"]) == (saved["data_base64"], "image/png")
+
+
+def test_media_returns_large_truecolor_cutout_inline(client: TestClient) -> None:
+    headers = {"X-Wx-Openid": A}
+    image = Image.new("RGBA", (650, 250))
+    pixels = np.random.default_rng(11).integers(0, 256, size=(180, 600, 3), dtype=np.uint8)
+    image.paste(Image.fromarray(pixels), (25, 35))
+    with BytesIO() as buffer:
+        image.save(buffer, format="PNG")
+        payload = media_payload("image/png", buffer.getvalue())
+
+    response = client.post(MEDIA_PATH, headers=headers, json={**payload, "remove_bg": True})
+    assert response.status_code == 200
+    result = response.json()
+    raw = base64.b64decode(result["data_base64"], validate=True)
+    assert result["cutout"] is True and result["size_bytes"] == len(raw)
+    assert 260 * 1024 < len(raw) <= 460 * 1024
+    assert len(response.content) < 1_000_000
+    with Image.open(BytesIO(raw)) as cutout:
+        assert cutout.size == (640, 640) and cutout.mode == "RGBA"
 
 
 def test_analyze_photo_checks_auth_media_access_and_request_size(client: TestClient) -> None:
@@ -918,7 +954,7 @@ def test_analyze_photo_checks_auth_media_access_and_request_size(client: TestCli
     assert client.post(ANALYZE_PATH, headers=headers, json={**request_data, "mode": "invalid"}).status_code == 422
     assert client.post(ANALYZE_PATH, headers=headers, json={**request_data, "text": []}).status_code == 422
     assert client.post(ANALYZE_PATH, headers=headers, json=media_payload("image/png", b"\x89PNG\r\n\x1a\n")).status_code == 422
-    oversized = iter((b'{"data_base64":"', b"A" * (256 * 1024), b"A" * (256 * 1024), b'"}'))
+    oversized = iter((b'{"data_base64":"', b"A" * (384 * 1024), b"A" * (384 * 1024), b'"}'))
     assert client.post(ANALYZE_PATH, headers=headers, content=oversized).status_code == 413
 
 
@@ -941,6 +977,19 @@ def test_analyze_photo_returns_ingredients_for_stored_and_inline_media(
         assert len(result["ingredients"]) == limit
         assert result["ingredients"][0] == {"name": "番茄", "amount": 3, "unit": "个", "confidence": 1.0}
         assert result["ingredients"][1] == {"name": "鸡蛋", "amount": None, "unit": "个", "confidence": 1.0}
+
+
+def test_analyze_photo_returns_ocr_package_quantity_for_stored_media(client: TestClient, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("VISION_API_KEY", raising=False)
+    monkeypatch.delenv("LLM_API_KEY", raising=False)
+    monkeypatch.setattr(photo_vision, "_ocr_extract_lines", lambda _: [("四季宝", 0.96), ("净含量340g", 0.98)])
+    image = upload_icon(client, A, "tomato")
+    response = client.post(ANALYZE_PATH, headers={"X-Wx-Openid": A}, json={"media_id": image["media_id"]})
+    assert response.status_code == 200
+    assert response.json() == {
+        "engine": "ocr",
+        "ingredients": [{"name": "花生酱", "amount": 340, "unit": "克", "confidence": 0.96}],
+    }
 
 
 def test_media_auth_requires_exact_photo_field_not_remark_text(client: TestClient) -> None:

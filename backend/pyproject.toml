@@ -16,6 +16,7 @@ dependencies = [
     "pillow>=10.4.0",
     "numpy>=1.26.0",
     "onnxruntime>=1.19.0",
+    "rapidocr-onnxruntime>=1.4.0",
 ]
 
 [project.optional-dependencies]

@@ -22,9 +22,9 @@ _MAX_DISHES = 50
 _MAX_RECIPES = 120
 _MAX_MEMBERS = 30
 _MAX_FRIDGE_ITEMS = 80
-_MAX_MEDIA_BYTES = 320 * 1024
+_MAX_MEDIA_BYTES = 520 * 1024
 _MAX_MEDIA_BASE64_LENGTH = 4 * ((_MAX_MEDIA_BYTES + 2) // 3)
-_MAX_INLINE_CUTOUT_BYTES = 260 * 1024
+_MAX_INLINE_CUTOUT_BYTES = 460 * 1024
 _MEDIA_PREFIX = "collab-media://"
 _MEDIA_ID_PATTERN = re.compile(r"(?:ing_[a-z0-9_]{1,32}|m_[a-f0-9]{16,32})")
 _MEDIA_TYPES = ("image/jpeg", "image/png", "image/webp")
@@ -846,13 +846,13 @@ def decode_collab_image(mime: Any, encoded: Any) -> bytes:
     if not isinstance(encoded, str):
         raise ValueError("图片数据必须是有效的 Base64。")
     if len(encoded) > _MAX_MEDIA_BASE64_LENGTH:
-        raise ValueError("图片大小必须在 1 字节到 320 KB 之间。")
+        raise ValueError(f"图片大小必须在 1 字节到 {_MAX_MEDIA_BYTES // 1024} KB 之间。")
     try:
         data = base64.b64decode(encoded, validate=True)
     except ValueError as error:
         raise ValueError("图片数据必须是有效的 Base64。") from error
     if not 1 <= len(data) <= _MAX_MEDIA_BYTES:
-        raise ValueError("图片大小必须在 1 字节到 320 KB 之间。")
+        raise ValueError(f"图片大小必须在 1 字节到 {_MAX_MEDIA_BYTES // 1024} KB 之间。")
     if not _matches_image_header(mime, data):
         raise ValueError("图片内容与声明的格式不符。")
     return data
@@ -894,8 +894,8 @@ def _upload_media_chunk(db_path: str, openid: str, mime: str, payload: Json, rem
     if not isinstance(upload_id, str) or not re.fullmatch(r"[A-Za-z0-9_-]{8,64}", upload_id):
         raise ValueError("图片分片上传编号无效。")
     total_chunks = payload.get("total_chunks")
-    if type(total_chunks) is not int or not 1 <= total_chunks <= 12:
-        raise ValueError("图片分片总数必须在 1 到 12 之间。")
+    if type(total_chunks) is not int or not 1 <= total_chunks <= 16:
+        raise ValueError("图片分片总数必须在 1 到 16 之间。")
     chunk_index = payload.get("chunk_index")
     if type(chunk_index) is not int or not 0 <= chunk_index < total_chunks:
         raise ValueError("图片分片序号无效。")

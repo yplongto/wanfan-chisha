@@ -545,27 +545,36 @@
       </view>
     </view>
 
+    <view wx:if="{{editorMode === 'camera'}}" class="capture-camera-stage">
+      <view wx:if="{{editorTarget === 'fridge' ? fridgePhoto || fridgePhotoRef : photo || photoRef}}" class="capture-photo-frame">
+        <image class="capture-photo-preview" mode="aspectFit" src="{{editorTarget === 'fridge' ? fridgePhoto : photo}}" />
+        <view class="capture-photo-bar">
+          <button class="capture-photo-chip" bindtap="retakePhoto" disabled="{{fridgeBusy || saving || analyzing}}">重拍</button>
+          <button class="capture-photo-chip capture-photo-chip-muted" bindtap="removePhoto" disabled="{{fridgeBusy || saving || analyzing}}">移除</button>
+        </view>
+      </view>
+      <block wx:elif="{{!cameraDenied}}">
+        <camera device-position="back" flash="off" resolution="high" binderror="onCameraError" class="capture-live-camera">
+          <cover-view class="capture-reticle capture-reticle-tl"></cover-view>
+          <cover-view class="capture-reticle capture-reticle-tr"></cover-view>
+          <cover-view class="capture-reticle capture-reticle-bl"></cover-view>
+          <cover-view class="capture-reticle capture-reticle-br"></cover-view>
+        </camera>
+        <view class="capture-camera-actions">
+          <button class="capture-photo-chip capture-shutter" bindtap="captureWithCamera">拍照</button>
+          <button class="capture-photo-chip capture-photo-chip-muted" bindtap="chooseFromAlbum">从相册选</button>
+        </view>
+      </block>
+      <button wx:else class="capture-viewfinder" bindtap="choosePhoto">
+        <view class="icon icon-camera" aria-hidden="true"></view>
+        <text class="capture-viewfinder-title">点击拍照或从相册选择</text>
+      </button>
+      <text wx:if="{{editorTarget === 'fridge' && !editingFridgeName && !fridgePhoto && !fridgePhotoRef}}" class="capture-thumb-sub">自动抠图并识别食材、酱料与常用物品</text>
+    </view>
+
     <scroll-view class="capture-scroll" scroll-y="{{true}}">
       <view class="capture-body">
         <block wx:if="{{editorTarget === 'fridge'}}">
-          <view wx:if="{{editorMode === 'camera'}}" class="capture-camera-stage">
-            <view wx:if="{{fridgePhoto || fridgePhotoRef}}" class="capture-photo-frame">
-              <image class="capture-photo-preview" mode="aspectFit" src="{{fridgePhoto}}" />
-              <view class="capture-photo-bar">
-                <button class="capture-photo-chip" bindtap="chooseFridgePhoto" disabled="{{fridgeBusy}}">重拍 / 换图</button>
-                <button class="capture-photo-chip capture-photo-chip-muted" bindtap="clearFridgePhoto" disabled="{{fridgeBusy}}">移除</button>
-              </view>
-            </view>
-            <button wx:else class="capture-viewfinder" bindtap="chooseFridgePhoto" disabled="{{fridgeBusy}}" aria-label="拍照或从相册上传食材照片">
-              <view class="capture-reticle capture-reticle-tl" aria-hidden="true"></view>
-              <view class="capture-reticle capture-reticle-tr" aria-hidden="true"></view>
-              <view class="capture-reticle capture-reticle-bl" aria-hidden="true"></view>
-              <view class="capture-reticle capture-reticle-br" aria-hidden="true"></view>
-              <view class="capture-camera-badge"><view class="icon icon-camera" aria-hidden="true"></view></view>
-              <text class="capture-viewfinder-title">点击拍照或从相册上传食材</text>
-              <text wx:if="{{!editingFridgeName}}" class="capture-viewfinder-sub">拍照后点「识别食材」，自动去背景并提取食材</text>
-            </button>
-          </view>
           <view class="capture-card {{editorMode === 'camera' ? 'capture-camera-card' : ''}}">
             <textarea class="capture-notes-input capture-fridge-input {{editorMode === 'camera' ? 'capture-notes-compact' : ''}}" value="{{fridgeText}}" disabled="{{fridgeBusy}}" maxlength="900" placeholder="{{editingFridgeName ? '如：番茄 3 颗（修改名称或数量）' : '如：牛奶 1 盒、番茄 3 颗、鸡蛋 6 个'}}" bindinput="editFridgeText" focus="{{editorMode === 'text'}}" aria-label="冰箱食材" />
             <view wx:if="{{editorMode === 'text' && !editingFridgeName}}" class="capture-presets">
@@ -577,7 +586,6 @@
               <image wx:if="{{fridgePhoto}}" class="capture-thumb" mode="aspectFit" src="{{fridgePhoto}}" />
               <view class="capture-thumb-copy">
                 <text class="capture-thumb-title">已附食材照片</text>
-                <text wx:if="{{!editingFridgeName}}" class="capture-thumb-sub">点「识别食材」自动抠图并提取</text>
               </view>
               <button class="text-button capture-thumb-action" bindtap="chooseFridgePhoto" disabled="{{fridgeBusy}}">换图</button>
               <button class="text-button capture-thumb-action" bindtap="clearFridgePhoto" disabled="{{fridgeBusy}}">移除</button>
@@ -588,13 +596,13 @@
 
           <view wx:if="{{fridgeCandidates.length}}" class="capture-ingredients-card">
             <view class="section-head capture-ing-head">
-              <text class="capture-ing-title">识别到的食材</text>
+              <text class="capture-ing-title">识别结果</text>
               <text class="section-count">点 × 移除</text>
             </view>
             <view class="fridge-candidates capture-fridge-candidates">
-              <view class="fridge-token" wx:for="{{fridgeCandidates}}" wx:key="name">
-                <text>{{item.name}} {{item.quantity}}</text>
-                <button class="fridge-remove" bindtap="removeFridgeCandidate" data-name="{{item.name}}" aria-label="移除{{item.name}}" disabled="{{fridgeBusy}}">×</button>
+              <view class="fridge-token" wx:for="{{fridgeCandidates}}" wx:key="key">
+                <input class="capture-candidate-input" value="{{item.text}}" data-index="{{index}}" bindinput="editFridgeCandidate" maxlength="50" disabled="{{fridgeBusy}}" aria-label="编辑{{item.name}}" />
+                <button class="fridge-remove" bindtap="removeFridgeCandidate" data-key="{{item.key}}" aria-label="移除{{item.name}}" disabled="{{fridgeBusy}}">×</button>
               </view>
             </view>
           </view>
@@ -656,32 +664,13 @@
                   <text class="capture-thumb-title">已附菜品照片</text>
                   <text class="capture-thumb-sub">{{editorTarget === 'recipes' ? '保存后将展示在拿手菜单' : editorTarget === 'planner' ? '保存后将展示在 5 日计划' : '保存后将展示在今日菜单'}}</text>
                 </view>
-                <button class="text-button capture-thumb-action" bindtap="choosePhoto" disabled="{{saving}}">换图</button>
+                <button class="text-button capture-thumb-action" bindtap="chooseFromAlbum" disabled="{{saving || analyzing}}">换图</button>
                 <button class="text-button capture-thumb-action" bindtap="removePhoto" disabled="{{saving || analyzing}}">移除</button>
               </view>
             </view>
           </block>
 
           <block wx:else>
-            <view class="capture-camera-stage">
-              <view wx:if="{{photo || photoRef}}" class="capture-photo-frame">
-                <image wx:if="{{photo}}" class="capture-photo-preview" mode="aspectFit" src="{{photo}}" />
-                <view class="capture-photo-bar">
-                  <button class="capture-photo-chip" bindtap="choosePhoto" disabled="{{saving}}">重拍 / 换图</button>
-                  <button class="capture-photo-chip capture-photo-chip-muted" bindtap="removePhoto" disabled="{{saving || analyzing}}">移除</button>
-                </view>
-              </view>
-              <button wx:else class="capture-viewfinder" bindtap="choosePhoto" disabled="{{saving}}" aria-label="拍照或从相册上传菜品照片">
-                <view class="capture-reticle capture-reticle-tl" aria-hidden="true"></view>
-                <view class="capture-reticle capture-reticle-tr" aria-hidden="true"></view>
-                <view class="capture-reticle capture-reticle-bl" aria-hidden="true"></view>
-                <view class="capture-reticle capture-reticle-br" aria-hidden="true"></view>
-                <view class="capture-camera-badge"><view class="icon icon-camera" aria-hidden="true"></view></view>
-                <text class="capture-viewfinder-title">点击拍照或从相册上传</text>
-                <text class="capture-viewfinder-sub">拍下菜品照片，上传后可填写菜名和备注</text>
-              </button>
-            </view>
-
             <view class="capture-card capture-camera-card">
               <input class="capture-title-input dish-name-input" data-field="title" value="{{draft.title}}" disabled="{{saving}}" maxlength="40" placeholder="如：番茄炒蛋" bindinput="editDraft" confirm-type="done" bindconfirm="submitQuickDish" aria-label="菜名" />
               <view class="capture-divider"></view>
@@ -698,28 +687,22 @@
     </scroll-view>
 
     <view wx:if="{{editorTarget === 'fridge'}}" class="capture-footer">
-      <button class="capture-circle-btn capture-cancel" bindtap="closeEditor" disabled="{{fridgeBusy}}" aria-label="取消">×</button>
-      <button wx:if="{{editingFridgeName || editorMode === 'camera' && !fridgePhoto}}" class="capture-mid-btn" bindtap="chooseFridgePhoto" disabled="{{fridgeBusy}}">
-        <view class="icon icon-camera" aria-hidden="true"></view><text>拍照 / 相册</text>
+      <button class="capture-circle-btn capture-cancel" bindtap="closeEditor" disabled="{{fridgeBusy && !processingPhoto}}" aria-label="取消">×</button>
+      <button wx:if="{{!editingFridgeName && (fridgePhoto || fridgePhotoRef)}}" class="capture-mid-btn" bindtap="identifyFridgePhoto" loading="{{fridgeBusy}}" disabled="{{fridgeBusy}}">
+        <view class="icon icon-plan" aria-hidden="true"></view><text>{{fridgeBusy ? '抠图识别中…' : fridgeIdentified ? '重新识别' : '识别食材'}}</text>
       </button>
-      <button wx:elif="{{fridgePhoto}}" class="capture-mid-btn" bindtap="identifyFridgePhoto" loading="{{fridgeBusy}}" disabled="{{fridgeBusy}}">
-        <view class="icon icon-plan" aria-hidden="true"></view><text>{{fridgeBusy ? '抠图识别中…' : '识别食材'}}</text>
-      </button>
-      <button wx:else class="capture-mid-btn" bindtap="switchToCameraMode" disabled="{{fridgeBusy}}">
+      <button wx:elif="{{editorMode === 'text'}}" class="capture-mid-btn" bindtap="switchToCameraMode" disabled="{{fridgeBusy}}">
         <view class="icon icon-camera" aria-hidden="true"></view><text>拍照识菜</text>
       </button>
       <button class="capture-circle-btn capture-confirm {{fridgeText || fridgeCandidates.length ? 'capture-confirm-ready' : ''}}" bindtap="saveFridgeCapture" loading="{{fridgeBusy}}" disabled="{{fridgeBusy}}" aria-label="{{editingFridgeName ? '保存食材' : '放入冰箱'}}">✓</button>
     </view>
 
     <view wx:else class="capture-footer">
-      <button class="capture-circle-btn capture-cancel" bindtap="closeEditor" disabled="{{saving}}" aria-label="取消">×</button>
+      <button class="capture-circle-btn capture-cancel" bindtap="closeEditor" disabled="{{saving || analyzing && !processingPhoto}}" aria-label="取消">×</button>
       <button wx:if="{{photo || photoRef}}" class="capture-mid-btn" bindtap="analyzeDraft" loading="{{analyzing}}" disabled="{{saving || analyzing}}">
-        <view class="icon icon-plan" aria-hidden="true"></view><text>{{analyzing ? '抠图识别中…' : '识别食材'}}</text>
+        <view class="icon icon-plan" aria-hidden="true"></view><text>{{analyzing ? '处理中…' : '识别食材'}}</text>
       </button>
-      <button wx:elif="{{editorMode === 'camera'}}" class="capture-mid-btn" bindtap="choosePhoto" disabled="{{saving}}">
-        <view class="icon icon-camera" aria-hidden="true"></view><text>{{photo ? '重拍 / 换图' : '拍照 / 相册'}}</text>
-      </button>
-      <button class="capture-circle-btn capture-confirm {{draft.title || photo ? 'capture-confirm-ready' : ''}}" bindtap="saveDish" loading="{{saving}}" disabled="{{saving}}" aria-label="{{editorTarget === 'recipes' ? '保存到拿手菜单' : editorTarget === 'planner' ? '加入 5 日计划' : '加入菜单'}}">✓</button>
+      <button class="capture-circle-btn capture-confirm {{draft.title || photo ? 'capture-confirm-ready' : ''}}" bindtap="saveDish" loading="{{saving}}" disabled="{{saving || analyzing}}" aria-label="{{editorTarget === 'recipes' ? '保存到拿手菜单' : editorTarget === 'planner' ? '加入 5 日计划' : '加入菜单'}}">✓</button>
     </view>
   </view>
 </view>

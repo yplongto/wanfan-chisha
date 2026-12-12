@@ -12,13 +12,18 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 WORKDIR /app
 
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends libgomp1 \
+    && glib_package=libglib2.0-0 \
+    && if apt-cache show libglib2.0-0t64 >/dev/null 2>&1; then glib_package=libglib2.0-0t64; fi \
+    && apt-get install -y --no-install-recommends libgomp1 "$glib_package" \
     && rm -rf /var/lib/apt/lists/*
 
 # 依赖由 pyproject.toml 声明。保留 app/static 与 app/data 中的运行时资源。
 COPY backend/pyproject.toml ./
 COPY backend/app/ ./app/
 RUN pip install --no-cache-dir . \
+    && pip uninstall -y opencv-python \
+    && pip install --no-cache-dir opencv-python-headless \
+    && python3 -c "from rapidocr_onnxruntime import RapidOCR" \
     && groupadd --gid 10001 app \
     && useradd --uid 10001 --gid app --no-create-home --shell /usr/sbin/nologin app \
     && install -d -m 0750 -o app -g app /app/data

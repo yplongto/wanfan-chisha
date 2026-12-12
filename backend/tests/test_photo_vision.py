@@ -7,7 +7,7 @@ from pathlib import Path
 import httpx
 import numpy as np
 import pytest
-from PIL import Image, ImageDraw
+from PIL import Image, ImageDraw, ImageFont
 
 from app import photo_vision
 
@@ -28,6 +28,13 @@ def image_bytes(image: Image.Image, format: str = "PNG", **kwargs) -> bytes:
     return buffer.getvalue()
 
 
+def test_image_decode_preserves_960_px_and_rejects_oversized_images() -> None:
+    photo = Image.new("RGB", (1920, 1080), "white")
+    assert photo_vision._read_image(image_bytes(photo, format="JPEG")).size == (960, 540)
+    with pytest.raises(ValueError, match="图片像素过多"):
+        photo_vision._read_image(image_bytes(Image.new("RGB", (2001, 2000))))
+
+
 def test_background_fallback_crops_centers_and_preserves_enclosed_foreground(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(photo_vision, "_find_model", lambda _: None)
     image = Image.new("RGB", (640, 360), "white")
@@ -40,12 +47,12 @@ def test_background_fallback_crops_centers_and_preserves_enclosed_foreground(mon
     assert applied
     with Image.open(BytesIO(png)) as cutout:
         assert cutout.format == "PNG" and cutout.mode == "RGBA"
-        assert 210 < cutout.width == cutout.height < 300
+        assert cutout.size == (640, 640)
         alpha = cutout.getchannel("A")
         left, top, right, bottom = alpha.point(lambda value: 255 if value > 24 else 0).getbbox()
         assert abs(left + right - cutout.width) <= 1
         assert abs(top + bottom - cutout.height) <= 1
-        assert 18 <= left <= 26
+        assert 38 <= left <= 44
         assert alpha.getextrema() == (0, 255)
         assert alpha.getpixel((cutout.width // 2, cutout.height // 2)) == 255
 
@@ -69,7 +76,7 @@ def test_background_fallback_keeps_uniform_image(monkeypatch: pytest.MonkeyPatch
     png, applied = photo_vision.remove_background_to_png(image_bytes(Image.new("RGB", (400, 400), "white")))
     assert applied is False
     with Image.open(BytesIO(png)) as cutout:
-        assert cutout.getpixel((210, 210)) == (255, 255, 255, 255)
+        assert cutout.getpixel((320, 320)) == (255, 255, 255, 255)
 
 
 def test_cutout_preserves_a_fully_transparent_input() -> None:
@@ -78,18 +85,141 @@ def test_cutout_preserves_a_fully_transparent_input() -> None:
     assert applied is False
     with Image.open(BytesIO(png)) as cutout:
         assert cutout.getchannel("A").getextrema() == (0, 0)
+        assert cutout.getpixel((320, 320)) == (0, 0, 0, 0)
 
 
-def test_cutout_quantizes_large_png_and_preserves_transparency() -> None:
-    pixels = np.zeros((540, 540, 4), dtype=np.uint8)
-    pixels[35:-35, 35:-35, :3] = np.random.default_rng(11).integers(0, 256, size=(470, 470, 3), dtype=np.uint8)
-    pixels[35:-35, 35:-35, 3] = 255
+@pytest.mark.parametrize(("subject_height", "side", "mode"), [
+    (180, 640, "RGBA"), (280, 560, "RGBA"), (395, 512, "RGBA"), (600, 512, "P"),
+])
+def test_cutout_prefers_truecolor_and_bounds_png_size(subject_height: int, side: int, mode: str) -> None:
+    pixels = np.zeros((720, 800, 4), dtype=np.uint8)
+    pixels[:, :, :3] = (193, 37, 161)
+    subject = pixels[60:60 + subject_height, 84:684]
+    subject[:, :, :3] = np.random.default_rng(11).integers(0, 256, size=(subject_height, 600, 3), dtype=np.uint8)
+    subject[:, :, 3] = 255
     png, applied = photo_vision.remove_background_to_png(image_bytes(Image.fromarray(pixels)))
-    assert applied and len(png) <= 160 * 1024
+    assert applied and 150 * 1024 < len(png) <= 460 * 1024
     with Image.open(BytesIO(png)) as cutout:
-        assert cutout.mode == "P"
-        assert cutout.width == cutout.height <= 420
-        assert cutout.convert("RGBA").getchannel("A").getextrema() == (0, 255)
+        assert cutout.format == "PNG" and cutout.mode == mode
+        assert cutout.size == (side, side)
+        result = np.array(cutout.convert("RGBA"))
+        assert np.all(result[result[:, :, 3] == 0] == 0)
+        assert result[side // 2, side // 2, 3] == 255
+        if mode == "RGBA":
+            assert len(np.unique(result[side // 2], axis=0)) > 256
+
+
+@pytest.fixture(scope="module")
+def chinese_font() -> Path:
+    fonts = (
+        os.getenv("TEST_CJK_FONT"),
+        "/System/Library/Fonts/STHeiti Medium.ttc",
+        "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+        "/usr/share/fonts/truetype/wqy/wqy-microhei.ttc",
+    )
+    for font in fonts:
+        if font and Path(font).is_file():
+            return Path(font)
+    pytest.skip("Synthetic Chinese labels require a CJK font (set TEST_CJK_FONT)")
+
+
+@pytest.mark.parametrize(("label", "name", "amount", "unit"), [
+    (("四季宝", "花生酱", "净含量340g"), "花生酱", 340, "克"),
+    (("海天", "味极鲜", "生抽", "500ml"), "生抽", 500, "毫升"),
+    (("老干妈", "风味豆豉"), "老干妈", None, "瓶"),
+    (("黑松露菌菇酱",), "黑松露菌菇酱", None, ""),
+    (("柠檬洗洁精", "500ml"), "洗洁精", 500, "毫升"),
+])
+def test_real_ocr_recognizes_packaging_without_visual_guesses(
+    chinese_font: Path, monkeypatch: pytest.MonkeyPatch, label: tuple[str, ...], name: str, amount: float | None, unit: str,
+) -> None:
+    image = Image.new("RGB", (800, 500), "#f5f4ef")
+    draw = ImageDraw.Draw(image)
+    draw.rounded_rectangle((42, 35, 758, 465), radius=44, fill="#fff8d8", outline="#8e200e", width=6)
+    for index, line in enumerate(label):
+        font = ImageFont.truetype(str(chinese_font), 67 if index == 0 else 58)
+        draw.text((400, 75 + 90 * index), line, font=font, fill="#6f220c", anchor="mt")
+
+    def unexpected_model(_filename: str) -> None:
+        pytest.fail("A recognized package should skip MobileCLIP")
+
+    monkeypatch.setattr(photo_vision, "_find_model", unexpected_model)
+    result = photo_vision.analyze_food_photo(image_bytes(image))
+    assert result["engine"] == "ocr"
+    assert len(result["ingredients"]) == 1
+    item = result["ingredients"][0]
+    assert (item["name"], item["amount"], item["unit"]) == (name, amount, unit)
+    assert item["confidence"] >= 0.9
+
+
+def test_ocr_ignores_label_noise_and_prefers_a_labeled_measurement() -> None:
+    items = photo_vision._parse_ocr_items([
+        ("特级", 0.99), ("SKIPPY", 0.96), ("100g", 0.95),
+        ("净含量", 0.98), ("１.２ ｋｇ", 0.94), ("芥末酱", 0.54),
+        ("配料表：白糖、盐", 0.99), ("营养成分表每100g", 0.95),
+        ("示例股份有限公司", 0.96), ("精选风味酱", 0.99),
+    ])
+    assert items == [{"name": "花生酱", "amount": 1.2, "unit": "千克", "confidence": 0.96}]
+
+
+@pytest.mark.parametrize("name", ["芥末酱", "照烧汁", "苏打水", "椰子水", "抹茶粉", "洗碗块"])
+def test_ocr_keeps_unknown_packaged_product_names(name: str) -> None:
+    assert photo_vision._parse_ocr_items([(name, 0.99)]) == [
+        {"name": name, "amount": None, "unit": "", "confidence": 0.9},
+    ]
+
+
+def test_ocr_leaves_amount_unknown_for_multiple_products() -> None:
+    items = photo_vision._parse_ocr_items([("镇江香醋", 0.95), ("豆瓣酱", 0.97), ("500ml", 0.99)])
+    assert [(item["name"], item["amount"], item["unit"]) for item in items] == [
+        ("香醋", None, "瓶"), ("豆瓣酱", None, "瓶"),
+    ]
+
+
+def test_embeddings_cover_all_227_products() -> None:
+    names, units, embeddings = photo_vision._ingredient_embeddings()
+    assert len(set(names)) == len(units) == 227
+    assert embeddings.shape == (227, 512)
+    np.testing.assert_allclose(np.linalg.norm(embeddings, axis=1), 1, atol=3e-4)
+    for name, unit in zip(names, units, strict=True):
+        assert photo_vision._parse_ocr_items([(name, 0.95)]) == [
+            {"name": name, "amount": None, "unit": unit, "confidence": 0.95},
+        ]
+
+
+@pytest.mark.parametrize(("transparent", "first", "second", "expected"), [
+    (True, 0.260, 0.236, ["花生酱", "芝麻酱"]),
+    (True, 0.260, 0.234, ["花生酱"]),
+    (True, 0.228, 0.209, ["花生酱"]),
+    (False, 0.260, 0.236, ["花生酱", "芝麻酱", "老干妈"]),
+])
+def test_mobileclip_uses_two_views_only_for_cutouts(
+    monkeypatch: pytest.MonkeyPatch, transparent: bool, first: float, second: float, expected: list[str],
+) -> None:
+    image = Image.new("RGBA", (100, 100), (255, 255, 255, 0 if transparent else 255))
+    ImageDraw.Draw(image).rectangle((10, 10, 89, 89), fill=(30, 60, 90, 255))
+    model = Path("mobileclip2_s0_vision.onnx")
+    monkeypatch.setattr(photo_vision, "_find_model", lambda _: model)
+    monkeypatch.setattr(photo_vision, "_ocr_extract_lines", lambda _: [])
+    monkeypatch.setattr(photo_vision, "_ingredient_embeddings", lambda: (
+        ["花生酱", "芝麻酱", "老干妈"], ["瓶", "瓶", "瓶"], np.eye(4, dtype=np.float32)[:3],
+    ))
+
+    def infer(path: Path, inputs) -> list[np.ndarray]:
+        assert path == model
+        views = list(inputs)
+        assert len(views) == (2 if transparent else 5)
+        if transparent:
+            np.testing.assert_allclose(views[0][0, :, 0, 0], np.ones(3))
+            np.testing.assert_allclose(views[1][0, :, 0, 0], np.array([30, 60, 90]) / 255)
+        third = 0.208 if transparent else 0.229
+        feature = np.array([[first, second, third, (1 - first**2 - second**2 - third**2)**0.5]], dtype=np.float32)
+        return [feature] * len(views)
+
+    monkeypatch.setattr(photo_vision, "_run_model", infer)
+    result = photo_vision.analyze_food_photo(image_bytes(image))
+    assert result["engine"] == "mobileclip"
+    assert [item["name"] for item in result["ingredients"]] == expected
 
 
 @pytest.mark.parametrize("provider_succeeds", [True, False])
@@ -141,7 +271,7 @@ def test_real_u2netp_and_mobileclip_models(monkeypatch: pytest.MonkeyPatch, tmp_
     png, applied = photo_vision.remove_background_to_png((_ASSETS / "hz0224.jpg").read_bytes())
     assert applied
     with Image.open(BytesIO(png)) as cutout:
-        assert cutout.width == cutout.height <= 420
+        assert cutout.size == (640, 640) and cutout.mode == "RGBA"
         assert cutout.convert("RGBA").getchannel("A").getextrema() == (0, 255)
     assert photo_vision._MODEL_SESSION is None and photo_vision._MODEL_PATH is None
 
@@ -152,6 +282,9 @@ def test_real_u2netp_and_mobileclip_models(monkeypatch: pytest.MonkeyPatch, tmp_
     assert [item["name"] for item in items][:2] == ["西红柿", "豆腐"]
     assert items[1]["amount"] is None and items[1]["unit"] == "块" and items[1]["confidence"] >= 0.20
     assert "番茄" not in {item["name"] for item in items}
+    titled = photo_vision.analyze_food_photo(soup, mode="recipe", text="番茄豆腐汤")
+    assert titled["engine"] == "mobileclip"
+    assert "番茄豆腐汤" not in {item["name"] for item in titled["ingredients"]}
     assert photo_vision._MODEL_SESSION is None and photo_vision._MODEL_PATH is None
     options = photo_vision._session_options()
     assert options.intra_op_num_threads == options.inter_op_num_threads == 1

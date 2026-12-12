@@ -482,22 +482,24 @@
 .capture-presets { display: flex; flex-wrap: wrap; gap: 12rpx; margin-top: 20rpx; padding-top: 20rpx; border-top: 1rpx solid #f2ebe3; }
 .capture-preset-chip { min-height: 58rpx; padding: 0 22rpx; border-radius: 999rpx; background: var(--tray-bg); color: var(--espresso); font-size: 25rpx; font-weight: 600; display: inline-flex; align-items: center; justify-content: center; }
 .capture-fridge-candidates { margin-top: 12rpx; }
+.capture-candidate-input { width: 210rpx; font-size: inherit; }
 .capture-attached-photo { display: flex; align-items: center; gap: 16rpx; margin-top: 22rpx; padding-top: 22rpx; border-top: 1rpx solid #f2ebe3; }
 .capture-thumb { width: 96rpx; height: 96rpx; flex: none; border-radius: 20rpx; background: var(--tray-bg); }
 .capture-thumb-copy { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 5rpx; }
 .capture-thumb-title { font-size: 27rpx; font-weight: 700; color: var(--ink); }
 .capture-thumb-sub { font-size: 24rpx; color: var(--muted-ink); }
 .capture-thumb-action { font-size: 26rpx; padding: 10rpx 8rpx; }
-.capture-camera-stage { margin-bottom: 22rpx; display: flex; flex-direction: column; align-items: center; }
+.capture-camera-stage { flex: none; display: flex; flex-direction: column; align-items: center; gap: 14rpx; }
+.capture-live-camera { position: relative; width: 460rpx; height: 460rpx; border-radius: 40rpx; }
+.capture-camera-actions { display: flex; gap: 14rpx; }
+.capture-camera-actions .capture-shutter { min-width: 180rpx; background: var(--tangerine); }
 .capture-viewfinder { position: relative; flex: none; width: 460rpx; height: 460rpx; max-width: 100%; aspect-ratio: 1 / 1; margin: 0 auto; padding: 36rpx 32rpx; border-radius: 40rpx; background: #2d241e; color: #faf4ef; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 16rpx; text-align: center; box-shadow: 0 10rpx 30rpx rgba(75, 37, 16, .12); }
 .capture-reticle { position: absolute; width: 36rpx; height: 36rpx; border-color: rgba(255, 250, 241, .45); border-style: solid; border-width: 0; }
 .capture-reticle-tl { top: 30rpx; left: 30rpx; border-top-width: 4rpx; border-left-width: 4rpx; border-top-left-radius: 12rpx; }
 .capture-reticle-tr { top: 30rpx; right: 30rpx; border-top-width: 4rpx; border-right-width: 4rpx; border-top-right-radius: 12rpx; }
 .capture-reticle-bl { bottom: 30rpx; left: 30rpx; border-bottom-width: 4rpx; border-left-width: 4rpx; border-bottom-left-radius: 12rpx; }
 .capture-reticle-br { bottom: 30rpx; right: 30rpx; border-bottom-width: 4rpx; border-right-width: 4rpx; border-bottom-right-radius: 12rpx; }
-.capture-camera-badge { width: 100rpx; height: 100rpx; border-radius: 50%; background: rgba(255, 255, 255, .14); color: #ffffff; display: flex; align-items: center; justify-content: center; margin-bottom: 4rpx; }
 .capture-viewfinder-title { font-size: 30rpx; font-weight: 700; color: #fffaf5; }
-.capture-viewfinder-sub { font-size: 24rpx; color: rgba(255, 250, 245, .74); line-height: 1.45; }
 .capture-photo-frame { position: relative; flex: none; width: 460rpx; height: 460rpx; max-width: 100%; aspect-ratio: 1 / 1; margin: 0 auto; border-radius: 40rpx; overflow: hidden; background: var(--tray-bg); box-shadow: 0 10rpx 30rpx rgba(75, 37, 16, .12); }
 .capture-photo-preview { display: block; width: 100%; height: 100%; }
 .capture-photo-bar { position: absolute; right: 22rpx; bottom: 22rpx; display: flex; align-items: center; gap: 14rpx; }
