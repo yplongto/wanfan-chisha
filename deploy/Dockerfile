@@ -6,9 +6,14 @@ LABEL org.opencontainers.image.title="wanfan-chisha-api" \
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
     DB_PATH=/app/data/wanfan_chisha.db \
+    VISION_MODEL_DIR=/app/models \
     FORWARDED_ALLOW_IPS=""
 
 WORKDIR /app
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends libgomp1 \
+    && rm -rf /var/lib/apt/lists/*
 
 # 依赖由 pyproject.toml 声明。保留 app/static 与 app/data 中的运行时资源。
 COPY backend/pyproject.toml ./
@@ -19,6 +24,7 @@ RUN pip install --no-cache-dir . \
     && install -d -m 0750 -o app -g app /app/data
 
 COPY backend/scripts/ ./scripts/
+RUN python3 /app/scripts/download_vision_models.py --dest /app/models
 
 VOLUME ["/app/data"]
 EXPOSE 8000

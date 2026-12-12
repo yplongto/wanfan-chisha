@@ -14,6 +14,7 @@ from datetime import date, datetime, timedelta, timezone
 from typing import Any
 
 from app.ingredient_icons import load_ingredient_icon_b64, match_ingredient_media_ref
+from app.photo_vision import remove_background_to_png
 
 
 _ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
@@ -23,6 +24,7 @@ _MAX_MEMBERS = 30
 _MAX_FRIDGE_ITEMS = 80
 _MAX_MEDIA_BYTES = 320 * 1024
 _MAX_MEDIA_BASE64_LENGTH = 4 * ((_MAX_MEDIA_BYTES + 2) // 3)
+_MAX_INLINE_CUTOUT_BYTES = 260 * 1024
 _MEDIA_PREFIX = "collab-media://"
 _MEDIA_ID_PATTERN = re.compile(r"(?:ing_[a-z0-9_]{1,32}|m_[a-f0-9]{16,32})")
 _MEDIA_TYPES = ("image/jpeg", "image/png", "image/webp")
@@ -812,6 +814,7 @@ def _ensure_media_table(db: sqlite3.Connection) -> None:
                mime TEXT NOT NULL,
                chunk_data TEXT NOT NULL,
                created_at TEXT NOT NULL,
+               remove_bg INTEGER NOT NULL DEFAULT 0,
                PRIMARY KEY (openid, upload_id, chunk_index)
            )"""
     )
@@ -823,6 +826,7 @@ def _ensure_media_table(db: sqlite3.Connection) -> None:
                mime TEXT NOT NULL,
                size_bytes INTEGER NOT NULL,
                created_at TEXT NOT NULL,
+               cutout INTEGER,
                PRIMARY KEY (openid, upload_id)
            )"""
     )
@@ -836,7 +840,9 @@ def _matches_image_header(mime: str, data: bytes) -> bool:
     return data.startswith(b"RIFF") and data[8:12] == b"WEBP"
 
 
-def _decode_media(mime: str, encoded: Any) -> bytes:
+def decode_collab_image(mime: Any, encoded: Any) -> bytes:
+    if mime not in _MEDIA_TYPES:
+        raise ValueError("请选择 JPEG、PNG 或 WebP 图片。")
     if not isinstance(encoded, str):
         raise ValueError("图片数据必须是有效的 Base64。")
     if len(encoded) > _MAX_MEDIA_BASE64_LENGTH:
@@ -852,20 +858,38 @@ def _decode_media(mime: str, encoded: Any) -> bytes:
     return data
 
 
-def _save_media(db: sqlite3.Connection, openid: str, mime: str, data: bytes) -> Json:
+def _prepare_media(mime: str, encoded: Any, remove_bg: bool) -> tuple[str, bytes, bool | None]:
+    data = decode_collab_image(mime, encoded)
+    if remove_bg:
+        png, cutout = remove_background_to_png(data)
+        return "image/png", png, cutout
+    return mime, data, None
+
+
+def _media_upload_result(media_id: str, mime: str, size: int, cutout: int | None, encoded: str | None) -> Json:
+    result = {"media_id": media_id, "ref": f"{_MEDIA_PREFIX}{media_id}", "mime": mime, "size_bytes": size}
+    if cutout is not None:
+        result["cutout"] = bool(cutout)
+        if size <= _MAX_INLINE_CUTOUT_BYTES and encoded is not None:
+            result["data_base64"] = encoded
+    return result
+
+
+def _save_media(db: sqlite3.Connection, openid: str, mime: str, data: bytes, cutout: bool | None) -> Json:
     media_id = f"m_{hashlib.sha256(data).hexdigest()[:20]}"
     size = len(data)
+    encoded = base64.b64encode(data).decode("ascii")
     db.execute(
         """INSERT INTO collab_media (media_id, mime, data_base64, size_bytes, owner_id, created_at)
            VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(media_id) DO NOTHING""",
-        (media_id, mime, base64.b64encode(data).decode("ascii"), size, openid, datetime.now(timezone.utc).isoformat()),
+        (media_id, mime, encoded, size, openid, datetime.now(timezone.utc).isoformat()),
     )
     if openid:
         db.execute("INSERT OR IGNORE INTO collab_media_owners (media_id, openid) VALUES (?, ?)", (media_id, openid))
-    return {"media_id": media_id, "ref": f"{_MEDIA_PREFIX}{media_id}", "mime": mime, "size_bytes": size}
+    return _media_upload_result(media_id, mime, size, cutout, encoded)
 
 
-def _upload_media_chunk(db_path: str, openid: str, mime: str, payload: Json) -> Json:
+def _upload_media_chunk(db_path: str, openid: str, mime: str, payload: Json, remove_bg: bool | None) -> Json:
     upload_id = payload.get("upload_id")
     if not isinstance(upload_id, str) or not re.fullmatch(r"[A-Za-z0-9_-]{8,64}", upload_id):
         raise ValueError("图片分片上传编号无效。")
@@ -883,26 +907,36 @@ def _upload_media_chunk(db_path: str, openid: str, mime: str, payload: Json) -> 
     with closing(sqlite3.connect(db_path)) as db, db:
         _ensure_media_table(db)
         db.execute("BEGIN IMMEDIATE")
+        # Check and migrate under the same write lock so upgrades can accept concurrent uploads.
+        if not any(column[1] == "remove_bg" for column in db.execute("PRAGMA table_info(collab_media_chunks)")):
+            db.execute("ALTER TABLE collab_media_chunks ADD COLUMN remove_bg INTEGER NOT NULL DEFAULT 0")
+        if not any(column[1] == "cutout" for column in db.execute("PRAGMA table_info(collab_media_uploads)")):
+            db.execute("ALTER TABLE collab_media_uploads ADD COLUMN cutout INTEGER")
         now = datetime.now(timezone.utc)
         cutoff = (now - timedelta(minutes=30)).isoformat()
         db.execute("DELETE FROM collab_media_chunks WHERE created_at < ?", (cutoff,))
         db.execute("DELETE FROM collab_media_uploads WHERE created_at < ?", (cutoff,))
         completed = db.execute(
-            "SELECT media_id, mime, size_bytes FROM collab_media_uploads WHERE openid = ? AND upload_id = ?", upload,
+            """SELECT u.media_id, u.mime, u.size_bytes, u.cutout,
+                      CASE WHEN u.cutout IS NOT NULL AND u.size_bytes <= ? THEN m.data_base64 END
+               FROM collab_media_uploads u LEFT JOIN collab_media m ON m.media_id = u.media_id
+               WHERE u.openid = ? AND u.upload_id = ?""",
+            (_MAX_INLINE_CUTOUT_BYTES, *upload),
         ).fetchone()
         if completed is not None:
-            media_id, saved_mime, size_bytes = completed
-            return {"media_id": media_id, "ref": f"{_MEDIA_PREFIX}{media_id}", "mime": saved_mime, "size_bytes": size_bytes}
+            return _media_upload_result(*completed)
         existing = db.execute(
-            "SELECT total_chunks, mime FROM collab_media_chunks WHERE openid = ? AND upload_id = ? LIMIT 1", upload,
+            "SELECT total_chunks, mime, remove_bg FROM collab_media_chunks WHERE openid = ? AND upload_id = ? LIMIT 1", upload,
         ).fetchone()
-        if existing is not None and existing != (total_chunks, mime):
-            raise ValueError("同一次上传的图片分片总数和格式必须一致。")
+        if remove_bg is None:
+            remove_bg = bool(existing[2]) if existing is not None else False
+        if existing is not None and existing != (total_chunks, mime, remove_bg):
+            raise ValueError("同一次上传的图片分片总数、格式和抠图设置必须一致。")
         db.execute(
-            """INSERT INTO collab_media_chunks (openid, upload_id, chunk_index, total_chunks, mime, chunk_data, created_at)
-               VALUES (?, ?, ?, ?, ?, ?, ?)
+            """INSERT INTO collab_media_chunks (openid, upload_id, chunk_index, total_chunks, mime, chunk_data, created_at, remove_bg)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                ON CONFLICT(openid, upload_id, chunk_index) DO UPDATE SET chunk_data = excluded.chunk_data""",
-            (*upload, chunk_index, total_chunks, mime, encoded, now.isoformat()),
+            (*upload, chunk_index, total_chunks, mime, encoded, now.isoformat(), remove_bg),
         )
         received = db.execute("SELECT COUNT(*) FROM collab_media_chunks WHERE openid = ? AND upload_id = ?", upload).fetchone()[0]
         if received < total_chunks:
@@ -913,17 +947,27 @@ def _upload_media_chunk(db_path: str, openid: str, mime: str, payload: Json) -> 
         )
         assembled = "".join(chunk for (chunk,) in chunks)
         db.execute("DELETE FROM collab_media_chunks WHERE openid = ? AND upload_id = ?", upload)
-        try:
-            data = _decode_media(mime, assembled)
-        except ValueError:
-            # Discard the completed invalid upload so the same upload ID can be retried from scratch.
-            db.commit()
-            raise
-        saved = _save_media(db, openid, mime, data)
+    # Run image decoding and background removal outside the SQLite write lock so concurrent menu/fridge edits stay fast.
+    mime, data, cutout = _prepare_media(mime, assembled, remove_bg)
+    with closing(sqlite3.connect(db_path)) as db, db:
+        _ensure_media_table(db)
+        db.execute("BEGIN IMMEDIATE")
+        if not any(column[1] == "cutout" for column in db.execute("PRAGMA table_info(collab_media_uploads)")):
+            db.execute("ALTER TABLE collab_media_uploads ADD COLUMN cutout INTEGER")
+        completed = db.execute(
+            """SELECT u.media_id, u.mime, u.size_bytes, u.cutout,
+                      CASE WHEN u.cutout IS NOT NULL AND u.size_bytes <= ? THEN m.data_base64 END
+               FROM collab_media_uploads u LEFT JOIN collab_media m ON m.media_id = u.media_id
+               WHERE u.openid = ? AND u.upload_id = ?""",
+            (_MAX_INLINE_CUTOUT_BYTES, *upload),
+        ).fetchone()
+        if completed is not None:
+            return _media_upload_result(*completed)
+        saved = _save_media(db, openid, mime, data, cutout)
         db.execute(
-            """INSERT OR REPLACE INTO collab_media_uploads (openid, upload_id, media_id, mime, size_bytes, created_at)
-               VALUES (?, ?, ?, ?, ?, ?)""",
-            (*upload, saved["media_id"], saved["mime"], saved["size_bytes"], now.isoformat()),
+            """INSERT OR IGNORE INTO collab_media_uploads (openid, upload_id, media_id, mime, size_bytes, created_at, cutout)
+               VALUES (?, ?, ?, ?, ?, ?, ?)""",
+            (*upload, saved["media_id"], mime, saved["size_bytes"], now.isoformat(), cutout),
         )
         return saved
 
@@ -932,14 +976,17 @@ def upload_collab_media(db_path: str, openid: str, payload: dict) -> dict:
     if not isinstance(payload, dict):
         raise ValueError("请提供图片上传数据。")
     mime = payload.get("mime")
-    if mime not in _MEDIA_TYPES:
-        raise ValueError("请选择 JPEG、PNG 或 WebP 图片。")
+    remove_bg = payload.get("remove_bg")
+    if "remove_bg" in payload and not isinstance(remove_bg, bool):
+        raise ValueError("抠图设置必须为布尔值。")
     if "upload_id" in payload:
-        return _upload_media_chunk(db_path, openid, mime, payload)
-    data = _decode_media(mime, payload.get("data_base64"))
+        if mime not in _MEDIA_TYPES:
+            raise ValueError("请选择 JPEG、PNG 或 WebP 图片。")
+        return _upload_media_chunk(db_path, openid, mime, payload, remove_bg)
+    mime, data, cutout = _prepare_media(mime, payload.get("data_base64"), bool(remove_bg))
     with closing(sqlite3.connect(db_path)) as db, db:
         _ensure_media_table(db)
-        return _save_media(db, openid, mime, data)
+        return _save_media(db, openid, mime, data, cutout)
 
 
 def _can_read_user_media(db: sqlite3.Connection, openid: str, owner_id: str, media_id: str, ref: str) -> bool:

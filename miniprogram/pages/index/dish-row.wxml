@@ -22,7 +22,7 @@
       data-id="{{rowId}}"
       bindtap="editListedDish"
     >
-      <image wx:if="{{item.photo}}" class="dish-photo" mode="aspectFill" src="{{item.photo}}" />
+      <image wx:if="{{item.photo}}" class="dish-photo" mode="{{item.photoRef ? 'aspectFit' : 'aspectFill'}}" src="{{item.photo}}" />
       <view class="dish-copy">
         <view class="dish-line">
           <text class="dish-title">{{item.title}}</text>

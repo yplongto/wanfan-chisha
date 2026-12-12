@@ -240,11 +240,11 @@ const fridgeControls = {
   },
 
   async prepareFridgePhoto(photo) {
-    if (!photo) return ''
+    if (!photo || mediaSync.isMediaRef(photo)) return photo || ''
     const scope = this.fridgeScope
     this.setData({ fridgeBusy: true, fridgeMessage: '' })
     try {
-      photo = await mediaSync.savePhoto(photo, this.usesCloudFridge() || api.isConfigured())
+      photo = await mediaSync.savePhoto(photo, this.usesCloudFridge() || api.isConfigured(), { removeBg: true })
       return scope === this.fridgeScope ? photo : null
     } catch (error) {
       if (scope === this.fridgeScope) this.setData({ fridgeMessage: error.message })
@@ -330,17 +330,33 @@ const fridgeControls = {
   },
 
   async identifyFridgePhoto() {
-    const { fridgePhoto, cloudReady } = this.data
+    const { fridgePhoto, fridgePhotoRef, fridgeText, cloudReady } = this.data
     if (!fridgePhoto || !this.canEditFridge()) return
-    if (!cloudReady) return this.setData({ fridgeMessage: '照片识别需要连接服务。也可以在上方手动输入。' })
+    const remote = api.isConfigured()
+    if (!remote && !cloudReady) return this.setData({ fridgeMessage: '照片识别需要连接服务。也可以在上方手动输入。' })
     const scope = this.fridgeScope
-    this.setData({ fridgeBusy: true, fridgeMessage: '' })
+    this.setData({ fridgeBusy: true, fridgeMessage: remote ? '正在自动抠图并识别食材…' : '' })
     try {
-      const items = await this.analyzePhoto('', fridgePhoto, 'fridge')
+      let items
+      if (remote) {
+        let ref = fridgePhotoRef
+        if (!ref) {
+          ref = await mediaSync.preparePhotoForSync(fridgePhoto, true, { removeBg: true })
+          const preview = mediaSync.getCachedPath(ref) || await mediaSync.resolveMediaRef(ref).catch(() => '')
+          if (scope !== this.fridgeScope) return
+          this.setData({ fridgePhoto: preview || fridgePhoto, fridgePhotoRef: ref })
+        }
+        const result = await api.analyzeCollabPhoto({ media_id: ref.slice('collab-media://'.length), mode: 'fridge', text: fridgeText || '' })
+        items = normalizeIngredients(result.ingredients)
+      } else {
+        items = await this.analyzePhoto('', fridgePhoto, 'fridge')
+      }
       if (scope !== this.fridgeScope) return
       this.setData({
         fridgeCandidates: fridgeRows(items),
-        fridgeMessage: items.length ? '请核对识别结果，再保存到冰箱。' : '未识别到食材，可以手动输入。'
+        fridgeMessage: items.length
+          ? (remote ? '已自动抠图并识别食材，请核对后保存。' : '请核对识别结果，再保存到冰箱。')
+          : (remote ? '已完成抠图，暂未识出具体食材，可在上方补充名称。' : '未识别到食材，可以手动输入。')
       })
     } catch (error) {
       if (scope === this.fridgeScope) this.setData({ fridgeMessage: error.message || '暂时无法识别，请重试或手动输入。' })

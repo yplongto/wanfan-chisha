@@ -9,20 +9,24 @@ from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from datetime import datetime, timedelta, timezone
+from io import BytesIO
 from pathlib import Path
 from threading import Barrier
 
 import pytest
 from fastapi.testclient import TestClient
+from PIL import Image, ImageDraw
 
+from app import photo_vision
 from app.collab_rooms import upload_collab_media
-from app.ingredient_icons import load_ingredient_icon_b64, match_ingredient_slug
+from app.ingredient_icons import _KEYWORDS_BY_SLUG, load_ingredient_icon_b64, match_ingredient_slug
 from app.main import app
 from app.store import Store
 
 
 PATH = "/api/v1/collab/room"
 MEDIA_PATH = "/api/v1/collab/media"
+ANALYZE_PATH = "/api/v1/collab/analyze-photo"
 ICON_DIR = Path(__file__).resolve().parents[1] / "app" / "data" / "ingredient_icons"
 A = "user_a"
 B = "user_b"
@@ -737,11 +741,35 @@ def test_photo_urls_are_limited_to_shareable_refs(client: TestClient) -> None:
 
 
 @pytest.mark.parametrize(("name", "slug"), [
-    ("小白菜", "greens"), ("胡萝卜丝", "carrot"), ("小米辣", "pepper"), ("番茄酱", "seasoning"), ("蚝油", "seasoning"),
-    ("猪排骨", "ribs"), ("油麦菜", "greens"), ("鲜鱿鱼", "shrimp"), ("未知食材", "default"),
+    ("小白菜", "greens"), ("大白菜", "cabbage"), ("紫甘蓝", "round_cabbage"), ("菠菜", "spinach"), ("混合生菜", "salad"),
+    ("胡萝卜丝", "carrot"), ("红薯", "sweet_potato"), ("青椒", "bell_pepper"), ("小米辣", "chili"), ("小米", "rice"),
+    ("番茄酱", "sauce_jar"), ("蚝油", "sauce_jar"), ("酱油", "seasoning"), ("炒菜用花生油", "cooking_oil"),
+    ("猪排骨", "ribs"), ("羊排", "bone_meat"), ("牛排", "steak"), ("荷包蛋", "fried_egg"), ("油麦菜", "greens"),
+    ("鲜鱿鱼", "squid"), ("小龙虾", "lobster"), ("鱼丸", "fishball"), ("青苹果", "green_apple"), ("未知食材", "default"),
 ])
 def test_ingredient_icon_prefers_specific_keywords(name: str, slug: str) -> None:
     assert match_ingredient_slug(name) == slug
+
+
+def test_all_101_ingredient_icons_load() -> None:
+    slugs = {path.stem for path in ICON_DIR.glob("*.png")}
+    assert len(slugs) == 101
+    assert slugs == _KEYWORDS_BY_SLUG.keys() | {"default"}
+    for slug in slugs:
+        mime, encoded = load_ingredient_icon_b64(slug)
+        assert mime == "image/png"
+        with Image.open(BytesIO(base64.b64decode(encoded))) as icon:
+            assert icon.format == "PNG"
+            assert icon.convert("RGBA").getchannel("A").getextrema() == (0, 255)
+
+
+@pytest.mark.parametrize(("old", "new"), [("pepper", "bell_pepper"), ("fruit", "apple")])
+def test_legacy_ingredient_icon_refs(client: TestClient, old: str, new: str) -> None:
+    response = client.get(f"{MEDIA_PATH}/ing_{old}", headers={"X-Wx-Openid": A})
+    assert response.status_code == 200
+    assert response.json() == {
+        "media_id": f"ing_{old}", "ref": f"collab-media://ing_{old}", **media_payload("image/png", (ICON_DIR / f"{new}.png").read_bytes()),
+    }
 
 
 def test_shared_fridge_fills_old_and_new_photos_and_keeps_custom_upload(client: TestClient) -> None:
@@ -838,6 +866,81 @@ def test_chunked_upload_replays_completed_result_on_last_chunk_retry(client: Tes
     assert done.status_code == 200 and done.json()["ref"].startswith("collab-media://m_")
     replayed = client.post(MEDIA_PATH, headers=headers, json=final_payload)
     assert replayed.status_code == 200 and replayed.json() == done.json()
+
+
+def test_media_cutout_upload_and_replay_after_legacy_schema_upgrade(client: TestClient, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(photo_vision, "_find_model", lambda _: None)
+    headers = {"X-Wx-Openid": A}
+    image = Image.new("RGB", (250, 175), "white")
+    ImageDraw.Draw(image).ellipse((30, 40, 135, 135), fill=(194, 37, 28))
+    buffer = BytesIO()
+    image.save(buffer, format="JPEG", quality=92)
+    payload = media_payload("image/jpeg", buffer.getvalue())
+    encoded = payload["data_base64"]
+    mid = len(encoded) // 2
+
+    legacy_first, legacy_last = media_chunks("image/jpeg", "legacy_photo", [encoded[:mid], encoded[mid:]])
+    assert client.post(MEDIA_PATH, headers=headers, json=legacy_first).status_code == 200
+    legacy_result = client.post(MEDIA_PATH, headers=headers, json=legacy_last).json()
+    assert legacy_result["mime"] == "image/jpeg"
+    with closing(sqlite3.connect(app.state.store.db_path)) as db, db:
+        db.execute("ALTER TABLE collab_media_chunks DROP COLUMN remove_bg")
+        db.execute("ALTER TABLE collab_media_uploads DROP COLUMN cutout")
+    assert client.post(MEDIA_PATH, headers=headers, json=legacy_last).json() == legacy_result
+
+    assert client.post(MEDIA_PATH, headers=headers, json={**payload, "remove_bg": "true"}).status_code == 422
+    single = client.post(MEDIA_PATH, headers=headers, json={**payload, "remove_bg": True})
+    assert single.status_code == 200
+    saved = single.json()
+    assert saved["mime"] == "image/png" and saved["cutout"] is True
+    raw = base64.b64decode(saved["data_base64"], validate=True)
+    assert saved["size_bytes"] == len(raw) <= 260 * 1024
+    with Image.open(BytesIO(raw)) as cutout:
+        assert cutout.mode == "RGBA" and cutout.width == cutout.height <= 420
+        assert cutout.getchannel("A").getextrema() == (0, 255)
+
+    first, last = media_chunks("image/jpeg", "cutout_photo", [encoded[:mid], encoded[mid:]])
+    assert client.post(MEDIA_PATH, headers=headers, json={**first, "remove_bg": True}).json()["complete"] is False
+    assert client.post(MEDIA_PATH, headers=headers, json={**last, "remove_bg": False}).status_code == 422
+    assert client.post(MEDIA_PATH, headers=headers, json=last).json() == saved
+    assert client.post(MEDIA_PATH, headers=headers, json=last).json() == saved
+    stored = client.get(f"{MEDIA_PATH}/{saved['media_id']}", headers=headers).json()
+    assert (stored["data_base64"], stored["mime"]) == (saved["data_base64"], "image/png")
+
+
+def test_analyze_photo_checks_auth_media_access_and_request_size(client: TestClient) -> None:
+    uploaded = upload_icon(client, A, "tomato")
+    request_data = {"media_id": uploaded["media_id"]}
+    assert client.post(ANALYZE_PATH, json=request_data).status_code == 401
+    assert client.post(ANALYZE_PATH, headers={"X-Wx-Openid": B}, json=request_data).status_code == 404
+    headers = {"X-Wx-Openid": A}
+    assert client.post(ANALYZE_PATH, headers=headers, json={"media_id": "m_" + "0" * 20}).status_code == 404
+    assert client.post(ANALYZE_PATH, headers=headers, json={**request_data, "mode": "invalid"}).status_code == 422
+    assert client.post(ANALYZE_PATH, headers=headers, json={**request_data, "text": []}).status_code == 422
+    assert client.post(ANALYZE_PATH, headers=headers, json=media_payload("image/png", b"\x89PNG\r\n\x1a\n")).status_code == 422
+    oversized = iter((b'{"data_base64":"', b"A" * (256 * 1024), b"A" * (256 * 1024), b'"}'))
+    assert client.post(ANALYZE_PATH, headers=headers, content=oversized).status_code == 413
+
+
+@pytest.mark.parametrize(("mode", "limit"), [("fridge", 6), ("recipe", 5)])
+def test_analyze_photo_returns_ingredients_for_stored_and_inline_media(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch, mode: str, limit: int,
+) -> None:
+    monkeypatch.setattr(photo_vision, "_find_model", lambda _: None)
+    monkeypatch.delenv("VISION_API_KEY", raising=False)
+    monkeypatch.delenv("LLM_API_KEY", raising=False)
+    headers = {"X-Wx-Openid": A}
+    text = "番茄3个，西红柿，鸡蛋，黄瓜，豆腐，虾，猪肉，牛奶"
+    png = (ICON_DIR / "tomato.png").read_bytes()
+    inline = media_payload("image/png", png)
+    for source in ({"media_id": upload_icon(client, A, "tomato")["media_id"]}, inline):
+        response = client.post(ANALYZE_PATH, headers=headers, json={**source, "mode": mode, "text": text})
+        assert response.status_code == 200
+        result = response.json()
+        assert result["engine"] == "fallback"
+        assert len(result["ingredients"]) == limit
+        assert result["ingredients"][0] == {"name": "番茄", "amount": 3, "unit": "个", "confidence": 1.0}
+        assert result["ingredients"][1] == {"name": "鸡蛋", "amount": None, "unit": "个", "confidence": 1.0}
 
 
 def test_media_auth_requires_exact_photo_field_not_remark_text(client: TestClient) -> None:

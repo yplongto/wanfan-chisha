@@ -55,7 +55,8 @@ function normalizePlanOptions(raw = {}) {
 }
 
 function asMenuDish(dish) {
-  const { title, photo, remark, notes, ingredients, steps, quickPack, backendRecipeId } = dish
+  const { title, remark, notes, ingredients, steps, quickPack, backendRecipeId } = dish
+  const photo = dish.photoRef || dish.photo
   const identity = backendRecipeId ? { backendRecipeId } : {}
   if (!quickPack?.selected) return { title, ...identity, ...(photo ? { photo } : {}), ...(remark ? { remark } : {}), notes, ingredients, steps }
   const instruction = '核对净菜包的配料和有效期，按包装说明烹饪。'

@@ -17,7 +17,7 @@
   <block wx:elif="{{fridgeItems.length}}">
     <view class="fridge-card-list">
       <view class="fridge-item-card {{item.photo ? 'fridge-item-full' : 'fridge-item-compact'}}" wx:for="{{fridgeItems}}" wx:key="name" bindtap="editFridgeItem" data-name="{{item.name}}">
-        <image wx:if="{{item.photo}}" class="dish-photo" mode="aspectFill" src="{{item.photo}}" />
+        <image wx:if="{{item.photo}}" class="dish-photo" mode="aspectFit" src="{{item.photo}}" />
         <view class="dish-copy">
           <view class="fridge-item-head">
             <text class="dish-title">{{item.name}}{{item.quantity ? ' ' + item.quantity : ''}}</text>

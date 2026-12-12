@@ -5,43 +5,111 @@ const cached = new Map()
 const pending = new Map()
 const keywords = Object.entries({
   tomato: '番茄 西红柿 圣女果',
+  fried_egg: '煎蛋 荷包蛋',
   egg: '鸡蛋 鸭蛋 鹌鹑蛋 皮蛋 咸蛋 蛋',
-  greens: '青菜 油菜 生菜 菠菜 空心菜 上海青 小白菜 油麦菜 茼蒿 芥蓝 菜心 韭菜 苋菜',
-  cabbage: '白菜 娃娃菜 包菜 卷心菜 甘蓝',
+  spinach: '菠菜',
+  salad: '沙拉菜 混合生菜',
+  greens: '青菜 油菜 生菜 空心菜 上海青 小白菜 油麦菜 茼蒿 芥蓝 菜心 韭菜 苋菜',
+  cabbage: '大白菜 白菜 娃娃菜',
+  round_cabbage: '包菜 卷心菜 甘蓝 紫甘蓝',
   broccoli: '西兰花 西蓝花 花菜 菜花',
-  pork: '五花肉 猪肉 里脊 肉末 肉丝 瘦肉 培根 火腿 香肠 腊肉',
-  ribs: '排骨 猪蹄 筒骨',
-  beef: '牛腩 牛肉 肥牛 牛腱 牛排 羊肉 羊排',
-  chicken: '鸡胸 鸡腿 鸡翅 鸡肉 鸭肉 鸡爪',
+  pork: '五花肉 猪肉 里脊 肉末 肉丝 瘦肉',
+  bacon: '培根 腊肉 咸肉',
+  ribs: '排骨 肋排 小排',
+  bone_meat: '猪蹄 筒骨 大骨 羊排',
+  steak: '牛排',
+  beef: '牛肉 牛腩 肥牛 牛腱 羊肉',
+  drumstick: '鸡腿 鸭腿',
+  chicken: '鸡翅 鸡胸 鸡肉 鸭肉 鸡爪',
+  sausage: '香肠 火腿 烤肠 热狗',
+  fishball: '鱼丸 丸子 肉丸',
   fish: '鱼 鲈鱼 三文鱼 鳕鱼 带鱼 鲫鱼 草鱼 黄鱼',
-  shrimp: '虾 虾仁 蟹 蛤 贝 鱿鱼 生蚝 扇贝 海鲜',
-  tofu: '豆腐 豆干 豆皮 腐竹 千张 素鸡',
-  potato: '土豆 马铃薯 红薯 地瓜 紫薯 芋头',
+  lobster: '小龙虾 龙虾',
+  crab: '螃蟹 蟹 大闸蟹',
+  squid: '鱿鱼 章鱼 墨鱼',
+  oyster: '生蚝 牡蛎 扇贝 蛤 花甲 贝 海鲜',
+  shrimp: '虾 虾仁 基围虾',
+  dried_tofu: '豆干 香干',
+  yuba: '腐竹 豆皮 千张 素鸡',
+  tofu: '豆腐 嫩豆腐 北豆腐',
+  sweet_potato: '红薯 地瓜 紫薯',
+  potato: '土豆 马铃薯',
   carrot: '胡萝卜',
   radish: '白萝卜 青萝卜 萝卜',
+  yam: '山药 芋头',
+  lotus: '莲藕 藕',
+  bamboo_shoot: '竹笋 春笋 冬笋 莴笋 芦笋',
   eggplant: '茄子',
-  cucumber: '黄瓜 青瓜 丝瓜 苦瓜',
-  melon: '冬瓜 西葫芦 葫芦 佛手瓜',
+  cucumber: '黄瓜 青瓜',
+  winter_melon: '冬瓜',
+  melon: '西葫芦 丝瓜 苦瓜 葫芦 佛手瓜',
   pumpkin: '南瓜',
   corn: '玉米',
-  mushroom: '香菇 金针菇 平菇 杏鲍菇 口蘑 木耳 银耳 菌 菇 蘑菇',
-  pepper: '青椒 彩椒 红椒 辣椒 小米辣 小米椒 尖椒 灯笼椒 线椒 泡椒',
+  shiitake: '香菇 花菇',
+  enoki: '金针菇',
+  wood_ear: '木耳 黑木耳 银耳',
+  king_oyster: '杏鲍菇 平菇',
+  mushroom: '口蘑 菌 菇 蘑菇',
+  kelp: '海带 紫菜',
+  chili: '小米辣 辣椒 小米椒 尖椒 线椒 泡椒 朝天椒',
+  bell_pepper: '青椒 彩椒 红椒 甜椒 灯笼椒',
   onion: '洋葱',
-  scallion: '小葱 大葱 葱 大蒜 蒜 生姜 姜 香菜 芹菜 西芹',
-  beans: '豆角 四季豆 荷兰豆 毛豆 豌豆 豆芽 黄豆 蚕豆 豇豆',
-  lotus: '莲藕 藕 山药 竹笋 春笋 冬笋 莴笋 芦笋',
-  noodle: '面条 挂面 拉面 意面 米粉 粉丝 粉条 河粉 年糕 宽粉',
+  garlic: '大蒜 蒜',
+  ginger: '生姜 姜',
+  celery: '芹菜 西芹 香菜',
+  scallion: '小葱 大葱 葱',
+  green_beans: '豆角 四季豆 豇豆',
+  bean_sprouts: '豆芽 黄豆芽 绿豆芽',
+  pea: '豌豆 荷兰豆 毛豆',
+  beans: '黄豆 红豆 绿豆 蚕豆 豆类',
+  avocado: '牛油果',
+  spaghetti: '意面 意大利面',
+  ramen: '拉面 方便面',
+  noodle: '面条 挂面 米粉 粉丝 粉条 河粉 宽粉',
+  rice_cake: '年糕 魔芋',
   rice: '大米 米饭 小米 黑米 糙米 燕麦 杂粮 糯米 米',
   dumpling: '饺子 水饺 馄饨 云吞 包子 馒头 汤圆 烧卖',
-  milk: '牛奶 酸奶 奶酪 芝士 奶油 黄油 豆浆 炼乳',
-  fruit: '苹果 香蕉 橙子 柠檬 草莓 葡萄 梨 桃 蓝莓 猕猴桃 西瓜 芒果 橘子 柚子 水果',
-  seasoning: '盐 酱油 生抽 老抽 蚝油 醋 料酒 糖 冰糖 油 花椒 八角 豆瓣酱 番茄酱 火锅底料 沙拉酱 芝麻酱 淀粉 调料'
+  croissant: '牛角包 可颂',
+  flatbread: '手抓饼 煎饼 烙饼 饼',
+  bread: '吐司 面包',
+  yogurt: '酸奶',
+  cheese: '奶酪 芝士',
+  butter: '黄油 奶油',
+  milk_box: '盒装奶 豆浆 饮料',
+  milk: '牛奶 炼乳',
+  green_apple: '青苹果',
+  apple: '苹果 水果',
+  banana: '香蕉',
+  orange: '橙子 橘子 砂糖橘 柚子',
+  lime: '青柠',
+  lemon: '柠檬',
+  strawberry: '草莓',
+  blueberry: '蓝莓',
+  grape: '葡萄 提子',
+  peach: '桃子 水蜜桃 桃',
+  watermelon: '西瓜',
+  cantaloupe: '哈密瓜 甜瓜 蜜瓜',
+  mango: '芒果',
+  pineapple: '菠萝 凤梨',
+  pear: '梨 雪梨',
+  cherry: '樱桃 车厘子',
+  kiwi: '猕猴桃 奇异果',
+  coconut: '椰子 椰青',
+  peanut: '花生 坚果',
+  chestnut: '板栗 栗子',
+  honey: '蜂蜜',
+  salt: '盐 糖 冰糖 花椒 八角 淀粉',
+  cooking_oil: '食用油 花生油 橄榄油 菜籽油 香油 油',
+  sauce_jar: '番茄酱 豆瓣酱 蚝油 老干妈 沙拉酱 芝麻酱 酱',
+  hotpot: '火锅底料 汤底',
+  canned: '午餐肉 罐头',
+  seasoning: '酱油 生抽 老抽 醋 料酒 调料'
 }).flatMap(([slug, words]) => words.split(' ').map(word => [word, slug]))
   .sort(([a], [b]) => b.length - a.length)
 
 const isMediaRef = v => typeof v === 'string' && /^collab-media:\/\/(?:m_[a-f0-9]{16,32}|ing_[a-z0-9_]{1,32})$/.test(v)
 const matchIngredientMediaRef = name => prefix + 'ing_' + (keywords.find(([word]) => String(name).includes(word))?.[1] || 'default')
-const cachePath = id => `${wx.env.USER_DATA_PATH}/cm_${id}.${id.startsWith('ing_') ? 'png' : 'jpg'}`
+const cachePath = (ref, ext) => `${wx.env.USER_DATA_PATH}/${ref.startsWith(prefix + 'ing_') ? 'cm3d_' : 'cm_'}${ref.slice(prefix.length)}.${ext}`
 const singleLimit = 76000
 const chunkLength = 56000
 
@@ -55,18 +123,20 @@ function detectMime(data) {
 function getCachedPath(ref) {
   if (!isMediaRef(ref)) return ''
   if (cached.has(ref)) return cached.get(ref)
-  try {
-    const path = cachePath(ref.slice(prefix.length))
-    wx.getFileSystemManager().accessSync(path)
-    cached.set(ref, path)
-    return path
-  } catch (_) {
-    return ''
+  for (const ext of ['png', 'jpg']) {
+    try {
+      const path = cachePath(ref, ext)
+      wx.getFileSystemManager().accessSync(path)
+      cached.set(ref, path)
+      return path
+    } catch (_) {}
   }
+  return ''
 }
 
-function cachePhoto(ref, data) {
-  const path = cachePath(ref.slice(prefix.length))
+function cachePhoto(ref, data, mime) {
+  const png = mime === 'image/png' || data.startsWith('iVBOR') || ref.startsWith(prefix + 'ing_')
+  const path = cachePath(ref, png ? 'png' : 'jpg')
   wx.getFileSystemManager().writeFileSync(path, data, 'base64')
   cached.set(ref, path)
   return path
@@ -101,7 +171,7 @@ async function uploadMedia(payload) {
   }
 }
 
-async function preparePhotoForSync(photo, remoteEnabled) {
+async function preparePhotoForSync(photo, remoteEnabled, { removeBg = true } = {}) {
   if (!photo) return ''
   if (/^(?:\/assets\/|collab-media:\/\/|cloud:\/\/|https:\/\/)/.test(photo) || !remoteEnabled || !api.isConfigured()) return photo
   try {
@@ -129,27 +199,31 @@ async function preparePhotoForSync(photo, remoteEnabled) {
     const mime = detectMime(data_base64)
     if (!mime) throw new Error('请选择 JPEG、PNG 或 WebP 图片。')
     if (Math.floor(data_base64.replace(/=+$/, '').length * 3 / 4) > 320 * 1024) throw new Error('图片过大，请换一张较小的照片。')
+    const media = { mime, ...(removeBg ? { remove_bg: true } : {}) }
     let result
-    if (data_base64.length <= singleLimit) result = await uploadMedia({ mime, data_base64 })
+    if (data_base64.length <= singleLimit) result = await uploadMedia({ ...media, data_base64 })
     else {
       const upload_id = 'u_' + Date.now().toString(36) + Math.random().toString(36).slice(2, 10)
       const total_chunks = Math.ceil(data_base64.length / chunkLength)
       for (let chunk_index = 0; chunk_index < total_chunks; chunk_index++) {
         const start = chunk_index * chunkLength
-        result = await uploadMedia({ upload_id, chunk_index, total_chunks, mime, data_base64: data_base64.slice(start, start + chunkLength) })
+        result = await uploadMedia({ ...media, upload_id, chunk_index, total_chunks, data_base64: data_base64.slice(start, start + chunkLength) })
       }
     }
-    const { ref } = result || {}
+    const { ref, mime: outMime, data_base64: outData } = result || {}
     if (!isMediaRef(ref) || !ref.startsWith(prefix + 'm_')) throw new Error('服务未返回有效的照片引用。')
-    try { cachePhoto(ref, data_base64) } catch (_) {}
+    try {
+      if (outData) cachePhoto(ref, outData, outMime)
+      else if (!removeBg || outMime !== 'image/png') cachePhoto(ref, data_base64, mime)
+    } catch (_) {}
     return ref
   } catch (error) {
     throw new Error('照片上传失败：' + (error.message || '请换一张照片后重试。'))
   }
 }
 
-async function savePhoto(photo, remoteEnabled) {
-  const path = await preparePhotoForSync(photo, remoteEnabled)
+async function savePhoto(photo, remoteEnabled, options) {
+  const path = await preparePhotoForSync(photo, remoteEnabled, options)
   if (!path || /^(?:\/assets\/|collab-media:|cloud:|https:|blob:|data:)/.test(path)) return path
   return new Promise((success, fail) => wx.getFileSystemManager().saveFile({ tempFilePath: path, success, fail }))
     .then(result => result.savedFilePath, () => path)
@@ -159,8 +233,8 @@ async function resolveMediaRef(ref) {
   const path = getCachedPath(ref)
   if (path || !isMediaRef(ref) || !api.isConfigured()) return path
   if (!pending.has(ref)) {
-    pending.set(ref, api.getCollabMedia(ref.slice(prefix.length)).then(({ data_base64 }) =>
-      cachePhoto(ref, data_base64)).finally(() => pending.delete(ref)))
+    pending.set(ref, api.getCollabMedia(ref.slice(prefix.length)).then(({ data_base64, mime }) =>
+      cachePhoto(ref, data_base64, mime)).finally(() => pending.delete(ref)))
   }
   return pending.get(ref)
 }

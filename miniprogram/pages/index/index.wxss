@@ -151,7 +151,7 @@
 .dish-row-editable { cursor: pointer; }
 .swipe-dish-open .dish-row { transform: translateX(-144rpx); }
 .dish-delete { position: absolute; top: 0; right: 0; bottom: 0; width: 144rpx; height: 100%; display: flex; align-items: center; justify-content: center; color: #ffffff; background: var(--tangerine); font-weight: 700; font-size: 28rpx; }
-.dish-photo { width: 120rpx; height: 120rpx; flex-shrink: 0; border-radius: 50%; background: #ffffff; display: block; }
+.dish-photo { width: 120rpx; height: 120rpx; flex-shrink: 0; border-radius: 50%; background: var(--tray-bg); display: block; }
 .dish-copy { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 12rpx; }
 .dish-line { display: flex; align-items: center; justify-content: space-between; gap: 8rpx; min-width: 0; }
 .dish-title { font-size: 40rpx; line-height: 1.15; color: var(--ink); overflow-wrap: break-word; }
@@ -167,6 +167,7 @@
 /* 冰箱卡片（无图双列，有图通栏，对齐设计稿） */
 .fridge-room-banner { margin: 0 32rpx 20rpx; }
 .fridge-item-card { display: flex; align-items: center; gap: 24rpx; min-height: 160rpx; padding: 20rpx 24rpx 20rpx 20rpx; border-radius: 40rpx; background: #ffffff; min-width: 0; }
+.fridge-item-card .dish-photo { padding: 6rpx; box-sizing: border-box; }
 .fridge-item-full { grid-column: 1 / -1; }
 .fridge-item-compact { grid-column: span 1; align-items: flex-start; padding: 26rpx 18rpx 26rpx 22rpx; min-height: 152rpx; gap: 0; }
 .fridge-item-head { display: flex; align-items: center; justify-content: space-between; gap: 8rpx 10rpx; min-width: 0; }
@@ -497,8 +498,8 @@
 .capture-camera-badge { width: 100rpx; height: 100rpx; border-radius: 50%; background: rgba(255, 255, 255, .14); color: #ffffff; display: flex; align-items: center; justify-content: center; margin-bottom: 4rpx; }
 .capture-viewfinder-title { font-size: 30rpx; font-weight: 700; color: #fffaf5; }
 .capture-viewfinder-sub { font-size: 24rpx; color: rgba(255, 250, 245, .74); line-height: 1.45; }
-.capture-photo-frame { position: relative; flex: none; width: 460rpx; height: 460rpx; max-width: 100%; aspect-ratio: 1 / 1; margin: 0 auto; border-radius: 40rpx; overflow: hidden; background: #2d241e; box-shadow: 0 10rpx 30rpx rgba(75, 37, 16, .12); }
-.capture-photo-preview { display: block; width: 100%; height: 100%; object-fit: cover; }
+.capture-photo-frame { position: relative; flex: none; width: 460rpx; height: 460rpx; max-width: 100%; aspect-ratio: 1 / 1; margin: 0 auto; border-radius: 40rpx; overflow: hidden; background: var(--tray-bg); box-shadow: 0 10rpx 30rpx rgba(75, 37, 16, .12); }
+.capture-photo-preview { display: block; width: 100%; height: 100%; }
 .capture-photo-bar { position: absolute; right: 22rpx; bottom: 22rpx; display: flex; align-items: center; gap: 14rpx; }
 .capture-photo-chip { min-height: 66rpx; padding: 0 26rpx; border-radius: 999rpx; background: rgba(45, 36, 30, .82); color: #ffffff; font-size: 26rpx; font-weight: 600; display: flex; align-items: center; justify-content: center; }
 .capture-photo-chip-muted { background: rgba(255, 255, 255, .92); color: var(--espresso); }

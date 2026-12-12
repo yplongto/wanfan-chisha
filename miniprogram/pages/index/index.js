@@ -865,7 +865,8 @@ Page({
         fridgeMessage: this.data.fridgePhoto ? '先点下方「识别食材」，或直接输入食材名称。' : '写下要放入的食材，例如：番茄 3 颗、鸡蛋 6 个。'
       })
     }
-    if (await this.addFridgeItems(merged, this.data.fridgePhoto, this.data.fridgeRemark) && this.fridgeScope === scope) {
+    const { fridgePhotoRef, fridgePhoto, fridgeRemark } = this.data
+    if (await this.addFridgeItems(merged, fridgePhotoRef || fridgePhoto, fridgeRemark) && this.fridgeScope === scope) {
       this.setData(fridgeDraft)
       this.closeEditor()
       toast('已放入冰箱')
@@ -874,11 +875,11 @@ Page({
 
   closeEditor() {
     if (this.data.saving || this.data.analyzing || this.data.fridgeBusy) return
-    const { todayKey, editingFridgeName } = this.data
+    const { todayKey, editorTarget, editingFridgeName } = this.data
     this.setData({
       editor: false, editingDishId: '', editorMode: 'text', photo: '', photoRef: '',
       dishSearchQuery: '', dishSearchResults: [], dishSearchTotal: 0,
-      ...(editingFridgeName ? { ...fridgeDraft, fridgeStoredDate: todayKey, fridgeDateLabel: this.fridgeDateLabel(todayKey, todayKey) } : {}),
+      ...(editorTarget === 'fridge' || editingFridgeName ? { ...fridgeDraft, fridgeStoredDate: todayKey, fridgeDateLabel: this.fridgeDateLabel(todayKey, todayKey) } : {}),
       editingFridgeName: '', fridgePhotoRef: '', fridgeRemark: '', editorMessage: '', fridgeMessage: ''
     })
   },
@@ -1004,18 +1005,19 @@ Page({
 
   async analyzeDraft() {
     if (this.data.analyzing || this.data.saving) return
-    const { photo, draft, cloudReady } = this.data
+    const { photo, photoRef, draft, cloudReady } = this.data
+    const source = photoRef || photo
     const text = [draft.title.trim(), draft.notes.trim()].filter(Boolean).join('\n')
-    if (!text && !photo) return this.setData({ editorMessage: '先填写菜名、食材说明或添加照片。' })
+    if (!text && !source) return this.setData({ editorMessage: '先填写菜名、食材说明或添加照片。' })
     this.setData({ analyzing: true, editorMessage: '' })
     try {
       let ingredients = []
       let message = ''
-      if (photo && !cloudReady) {
+      if (source && !api.isConfigured() && !cloudReady) {
         message = '拍照识别需要云端服务，已尝试从填写的文字提取食材。'
-      } else if (photo) {
+      } else if (source) {
         try {
-          ingredients = await this.analyzePhoto(text, photo)
+          ingredients = await this.analyzePhoto(text, source)
         } catch (error) {
           message = error.message || '照片识别暂时不可用，可手动编辑食材。'
         }
@@ -1044,6 +1046,15 @@ Page({
   },
 
   async analyzePhoto(text, photo, mode = 'recipe') {
+    if (api.isConfigured()) {
+      const ref = await mediaSync.preparePhotoForSync(photo, true, { removeBg: true })
+      if (!mediaSync.isMediaRef(ref)) throw new Error('请拍照或从相册选择照片后识别。')
+      const preview = mediaSync.getCachedPath(ref) || await mediaSync.resolveMediaRef(ref).catch(() => '')
+      this.setData({ photo: preview || this.data.photo, photoRef: ref })
+      const result = await api.analyzeCollabPhoto({ media_id: ref.slice('collab-media://'.length), mode, text })
+      return normalizeIngredients(result.ingredients)
+    }
+    if (!this.data.cloudReady) throw new Error('照片识别需要连接服务。')
     const extension = photo.match(/\.(jpe?g|png|webp)$/i)?.[1] || 'jpg'
     const preparation = await wx.cloud.callFunction({
       name: 'analyzeRecipe',
@@ -1125,10 +1136,21 @@ Page({
     }
     this.setData({ saving: true, editorMessage: '' })
     try {
-      if (!photoRef && photo) savedPhoto = await mediaSync.savePhoto(photo, Boolean(room))
+      if (!photoRef && photo) {
+        try {
+          savedPhoto = await mediaSync.savePhoto(photo, Boolean(room) || api.isConfigured(), { removeBg: true })
+        } catch (error) {
+          if (room) throw error
+          savedPhoto = await mediaSync.savePhoto(photo, false)
+        }
+      }
       const isEditing = Boolean(editingDishId)
       if (isPlanner) {
         const dish = displayDish(makeDish(null), 0)
+        if (mediaSync.isMediaRef(savedPhoto)) {
+          dish.photoRef = savedPhoto
+          dish.photo = await mediaSync.resolveMediaRef(savedPhoto).catch(() => photo)
+        }
         if (!this.addCustomPlanDish(dish)) return
       } else if (room) {
         const dish = makeDish(existing)
