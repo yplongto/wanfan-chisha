@@ -64,9 +64,10 @@ function summarize(results) {
     }
   }
   const ordered = [...byName.values()].sort((a,b) => Number(b.labelRead) - Number(a.labelRead) || b.hits - a.hits || b.rank - a.rank)
+  const closeScores = ordered.length > 1 && ordered[0].score - ordered[1].score < .015
   return ordered.slice(0, 12).map(({name, amount, unit, labelRead, hits, score}, index) => ({
     name, amount, unit, source: labelRead ? '包装文字' : hits > 1 ? '多处匹配' : '外观推测',
-    selected: labelRead ? score >= .8 : hits > 1 || (index === 0 && score >= .235)
+    selected: labelRead ? score >= .8 : hits > 1 || (index === 0 && score >= .235 && !closeScores)
   }))
 }
 
@@ -107,14 +108,31 @@ async function analyze(draft, ref, mode, text, regions, current) {
     }
   }
   if (!current()) return null
-  const nonFood = draft?.subject && draft.subject.kind !== '食物'
-  const items = summarize(results).filter(item => !nonFood || item.source === '包装文字')
+  const subject = draft?.subject
+  const nonFood = subject && subject.kind !== '食物'
+  const ranked = summarize(results)
+  const firstIsObject = ranked.length && describe(ranked[0].name).kind === '生活用品'
+  const items = ranked.filter(item => {
+    if (item.source === '包装文字') return true
+    if (nonFood) return false
+    // One full-frame guess of detergent or a container shouldn't compete
+    // with a food label. Separate regions can still contain multiple items.
+    if (item.source === '多处匹配') return true
+    return (describe(item.name).kind === '生活用品') === (subject ? false : firstIsObject)
+  })
+  if (mode === 'fridge' && !regions && subject?.kind === '食物' && !items.some(item => item.source === '包装文字')) {
+    const [local] = normalizeIngredients([subject])
+    if (local && items[0]?.name !== local.name) {
+      for (const item of items) item.selected = false
+      if (!items.some(item => item.name === local.name)) items.unshift({ ...local, source: '本机识别', selected: false })
+    }
+  }
   return { items, failed }
 }
 
 const kinds = [
-  [/纸巾|湿巾|抽纸|保鲜膜|锡纸|洗洁|洗衣|洗发|牙膏|手套|垃圾袋|密封袋|保鲜盒|筷|勺|盘子|水杯|锅|菜板|厨房纸|碗/, '生活用品', '与食品分开记录，核对包装用途。'],
   [/酱|醋|蚝油|生抽|老抽|调味|底料|食用油|香油|料酒|蜂蜜|盐|白糖/, '调味品', '看一眼开封后的储存说明，可以在备注里记下开封日期。'],
+  [/纸巾|湿巾|抽纸|保鲜膜|锡纸|烘焙纸|洗洁|洗衣|洗发|牙膏|手套|垃圾袋|密封袋|保鲜盒|调料罐|筷|勺|盘子|水杯|保温杯|^锅$|菜板|厨房纸|碗/, '生活用品', '与食品分开记录，核对包装用途。'],
   [/鱼|虾|蟹|蛤|贝|蚝|鱿/, '水产', '记下是鲜品还是冻品，做饭时更容易安排解冻。'],
   [/肉|鸡胸|排骨|牛腩|牛排|鸡腿|鸡翅|香肠|培根/, '肉禽', '按一顿的用量分装，备注里写上份数。'],
   [/牛奶|酸奶|奶酪|鸡蛋|鸭蛋|豆腐|豆浆|芝士|奶油/, '蛋奶豆品', '核对包装日期和储存条件，开封时间可以记在备注里。'],

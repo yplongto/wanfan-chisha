@@ -156,3 +156,106 @@ test('replacing a dish photo discards an unfinished result and clears hints',asy
   assert.equal(p.data.subject,null)
   assert.deepEqual(p.data.dishPicks,[])
 })
+
+test('a saved fridge item renders its category and age after reopening', () => {
+  const p = makePage()
+  const { fridgeItems } = p.fridgeDateData('2026-12-12', [
+    { name:'鸡蛋', storedDate:'2026-12-05', photo:'my-egg.jpg' }
+  ])
+  assert.equal(fridgeItems[0].category, '蛋奶豆品')
+  assert.equal(fridgeItems[0].status, 'review')
+})
+
+test('failed fridge upload still displays the on-device result, without food guesses', async t => {
+  const p = makePage()
+  const media = require('../miniprogram/utils/media-sync')
+  t.mock.method(api,'isConfigured',()=>true)
+  t.mock.method(media,'preparePhotoForSync',async()=>{ throw Error('无法上传') })
+  t.mock.method(review,'subject',async()=>({name:'金色猫咪',kind:'宠物'}))
+  let callbacks
+  p.captureImage(c=>{callbacks=c})
+  await callbacks.success('/tmp/test.jpg')
+  assert.equal(p.data.subject?.kind,'宠物')
+  assert.equal(p.captureDraft.subject,p.data.subject)
+  assert.match(p.data.fridgeMessage,/上传/)
+  assert.equal(p.data.fridgePhotoRef,'')
+  assert.equal(p.data.fridgeBusy,false)
+})
+
+test('visual matches on a bottle cannot turn into inferred yogurt or a dish', async t => {
+  const p = makePage()
+  p.captureDraft.subject=p.data.subject={name:'疑似保温杯',kind:'生活用品'}
+  t.mock.method(api,'isConfigured',()=>true)
+  const ask=t.mock.method(api,'analyzeCollabPhoto',async()=>fruit)
+  await p.identifyFridgePhoto()
+  assert.equal(ask.mock.callCount(),0)
+  assert.equal(p.data.fridgeCandidates.length,0)
+  await p.identifyFridgePhoto(event(0))
+  assert.equal(p.data.fridgeCandidates.length,0)
+  assert.doesNotMatch(p.data.fridgeMessage,/没有找到可靠结果/)
+})
+
+test('a local food guess is offered unselected if server recognition is inconclusive',async t=>{
+  const p=makePage()
+  p.captureDraft.subject={kind:'食物',name:'西兰花'}
+  t.mock.method(api,'isConfigured',()=>true)
+  t.mock.method(api,'analyzeCollabPhoto',async()=>({engine:'fallback',ingredients:[]}))
+  await p.identifyFridgePhoto()
+  assert.deepEqual(p.data.fridgeCandidates.map(r=>[r.name,r.selected]),[['西兰花',false]])
+})
+
+test('recognized condiments keep their package details, daily objects are not dish ingredients',async t=>{
+  for (const item of ['火锅底料','芝麻酱','辣椒酱']) assert.equal(review.describe(item).kind,'调味品')
+  for (const item of ['保温杯','洗发水','烘焙纸','调料罐']) assert.equal(review.describe(item).kind,'生活用品')
+  t.mock.method(api,'analyzeCollabPhoto',async()=>label)
+  const out=await review.analyze({subject:{name:'瓶罐',kind:'生活用品'}},ref,'fridge','',false,()=>true)
+  assert.equal(out.items[0].amount,340)
+})
+
+test('conflicting food guesses require confirmation and do not overwrite a handwritten label', async t=>{
+  const p=makePage()
+  p.captureDraft.subject={kind:'食物',name:'草莓'}
+  p.data.fridgeText='手写备注'
+  t.mock.method(api,'isConfigured',()=>true)
+  t.mock.method(api,'analyzeCollabPhoto',async()=>fruit)
+  await p.identifyFridgePhoto()
+  assert.equal(p.data.scanCount,0)
+  assert.equal(p.data.fridgeCandidates[0].name,'草莓')
+  assert.equal(p.data.fridgeText,'手写备注')
+})
+
+test('retaking during offline fallback does not restore the last photo or its label',async t=>{
+  const p=makePage()
+  t.mock.method(api,'isConfigured',()=>true)
+  const media=require('../miniprogram/utils/media-sync')
+  t.mock.method(media,'preparePhotoForSync',async()=>{throw Error('上传失败')})
+  t.mock.method(review,'subject',async()=>{ p.closeEditor();return {name:'苹果',kind:'食物'} })
+  let callbacks
+  p.captureImage(c=>{callbacks=c})
+  await callbacks.success('/tmp/test.jpg')
+  assert.equal(p.data.editor,false)
+  assert.ok(!p.data.subject && !p.data.fridgePhoto && !p.data.fridgeMessage)
+})
+
+test('a visual tie stays unselected and a weak cleaning-product guess is suppressed',async t=>{
+  const result={engine:'mobileclip',ingredients:[
+    {name:'青椒',confidence:.26},{name:'红椒',confidence:.253},{name:'洗洁精',confidence:.22}
+  ]}
+  t.mock.method(api,'analyzeCollabPhoto',async()=>result)
+  const {items}=await review.analyze({},ref,'fridge','',false,()=>true)
+  assert.deepEqual(items.map(r=>[r.name,r.selected]),[['青椒',false],['红椒',false]])
+})
+
+test('a correction replaces a lookalike, clears the guessed unit and survives another scan',async t=>{
+  const p=makePage()
+  t.mock.method(api,'isConfigured',()=>true)
+  t.mock.method(api,'analyzeCollabPhoto',async()=>({engine:'mobileclip',ingredients:[
+    {name:'苹果',unit:'个',confidence:.262}
+  ]}))
+  await p.identifyFridgePhoto()
+  assert.equal(p.data.scanCount,0)
+  assert.ok(p.data.fridgeCandidates[0].alternatives.includes('番茄'))
+  p.correctFridgeCandidate({currentTarget:{dataset:{index:0,name:'番茄'}}})
+  await p.identifyFridgePhoto()
+  assert.deepEqual(p.data.fridgeCandidates.map(r=>[r.name,r.unit,r.selected]),[['番茄','',true]])
+})

@@ -1010,8 +1010,8 @@ Page({
           : { photo, photoRef: '', editorMessage: '' })
         const draft = this.captureDraft
         if (!api.isConfigured()) {
-          const subject = await review.subject(photo)
-          if (draft === this.captureDraft) this.setData({ subject })
+          draft.subject = await review.subject(photo)
+          if (draft === this.captureDraft) this.setData({ subject: draft.subject })
           return
         }
         this.setData(fridge ? { processingPhoto: true } : { processingPhoto: true, analyzing: true, editorMessage: '正在提取并识别主体…' })
@@ -1204,7 +1204,7 @@ Page({
           const dishPicks = result.items.filter(row => !known.has(row.name) && review.describe(row.name).kind !== '生活用品')
           this.setData({ dishPicks })
           if (dishPicks.length || result.items.length || session?.subject && !text) {
-            this.setData({ editorMessage: dishPicks.length ? '' : '没有新的食材候选。' })
+            this.setData({ editorMessage: dishPicks.length || (session?.subject && session.subject.kind !== '食物') ? '' : '没有新的食材候选。' })
             return
           }
         } catch (error) {

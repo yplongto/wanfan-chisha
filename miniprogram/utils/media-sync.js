@@ -162,11 +162,39 @@ function getCachedPath(ref) {
   return ''
 }
 
-function cachePhoto(ref, data, mime) {
+// Keep local refinements out of the server media ID and the OCR input.
+// Serialise canvas work when a shared album is hydrated all at once.
+let matteQueue = Promise.resolve()
+function polish(path) {
+  const task = matteQueue.then(() => new Promise(resolve => {
+    let done = false
+    const finish = value => { done = true; clearTimeout(timer); resolve(value) }
+    const timer = setTimeout(() => finish(''), 4000)
+    try {
+      require('../vision/matte.js', mod => {
+        if (!done) Promise.resolve().then(() => mod.refine(path)).then(finish, () => finish(''))
+      }, () => finish(''))
+    } catch (_) { finish('') }
+  }))
+  matteQueue = task.then(() => {})
+  return task
+}
+
+async function cachePhoto(ref, data, mime) {
   const png = mime === 'image/png' || data.startsWith('iVBOR') || ref.startsWith(prefix + 'ing_')
   const path = cachePath(ref, png ? 'png' : 'jpg')
+  const fs = wx.getFileSystemManager()
+  if (png && ref.startsWith(prefix + 'm_') && wx.createOffscreenCanvas) {
+    const temp = path + '.draft.png'
+    try {
+      fs.writeFileSync(temp, data, 'base64')
+      const refined = await polish(temp)
+      if (refined && refined.startsWith('iVBOR') && refined.length <= 1024 * 1024) data = refined
+    } catch (_) { /* Unsupported canvas or full cache: use the original PNG. */ }
+    finally { try { fs.unlinkSync(temp) } catch (_) {} }
+  }
   if (ref.startsWith(prefix + 'm_') && !getCachedPath(ref)) pruneMediaCache(maxCacheCount - 1)
-  wx.getFileSystemManager().writeFileSync(path, data, 'base64')
+  fs.writeFileSync(path, data, 'base64')
   cached.set(ref, path)
   return path
 }
@@ -250,8 +278,8 @@ async function uploadPhoto(photo, removeBg, maxSize) {
   const { ref, mime: outMime, data_base64: outData } = result || {}
   if (!isMediaRef(ref) || !ref.startsWith(prefix + 'm_')) throw new Error('服务未返回有效的照片引用。')
   try {
-    if (outData) cachePhoto(ref, outData, outMime)
-    else if (!removeBg) cachePhoto(ref, data_base64, mime)
+    if (outData) await cachePhoto(ref, outData, outMime)
+    else if (!removeBg) await cachePhoto(ref, data_base64, mime)
   } catch (_) {}
   return ref
 }

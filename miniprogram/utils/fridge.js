@@ -45,7 +45,7 @@ function inventoryDisplay(items, today) {
     const remindAfter = group?.remindAfter
     // Recording dates give a stock reminder. They cannot establish a use-by date.
     const priority = age !== null && age >= remindAfter
-    const review = priority && age >= remindAfter + 2
+    const needsReview = priority && age >= remindAfter + 2
     const ageText = storageAge(age)
     const shelfLabel = remindAfter
       ? (age === 0 ? `${remindAfter}天提醒` : `${remindAfter}天提醒 · ${ageText}`)
@@ -59,7 +59,7 @@ function inventoryDisplay(items, today) {
       age,
       ageLabel: ageText,
       shelfLabel,
-      status: review ? 'review' : priority ? 'priority' : age !== null ? 'fresh' : 'unknown'
+      status: needsReview ? 'review' : priority ? 'priority' : age !== null ? 'fresh' : 'unknown'
     }
   }).sort((a, b) => {
     const order = { priority: 0, review: 1, fresh: 2, unknown: 3 }
@@ -87,6 +87,12 @@ function selection(rows) {
   }
 }
 
+// These shortcuts are manual corrections, never extra model detections.
+const similarFoods = [
+  ['番茄', '苹果', '彩椒'], ['黄瓜', '丝瓜', '西葫芦'], ['西兰花', '菜花'],
+  ['柠檬', '橙子', '青柠'], ['土豆', '红薯', '芋头'], ['生菜', '青菜', '菠菜']
+]
+
 function mergeRows(items, previous) {
   const rows = previous.slice()
   for (const item of items) {
@@ -99,7 +105,14 @@ function mergeRows(items, previous) {
     if (index < 0) rows.push(row)
     else rows[index] = row
   }
-  return rows.slice(0, 12)
+  const visible = rows.slice(0, 12)
+  const first = visible[0]
+  if (first && !first.edited && first.source === '外观推测') {
+    const group = similarFoods.find(names => names.includes(first.name))
+    first.alternatives = (group || []).filter(name => !visible.some(row => row.name === name))
+    if (visible.length === 1 && first.alternatives.length) first.selected = false
+  }
+  return visible
 }
 
 const fridgeDraft = {
@@ -361,7 +374,8 @@ const fridgeControls = {
         this.setData({ fridgeMessage: '' })
         return
       }
-      if (draft?.subject?.kind === '宠物' && !event) {
+      const subject = draft?.subject
+      if (!event && subject && (subject.kind === '宠物' || /保温杯/.test(subject.name))) {
         this.setData({ fridgeMessage: '' })
         return
       }
@@ -371,11 +385,16 @@ const fridgeControls = {
       const rows = mergeRows(result.items, this.data.fridgeCandidates.filter(row => regions || row.edited))
       this.setData({
         ...selection(rows), fridgeIdentified: true,
-        scanMore: draft?.views?.length === 3 && (!regions || result.failed > 0),
+        scanMore: (!subject || subject.kind === '食物' || rows.length > 0) &&
+          draft?.views?.length === 3 && (!regions || result.failed > 0),
         fridgeMessage: result.failed ? '部分区域未能识别，已保留原有结果。'
-          : rows.length ? '' : '没有找到可靠结果，请拍清包装正面，或在下方手动补充。'
+          : rows.length || (subject && subject.kind !== '食物') ? '' : '没看清食材，可以换个角度，或拍清包装正面。'
       })
     } catch (error) {
+      if (current() && draft?.path && !draft.subject && !editingFridgeName) {
+        draft.subject = await review.subject(draft.path)
+        if (current()) this.setData({ subject: draft.subject })
+      }
       if (current()) this.setData({ fridgeMessage: error.message || '暂时无法识别，请重试或手动输入。' })
     } finally {
       if (current()) this.setData({ fridgeBusy: false })
@@ -387,6 +406,17 @@ const fridgeControls = {
     const index = Number(event.currentTarget.dataset.index)
     const rows = this.data.fridgeCandidates.map((row,i) => i === index
       ? { ...row, selected: !row.selected, edited: true } : row)
+    this.setData({ ...selection(rows), fridgeMessage: '' })
+  },
+
+  correctFridgeCandidate(event) {
+    const { index, name } = event.currentTarget.dataset
+    const rows = this.data.fridgeCandidates.slice()
+    const item = rows[index]
+    if (this.data.fridgeBusy || item?.edited || !item?.alternatives?.includes(name) ||
+        rows.some(row => row.name === name)) return
+    rows[index] = { ...item, ...review.describe(name), name, amount: '', unit: '', source: '已编辑',
+      edited: true, selected: true, alternatives: [] }
     this.setData({ ...selection(rows), fridgeMessage: '' })
   },
 
