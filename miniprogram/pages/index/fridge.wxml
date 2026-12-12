@@ -23,7 +23,7 @@
             <text class="dish-title">{{item.name}}{{item.quantity ? ' ' + item.quantity : ''}}</text>
             <button wx:if="{{!item.photo}}" class="fridge-used-mini" catchtap="removeFridgeItem" data-name="{{item.name}}" aria-label="{{item.name + '用完'}}" disabled="{{fridgeBusy}}">用完</button>
           </view>
-          <text wx:if="{{item.remark}}" class="dish-sub fridge-item-sub">{{item.remark}}</text>
+          <text class="dish-sub fridge-item-sub">{{item.category}} · {{item.ageLabel}}{{item.remark ? " · " + item.remark : ""}}</text>
         </view>
         <button wx:if="{{item.photo}}" class="fridge-used-btn" catchtap="removeFridgeItem" data-name="{{item.name}}" aria-label="{{item.name + '用完'}}" disabled="{{fridgeBusy}}">用完</button>
       </view>

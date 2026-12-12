@@ -527,7 +527,7 @@
 </view>
 
 <view wx:if="{{editor}}" class="overlay quick-capture-overlay">
-  <view class="quick-capture" style="padding-top: {{statusHeight}}px;" aria-role="dialog" aria-label="{{editorTarget === 'fridge' ? '往冰箱放菜' : editorTarget === 'recipes' ? '记录拿手菜' : '自己加菜'}}">
+  <view class="quick-capture {{(editorTarget === 'fridge' ? fridgePhoto || fridgePhotoRef : photo || photoRef) ? 'has-scan' : ''}}" style="padding-top: {{statusHeight}}px;" aria-role="dialog" aria-label="{{editorTarget === 'fridge' ? '往冰箱放菜' : editorTarget === 'recipes' ? '记录拿手菜' : '自己加菜'}}">
     <view class="capture-top">
       <view class="capture-segment" role="tablist" aria-label="{{editorTarget === 'fridge' ? '放入方式' : '加菜方式'}}">
         <button class="capture-seg-btn {{editorMode === 'text' ? 'capture-seg-active' : ''}}" role="tab" aria-selected="{{editorMode === 'text'}}" data-mode="text" bindtap="switchEditorMode">输入</button>
@@ -548,6 +548,8 @@
     <view wx:if="{{editorMode === 'camera'}}" class="capture-camera-stage">
       <view wx:if="{{editorTarget === 'fridge' ? fridgePhoto || fridgePhotoRef : photo || photoRef}}" class="capture-photo-frame">
         <image class="capture-photo-preview" mode="aspectFit" src="{{editorTarget === 'fridge' ? fridgePhoto : photo}}" />
+        <view wx:if="{{processingPhoto || fridgeBusy || analyzing}}" class="scan-line"></view>
+        <view wx:if="{{editorTarget === 'fridge' && fridgeIdentified}}" class="scan-stamp">识别到 {{fridgeCandidates.length}} 项</view>
         <view class="capture-photo-bar">
           <button class="capture-photo-chip" bindtap="retakePhoto" disabled="{{fridgeBusy || saving || analyzing}}">重拍</button>
           <button class="capture-photo-chip capture-photo-chip-muted" bindtap="removePhoto" disabled="{{fridgeBusy || saving || analyzing}}">移除</button>
@@ -575,8 +577,37 @@
     <scroll-view class="capture-scroll" scroll-y="{{true}}">
       <view class="capture-body">
         <block wx:if="{{editorTarget === 'fridge'}}">
+          <view wx:if="{{fridgeMessage}}" class="scan-note {{fridgeBusy ? 'scan-working' : ''}}" aria-role="status">{{fridgeMessage}}</view>
+          <view wx:if="{{fridgeIdentified}}" class="scan-panel">
+            <view class="scan-heading">
+              <text>核对食材</text>
+              <text class="scan-small">已选 {{scanCount}} / {{fridgeCandidates.length}}</text>
+              <button wx:if="{{scanMore}}" class="scan-more" bindtap="identifyFridgePhoto" data-scan="regions" disabled="{{fridgeBusy}}">分区细看</button>
+            </view>
+            <view class="scan-row {{item.selected ? 'scan-picked' : ''}}" wx:for="{{fridgeCandidates}}" wx:key="original">
+              <view class="scan-flex">
+                <button class="scan-check" data-index="{{index}}" bindtap="toggleCandidate" disabled="{{fridgeBusy}}" aria-label="{{item.selected ? '取消选择' : '选择'}}{{item.name}}">{{item.selected ? '✓' : '＋'}}</button>
+                <view class="scan-name">
+                  <input class="scan-title" value="{{item.name}}" data-index="{{index}}" data-field="name" bindinput="editFridgeCandidate" maxlength="28" disabled="{{fridgeBusy}}" aria-label="物品名称" placeholder="物品名称"/>
+                  <text class="scan-small">{{item.kind}} · {{item.source}}</text>
+                </view>
+                <view class="scan-quantity">
+                  <input type="digit" value="{{item.amount}}" data-index="{{index}}" data-field="amount" bindinput="editFridgeCandidate" maxlength="9" disabled="{{fridgeBusy}}" placeholder="数量" aria-label="{{item.name}}数量"/>
+                  <input class="scan-unit" value="{{item.unit}}" data-index="{{index}}" data-field="unit" bindinput="editFridgeCandidate" maxlength="6" disabled="{{fridgeBusy}}" placeholder="单位" aria-label="{{item.name}}单位"/>
+                </view>
+              </view>
+              <view class="scan-tip" wx:if="{{item.selected && (scanCount === 1 || index === 0)}}">{{item.tip}}</view>
+            </view>
+            <view class="scan-small scan-hint" wx:if="{{fridgeCandidates.length}}">点名称或数量修改，只保存勾选项和手动补充项。</view>
+            <view wx:if="{{scanRecipes.length}}" class="scan-meal">
+              <text class="scan-small">可以做</text>
+              <view wx:for="{{scanRecipes}}" wx:key="title" class="scan-recipe">
+                <image src="{{item.photo}}" mode="aspectFill"/><text>{{item.title}}</text>
+              </view>
+            </view>
+          </view>
           <view class="capture-card {{editorMode === 'camera' ? 'capture-camera-card' : ''}}">
-            <textarea class="capture-notes-input capture-fridge-input {{editorMode === 'camera' ? 'capture-notes-compact' : ''}}" value="{{fridgeText}}" disabled="{{fridgeBusy}}" maxlength="900" placeholder="{{editingFridgeName ? '如：番茄 3 颗（修改名称或数量）' : '如：牛奶 1 盒、番茄 3 颗、鸡蛋 6 个'}}" bindinput="editFridgeText" focus="{{editorMode === 'text'}}" aria-label="冰箱食材" />
+            <textarea class="capture-notes-input capture-fridge-input {{editorMode === 'camera' ? 'capture-notes-compact' : ''}}" value="{{fridgeText}}" disabled="{{fridgeBusy}}" maxlength="900" placeholder="{{editingFridgeName ? '如：番茄 3 颗（修改名称或数量）' : fridgeIdentified ? '＋ 补充漏掉的食材，如牛奶 1 盒' : '如：牛奶 1 盒、番茄 3 颗、鸡蛋 6 个'}}" bindinput="editFridgeText" focus="{{editorMode === 'text'}}" aria-label="冰箱食材" />
             <view wx:if="{{editorMode === 'text' && !editingFridgeName}}" class="capture-presets">
               <button class="capture-preset-chip" wx:for="{{fridgePresets}}" wx:key="*this" data-food="{{item}}" bindtap="appendFridgePreset" disabled="{{fridgeBusy}}">＋ {{item}}</button>
             </view>
@@ -592,20 +623,6 @@
             </view>
           </view>
 
-          <view wx:if="{{fridgeMessage}}" class="capture-message" aria-role="status">{{fridgeMessage}}</view>
-
-          <view wx:if="{{fridgeCandidates.length}}" class="capture-ingredients-card">
-            <view class="section-head capture-ing-head">
-              <text class="capture-ing-title">识别结果</text>
-              <text class="section-count">点 × 移除</text>
-            </view>
-            <view class="fridge-candidates capture-fridge-candidates">
-              <view class="fridge-token" wx:for="{{fridgeCandidates}}" wx:key="key">
-                <input class="capture-candidate-input" value="{{item.text}}" data-index="{{index}}" bindinput="editFridgeCandidate" maxlength="50" disabled="{{fridgeBusy}}" aria-label="编辑{{item.name}}" />
-                <button class="fridge-remove" bindtap="removeFridgeCandidate" data-key="{{item.key}}" aria-label="移除{{item.name}}" disabled="{{fridgeBusy}}">×</button>
-              </view>
-            </view>
-          </view>
         </block>
 
         <block wx:else>
@@ -679,8 +696,16 @@
           </block>
 
           <view wx:if="{{editorMessage}}" class="capture-message" aria-role="status">{{editorMessage}}</view>
-          <view wx:if="{{draft.ingredients.length}}" class="fridge-candidates">
-            <text class="fridge-token" wx:for="{{draft.ingredients}}" wx:key="rowId">{{item.name}} {{item.amount}}{{item.unit}}</text>
+          <view wx:if="{{draft.ingredients.length || photo || photoRef}}" class="scan-panel scan-dish">
+            <view class="scan-heading"><text>食材清单</text><button class="scan-more" bindtap="addIngredient" disabled="{{saving || analyzing}}">＋ 添加</button></view>
+            <view class="scan-flex scan-row" wx:for="{{draft.ingredients}}" wx:key="rowId">
+              <input class="scan-name scan-title" value="{{item.name}}" data-index="{{index}}" data-field="name" bindinput="editIngredient" disabled="{{saving || analyzing}}" maxlength="28" placeholder="食材名称"/>
+              <view class="scan-quantity">
+                <input type="digit" value="{{item.amount}}" data-index="{{index}}" data-field="amount" bindinput="editIngredient" disabled="{{saving || analyzing}}" placeholder="数量" maxlength="9"/>
+                <input class="scan-unit" value="{{item.unit}}" data-index="{{index}}" data-field="unit" bindinput="editIngredient" disabled="{{saving || analyzing}}" placeholder="单位" maxlength="6"/>
+              </view>
+              <button class="scan-check" bindtap="removeIngredient" data-index="{{index}}" disabled="{{saving || analyzing}}" aria-label="移除{{item.name}}">×</button>
+            </view>
           </view>
         </block>
       </view>
@@ -689,12 +714,12 @@
     <view wx:if="{{editorTarget === 'fridge'}}" class="capture-footer">
       <button class="capture-circle-btn capture-cancel" bindtap="closeEditor" disabled="{{fridgeBusy && !processingPhoto}}" aria-label="取消">×</button>
       <button wx:if="{{!editingFridgeName && (fridgePhoto || fridgePhotoRef)}}" class="capture-mid-btn" bindtap="identifyFridgePhoto" loading="{{fridgeBusy}}" disabled="{{fridgeBusy}}">
-        <view class="icon icon-plan" aria-hidden="true"></view><text>{{fridgeBusy ? '抠图识别中…' : fridgeIdentified ? '重新识别' : '识别食材'}}</text>
+        <view class="icon icon-plan" aria-hidden="true"></view><text>{{fridgeBusy ? '处理中…' : fridgeIdentified ? '重新识别' : '识别食材'}}</text>
       </button>
       <button wx:elif="{{editorMode === 'text'}}" class="capture-mid-btn" bindtap="switchToCameraMode" disabled="{{fridgeBusy}}">
         <view class="icon icon-camera" aria-hidden="true"></view><text>拍照识菜</text>
       </button>
-      <button class="capture-circle-btn capture-confirm {{fridgeText || fridgeCandidates.length ? 'capture-confirm-ready' : ''}}" bindtap="saveFridgeCapture" loading="{{fridgeBusy}}" disabled="{{fridgeBusy}}" aria-label="{{editingFridgeName ? '保存食材' : '放入冰箱'}}">✓</button>
+      <button class="capture-circle-btn capture-confirm {{fridgeText || scanCount ? 'capture-confirm-ready' : ''}}" bindtap="saveFridgeCapture" loading="{{fridgeBusy}}" disabled="{{fridgeBusy}}" aria-label="{{editingFridgeName ? '保存食材' : '放入冰箱'}}">✓</button>
     </view>
 
     <view wx:else class="capture-footer">

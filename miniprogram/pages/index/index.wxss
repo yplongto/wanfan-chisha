@@ -518,3 +518,38 @@
 .capture-mid-btn .icon { transform: scale(.92); }
 .capture-confirm { background: transparent; border: 2rpx dashed #d2c6bc; color: #b5a99e; }
 .capture-confirm-ready { background: var(--espresso); border-style: solid; border-color: var(--espresso); color: #ffffff; box-shadow: 0 8rpx 20rpx rgba(75, 37, 16, .24); }
+
+/* Photo review */
+.has-scan .capture-top { gap: 12rpx; padding: 14rpx 0 18rpx; }
+.has-scan .capture-photo-frame { width: calc(100% - 64rpx); height: 24vh; max-height: 368rpx; min-height: 190rpx; border-radius: 36rpx; background: linear-gradient(120deg,#d9e6d4,#f4f5e9 58%,#eff0d4); box-shadow: none; }
+.has-scan .capture-photo-preview { padding: 12rpx 100rpx; filter: drop-shadow(0 10rpx 9rpx rgba(40,55,27,.14)); }
+.has-scan .capture-photo-bar { flex-direction: column; gap: 10rpx; right: 14rpx; bottom: 14rpx; }
+.has-scan .capture-photo-chip { font-size: 23rpx; min-height: 58rpx; padding: 0 18rpx; }
+.scan-stamp { position: absolute; top: 18rpx; left: 18rpx; color: var(--green); background: rgba(255,255,255,.83); border-radius: 40rpx; padding: 8rpx 18rpx; font-size: 22rpx; font-weight: 600; }
+.scan-line { position: absolute; width: 100%; height: 3rpx; background: #638958; box-shadow: 0 -20rpx 40rpx 14rpx rgba(106,151,94,.22); animation: sweep 1.6s ease-in-out infinite alternate; }
+@keyframes sweep { from { top: 7%; } to { top: 93%; } }
+.scan-note { margin: 8rpx 0 20rpx; padding: 16rpx 20rpx; color: var(--tangerine); background: var(--peach); border-radius: 20rpx; font-size: 26rpx; }
+.scan-working { color: var(--green); background: var(--sage); text-align: center; }
+.scan-panel { padding: 22rpx 24rpx 26rpx; border-radius: 36rpx; background: #fff; margin: 6rpx 0 18rpx; }
+.scan-heading,.scan-flex,.scan-quantity,.scan-meal,.scan-recipe { display: flex; align-items: center; gap: 14rpx; }
+.scan-heading { font-size: 33rpx; font-weight: 700; color: var(--espresso); min-height: 62rpx; }
+.scan-small { font-size: 23rpx; color: #766e67; font-weight: 400; }
+.scan-more { margin-left: auto; border-radius: 50rpx; color: var(--green); background: var(--sage); padding: 14rpx 22rpx; font-size: 25rpx; }
+.scan-row { padding: 18rpx 14rpx; margin-top: 14rpx; border: 2rpx solid #ece6e1; border-radius: 24rpx; }
+.scan-picked { background: #f8faf4; border-color: #dae6d1; }
+.scan-check { flex: none; width: 54rpx; height: 54rpx; line-height: 52rpx; border-radius: 50%; text-align: center; color: var(--green); border: 2rpx solid #ced9c7; font-size: 31rpx; }
+.scan-picked .scan-check { color: white; background: var(--green); border-color: var(--green); }
+.scan-name { min-width: 0; flex: 1; }
+.scan-title { height: 54rpx; font-size: 32rpx; font-weight: 650; color: #30271e; }
+.scan-quantity { flex: none; gap: 0; background: #fff; border: 2rpx solid #ebe5dc; border-radius: 20rpx; padding: 10rpx 0; }
+.scan-quantity input { text-align: center; font-size: 27rpx; height: 48rpx; width: 116rpx; }
+.scan-quantity .scan-unit { width: 92rpx; border-left: 2rpx solid #eee9e2; }
+.scan-tip { margin: 14rpx 4rpx 0; padding-top: 12rpx; border-top: 1rpx solid #e4eadb; font-size: 24rpx; color: #486146; }
+.scan-hint { margin-top: 18rpx; }
+.scan-meal { margin-top: 18rpx; flex-wrap: wrap; }
+.scan-recipe { gap: 8rpx; font-size: 24rpx; background: var(--tray-bg); padding: 6rpx 14rpx 6rpx 6rpx; border-radius: 40rpx; }
+.scan-recipe image { width: 46rpx; height: 46rpx; border-radius: 50%; }
+.has-scan .capture-camera-card { padding: 20rpx 28rpx; }
+.has-scan .capture-notes-compact,.has-scan .capture-remark-compact { min-height: 64rpx; height: 64rpx; font-size: 27rpx; }
+.has-scan .capture-footer { padding-top: 12rpx; }
+.scan-dish { margin-top: 20rpx; }

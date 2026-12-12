@@ -4,6 +4,7 @@ const { shoppingPlatformTargets } = require('../../config')
 const rooms = require('../../utils/room-client')
 const api = require('../../utils/backend-client')
 const mediaSync = require('../../utils/media-sync')
+const review = require('../../utils/photo-review')
 const { fridgeData, fridgeDraft, fridgeControls, readFridgeText } = require('../../utils/fridge')
 const { plannerData, plannerControls } = require('../../utils/planner-controls')
 const { currentWeek, selectedDay } = require('../../utils/menu-calendar')
@@ -860,8 +861,12 @@ Page({
       return
     }
     const mergedMap = new Map()
-    const candidates = this.data.fridgeCandidates.flatMap(item => item.text === item.label ? [item] : readFridgeText(item.text))
-    for (const item of [...candidates, ...readFridgeText(this.data.fridgeText)]) {
+    const candidates = this.data.fridgeCandidates.filter(item => item.selected !== false)
+    if (candidates.some(item => !item.name.trim())) return this.setData({ fridgeMessage: '请补全名称，或取消勾选空白项。' })
+    if (candidates.some(item => item.amount !== '' && item.amount != null && (!(Number(item.amount) > 0) || Number(item.amount) > 1000000 || !item.unit.trim()))) {
+      return this.setData({ fridgeMessage: '请填写有效的数量和单位，或将数量留空。' })
+    }
+    for (const item of [...normalizeIngredients(candidates), ...readFridgeText(this.data.fridgeText)]) {
       if (!item?.name) continue
       const existing = mergedMap.get(item.name)
       mergedMap.set(item.name, existing && existing.amount && !item.amount ? existing : item)
@@ -1001,7 +1006,7 @@ Page({
         if (!photo) return
         this.captureDraft = { path: photo }
         this.setData(fridge
-          ? { fridgePhoto: photo, fridgePhotoRef: '', fridgeCandidates: [], fridgeIdentified: false, fridgeMessage: '' }
+          ? { fridgePhoto: photo, fridgePhotoRef: '', scanCount: 0, scanRecipes: [], scanMore: false, fridgeCandidates: [], fridgeIdentified: false, fridgeMessage: '' }
           : { photo, photoRef: '', editorMessage: '' })
         if (!api.isConfigured()) return
         const draft = this.captureDraft
@@ -1081,6 +1086,10 @@ Page({
     const pathKey = fridge ? 'fridgePhoto' : 'photo'
     const refKey = fridge ? 'fridgePhotoRef' : 'photoRef'
     const draft = this.captureDraft || (this.captureDraft = {})
+    if (draft.path === photo && !draft.views && !this.data.editingFridgeName) {
+      draft.views = await review.makeViews(photo).catch(() => [])
+      if (draft !== this.captureDraft) return ''
+    }
     const ref = await mediaSync.preparePhotoForSync(photo, true)
     if (!mediaSync.isMediaRef(ref)) throw new Error('请拍照或从相册选择照片。')
     if (draft === this.captureDraft) {
@@ -1175,8 +1184,9 @@ Page({
   },
 
   async analyzePhoto(text, ref, mode = 'recipe') {
-    const result = await api.analyzeCollabPhoto({ media_id: ref.slice('collab-media://'.length), mode, text })
-    return normalizeIngredients(result.ingredients)
+    const draft = this.captureDraft
+    const result = await review.analyze(draft, ref, mode, text, false, () => draft === this.captureDraft)
+    return normalizeIngredients(result?.items)
   },
 
   async saveDish() {

@@ -2,6 +2,7 @@ const { analyzeText, normalizeIngredients } = require('./ingredients')
 const rooms = require('./room-client')
 const api = require('./backend-client')
 const mediaSync = require('./media-sync')
+const review = require('./photo-review')
 
 const quickFoods = ['鸡蛋4个', '番茄3颗', '青菜250g', '牛腩350g', '嫩豆腐300g']
 const foodGroups = [
@@ -37,7 +38,9 @@ function fridgeMark(name) {
 
 function inventoryDisplay(items, today) {
   return items.map(item => {
-    const group = foodGroups.find(entry => entry.pattern.test(item.name))
+    const { kind } = review.describe(item.name)
+    const group = ['水产', '肉禽', '蔬菜菌菇', '水果', '蛋奶豆品', '待分类'].includes(kind)
+      ? foodGroups.find(entry => entry.pattern.test(item.name)) : null
     const age = daysStored(item.storedDate, today)
     const remindAfter = group?.remindAfter
     // Recording dates give a stock reminder. They cannot establish a use-by date.
@@ -45,13 +48,13 @@ function inventoryDisplay(items, today) {
     const review = priority && age >= remindAfter + 2
     const ageText = storageAge(age)
     const shelfLabel = remindAfter
-      ? (age === 0 ? `保质期${remindAfter}天` : `保质期${remindAfter}天 · ${ageText}`)
+      ? (age === 0 ? `${remindAfter}天提醒` : `${remindAfter}天提醒 · ${ageText}`)
       : ageText
     return {
       ...item,
       quantity: item.amount ? `${item.amount}${item.unit}` : '',
       remark: String(item.remark || '').trim(),
-      category: group?.label || '其他食材',
+      category: kind === '待分类' ? group?.label || '其他食材' : kind,
       mark: fridgeMark(item.name || ''),
       age,
       ageLabel: ageText,
@@ -76,11 +79,27 @@ function readFridgeText(text) {
   }))
 }
 
-function fridgeRows(ingredients) {
-  return ingredients.map((item, key) => {
-    const label = item.name + (item.amount ? ` ${item.amount}${item.unit}` : '')
-    return { ...item, key, label, text: label }
-  })
+function selection(rows) {
+  return {
+    fridgeCandidates: rows,
+    scanCount: rows.filter(item => item.selected).length,
+    scanRecipes: review.pairings(rows)
+  }
+}
+
+function mergeRows(items, previous) {
+  const rows = previous.slice()
+  for (const item of items) {
+    const index = rows.findIndex(row => row.original === item.name || row.name === item.name)
+    if (index >= 0 && rows[index].edited) continue
+    const row = {
+      ...item, ...review.describe(item.name), original: item.name,
+      amount: item.amount ?? '', key: index < 0 ? rows.length : rows[index].key
+    }
+    if (index < 0) rows.push(row)
+    else rows[index] = row
+  }
+  return rows.slice(0, 12)
 }
 
 const fridgeDraft = {
@@ -89,6 +108,7 @@ const fridgeDraft = {
   fridgePhoto: '',
   fridgePhotoRef: '',
   fridgeIdentified: false,
+  scanMore: false, scanCount: 0, scanRecipes: [],
   editingFridgeName: '',
   fridgeCandidates: [],
   fridgeMessage: ''
@@ -322,17 +342,18 @@ const fridgeControls = {
   clearFridgePhoto() {
     if (this.data.fridgeBusy) return
     this.releaseCapture()
-    this.setData({ fridgePhoto: '', fridgePhotoRef: '', fridgeCandidates: [], fridgeIdentified: false, fridgeMessage: '' })
+    this.setData({ fridgePhoto: '', fridgePhotoRef: '', ...selection([]), scanMore: false, fridgeIdentified: false, fridgeMessage: '' })
   },
 
-  async identifyFridgePhoto() {
-    const { fridgePhoto, fridgePhotoRef, fridgeText, editingFridgeName } = this.data
+  async identifyFridgePhoto(event) {
+    const regions = event?.currentTarget?.dataset?.scan === 'regions'
+    const { fridgePhoto, fridgePhotoRef, editingFridgeName } = this.data
     if (!(fridgePhoto || fridgePhotoRef) || !this.canEditFridge()) return
     if (!api.isConfigured()) return this.setData({ fridgeMessage: '照片识别需要连接服务。也可以手动输入。' })
     const scope = this.fridgeScope
     const draft = this.captureDraft
     const current = () => scope === this.fridgeScope && (!draft || draft === this.captureDraft)
-    this.setData({ fridgeBusy: true, fridgeMessage: editingFridgeName ? '正在智能抠图…' : '正在智能抠图并识别…' })
+    this.setData({ fridgeBusy: true, fridgeMessage: regions ? '正在分区查找漏项…' : '正在提取主体…' })
     try {
       const ref = fridgePhotoRef || await this.cutoutCapture(fridgePhoto)
       if (!ref || !current()) return
@@ -340,13 +361,15 @@ const fridgeControls = {
         this.setData({ fridgeMessage: '' })
         return
       }
-      const items = await this.analyzePhoto(fridgeText, ref, 'fridge')
-      if (!current()) return
+      if (!regions) this.setData({ fridgeMessage: '正在核对包装文字和食材外观…' })
+      const result = await review.analyze(draft, ref, 'fridge', '', regions, current)
+      if (!result || !current()) return
+      const rows = mergeRows(result.items, this.data.fridgeCandidates.filter(row => regions || row.edited))
       this.setData({
-        fridgeCandidates: fridgeRows(items),
-        fridgeIdentified: true,
-        fridgeMessage: items.length
-          ? '请核对识别结果后保存。' : '未识别到物品，可在上方补充名称。'
+        ...selection(rows), fridgeIdentified: true,
+        scanMore: draft?.views?.length === 3 && (!regions || result.failed > 0),
+        fridgeMessage: result.failed ? '部分区域未能识别，已保留原有结果。'
+          : rows.length ? '' : '没有找到可靠结果，请拍清包装正面，或在下方手动补充。'
       })
     } catch (error) {
       if (current()) this.setData({ fridgeMessage: error.message || '暂时无法识别，请重试或手动输入。' })
@@ -355,12 +378,25 @@ const fridgeControls = {
     }
   },
 
-  removeFridgeCandidate(event) {
-    this.setData({ fridgeCandidates: this.data.fridgeCandidates.filter(item => item.key !== event.currentTarget.dataset.key) })
+  toggleCandidate(event) {
+    if (this.data.fridgeBusy) return
+    const index = Number(event.currentTarget.dataset.index)
+    const rows = this.data.fridgeCandidates.map((row,i) => i === index
+      ? { ...row, selected: !row.selected, edited: true } : row)
+    this.setData({ ...selection(rows), fridgeMessage: '' })
   },
 
   editFridgeCandidate(event) {
-    this.setData({ [`fridgeCandidates[${event.currentTarget.dataset.index}].text`]: event.detail.value })
+    if (this.data.fridgeBusy) return
+    const { index, field } = event.currentTarget.dataset
+    if (!['name','amount','unit'].includes(field)) return
+    const rows = this.data.fridgeCandidates.slice()
+    if (!rows[index]) return
+    const value = event.detail.value
+    const row = { ...rows[index], [field]: value, edited: true, selected: true, source: '已编辑' }
+    if (field === 'name') Object.assign(row, review.describe(value))
+    rows[index] = row
+    this.setData({ ...selection(rows), fridgeMessage: '' })
   }
 }
 
