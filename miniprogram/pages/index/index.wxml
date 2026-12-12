@@ -549,7 +549,7 @@
       <view wx:if="{{editorTarget === 'fridge' ? fridgePhoto || fridgePhotoRef : photo || photoRef}}" class="capture-photo-frame">
         <image class="capture-photo-preview" mode="aspectFit" src="{{editorTarget === 'fridge' ? fridgePhoto : photo}}" />
         <view wx:if="{{processingPhoto || fridgeBusy || analyzing}}" class="scan-line"></view>
-        <view wx:if="{{editorTarget === 'fridge' && fridgeIdentified}}" class="scan-stamp">识别到 {{fridgeCandidates.length}} 项</view>
+        <view wx:if="{{editorTarget === 'fridge' && fridgeIdentified && fridgeCandidates.length}}" class="scan-stamp">识别到 {{fridgeCandidates.length}} 项</view>
         <view class="capture-photo-bar">
           <button class="capture-photo-chip" bindtap="retakePhoto" disabled="{{fridgeBusy || saving || analyzing}}">重拍</button>
           <button class="capture-photo-chip capture-photo-chip-muted" bindtap="removePhoto" disabled="{{fridgeBusy || saving || analyzing}}">移除</button>
@@ -576,6 +576,24 @@
 
     <scroll-view class="capture-scroll" scroll-y="{{true}}">
       <view class="capture-body">
+        <view wx:if="{{subject}}" class="subject-card">
+          <view class="scan-heading">
+            <text>{{subject.name}}</text>
+            <text class="subject-kind">{{subject.kind}}</text>
+            <navigator class="scan-small" url="/vision/about">外观推测 ›</navigator>
+          </view>
+          <view class="subject-tip">{{subject.tip}}</view>
+          <view class="subject-actions">
+            <button class="scan-small" bindtap="dismissSubject" disabled="{{fridgeBusy || analyzing || saving}}">识别有误，忽略</button>
+            <button wx:if="{{subject.kind === '食物' && editorTarget !== 'fridge' && !draft.title}}" class="scan-more" bindtap="useSubject">填入菜名</button>
+          </view>
+        </view>
+        <view wx:if="{{editorTarget !== 'fridge' && dishPicks.length}}" class="scan-panel">
+          <view class="scan-heading">待确认食材 <text class="scan-small">点选加入清单</text></view>
+          <view class="scan-meal">
+            <button wx:for="{{dishPicks}}" wx:key="name" class="scan-pick" bindtap="pickIngredient" data-index="{{index}}">＋ {{item.name}} {{item.amount ? item.amount + item.unit : ''}} · {{item.source}}</button>
+          </view>
+        </view>
         <block wx:if="{{editorTarget === 'fridge'}}">
           <view wx:if="{{fridgeMessage}}" class="scan-note {{fridgeBusy ? 'scan-working' : ''}}" aria-role="status">{{fridgeMessage}}</view>
           <view wx:if="{{fridgeIdentified}}" class="scan-panel">
@@ -696,7 +714,7 @@
           </block>
 
           <view wx:if="{{editorMessage}}" class="capture-message" aria-role="status">{{editorMessage}}</view>
-          <view wx:if="{{draft.ingredients.length || photo || photoRef}}" class="scan-panel scan-dish">
+          <view wx:if="{{draft.ingredients.length || ((photo || photoRef) && (!subject || subject.kind === '食物'))}}" class="scan-panel scan-dish">
             <view class="scan-heading"><text>食材清单</text><button class="scan-more" bindtap="addIngredient" disabled="{{saving || analyzing}}">＋ 添加</button></view>
             <view class="scan-flex scan-row" wx:for="{{draft.ingredients}}" wx:key="rowId">
               <input class="scan-name scan-title" value="{{item.name}}" data-index="{{index}}" data-field="name" bindinput="editIngredient" disabled="{{saving || analyzing}}" maxlength="28" placeholder="食材名称"/>
@@ -725,7 +743,7 @@
     <view wx:else class="capture-footer">
       <button class="capture-circle-btn capture-cancel" bindtap="closeEditor" disabled="{{saving || analyzing && !processingPhoto}}" aria-label="取消">×</button>
       <button wx:if="{{photo || photoRef}}" class="capture-mid-btn" bindtap="analyzeDraft" loading="{{analyzing}}" disabled="{{saving || analyzing}}">
-        <view class="icon icon-plan" aria-hidden="true"></view><text>{{analyzing ? '处理中…' : '识别食材'}}</text>
+        <view class="icon icon-plan" aria-hidden="true"></view><text>{{analyzing ? '处理中…' : subject && subject.kind !== '食物' ? '查找食材' : '识别食材'}}</text>
       </button>
       <button class="capture-circle-btn capture-confirm {{draft.title || photo ? 'capture-confirm-ready' : ''}}" bindtap="saveDish" loading="{{saving}}" disabled="{{saving || analyzing}}" aria-label="{{editorTarget === 'recipes' ? '保存到拿手菜单' : editorTarget === 'planner' ? '加入 5 日计划' : '加入菜单'}}">✓</button>
     </view>

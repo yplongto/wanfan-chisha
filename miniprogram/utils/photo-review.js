@@ -51,8 +51,7 @@ function summarize(results) {
     const seen = new Set()
     for (const raw of Array.isArray(ingredients) ? ingredients : []) {
       const item = normalizeIngredients([raw])[0]
-      if (!item || seen.has(item.name)) continue
-      seen.add(item.name)
+      if (!item) continue
       const score = Number(raw.confidence) || 0
       const label = engine === 'ocr'
       if (engine === 'fallback' || (engine === 'mobileclip' && score < .19) || (label && score < .60)) continue
@@ -60,7 +59,8 @@ function summarize(results) {
       // Similarity scores and OCR scores are not probabilities. Prefer explicit label quantities.
       const rank = (label ? 2 : 0) + (item.amount ? 1 : 0) + score
       const best = prev && prev.rank >= rank ? prev : { ...item, rank, labelRead: label, score }
-      byName.set(item.name, { ...best, hits: (prev?.hits || 0) + 1 })
+      byName.set(item.name, { ...best, hits: (prev?.hits || 0) + Number(!seen.has(item.name)) })
+      seen.add(item.name)
     }
   }
   const ordered = [...byName.values()].sort((a,b) => Number(b.labelRead) - Number(a.labelRead) || b.hits - a.hits || b.rank - a.rank)
@@ -68,6 +68,21 @@ function summarize(results) {
     name, amount, unit, source: labelRead ? '包装文字' : hits > 1 ? '多处匹配' : '外观推测',
     selected: labelRead ? score >= .8 : hits > 1 || (index === 0 && score >= .235)
   }))
+}
+
+// A missing subpackage or unsupported Canvas must never block photo editing.
+function subject(path) {
+  if (!path || typeof wx === 'undefined' || !wx.createOffscreenCanvas) return Promise.resolve(null)
+  return new Promise(resolve => {
+    let done = false
+    const finish = value => { done = true; clearTimeout(timer); resolve(value) }
+    const timer = setTimeout(() => finish(null), 5000)
+    try {
+      require('../vision/scene.js', scene => {
+        if (!done) scene.read(path).then(finish, () => finish(null))
+      }, () => finish(null))
+    } catch (_) { finish(null) }
+  })
 }
 
 async function analyze(draft, ref, mode, text, regions, current) {
@@ -91,7 +106,10 @@ async function analyze(draft, ref, mode, text, regions, current) {
       try { results.push(await ask(view)) } catch (_) { failed++ }
     }
   }
-  return { items: summarize(results), failed }
+  if (!current()) return null
+  const nonFood = draft?.subject && draft.subject.kind !== '食物'
+  const items = summarize(results).filter(item => !nonFood || item.source === '包装文字')
+  return { items, failed }
 }
 
 const kinds = [
@@ -124,4 +142,4 @@ function pairings(rows) {
   return matches.sort((a,b) => b.count - a.count || a.title.length - b.title.length).slice(0, 2)
 }
 
-module.exports = { makeViews, summarize, analyze, describe, pairings }
+module.exports = { subject, makeViews, summarize, analyze, describe, pairings }

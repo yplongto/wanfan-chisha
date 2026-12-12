@@ -361,6 +361,10 @@ const fridgeControls = {
         this.setData({ fridgeMessage: '' })
         return
       }
+      if (draft?.subject?.kind === '宠物' && !event) {
+        this.setData({ fridgeMessage: '' })
+        return
+      }
       if (!regions) this.setData({ fridgeMessage: '正在核对包装文字和食材外观…' })
       const result = await review.analyze(draft, ref, 'fridge', '', regions, current)
       if (!result || !current()) return

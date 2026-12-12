@@ -83,3 +83,76 @@ test('canvas encodes full frame and overlapping views below the gateway limit',a
     assert.ok(calls.at(-1)[width>height?0:1]>0)
   }
 })
+
+test('one crop is one vote, even for aliases and duplicate detections',()=>{
+  const weak = {name:'番茄',confidence:.20}
+  const [row] = review.summarize([{engine:'mobileclip',ingredients:[weak,{...weak,name:'西红柿'}]}])
+  assert.equal(row.selected,false)
+  assert.equal(row.source,'外观推测')
+  const ocr = review.summarize([{engine:'ocr',ingredients:[{name:'花生酱',confidence:.95},...label.ingredients]}])
+  assert.equal(ocr[0].amount,340)
+})
+test('local classifier uses the verified MobileNet graph and normalizes output',()=>{
+  const model = require('../miniprogram/vision/weights')
+  const raw = Buffer.from(model.bytes,'base64')
+  const hash = require('node:crypto').createHash('sha1').update('blob '+raw.length+'\0').update(raw).digest('hex')
+  assert.equal(hash,'9e1cfe5f512774a651ce19aab416789463b69665')
+  global.wx={base64ToArrayBuffer:s=>Uint8Array.from(Buffer.from(s,'base64')).buffer}
+  const image = new Uint8Array(160*160*4)
+  const probs = require('../miniprogram/vision/mobile').infer(image)
+  assert.equal(probs.length,1001)
+  assert.ok(Math.abs(probs.reduce((a,b)=>a+b)-1)<1e-6)
+})
+test('group cat classes, reject diffuse matches and require visual evidence for a thermos',()=>{
+  const {describe} = require('../miniprogram/vision/scene')
+  const rgba = new Uint8Array(160*160*4)
+  for(let i=0;i<rgba.length;i+=4)rgba.set(i<160*32*4?[70,70,70,255]:[225,180,120,255],i)
+  const scores = Array(1001).fill(.0001)
+  assert.equal(describe(scores,rgba),null)
+  scores[282]=.12
+  scores[283]=.17
+  assert.equal(describe(scores,rgba).name,'橘色猫咪')
+  scores[774]=.48
+  assert.equal(describe(scores,rgba).name,'瓶罐')
+  scores[504]=.07
+  assert.equal(describe(scores,rgba).name,'疑似保温杯')
+})
+test('pets cannot become ingredients via visual guessing, labels stay usable and dismissal restores food search',async()=>{
+  const p=makePage()
+  p.captureDraft.subject=p.data.subject={kind:'宠物',name:'猫'}
+  api.isConfigured=()=>true
+  let calls=0
+  api.analyzeCollabPhoto=async()=>{calls++;return fruit}
+  await p.identifyFridgePhoto()
+  assert.equal(calls,0)
+  await p.identifyFridgePhoto(event(0))
+  assert.deepEqual(p.data.fridgeCandidates,[])
+  api.analyzeCollabPhoto=async()=>label
+  await p.identifyFridgePhoto(event(0))
+  assert.equal(p.data.fridgeCandidates[0].name,'花生酱')
+  p.dismissSubject()
+  assert.equal(p.captureDraft.subject,null)
+  assert.equal(p.data.subject,null)
+})
+test('dish photo suggestions require confirmation, never overwrite existing ingredients',async()=>{
+  const p=makePage()
+  Object.assign(p.data,{editorTarget:'menu',photoRef:ref,draft:{title:'家常菜',notes:'',ingredients:[{name:'番茄',amount:2}]}})
+  api.isConfigured=()=>true
+  api.analyzeCollabPhoto=async()=>fruit
+  await p.analyzeDraft()
+  assert.equal(p.data.draft.ingredients.length,1)
+  assert.deepEqual(p.data.dishPicks.map(x=>x.name),['苹果'])
+  p.pickIngredient(event(0))
+  assert.equal(p.data['draft.ingredients'][0].amount,2)
+  assert.equal(p.data['draft.ingredients'][1].name,'苹果')
+  assert.deepEqual(p.data.dishPicks,[])
+})
+test('replacing a dish photo discards an unfinished result and clears hints',async()=>{
+  const p=makePage()
+  Object.assign(p.data,{editorTarget:'menu',photoRef:ref,subject:{kind:'食物',name:'苹果'},dishPicks:[{name:'苹果'}]})
+  api.isConfigured=()=>true
+  api.analyzeCollabPhoto=async()=>{p.releaseCapture();return label}
+  await p.analyzeDraft()
+  assert.equal(p.data.subject,null)
+  assert.deepEqual(p.data.dishPicks,[])
+})
