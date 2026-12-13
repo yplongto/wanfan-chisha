@@ -13,11 +13,16 @@ const wildCats = [287, 288]
 const cups = [505, 648, 969]
 const bottles = [441, 504, 654, 738, 774, 899, 900, 902, 908]
 const vessels = [...cups, ...bottles]
+const glasses = [442, 573]
+const drinkware = [...vessels, ...glasses]
+const keyboards = [509, 879]
+const SPACE_BAR = 811
+const JACKFRUIT = 956
 const groups = [
   ['猫', cats, PET], ['狗', Array.from({ length: 118 }, (_, i) => i + 152), PET],
   ['金鱼', [2], PET], ['鹦鹉', [88, 89, 90, 91], PET], ['兔子', [333], PET],
   ['仓鼠', [334], PET], ['豚鼠', [339], PET], ['龟', [36, 37, 38], PET],
-  ['杯子', cups], ['瓶罐', bottles], ['酒杯', [442, 573]], ['碗', [660, 810]],
+  ['杯子', cups], ['瓶罐', bottles], ['酒杯', glasses], ['碗', [660, 810]],
   ['盘子', [924]], ['水壶', [726]], ['咖啡壶', [506]], ['茶壶', [850]],
   ['平底锅', [568]], ['炒锅', [910]], ['炖锅', [522, 545]], ['汤勺', [619]],
   ['锅铲', [814]], ['木勺', [911]], ['漏勺', [829]], ['菜刀', [500]],
@@ -27,7 +32,7 @@ const groups = [
   ['台灯', [847]], ['电风扇', [546]], ['洗衣机', [898]], ['吸尘器', [883]],
   ['花盆', [739]], ['花瓶', [884]], ['背包', [415]], ['雨伞', [880]],
   ['笔', [419, 564]], ['笔盒', [710]], ['尺子', [770]], ['橡皮擦', [768]],
-  ['键盘', [509, 879]], ['鼠标', [674]], ['手机', [488]], ['笔记本电脑', [621, 682]],
+  ['键盘', keyboards], ['鼠标', [674]], ['手机', [488]], ['笔记本电脑', [621, 682]],
   ['遥控器', [762]], ['玩具熊', [851]], ['太阳镜', [838]], ['时钟', [410, 531, 893]],
   ['钱包', [894]], ['运动鞋', [771]], ['自行车', [445, 672]],
   ['玉米', [988], FOOD], ['螃蟹', [119, 120, 122], FOOD],
@@ -62,6 +67,14 @@ function alphaBounds(pixels, [x, y, w, h]) {
   return { box: [left, top, right - left + 1, bottom - top + 1], area, masked: true, rows }
 }
 
+function isTall(outline) {
+  const [, y, w, h] = outline.box
+  const filledRow = fraction => outline.rows[y + Math.floor(h * fraction)]
+  return outline.masked && h >= w * 1.13 && h <= w * 4 &&
+    Math.min(filledRow(.36), filledRow(.56), filledRow(.72)) > w * .59 &&
+    filledRow(.19) > w * .34
+}
+
 function appearance(pixels, outline) {
   const [x, y, w, h] = outline.box
   let count = 0, warm = 0, orange = 0, top = 0, dark = 0, body = 0, bright = 0, cream = 0
@@ -91,12 +104,8 @@ function appearance(pixels, outline) {
     }
   }
   const cap = top > 90 && body > 100 && dark > top * .38 && bright > body * .33
-  const filledRow = fraction => outline.rows[y + Math.floor(h * fraction)]
-  const tall = outline.masked && h >= w * 1.13 && h <= w * 4 &&
-    Math.min(filledRow(.36), filledRow(.56), filledRow(.72)) > w * .59 &&
-    filledRow(.19) > w * .34
   const coat = warm > count * .38 ? (orange > warm * .58 ? '橘色' : '金色') : ''
-  return { cap, tall, coat, cream: cream > body * .45 }
+  return { cap, tall: isTall(outline), coat, cream: cream > body * .45 }
 }
 
 function support(scores, ids) {
@@ -117,7 +126,13 @@ function classify(scores, looks) {
   const vesselEvidence = support(scores, vessels).sum
   let winner = null
   for (const [name, ids, kind = ITEM] of groups) {
-    const { best, sum } = support(scores, ids)
+    let { best, sum } = support(scores, ids)
+    // Space bar is supporting evidence only when the keyboard itself is visible.
+    if (ids === keyboards && sum >= .15 && (top === SPACE_BAR || ids.includes(top))) {
+      sum += scores[SPACE_BAR] || 0
+      best = Math.max(best, scores[SPACE_BAR] || 0)
+    }
+    if (ids[0] === JACKFRUIT && best < .5) continue
     const threshold = name === '猫' ? .19 : kind === FOOD ? .26 : .30
     const relatedCat = name === '猫' && wildCats.includes(top) &&
       best >= .09 && sum >= Math.max(.19, peak * .88)
@@ -133,7 +148,8 @@ function classify(scores, looks) {
   const plausibleVessel = vesselRival && vesselEvidence >= .20 && vesselEvidence >= peak * .63
   const narrowBottle = top === 441 || top === 738 || top === 908
   if ((recognizedVessel || plausibleVessel) && !narrowBottle) {
-    if (looks.cap && capEvidence >= (looks.tall ? .04 : .06)) {
+    // A dark background above an unmasked cup can look like a lid.
+    if (looks.cap && (looks.tall || winner?.ids === bottles) && capEvidence >= (looks.tall ? .04 : .06)) {
       winner = { name: '疑似保温杯', ids: vessels, kind: ITEM, sum: vesselEvidence, best: support(scores, vessels).best }
     } else if (looks.tall && (plausibleVessel || top === 774) && capEvidence >= .08) {
       winner = { name: '杯子', ids: vessels, kind: ITEM, sum: vesselEvidence, best: support(scores, vessels).best }
@@ -221,6 +237,11 @@ function corroborateCat(first, second) {
 }
 
 function crossCheck(first, second) {
+  // A mesh bag can resemble jackfruit skin. Require two dominant votes.
+  if (first?.top === JACKFRUIT || second?.top === JACKFRUIT) {
+    return first?.top === JACKFRUIT && second?.top === JACKFRUIT &&
+      first.peak >= .5 && second.peak >= .5 ? first : null
+  }
   if (!first || !second) return first || second
   const a = first.winner, b = second.winner
   if (a && b && sameSubject(a, b)) {
@@ -233,6 +254,12 @@ function crossCheck(first, second) {
   const other = stronger === first ? second : first
   const match = stronger.winner
   if (match) {
+    // Glass, mug and bottle votes can split across crops. Count only physical
+    // containers here, never beverage labels or a silhouette on its own.
+    if (!other.winner && (match.name === '杯子' || (match.ids === glasses && stronger.looks.tall)) &&
+        support(other.scores, drinkware).sum >= Math.max(.095, other.peak * .37)) {
+      return { ...stronger, winner: { name: '杯子', ids: cups, kind: ITEM } }
+    }
     const corroboration = support(other.scores, match.ids).sum
     if (corroboration >= Math.max(.095, other.peak * .37) || match.best >= .58) return stronger
   }
@@ -262,18 +289,21 @@ async function read(path) {
       const [x, y, w, h] = outline.box
       const cx = (x + w / 2 - fx) * width / fw, cy = (y + h / 2 - fy) * height / fh
       const side = Math.max(w * width / fw, h * height / fh)
-      primary = draw(ctx, image, square(cx, cy, side * 1.12))
-      secondary = square(cx, cy, side)
+      // Narrow subjects lose much of the input resolution to empty margins.
+      const tall = isTall(outline)
+      primary = draw(ctx, image, square(cx, cy, tall ? side : side * 1.12))
+      secondary = square(cx, cy, tall ? side * .90 : side)
     } else if (width > height * 1.12) {
       primary = overview
       secondary = square(width / 2, height / 2 - short * .05, long * .80)
     } else {
       primary = draw(ctx, image, square(width / 2, height / 2, short * .94))
-      secondary = square(width / 2, height / 2 - short * .03, short * .80)
+      secondary = square(width / 2, height / 2, short * .80)
     }
     const first = inspect(primary)
     const initial = first && first.winner
-    if (initial && initial.best >= .62 && initial.ids !== vessels && initial.ids !== bottles) {
+    const confident = initial && (initial.ids === keyboards ? initial.sum >= .60 : initial.best >= .62)
+    if (confident && first.top !== JACKFRUIT && initial.ids !== vessels && initial.ids !== bottles) {
       return result(initial, first.looks)
     }
     // A tighter crop on gray checks that the white matte did not drive the label.

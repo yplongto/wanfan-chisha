@@ -1,6 +1,6 @@
 <view style="padding:40rpx">
   <view>照片识别</view>
-  <view style="margin:20rpx 0;font-size:28rpx">照片会上传到本程序的微信云服务，用于抠图、共享照片和识别食材。手机会清理多余边缘，用 MobileNet V1 0.5（160 像素量化版）结合全图和局部辨认主体。外观推测可能有误，请核对后保存。</view>
+  <view style="margin:20rpx 0;font-size:28rpx">本机快识用手机上的 MobileNet V1 0.5 辨认主体，识别时不上传照片。选择联网抠图识别后，照片将发送至本程序的微信云服务，用于抠图、读取包装文字和识别食材。分享带图菜单也需要上传照片。外观推测可能有误，请核对后保存。</view>
   <text user-select="true" style="font-size:22rpx;word-break:break-all">Google Coral · google-coral/test_data · mobilenet_v1_0.5_160_quant.tflite
 
                                  Apache License

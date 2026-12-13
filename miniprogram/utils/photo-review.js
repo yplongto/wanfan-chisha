@@ -4,8 +4,8 @@ const api = require('./backend-client')
 
 // A full frame preserves text and secondary objects lost when the cover is cut out.
 // Keep only small JPEGs in the editor session, never in setData or local storage.
-async function makeViews(path) {
-  if (!wx.createOffscreenCanvas) return []
+async function makeViews(path, regions = true) {
+  if (typeof wx === 'undefined' || !wx.createOffscreenCanvas) return []
   const canvas = wx.createOffscreenCanvas({ type: '2d' })
   const image = canvas.createImage()
   await new Promise((resolve, reject) => {
@@ -33,7 +33,7 @@ async function makeViews(path) {
   const full = crop(0, 0, w, h)
   if (!full) return []
   const result = [full]
-  if (Math.max(w, h) >= 400) {
+  if (regions && Math.max(w, h) >= 400) {
     const a = w >= h ? Math.ceil(w * .57) : w
     const b = w >= h ? h : Math.ceil(h * .57)
     try {
@@ -45,30 +45,72 @@ async function makeViews(path) {
   return result
 }
 
-function summarize(results) {
-  const byName = new Map()
-  for (const { engine, ingredients } of results) {
-    const seen = new Set()
-    for (const raw of Array.isArray(ingredients) ? ingredients : []) {
-      const item = normalizeIngredients([raw])[0]
-      if (!item) continue
-      const score = Number(raw.confidence) || 0
-      const label = engine === 'ocr'
-      if (engine === 'fallback' || (engine === 'mobileclip' && score < .19) || (label && score < .60)) continue
-      const prev = byName.get(item.name)
-      // Similarity scores and OCR scores are not probabilities. Prefer explicit label quantities.
-      const rank = (label ? 2 : 0) + (item.amount ? 1 : 0) + score
-      const best = prev && prev.rank >= rank ? prev : { ...item, rank, labelRead: label, score }
-      byName.set(item.name, { ...best, hits: (prev?.hits || 0) + Number(!seen.has(item.name)) })
-      seen.add(item.name)
+// A visual ranking describes alternatives for one frame. Keep label evidence
+// and independent regions separate until each frame has been filtered.
+const container = /杯|瓶|壶|罐(?!头)|保鲜盒/
+function needsLabel(name) {
+  const kind = describe(name).kind
+  return kind === '调味品' || kind === '饮品零食' ||
+    /奶|乳|浆|汁|饮|酒|汽水|苏打水|罐头|[榨泡腌咸酸酱]菜|[粉精丸]$|香肠|培根|火腿|午餐肉|薯片|肉干|豆干/.test(name)
+}
+
+function frame({ engine, ingredients }) {
+  if (engine === 'fallback' || !Array.isArray(ingredients)) return { rows: [] }
+  const unique = new Map()
+  const labelRead = engine === 'ocr'
+  for (const raw of ingredients) {
+    const item = normalizeIngredients([raw])[0]
+    if (!item) continue
+    const score = Number(raw.confidence) || 0
+    if ((engine === 'mobileclip' && score < .19) || (labelRead && score < .60)) continue
+    // Prefer explicit label quantities, including across aliases.
+    const rank = (labelRead ? 2 : 0) + (item.amount ? 1 : 0) + score
+    if (!unique.has(item.name) || rank > unique.get(item.name).rank) {
+      unique.set(item.name, { ...item, rank, labelRead, score })
     }
   }
-  const ordered = [...byName.values()].sort((a,b) => Number(b.labelRead) - Number(a.labelRead) || b.hits - a.hits || b.rank - a.rank)
-  const closeScores = ordered.length > 1 && ordered[0].score - ordered[1].score < .015
-  return ordered.slice(0, 12).map(({name, amount, unit, labelRead, hits, score}, index) => ({
+  const rows = [...unique.values()]
+  if (engine !== 'mobileclip' || !rows.length) return { rows }
+  rows.sort((a,b) => b.score - a.score)
+  const [top, next] = rows
+  const clear = !next || top.score - next.score >= .015
+  const near = rows.filter(r => r.score >= .235 || top.score - r.score <= .05)
+  const packaged = needsLabel(top.name)
+  if (container.test(top.name) || (packaged && near.some(r => container.test(r.name)))) {
+    return { rows: [], vessel: true }
+  }
+  const visible = near.filter(r => !needsLabel(r.name)).slice(0, packaged ? 2 : 3)
+  if (!visible.length && clear) visible.push(top)
+  for (const row of visible) row.uncertain = packaged || !clear || row !== top
+  return { rows: visible }
+}
+
+function collect(results) {
+  const byName = new Map()
+  let vessel = false
+  for (const result of results) {
+    const view = frame(result)
+    if (view.vessel) vessel = true
+    for (const item of view.rows) {
+      const prev = byName.get(item.name)
+      const best = prev && prev.rank >= item.rank ? prev : item
+      byName.set(item.name, { ...best, hits: (prev?.hits || 0) + 1 })
+    }
+  }
+  const ordered = [...byName.values()]
+    .filter(row => !vessel || row.labelRead || !needsLabel(row.name))
+    .sort((a,b) => Number(b.labelRead) - Number(a.labelRead) || b.hits - a.hits || b.rank - a.rank)
+  const close = ordered.length > 1 && ordered[0].score - ordered[1].score < .015
+  const items = ordered.slice(0, 12).map(({name, amount, unit, labelRead, hits, score, uncertain}, index) => ({
     name, amount, unit, source: labelRead ? '包装文字' : hits > 1 ? '多处匹配' : '外观推测',
-    selected: labelRead ? score >= .8 : hits > 1 || (index === 0 && score >= .235 && !closeScores)
+    selected: labelRead ? score >= .8 : !ordered[0].labelRead && !uncertain && !close &&
+      score >= .235 && (hits > 1 || index === 0)
   }))
+  return { items, vessel }
+}
+
+function summarize(results) {
+  return collect(results).items
 }
 
 // A missing subpackage or unsupported Canvas must never block photo editing.
@@ -91,26 +133,29 @@ async function analyze(draft, ref, mode, text, regions, current) {
   const ask = data_base64 => api.analyzeCollabPhoto({ mime: 'image/jpeg', data_base64, mode, text })
   let primary = regions && draft?.primary
   if (!primary && views[0]) {
-    try { primary = await ask(views[0]) } catch (_) { /* fall back to the uploaded cover */ }
+    try { primary = await ask(views[0]) } catch (error) {
+      if (!current()) return null
+      if (/超时|timeout/i.test(error.message)) throw error
+      ref = ref || draft?.ref
+      if (!ref) throw error
+    }
   }
   if (!current()) return null
-  if (!primary || !summarize([primary]).length) {
+  if (!primary) {
+    if (!ref) throw new Error('没有可识别的照片，请重新选择。')
     primary = await api.analyzeCollabPhoto({ media_id: ref.slice('collab-media://'.length), mode, text })
   }
   if (!current()) return null
   if (draft && mode === 'fridge') draft.primary = primary
-  const results = [primary]
-  let failed = 0
-  if (regions) {
-    for (const view of views.slice(1, 3)) {
-      if (!current()) return null
-      try { results.push(await ask(view)) } catch (_) { failed++ }
-    }
-  }
+  const crops = regions ? await Promise.all(views.slice(1, 3).map(async view => {
+    try { return await ask(view) } catch (_) { return null }
+  })) : []
   if (!current()) return null
+  const results = [primary, ...crops.filter(Boolean)]
+  const failed = crops.filter(r => !r).length
   const subject = draft?.subject
   const nonFood = subject && subject.kind !== '食物'
-  const ranked = summarize(results)
+  const { items: ranked, vessel } = collect(results)
   const firstIsObject = ranked.length && describe(ranked[0].name).kind === '生活用品'
   const items = ranked.filter(item => {
     if (item.source === '包装文字') return true
@@ -120,11 +165,16 @@ async function analyze(draft, ref, mode, text, regions, current) {
     if (item.source === '多处匹配') return true
     return (describe(item.name).kind === '生活用品') === (subject ? false : firstIsObject)
   })
-  if (mode === 'fridge' && !regions && subject?.kind === '食物' && !items.some(item => item.source === '包装文字')) {
+  if (!items.length && vessel && subject?.kind !== '宠物') {
+    return { items, failed, hint: '可能是杯子或容器，请拍清包装文字或手动确认内容物。' }
+  }
+  if (mode === 'fridge' && !regions && !vessel && subject?.kind === '食物' && !items.some(item => item.source === '包装文字')) {
     const [local] = normalizeIngredients([subject])
     if (local && items[0]?.name !== local.name) {
+      if ((items.length < 2 || (items.length === 2 && items[0].selected)) && !items.some(item => item.name === local.name)) {
+        items.unshift({ ...local, source: '本机识别', selected: false })
+      }
       for (const item of items) item.selected = false
-      if (!items.some(item => item.name === local.name)) items.unshift({ ...local, source: '本机识别', selected: false })
     }
   }
   return { items, failed }

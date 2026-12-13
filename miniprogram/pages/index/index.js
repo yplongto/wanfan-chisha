@@ -4,6 +4,7 @@ const { shoppingPlatformTargets } = require('../../config')
 const rooms = require('../../utils/room-client')
 const api = require('../../utils/backend-client')
 const mediaSync = require('../../utils/media-sync')
+const { captureModeData, captureModeControls } = require('../../utils/capture-mode')
 const review = require('../../utils/photo-review')
 const { fridgeData, fridgeDraft, fridgeControls, readFridgeText } = require('../../utils/fridge')
 const { plannerData, plannerControls } = require('../../utils/planner-controls')
@@ -137,6 +138,14 @@ const legacySampleIds = new Set(['sample-tomato', 'sample-lettuce'])
 const emptyDraft = () => ({ title: '', remark: '', notes: '', ingredients: [] })
 const emptyQuote = () => ({ provider: '', goods: '', fee: '', url: '' })
 
+async function readSubject(path) {
+  try { return await review.subject(path) } catch (_) { return null }
+}
+
+async function readViews(path, regions) {
+  try { return await review.makeViews(path, regions) } catch (_) { return [] }
+}
+
 function toast(title) {
   wx.showToast({ title, icon: 'none', duration: 2400 })
 }
@@ -228,6 +237,7 @@ function displayDish(dish, index) {
 }
 
 Page({
+  ...captureModeControls,
   ...plannerControls,
   ...fridgeControls,
   ...shoppingControls,
@@ -236,6 +246,7 @@ Page({
   ...fullstackControls,
 
   data: {
+    ...captureModeData,
     ...plannerData,
     ...fridgeData,
     ...shoppingControlsData,
@@ -286,6 +297,8 @@ Page({
     editorMode: 'text',
     cameraDenied: false,
     processingPhoto: false,
+    subject: null,
+    dishPicks: [],
     draft: emptyDraft(),
     photo: '',
     photoRef: '',
@@ -752,6 +765,7 @@ Page({
     if (this.data.fridgeStatus !== 'ready') return toast('冰箱同步完成后再添加食材。')
     if (!this.canEditFridge()) return
     const { todayKey } = this.data
+    this.releaseCapture()
     this.setData({
       ...fridgeDraft, editor: true, editorTarget: 'fridge', editorMode: 'text', swipeOpen: '',
       fridgeStoredDate: todayKey, fridgeDateLabel: this.fridgeDateLabel(todayKey, todayKey)
@@ -760,8 +774,9 @@ Page({
 
   openAddDish(event) {
     if (!this.requireMenuEditor()) return
-    if (this.data.roomBusy || this.data.deletingDish || this.data.planSaving) return
+    if (this.data.saving || this.data.fridgeBusy || this.data.roomBusy || this.data.deletingDish || this.data.planSaving) return
     const { menuOnly, photo, planner } = event?.currentTarget.dataset || {}
+    this.releaseCapture()
     this.editorRoomCode = this.data.room ? this.data.room.code : ''
     this.setData({
       editor: true,
@@ -795,12 +810,13 @@ Page({
     }
     if (this.data.swipeOpen) this.setData({ swipeOpen: '' })
     if (!this.requireMenuEditor()) return
-    if (this.data.roomBusy || this.data.planSaving || this.data.saving || this.data.deletingDish) return
+    if (this.data.roomBusy || this.data.planSaving || this.data.saving || this.data.fridgeBusy || this.data.deletingDish) return
     const isRecipes = list === 'library'
     const { room } = this.data
     const source = isRecipes ? (room ? room.recipes || [] : this.local.dishes) : this.activeMenuDishes()
     const dish = source.find(item => item.id === dishId)
     if (!dish) return
+    this.releaseCapture()
     this.editingDishVersion = dish.version
     this.editorRoomCode = room ? room.code : ''
     const photoRef = mediaSync.isMediaRef(dish.photo) ? dish.photo : ''
@@ -850,10 +866,21 @@ Page({
   },
 
   async saveFridgeCapture() {
-    if (this.captureSelection || !this.requireMenuEditor() || !this.canEditFridge()) return
+    if (this.captureSelection || this.fridgeCommit || !this.requireMenuEditor() || !this.canEditFridge()) return
+    const commit = this.fridgeCommit = {}
+    try {
+      await this.persistFridgeCapture()
+    } finally {
+      if (this.fridgeCommit === commit) this.fridgeCommit = null
+    }
+  },
+
+  async persistFridgeCapture() {
     const scope = this.fridgeScope
+    const draft = this.captureDraft
+    const current = () => this.fridgeScope === scope && this.captureDraft === draft
     if (this.data.editingFridgeName) {
-      if (await this.saveEditedFridgeItem() && this.fridgeScope === scope) {
+      if (await this.saveEditedFridgeItem() && current()) {
         this.releaseCapture(true)
         this.closeEditor()
         toast('已保存食材修改')
@@ -878,7 +905,7 @@ Page({
       })
     }
     const { fridgePhotoRef, fridgePhoto, fridgeRemark } = this.data
-    if (await this.addFridgeItems(merged, fridgePhotoRef || fridgePhoto, fridgeRemark) && this.fridgeScope === scope) {
+    if (await this.addFridgeItems(merged, fridgePhotoRef || fridgePhoto, fridgeRemark) && current()) {
       this.releaseCapture(true)
       this.closeEditor()
       toast('已放入冰箱')
@@ -886,8 +913,7 @@ Page({
   },
 
   closeEditor() {
-    const { saving, analyzing, fridgeBusy, processingPhoto } = this.data
-    if (saving || (analyzing || fridgeBusy) && !processingPhoto) return
+    if (this.data.saving || this.data.fridgeBusy) return
     this.releaseCapture()
     const { todayKey, editorTarget, editingFridgeName } = this.data
     this.setData({
@@ -974,6 +1000,7 @@ Page({
   },
 
   captureWithCamera() {
+    if (this.data.cameraDenied) return this.choosePhoto(['camera'])
     this.captureImage(({ success, fail }) => wx.createCameraContext().takePhoto({
       quality: 'high',
       success: ({ tempImagePath }) => success(tempImagePath),
@@ -991,41 +1018,56 @@ Page({
     }))
   },
 
-  captureImage(select) {
+  captureImage(select, onlineChoice = this.data.photoOnline, previous) {
     const fridge = this.data.editorTarget === 'fridge'
     if (!this.data.editor || this.captureSelection || this.data.saving || this.data.analyzing || (fridge && !this.canEditFridge())) return
     const selection = this.captureSelection = {}
     const message = fridge ? 'fridgeMessage' : 'editorMessage'
-    select({
-      success: async photo => {
-        if (this.captureSelection !== selection || this.data.saving || this.data.analyzing || (fridge && this.data.fridgeBusy)) {
+    const callbacks = {
+      success: photo => {
+        if (this.captureSelection !== selection || this.data.saving || (fridge && this.data.fridgeBusy)) {
           if (this.captureSelection === selection) this.captureSelection = null
-          return mediaSync.removeTempFile(photo)
+          if (photo !== this.captureDraft?.path) mediaSync.removeTempFile(photo)
+          return
         }
-        this.releaseCapture()
+        this.captureSelection = null
         if (!photo) return
-        this.captureDraft = { path: photo }
+        this.releaseCapture(false, photo)
+        const online = !!onlineChoice && api.isConfigured()
+        const draft = this.captureDraft = { path: photo, local: !online, started: Date.now() }
+        this.setData({ localPhoto: !online, hasOriginal: false, photoTiming: '' })
         this.setData(fridge
           ? { fridgePhoto: photo, fridgePhotoRef: '', scanCount: 0, scanRecipes: [], scanMore: false, fridgeCandidates: [], fridgeIdentified: false, fridgeMessage: '' }
           : { photo, photoRef: '', editorMessage: '' })
-        const draft = this.captureDraft
-        if (!api.isConfigured()) {
-          draft.subject = await review.subject(photo)
-          if (draft === this.captureDraft) this.setData({ subject: draft.subject })
-          return
-        }
-        this.setData(fridge ? { processingPhoto: true } : { processingPhoto: true, analyzing: true, editorMessage: '正在提取并识别主体…' })
-        try {
-          if (fridge) return await this.identifyFridgePhoto()
-          await this.cutoutCapture(photo)
-          if (this.captureDraft === draft) this.setData({ editorMessage: '' })
-        } catch (error) {
-          if (this.captureDraft !== draft) return
-          draft.subject = await review.subject(photo)
-          if (this.captureDraft === draft) this.setData({ subject: draft.subject, editorMessage: error.message })
-        } finally {
-          if (this.captureDraft === draft) this.setData({ analyzing: false, processingPhoto: false })
-        }
+        const findFood = online && fridge && !this.data.editingFridgeName
+        return this.runPhotoScan(true, async current => {
+          const local = previous?.path === photo && previous.localRead || readSubject(photo)
+          draft.localRead = local
+          if (!current()) return
+          if (findFood) draft.full = readViews(photo, false)
+          if (online) this.cutoutCapture(photo).catch(error => {
+            if (draft === this.captureDraft && !this.data[message] && !this.data.fridgeBusy && !this.data.saving) {
+              this.setData({ [message]: error.message || '照片上传失败，保存时可重试。' })
+            }
+          })
+          const subject = await local
+          if (!current()) return
+          const seconds = previous?.seconds || ((Date.now() - draft.started) / 1000).toFixed(1)
+          draft.seconds = seconds
+          this.setData({ photoTiming: subject ? '本机识别 · ' + seconds + ' 秒'
+            : online ? '' : '本机未看清，可手动填写或联网识别' })
+          if (subject) {
+            draft.subject = subject
+            const alternatives = fridge && !online && subject.kind === '食物'
+              ? this.localFoodAlternatives(subject.name) : []
+            this.setData({ subject: alternatives.length ? { ...subject, alternatives } : subject })
+            if (subject.kind !== '食物') return
+          } else if (online) {
+            draft.checkCover = true
+            this.checkCaptureCover(draft)
+          }
+          if (findFood) await this.scanFridgePhoto(false, current)
+        })
       },
       fail: error => {
         if (this.captureSelection !== selection) return
@@ -1033,7 +1075,8 @@ Page({
         if (error === 'CAMERA_ERROR') this.onCameraError()
         else if (error) this.setData({ [message]: error })
       }
-    })
+    }
+    try { return select(callbacks) } catch (_) { callbacks.fail('无法打开相机或相册，请检查微信权限。') }
   },
 
   selectImage({ success, fail, sourceType = ['album', 'camera'], original = false }) {
@@ -1043,7 +1086,7 @@ Page({
       sourceType,
       sizeType: [original ? 'original' : 'compressed'],
       success: result => {
-        const photo = result.tempFiles[0]
+        const photo = result.tempFiles?.[0]
         if (!photo) return fail('')
         if (!original && photo.size > 6 * 1024 * 1024) {
           mediaSync.removeTempFile(photo.tempFilePath)
@@ -1076,54 +1119,155 @@ Page({
     return [...dishes, ...recipeLibrary, ...fridgeItems].some(item => item && (item.photoRef === ref || item.photo === ref))
   },
 
-  releaseCapture(keep = false) {
+  // A scan can expire or be superseded while the same photo is still uploading.
+  async runPhotoScan(automatic, work) {
+    if (this.photoScan) return
+    const draft = this.captureDraft || (this.captureDraft = {})
+    const scope = this.fridgeScope
+    const scan = this.photoScan = { automatic }
+    const current = () => scan === this.photoScan && draft === this.captureDraft &&
+      (this.data.editorTarget !== 'fridge' || scope === this.fridgeScope)
+    const stopped = new Promise(resolve => { scan.stop = resolve })
+    if (automatic) scan.timer = setTimeout(() => {
+      if (this.photoScan !== scan) return
+      this.stopPhotoScan()
+      if (!this.data.subject) this.setData({ photoTiming: '识别超时，可手动填写或重试' })
+    }, 5000)
+    else draft.checkCover = false
+    this.setData({ processingPhoto: true })
+    try {
+      await Promise.race([work(current), stopped])
+    } finally {
+      if (this.photoScan === scan) this.stopPhotoScan(true)
+    }
+  },
+
+  stopPhotoScan(finished = false) {
+    if (!finished && this.captureDraft) {
+      this.captureDraft.checkCover = false
+      this.captureDraft.full = null
+    }
+    const scan = this.photoScan
+    if (!scan) return
+    this.photoScan = null
+    if (scan.automatic) clearTimeout(scan.timer)
+    scan.stop()
+    this.setData({ processingPhoto: false })
+  },
+
+  releaseCapture(keep = false, nextPath = '') {
+    this.stopPhotoScan()
+    if (!nextPath && this.data.photoOnline) this.setData({ photoOnline: false })
+    if (this.data.localPhoto || this.data.photoTiming || this.data.hasOriginal) {
+      this.setData({ localPhoto: false, hasOriginal: false, photoTiming: '' })
+    }
     if (this.data.subject || this.data.dishPicks?.length) this.setData({ subject: null, dishPicks: [] })
     this.captureSelection = null
     const draft = this.captureDraft
     this.captureDraft = null
     if (!draft) return
-    mediaSync.removeTempFile(draft.path)
+    draft.keep = keep
+    if (draft.path && draft.path !== nextPath) mediaSync.removeTempFile(draft.path)
     if (keep) return
     if (draft.ref && !this.isMediaRefInUse(draft.ref)) mediaSync.evictMediaCache(draft.ref)
-    if (draft.saved) wx.getFileSystemManager().unlink({ filePath: draft.saved, fail() {} })
+    if (draft.saved && draft.saved !== nextPath) wx.getFileSystemManager().unlink({ filePath: draft.saved, fail() {} })
   },
 
-  async cutoutCapture(photo) {
+  async checkCaptureCover(draft) {
+    if (!draft.checkCover || !draft.preview || draft.preview === draft.path) return
+    const subject = await readSubject(draft.preview)
+    if (!subject || this.captureDraft !== draft || !draft.checkCover) return
+    draft.subject = subject
+    this.setData({ subject })
+    if (subject.kind !== '食物' && this.data.editorTarget === 'fridge') {
+      this.stopPhotoScan()
+      this.hideFridgeGuesses()
+    }
+  },
+
+  cutoutCapture(photo) {
+    const draft = this.captureDraft
+    if (draft.upload) return draft.upload
     const fridge = this.data.editorTarget === 'fridge'
     const pathKey = fridge ? 'fridgePhoto' : 'photo'
     const refKey = fridge ? 'fridgePhotoRef' : 'photoRef'
-    const draft = this.captureDraft || (this.captureDraft = {})
-    if (draft.path === photo && !draft.views && !this.data.editingFridgeName) {
-      draft.views = await review.makeViews(photo).catch(() => [])
-      if (draft !== this.captureDraft) return ''
-    }
-    const ref = await mediaSync.preparePhotoForSync(photo, true)
-    if (!mediaSync.isMediaRef(ref)) throw new Error('请拍照或从相册选择照片。')
-    if (draft === this.captureDraft) {
-      draft.ref = ref
-      mediaSync.removeTempFile(draft.path)
-      draft.path = ''
-      const preview = await mediaSync.resolveMediaRef(ref).catch(() => '')
-      if (draft === this.captureDraft) {
-        this.setData({ [pathKey]: preview, [refKey]: ref })
-        if (!this.data.editingFridgeName && this.data.processingPhoto) {
-          draft.subject = await review.subject(preview)
-          if (draft !== this.captureDraft) return ''
-          this.setData({ subject: draft.subject })
-        }
-        return ref
+    const unused = ref => !draft.keep && this.captureDraft?.ref !== ref && !this.isMediaRefInUse(ref)
+    const upload = async () => {
+      const ref = await mediaSync.preparePhotoForSync(photo, true, {
+        views: draft.full || draft.views, current: () => draft === this.captureDraft
+      })
+      if (!mediaSync.isMediaRef(ref)) throw new Error('照片上传失败，请重试或移除照片。')
+      if (draft !== this.captureDraft) {
+        if (unused(ref)) mediaSync.evictMediaCache(ref)
+        return ''
       }
+      draft.ref = ref
+      this.setData({ [refKey]: ref })
+      // Saving needs the durable reference, never a successful preview download.
+      Promise.resolve().then(() => mediaSync.resolveMediaRef(ref)).then(preview => {
+        if (draft !== this.captureDraft) {
+          if (preview && unused(ref)) mediaSync.evictMediaCache(ref)
+        } else if (preview) {
+          draft.preview = preview
+          this.setData({ [pathKey]: preview, hasOriginal: !!draft.path && draft.path !== preview })
+          this.checkCaptureCover(draft)
+        }
+      }).catch(() => {})
+      return ref
     }
-    if (ref !== this.captureDraft?.ref && !this.isMediaRefInUse(ref)) mediaSync.evictMediaCache(ref)
-    return ''
+    draft.upload = upload().catch(error => {
+      draft.upload = null
+      throw error
+    })
+    return draft.upload
+  },
+
+  async analyzeCapture(mode, regions, current) {
+    const draft = this.captureDraft
+    const fridge = mode === 'fridge'
+    const photo = fridge ? this.data.fridgePhoto : this.data.photo
+    const existing = fridge ? this.data.fridgePhotoRef : this.data.photoRef
+    const path = draft.path || (!existing && photo)
+    if (path && !draft.views?.[0]) {
+      if (!draft.full) draft.full = readViews(path, false)
+      const views = await draft.full
+      if (!current()) return
+      draft.views = views
+      draft.full = null
+    }
+    if (regions && draft.views?.length !== 3) {
+      const views = path ? await readViews(path, true) : []
+      if (!current()) return
+      if (views.length !== 3) {
+        this.setData({ scanMore: false, fridgeMessage: '这张照片无法分区，已保留原有结果。' })
+        return
+      }
+      draft.views = views
+    }
+    let ref = existing || draft.ref || ''
+    if (!draft.views?.[0] && !ref) {
+      if (this.photoScan.automatic && !draft.upload && draft.path) throw new Error('暂时无法识别照片，可以手动输入。')
+      ref = await this.cutoutCapture(photo)
+      if (!ref || !current()) return
+    }
+    return review.analyze(draft, ref, mode, '', regions, current)
   },
 
   async saveCapturePhoto(photo) {
-    if (api.isConfigured() && this.captureDraft?.path === photo) return this.cutoutCapture(photo)
     const draft = this.captureDraft
+    const fridge = this.data.editorTarget === 'fridge'
+    const shared = fridge ? this.usesCloudFridge() : this.data.editorTarget !== 'planner' && this.data.room
+    if (draft?.local && shared) {
+      throw new Error('云端保存需要联网附图，请点「联网抠图识别」或移除照片后保存。')
+    }
+    const online = !draft?.local && !!(draft?.path || shared) && api.isConfigured()
+    if (draft?.path === photo && (draft.upload || online)) return this.cutoutCapture(photo)
     const key = this.data.editorTarget === 'fridge' ? 'fridgePhoto' : 'photo'
-    const saved = await mediaSync.savePhoto(photo, api.isConfigured())
-    if (draft?.path === photo && saved !== photo) {
+    const saved = await mediaSync.savePhoto(photo, online)
+    if (!saved || (draft?.path === photo && saved === photo) || /^(?:wxfile:\/\/tmp[_/]|https?:\/\/tmp\/|\/tmp\/)/.test(saved)) {
+      throw new Error('无法保存照片，请重试或移除照片。')
+    }
+    if (draft?.path === photo) {
       mediaSync.removeTempFile(photo)
       draft.path = ''
       draft.saved = saved
@@ -1154,8 +1298,10 @@ Page({
 
   dismissSubject() {
     if (this.data.fridgeBusy || this.data.analyzing || this.data.saving) return
+    this.stopPhotoScan()
     if (this.captureDraft) {
       this.captureDraft.subject = null
+      this.captureDraft.localRead = Promise.resolve(null)
       this.captureDraft.primary = null
     }
     this.setData({ subject: null })
@@ -1177,62 +1323,53 @@ Page({
     this.setData({ 'draft.ingredients': next, dishPicks: dishPicks.filter(x => x !== row), editorMessage: '' })
   },
 
-  async analyzeDraft() {
-    if (this.data.analyzing || this.data.saving) return
+  analyzeDraft() {
+    if (this.photoScan || this.data.saving || this.data.editorTarget === 'fridge') return
     const { photo, photoRef, draft } = this.data
     const source = photoRef || photo
     const text = [draft.title.trim(), draft.notes.trim()].filter(Boolean).join('\n')
     if (!text && !source) return this.setData({ editorMessage: '先填写菜名、食材说明或添加照片。' })
-    this.setData({ analyzing: true, editorMessage: '' })
-    let session = this.captureDraft
-    try {
-      let ingredients = []
-      let message = ''
-      if (source && !api.isConfigured()) {
-        message = '拍照识别需要云端服务，已尝试从填写的文字提取食材。'
-      } else if (source) {
-        try {
-          const ready = mediaSync.isMediaRef(source)
-          const pending = ready ? source : this.cutoutCapture(source)
-          session = this.captureDraft
-          const ref = await pending
-          if (!ref || session !== this.captureDraft) return
-          // Do not send dish titles as OCR evidence. Photo guesses are opt-in.
-          const result = await review.analyze(session, ref, 'recipe', '', false, () => session === this.captureDraft)
-          if (!result || session !== this.captureDraft) return
-          const known = new Set(draft.ingredients.map(x => x.name.trim()))
-          const dishPicks = result.items.filter(row => !known.has(row.name) && review.describe(row.name).kind !== '生活用品')
-          this.setData({ dishPicks })
-          if (dishPicks.length || result.items.length || session?.subject && !text) {
-            this.setData({ editorMessage: dishPicks.length || (session?.subject && session.subject.kind !== '食物') ? '' : '没有新的食材候选。' })
-            return
-          }
-        } catch (error) {
-          if (session !== this.captureDraft) return
-          message = error.message || '照片识别暂时不可用，可手动编辑食材。'
-        }
-      }
-      if (!ingredients.length && text) {
-        const listed = analyzeText(draft.notes)
-        ingredients = listed.length >= 2 || (listed.length && /^(?:食材|配料|用料)/.test(draft.notes.trim()))
-          ? listed
-          : analyzeText(text)
-      }
-      const existing = draft.ingredients.filter(item => item.name.trim())
-      const names = new Set(existing.map(item => item.name.trim()))
-      const added = ingredients.filter(item => !names.has(item.name.trim()))
-      if (ingredients.length) {
-        const merged = [...existing, ...added].slice(0, 40)
-        this.setData({
-          'draft.ingredients': merged.map(item => ({ ...item, rowId: item.rowId || id(), amount: item.amount ?? '' })),
-          editorMessage: message || (added.length ? '请确认识别结果和用量。' : '识别结果已在食材清单里。')
-        })
-      } else {
-        this.setData({ editorMessage: message || '没能识别到食材，可以直接添加。' })
-      }
-    } finally {
-      if (session === this.captureDraft) this.setData({ analyzing: false })
+    this.setData({ editorMessage: '' })
+    if (!source || this.captureDraft?.local || !api.isConfigured()) {
+      return this.analyzeDraftText(text, source ? '拍照识别需要云端服务，已尝试从填写的文字提取食材。' : '')
     }
+    const original = JSON.stringify(draft)
+    return this.runPhotoScan(false, async current => {
+      let message = ''
+      try {
+        // Only explicit picks can add a photo suggestion to the dish.
+        const result = await this.analyzeCapture('recipe', false, current)
+        if (!result || !current()) return
+        const known = new Set(this.data.draft.ingredients.map(x => x.name.trim()))
+        const dishPicks = result.items.filter(row => !known.has(row.name) && review.describe(row.name).kind !== '生活用品')
+        this.setData({ dishPicks })
+        const subject = this.captureDraft.subject
+        if (result.items.length || result.hint || subject && !text) {
+          this.setData({ editorMessage: result.hint || (dishPicks.length || (subject && subject.kind !== '食物') ? '' : '没有新的食材候选。') })
+          return
+        }
+      } catch (error) {
+        if (!current()) return
+        message = error.message || '照片识别暂时不可用，可手动编辑食材。'
+      }
+      if (original === JSON.stringify(this.data.draft)) this.analyzeDraftText(text, message)
+    })
+  },
+
+  analyzeDraftText(text, message) {
+    const { draft } = this.data
+    const listed = analyzeText(draft.notes)
+    const ingredients = listed.length >= 2 || (listed.length && /^(?:食材|配料|用料)/.test(draft.notes.trim()))
+      ? listed
+      : analyzeText(text)
+    if (!ingredients.length) return this.setData({ editorMessage: message || '没能识别到食材，可以直接添加。' })
+    const existing = draft.ingredients.filter(item => item.name.trim())
+    const names = new Set(existing.map(item => item.name.trim()))
+    const added = ingredients.filter(item => !names.has(item.name.trim()))
+    this.setData({
+      'draft.ingredients': [...existing, ...added].slice(0, 40).map(item => ({ ...item, rowId: item.rowId || id(), amount: item.amount ?? '' })),
+      editorMessage: message || (added.length ? '请确认识别结果和用量。' : '识别结果已在食材清单里。')
+    })
   },
 
   async saveDish() {
@@ -1293,15 +1430,18 @@ Page({
       }
       return next
     }
+    const session = this.captureDraft
+    this.stopPhotoScan()
     this.setData({ saving: true, editorMessage: '' })
     try {
       if (!photoRef && photo) savedPhoto = await this.saveCapturePhoto(photo)
+      if (session !== this.captureDraft) return
       const isEditing = Boolean(editingDishId)
       if (isPlanner) {
         const dish = displayDish(makeDish(null), 0)
         if (mediaSync.isMediaRef(savedPhoto)) {
           dish.photoRef = savedPhoto
-          dish.photo = await mediaSync.resolveMediaRef(savedPhoto).catch(() => photo)
+          dish.photo = mediaSync.getCachedPath(savedPhoto)
         }
         if (!this.addCustomPlanDish(dish)) return
       } else if (room) {
@@ -1321,6 +1461,7 @@ Page({
         if (!(isRecipes ? this.saveLocal({ dishes: nextList }) : this.saveDayMenu(nextList))) return
         this.applyDishes(this.activeMenuDishes())
       }
+      if (session !== this.captureDraft) return
       this.releaseCapture(true)
       this.setData({
         editor: false,
@@ -1333,7 +1474,7 @@ Page({
       })
       toast(isEditing ? '已保存修改' : isRecipes ? '已添加到拿手菜单' : isPlanner ? '已添加到 5 日计划' : '已加入菜单')
     } catch (error) {
-      this.setData({ editorMessage: error.message || '保存失败，请稍后重试。' })
+      if (session === this.captureDraft) this.setData({ editorMessage: error.message || '保存失败，请稍后重试。' })
     } finally {
       this.setData({ saving: false })
     }

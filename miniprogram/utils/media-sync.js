@@ -111,7 +111,7 @@ const isMediaRef = v => typeof v === 'string' && /^collab-media:\/\/(?:m_[a-f0-9
 const matchIngredientMediaRef = name => prefix + 'ing_' + (keywords.find(([word]) => String(name).includes(word))?.[1] || 'default')
 const cachePath = (ref, ext) => `${wx.env.USER_DATA_PATH}/${ref.startsWith(prefix + 'ing_') ? 'cm3d_' : 'cm_'}${ref.slice(prefix.length)}.${ext}`
 const singleLimit = 76000
-const chunkLength = 56000
+const chunkLength = 74000
 const maxCacheCount = 36
 const isTempFile = path => /^(?:wxfile:\/\/tmp[_/]|https?:\/\/tmp\/|\/tmp\/)/.test(path)
 
@@ -166,10 +166,13 @@ function getCachedPath(ref) {
 // Serialise canvas work when a shared album is hydrated all at once.
 let matteQueue = Promise.resolve()
 function polish(path) {
+  const until = Date.now() + 1600
   const task = matteQueue.then(() => new Promise(resolve => {
+    const left = until - Date.now()
+    if (left <= 0) return resolve('')
     let done = false
     const finish = value => { done = true; clearTimeout(timer); resolve(value) }
-    const timer = setTimeout(() => finish(''), 4000)
+    const timer = setTimeout(() => finish(''), left)
     try {
       require('../vision/matte.js', mod => {
         if (!done) Promise.resolve().then(() => mod.refine(path)).then(finish, () => finish(''))
@@ -203,8 +206,9 @@ async function encodeJpeg(src, keepSmaller) {
   const canvas = wx.createOffscreenCanvas({ type: '2d' })
   const image = canvas.createImage()
   await new Promise((resolve, reject) => {
-    image.onload = resolve
-    image.onerror = reject
+    const timer = setTimeout(() => reject(new Error('图片解码超时')), 2000)
+    image.onload = () => { clearTimeout(timer); resolve() }
+    image.onerror = error => { clearTimeout(timer); reject(error) }
     image.src = src
   })
   for (const [width, quality] of [[800, 0.78], [640, 0.68]]) {
@@ -218,17 +222,28 @@ async function encodeJpeg(src, keepSmaller) {
   }
 }
 
-async function uploadMedia(payload) {
-  try {
-    return await api.uploadCollabMedia(payload)
-  } catch (error) {
-    if (error.status >= 400 && error.status < 500) throw error
-    await new Promise(resolve => setTimeout(resolve, 180))
-    return api.uploadCollabMedia(payload)
-  }
+// Late platform callbacks must not delay a save or leave a compressed copy.
+function compressPhoto(src, options, ms) {
+  return new Promise((resolve, reject) => {
+    let expired = false
+    const timer = setTimeout(() => { expired = true; reject(new Error('照片压缩超时')) }, ms)
+    const success = result => {
+      clearTimeout(timer)
+      if (!expired) resolve(result)
+      else if (result.tempFilePath !== src) removeTempFile(result.tempFilePath)
+    }
+    const fail = error => { clearTimeout(timer); reject(error) }
+    try { wx.compressImage({ src, ...options, success, fail }) } catch (error) { fail(error) }
+  })
 }
 
-async function uploadPhoto(photo, removeBg, maxSize) {
+async function uploadPhoto(photo, removeBg, maxSize, deadline, { views, current }) {
+  const uploadMedia = payload => {
+    if (current && !current()) throw new Error('已取消上传')
+    const left = deadline - Date.now()
+    if (left <= 0) throw new Error('照片上传超时，请重试。')
+    return api.uploadCollabMedia(payload, left)
+  }
   let data_base64 = ''
   const byteSize = data => Math.floor(data.replace(/=+$/, '').length * 3 / 4)
   const target = Math.min(maxSize, 460 * 1024)
@@ -238,15 +253,21 @@ async function uploadPhoto(photo, removeBg, maxSize) {
   }
   const read = path => wx.getFileSystemManager().readFileSync(path, 'base64')
   let useWidth = true
-  if (wx.compressImage) for (const [compressedWidth, quality] of [[960, 82], [800, 74], [680, 64]]) {
-    const compress = size => new Promise((success, fail) => wx.compressImage({ src: photo, quality, ...size, success, fail }))
+  // The cutout is at most 640 px. Keep the separate OCR view sharp and
+  // prefer a single gateway request for the cover instead of 2–4 chunks.
+  const sizes = removeBg ? [[680, 74], [620, 68]] : [[960, 82], [800, 74], [680, 64]]
+  // The original-frame OCR JPEG is already sized for one gateway request.
+  const full = views && (await views)?.[0]
+  if (full && full.length <= singleLimit) keepSmaller(full)
+  if (wx.compressImage && !data_base64) for (const [compressedWidth, quality] of sizes) {
+    const compress = size => compressPhoto(photo, { quality, ...size }, 1000)
     try {
       const { tempFilePath } = await (useWidth ? compress({ compressedWidth }).catch(() => {
         useWidth = false
         return compress()
       }) : compress())
       try {
-        if (keepSmaller(read(tempFilePath))) break
+        if (keepSmaller(read(tempFilePath)) && (!removeBg || data_base64.length <= singleLimit)) break
       } finally {
         if (tempFilePath !== photo) removeTempFile(tempFilePath)
       }
@@ -277,20 +298,24 @@ async function uploadPhoto(photo, removeBg, maxSize) {
   }
   const { ref, mime: outMime, data_base64: outData } = result || {}
   if (!isMediaRef(ref) || !ref.startsWith(prefix + 'm_')) throw new Error('服务未返回有效的照片引用。')
-  try {
-    if (outData) await cachePhoto(ref, outData, outMime)
-    else if (!removeBg) await cachePhoto(ref, data_base64, mime)
-  } catch (_) {}
+  // Save the remote reference immediately. All previews share one local
+  // refinement job and can keep showing the original until it finishes.
+  if ((outData || !removeBg) && !pending.has(ref) && !getCachedPath(ref)) {
+    pending.set(ref, cachePhoto(ref, outData || data_base64, outData ? outMime : mime)
+      .catch(() => '').finally(() => pending.delete(ref)))
+  }
   return ref
 }
 
-async function preparePhotoForSync(photo, remoteEnabled, { removeBg = true } = {}) {
+async function preparePhotoForSync(photo, remoteEnabled, options = {}) {
+  const { removeBg = true } = options
   if (!photo) return ''
   if (!remoteEnabled || !api.isConfigured() || (!isTempFile(photo) && /^(?:\/assets\/|collab-media:\/\/|cloud:\/\/|https?:\/\/)/.test(photo))) return photo
   try {
-    return await uploadPhoto(photo, removeBg, 520 * 1024).catch(error => {
+    const deadline = Date.now() + 8000
+    return await uploadPhoto(photo, removeBg, 520 * 1024, deadline, options).catch(error => {
       if (error.status !== 422 || !/320\s*KB|1 到 12/.test(error.message)) throw error
-      return uploadPhoto(photo, removeBg, 320 * 1024)
+      return uploadPhoto(photo, removeBg, 320 * 1024, deadline, options)
     })
   } catch (error) {
     throw new Error('照片上传失败：' + (error.message || '请换一张照片后重试。'))
@@ -300,8 +325,20 @@ async function preparePhotoForSync(photo, remoteEnabled, { removeBg = true } = {
 async function savePhoto(photo, remoteEnabled, options) {
   const path = await preparePhotoForSync(photo, remoteEnabled, options)
   if (remoteEnabled || !isTempFile(path)) return path
-  return new Promise((success, fail) => wx.getFileSystemManager().saveFile({ tempFilePath: path, success, fail }))
-    .then(result => result.savedFilePath, () => { throw new Error('无法保存照片，请重试。') })
+  let source = path
+  try {
+    if (wx.compressImage) {
+      const result = await compressPhoto(path, { compressedWidth: 960, quality: 80 }, 1800).catch(() => null)
+      if (isTempFile(result?.tempFilePath)) source = result.tempFilePath
+    }
+    const file = await new Promise((success, fail) =>
+      wx.getFileSystemManager().saveFile({ tempFilePath: source, success, fail }))
+    return file.savedFilePath
+  } catch (_) {
+    throw new Error('无法保存照片，请检查本机空间或移除照片后重试。')
+  } finally {
+    if (source !== path) removeTempFile(source)
+  }
 }
 
 async function resolveMediaRef(ref) {

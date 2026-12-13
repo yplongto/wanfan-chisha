@@ -8,11 +8,16 @@ const ref = 'collab-media://m_0123456789abcdef'
 global.Page = page => { global.example = page }
 require('../miniprogram/pages/index/index')
 function makePage() {
-  return { ...example, data:{...example.data,editor:true,editorTarget:'fridge',fridgePhotoRef:ref},
+  return { ...example, data:{...example.data,editor:true,photoOnline:true,editorTarget:'fridge',fridgePhotoRef:ref},
     captureDraft:{views:['full','left','right']}, setData(p){Object.assign(this.data,p)},
     canEditActiveMenu:()=>true,requireMenuEditor:()=>true }
 }
 const event = (index,field,value) => ({currentTarget:{dataset:{index,field}},detail:{value}})
+test('an inference deadline never triggers a second request against the saved cover', async t => {
+  const ask = t.mock.method(api, 'analyzeCollabPhoto', async () => { throw Error('后端请求超时。') })
+  await assert.rejects(review.analyze({views:['full']},ref,'fridge','',false,()=>true), /超时/)
+  assert.equal(ask.mock.callCount(),1)
+})
 test('OCR details survive a duplicate crop without adding weights', () => {
   const [row] = review.summarize([label,label,fruit])
   assert.equal(row.amount,340)
@@ -35,7 +40,7 @@ test('fallback to media ID, ignore cancelled requests', async () => {
   assert.equal(await review.analyze({views:['full']},ref,'fridge','',false,()=>false),null)
   assert.equal(asked.length,3)
 })
-test('two additional serial requests, edited amount retained on partial failure, only selected saved',async()=>{
+test('two additional requests, edited amount retained on partial failure, only selected saved',async()=>{
   api.isConfigured=()=>true
   const calls=[]
   api.analyzeCollabPhoto=async body=>{
@@ -81,6 +86,9 @@ test('canvas encodes full frame and overlapping views below the gateway limit',a
     assert.ok(views.every(v=>v.length<=76000))
     assert.deepEqual(calls[0],[0,0,width,height])
     assert.ok(calls.at(-1)[width>height?0:1]>0)
+    calls.length=0
+    assert.deepEqual(await review.makeViews('tmp', false), [views[0]])
+    assert.deepEqual(calls, [[0,0,width,height],[0,0,width,height]])
   }
 })
 
@@ -258,4 +266,111 @@ test('a correction replaces a lookalike, clears the guessed unit and survives an
   p.correctFridgeCandidate({currentTarget:{dataset:{index:0,name:'番茄'}}})
   await p.identifyFridgePhoto()
   assert.deepEqual(p.data.fridgeCandidates.map(r=>[r.name,r.unit,r.selected]),[['番茄','',true]])
+})
+
+function visual(scores) {
+  return {engine:'mobileclip',ingredients:Object.entries(scores).map(([name,confidence])=>({name,confidence}))}
+}
+
+test('one full frame request without a cover, no retry on empty results even with a cover',async t=>{
+  const calls=[]
+  t.mock.method(api,'analyzeCollabPhoto',async body=>{
+    calls.push(body)
+    return {engine:'fallback',ingredients:[]}
+  })
+  for (const cover of ['', ref]) {
+    const out=await review.analyze({views:['full']},cover,'fridge','',false,()=>true)
+    assert.deepEqual(out.items,[])
+  }
+  assert.deepEqual(calls.map(r=>r.data_base64),['full','full'])
+  assert.ok(calls.every(r=>!('media_id' in r)))
+})
+
+test('a failed full frame without a cover returns the original error for a later retry',async t=>{
+  const ask=t.mock.method(api,'analyzeCollabPhoto',async()=>{throw Error('offline')})
+  await assert.rejects(review.analyze({views:['full']},'','fridge','',false,()=>true),/offline/)
+  await assert.rejects(review.analyze({},'','fridge','',false,()=>true),/照片/)
+  assert.equal(ask.mock.callCount(),1)
+})
+
+test('a cover completed during a failed full frame can be used for recovery',async t=>{
+  const draft={views:['full']}
+  const ask=t.mock.method(api,'analyzeCollabPhoto',async body=>{
+    if (body.data_base64) {
+      draft.ref=ref
+      throw Error('full frame failed')
+    }
+    assert.equal(body.media_id,ref.split('//')[1])
+    return label
+  })
+  const out=await review.analyze(draft,'','fridge','',false,()=>true)
+  assert.equal(out.items[0].amount,340)
+  assert.equal(ask.mock.callCount(),2)
+})
+
+test('regional requests overlap, reuse the full frame and preserve distinct ingredients',async t=>{
+  const draft={views:['full','left','right'],primary:visual({番茄:.32,鸡蛋:.26})}
+  let finishLeft
+  const left=new Promise(resolve=>{finishLeft=resolve})
+  const calls=[]
+  t.mock.method(api,'analyzeCollabPhoto',body=>{
+    calls.push(body.data_base64)
+    return body.data_base64==='left'?left:Promise.resolve(visual({牛肉:.29,青椒:.27}))
+  })
+  const pending=review.analyze(draft,'','fridge','',true,()=>true)
+  await Promise.resolve()
+  const started=calls.slice()
+  finishLeft(visual({西兰花:.3}))
+  const {items,failed}=await pending
+  assert.deepEqual(started,['left','right'])
+  assert.deepEqual(new Set(items.map(x=>x.name)),new Set(['番茄','鸡蛋','西兰花','牛肉','青椒']))
+  assert.equal(failed,0)
+})
+
+test('overlapping views do not turn weak or competing matches into a selection',()=>{
+  const weak=visual({苹果:.20})
+  assert.equal(review.summarize([weak,weak])[0].selected,false)
+  const repeated=visual({苹果:.27})
+  const items=review.summarize([repeated,repeated,visual({番茄:.268})])
+  assert.deepEqual(items.map(x=>[x.name,x.selected]),[['苹果',false],['番茄',false]])
+})
+
+test('ambiguous produce keeps fresh alternatives without guessing a packaged product',async t=>{
+  const bag=visual({榨菜:.290,红薯:.280,土豆:.278,鸡精:.274,冬瓜:.270,宽粉:.265})
+  t.mock.method(api,'analyzeCollabPhoto',async()=>bag)
+  for (const subject of [null,{kind:'食物',name:'菠萝蜜'}]) {
+    const {items}=await review.analyze({views:['full'],subject},'','fridge','',false,()=>true)
+    assert.deepEqual(items.map(x=>[x.name,x.selected]),[['红薯',false],['土豆',false]])
+  }
+  assert.ok(review.summarize([bag,bag]).every(x=>!x.selected))
+  const mixed=visual({泡菜:.305,黄瓜:.28,青椒:.27,味精:.267})
+  assert.deepEqual(review.summarize([mixed]).map(x=>[x.name,x.selected]),[['黄瓜',false],['青椒',false]])
+})
+
+test('ambiguous drinks and container shapes require a label, OCR still wins',async t=>{
+  const cup=visual({豆浆:.282,酸奶:.279,冰淇淋:.264,炼乳:.263,调料罐:.248,保温杯:.248})
+  const bottle=visual({牛奶:.31,果汁:.30,水杯:.28})
+  for (const primary of [cup,bottle]) {
+    const result=await review.analyze({primary},'','fridge','',true,()=>true)
+    assert.deepEqual(result.items,[])
+    assert.match(result.hint,/容器/)
+  }
+  t.mock.method(api,'analyzeCollabPhoto',async()=>label)
+  const out=await review.analyze({primary:cup,views:['full','left','right']},'','fridge','',true,()=>true)
+  assert.deepEqual(out.items.map(x=>[x.name,x.amount,x.selected]),[['花生酱',340,true]])
+  assert.ok(!out.hint)
+  assert.ok(review.summarize([visual({饼干:.29,巧克力:.28,蛋糕:.27})]).length<=1)
+})
+
+test('a crop cannot supply the contents of an unlabelled container by appearance',async t=>{
+  const p=makePage()
+  p.captureDraft.subject={kind:'食物',name:'牛奶'}
+  t.mock.method(api,'isConfigured',()=>true)
+  t.mock.method(api,'analyzeCollabPhoto',async body=>body.data_base64==='full'
+    ?visual({果汁:.31,保温杯:.29}):visual({牛奶:.3}))
+  for (const event of [undefined,{currentTarget:{dataset:{scan:'regions'}}}]) {
+    await p.identifyFridgePhoto(event)
+    assert.deepEqual(p.data.fridgeCandidates,[])
+    assert.match(p.data.fridgeMessage,/容器/)
+  }
 })

@@ -7,6 +7,7 @@
     <view class="settings-profile-copy">
       <text class="settings-profile-name">{{signedIn ? (nickname || '设置昵称') : '访客'}}</text>
       <text class="settings-profile-meta">{{signedIn ? (1 + savedRooms.length) + ' 个菜单 · ' + recipeLibrary.length + ' 道拿手菜' : '登录后可使用共享菜单'}}</text>
+      <text class="settings-build">{{buildLabel}}</text>
     </view>
     <view wx:if="{{signedIn}}" class="settings-chevron" aria-hidden="true"></view>
   </button>

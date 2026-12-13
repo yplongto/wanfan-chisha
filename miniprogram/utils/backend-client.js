@@ -219,6 +219,16 @@ function checkHealth(force = false) {
 const get = (path, query) => request({ path: API + path, query })
 const post = (path, data, timeout) => request({ path: API + path, method: 'POST', data, timeout })
 
+// Some WeChat runtimes can deliver callbacks after the transport timeout.
+// Let the editor recover on time without launching another upload.
+function photoRequest(request, ms) {
+  let alarm
+  const deadline = new Promise((_, reject) => {
+    alarm = setTimeout(() => reject(new Error('照片处理超时，可重新尝试。')), ms)
+  })
+  return Promise.race([request, deadline]).finally(() => clearTimeout(alarm))
+}
+
 module.exports = {
   getApiBaseUrl,
   setApiBaseUrl,
@@ -246,7 +256,7 @@ module.exports = {
   batchAddFridge: items => post('/fridge/batch', { items }),
   patchFridgeItem: (itemId, payload) => request({ path: `${API}/fridge/${encodeURIComponent(itemId)}`, method: 'PATCH', data: payload }),
   collabRoom: payload => post('/collab/room', payload),
-  uploadCollabMedia: data => post('/collab/media', data, 15000),
-  analyzeCollabPhoto: payload => post('/collab/analyze-photo', payload, 15000),
+  uploadCollabMedia: (data, ms = 8000) => photoRequest(post('/collab/media', data, ms), ms),
+  analyzeCollabPhoto: payload => photoRequest(post('/collab/analyze-photo', payload, 4500), 4500),
   getCollabMedia: mediaId => get(`/collab/media/${encodeURIComponent(mediaId)}`)
 }

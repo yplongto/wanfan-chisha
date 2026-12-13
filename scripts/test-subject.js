@@ -3,8 +3,10 @@ const test = require('node:test')
 const mobile = require('../miniprogram/vision/mobile')
 
 let predictions
+let calls
 const infer = mobile.infer
 mobile.infer = pixels => {
+  calls++
   assert.equal(pixels.length, 160 * 160 * 4)
   assert.ok(predictions.length, 'unexpected extra inference')
   const predict = predictions.shift()
@@ -35,6 +37,7 @@ const cylinder = rgba((x, y) => {
 })
 
 function useCanvas(pixels, votes, load = true) {
+  calls = 0
   predictions = votes.slice()
   const draws = []
   global.wx = {
@@ -104,6 +107,58 @@ test('lidded silhouette refines a vessel but cannot turn drink scores into conte
   assert.match(item.tip, /杯口/)
 })
 
+test('keyboard and space bar evidence can agree in a single view', async () => {
+  for (const vote of [{ 811: .46, 509: .24, 879: .04 }, { 509: .32, 811: .25, 879: .04 }]) {
+    useCanvas(opaque, [scores(vote)])
+    const item = await read('local')
+    assert.equal(item?.kind, '生活用品')
+    assert.equal(item?.name, '键盘')
+    assert.equal(calls, 1)
+  }
+  assert.equal(describe(scores({ 811: .56, 509: .01 }), opaque), null)
+  assert.equal(describe(scores({ 811: .23, 509: .07, 955: .58 }), opaque).name, '香蕉')
+})
+
+test('centered crops and tall cutouts require vessel evidence in both views', async () => {
+  const photo = rgba((x, y) => y < 40 ? [60, 60, 60, 255] : [191, 201, 202, 255])
+  for (const [pixels, votes] of [
+    [photo, [{ 701: .20, 969: .13 }, { 505: .12, 969: .32 }]],
+    [photo, [{ 970: .25, 442: .06, 504: .04, 969: .03 }, { 970: .18, 505: .13, 504: .10 }]],
+    [cylinder, [{ 413: .15, 504: .09, 442: .03 }, { 442: .45, 970: .15 }]]
+  ]) {
+    useCanvas(pixels, votes.map(scores))
+    const item = await read('local')
+    assert.equal(item?.kind, '生活用品')
+    assert.equal(item?.name, '杯子')
+    assert.doesNotMatch(item.tip, /咖啡|奶茶|牛奶|果汁|酒/)
+    assert.equal(calls, 2)
+  }
+  for (const votes of [
+    [{ 970: .78 }, { 968: .41, 970: .36 }],
+    [{ 970: .43 }, { 442: .39 }],
+    [{ 884: .44 }, { 970: .22, 505: .14, 504: .11 }]
+  ]) {
+    useCanvas(cylinder, votes.map(scores))
+    assert.equal(await read('local'), null)
+    assert.equal(calls, 2)
+  }
+})
+
+test('a textured surface needs two confident jackfruit votes', async () => {
+  for (const votes of [
+    [{ 956: .44, 516: .18 }, { 956: .31, 851: .24 }],
+    [{ 956: .76 }, { 851: .36, 956: .27 }],
+    [{ 956: .23, 516: .19 }, { 956: .67 }]
+  ]) {
+    useCanvas(opaque, votes.map(scores))
+    assert.equal(await read('local'), null)
+    assert.equal(calls, 2)
+  }
+  useCanvas(opaque, [scores({ 956: .83 }), scores({ 956: .68 })])
+  assert.equal((await read('local'))?.name, '菠萝蜜')
+  assert.equal(calls, 2)
+})
+
 test('read uses transparent subject bounds for uncertain vessel matches', async () => {
   const draws = useCanvas(cylinder, [
     scores({ 774: .55, 504: .08 }),
@@ -139,8 +194,10 @@ test('clear food predictions use one inference and missing images resolve to nul
   assert.equal(predictions.length, 0)
   useCanvas(opaque, [], false)
   assert.equal(await read('local'), null)
+  assert.equal(calls, 0)
   useCanvas(new Uint8ClampedArray(size * size * 4), [])
   assert.equal(await read('local'), null)
+  assert.equal(calls, 0)
 })
 
 test('a close crop can corroborate a cat without trusting an uncertain canine vote', async () => {
@@ -151,4 +208,14 @@ test('a close crop can corroborate a cat without trusting an uncertain canine vo
   ])
   assert.equal((await read('local')).name, '金色猫咪')
   assert.equal(predictions.length,0)
+})
+
+test('batched MobileNet convolutions preserve reference scores on a synthetic gradient', () => {
+  global.wx = { base64ToArrayBuffer: data => Uint8Array.from(Buffer.from(data, 'base64')).buffer }
+  const prediction = infer(rgba((x, y) => [x, y, 255 - x, x + y]))
+  assert.equal(prediction.length, 1001)
+  // Reference from the original scalar kernel, independent of the scene rules.
+  for (const [id, probability] of [[150, .08461352049], [979, .03035294980], [60, .02264591122]]) {
+    assert.ok(Math.abs(prediction[id] - probability) < 1e-9, `ImageNet slot ${id}`)
+  }
 })
