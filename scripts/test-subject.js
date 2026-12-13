@@ -313,3 +313,15 @@ test('cooperative inference returns control and keeps simultaneous workspaces in
   assert.equal(typeof first.then, 'function')
   assert.deepEqual(await Promise.all([first, second]), [a, b])
 })
+
+test('kettle votes stay separate from cups even when a lid is visible', () => {
+  for (const [id, name] of [[726, '热水壶'], [506, '咖啡壶'], [850, '茶壶']]) {
+    const item = describe(scores({ [id]: .55, 505: .15, 969: .17 }), cylinder)
+    assert.equal(item.name, name)
+    assert.equal(item.kind, '生活用品')
+    assert.match(item.tip, /电热水壶/)
+  }
+  const split = describe(scores({ 726: .24, 850: .09, 506: .06, 505: .28, 969: .06 }), cylinder)
+  assert.equal(split.name, '热水壶')
+  assert.equal(describe(scores({ 726: .05, 505: .71 }), opaque).name, '杯子')
+})

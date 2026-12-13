@@ -22,9 +22,10 @@ function deferred() {
   return { promise, resolve }
 }
 
-function setup(t, target = 'fridge') {
+function setup(t, target = 'fridge', backendConfigured = false) {
   const removed = []
   const files = {
+    accessSync() {},
     unlink({ filePath }) { removed.push(filePath) },
     saveFile: t.mock.fn(({ success }) => success({ savedFilePath: saved }))
   }
@@ -32,12 +33,12 @@ function setup(t, target = 'fridge') {
   const room = t.mock.fn(async () => ({ result: { room: { items: [], revision: 1 } } }))
   global.getApp = () => ({ globalData: { cloudReady: true } })
   global.wx = {
-    showToast() {}, getFileSystemManager: () => files,
+    env: { USER_DATA_PATH: 'wxfile://usr' }, showToast() {}, getFileSystemManager: () => files,
     request, cloud: { callContainer: request, callFunction: room }
   }
   const p = {
     ...page, editorRoomCode: '', fridgeScope: {}, local: { dishes: [], dayMenus: {} },
-    data: { ...structuredClone(page.data), editor: true, editorMode: 'camera', editorTarget: target,
+    data: { ...structuredClone(page.data), editor: true, editorMode: 'camera', editorTarget: target, backendConfigured,
       todayKey: date, menuDate: date, fridgeStoredDate: date },
     setData(patch) {
       for (const [key, value] of Object.entries(patch)) {
@@ -53,25 +54,34 @@ function setup(t, target = 'fridge') {
   }
   const capture = (path = image) => p.captureImage(({ success }) => success(path))
   const subject = t.mock.method(review, 'subject', async () => apple)
-  // A configured service must not change how a new photo is handled.
+
   t.mock.method(api, 'isConfigured', () => true)
   const upload = t.mock.method(api, 'uploadCollabMedia', async () => ({ ref }))
   const prepare = t.mock.method(media, 'preparePhotoForSync', async () => ref)
   const save = t.mock.method(media, 'savePhoto')
+  const preview = t.mock.method(media, 'resolveMediaRef', async () => 'wxfile://usr/cutout.png')
+  const analyze = t.mock.method(api, 'analyzeCollabPhoto', async () => ({ ingredients: [apple] }))
   t.after(() => {
     p.releaseCapture()
     delete global.getApp
     delete global.wx
-    assert.equal(request.mock.callCount(), 0, 'no remote recognition')
+    assert.equal(request.mock.callCount(), 0, 'unexpected network request outside the mocked APIs')
     assert.equal(upload.mock.callCount(), 0, 'no media upload')
-    assert.equal(prepare.mock.callCount(), 0, 'no cutout or implicit sync')
+    if (!backendConfigured) {
+      assert.equal(prepare.mock.callCount(), 0)
+      assert.equal(analyze.mock.callCount(), 0)
+    }
+    for (const call of prepare.mock.calls) {
+      assert.equal(call.arguments[1], true)
+      assert.equal(call.arguments[2].removeBg, true)
+    }
     for (const call of room.mock.calls) assert.equal(call.arguments[0].name, 'menuRoom')
     for (const call of save.mock.calls) assert.equal(call.arguments[1], false)
   })
-  return { p, capture, removed, subject, files, room, save }
+  return { p, capture, removed, subject, files, room, save, prepare, preview, analyze }
 }
 
-test('camera and album both show the original immediately and only run the local classifier', async t => {
+test('offline camera and album both show the original immediately and run the local classifier', async t => {
   const { p, removed, subject, files, room } = setup(t)
   const shots = [], picks = []
   wx.createCameraContext = () => ({ takePhoto: options => shots.push(options) })
@@ -159,20 +169,23 @@ for (const target of ['fridge', 'menu', 'recipes']) {
   })
 
   for (const editing of [false, true]) {
-    test('shared ' + target + (editing ? ' edit' : ' add') + ' confirms text and icons without a photo', async t => {
-      const { p, capture, removed, room, save } = setup(t, target)
-      const old = { id: 'old', version: 2, title: '原菜名', photo: ref }
+    test('shared ' + target + (editing ? ' edit' : ' add') + ' saves the cloud cutout and text', async t => {
+      const { p, capture, removed, room, save, prepare, analyze } = setup(t, target, true)
+      const old = { id: 'old', version: 2, title: '原菜名', photo: 'collab-media://m_aabbccddeeff1122' }
       p.editorRoomCode = 'ABCDEFGH'
       p.data.room = { code: p.editorRoomCode, dishes: [old], recipes: [old] }
       if (editing) {
         if (target === 'fridge') {
-          p.data.fridgeItems = [{ name: '苹果', photoRef: ref, photo: 'old.png' }]
+          p.data.fridgeItems = [{ name: '苹果', photoRef: old.photo, photo: 'old.png' }]
           p.editFridgeItem(event({ name: '苹果' }))
         } else {
           p.editListedDish(event({ list: target === 'menu' ? 'menu' : 'library', id: old.id }))
         }
       }
       await capture()
+      assert.equal(prepare.mock.callCount(), 1)
+      assert.equal(analyze.mock.callCount(), target === 'fridge' && !editing ? 1 : 0)
+      assert.equal(p.data[target === 'fridge' ? 'fridgePhoto' : 'photo'], 'wxfile://usr/cutout.png')
       assert.equal(room.mock.callCount(), 0)
       if (target === 'fridge') {
         p.editFridgeText(event({}, '苹果 2 个'))
@@ -187,20 +200,21 @@ for (const target of ['fridge', 'menu', 'recipes']) {
       assert.equal(room.mock.callCount(), 1)
       const [{ data: body }] = room.mock.calls[0].arguments
       assert.equal(body.code, p.editorRoomCode)
-      assert.doesNotMatch(JSON.stringify(body), /wxfile|tmp_first|old.png|photoRef|collab-media:\/\/m_|data_base64/)
+      assert.doesNotMatch(JSON.stringify(body), /wxfile|tmp_first|old.png|photoRef|cutout.png|data_base64/)
       if (target === 'fridge') {
         assert.equal(body.action, 'changeFridge')
         const item = editing ? body.updated.item : body.added[0]
         assert.equal(item.name, '苹果')
         assert.equal(item.amount, 2)
         assert.equal(item.remark, '早餐')
-        if (item.photo) assert.equal(item.photo, media.matchIngredientMediaRef('苹果'))
+        assert.equal(item.photo, ref)
       } else {
         assert.equal(body.action, (editing ? 'update' : 'add') + (target === 'recipes' ? 'Recipe' : ''))
         assert.equal(body.dish.title, '苹果派')
         assert.equal(body.dish.remark, '早餐')
-        assert.ok(!('photo' in body.dish))
+        assert.equal(body.dish.photo, ref)
       }
+      assert.equal(prepare.mock.callCount(), 1)
       assert.equal(save.mock.callCount(), 0)
       assert.deepEqual(removed, [image])
     })
@@ -212,8 +226,7 @@ test('a local result needs confirmation and can be corrected before saving', asy
   await capture()
   assert.deepEqual(p.data.subject.alternatives, ['番茄', '彩椒'])
   assert.equal(p.data.fridgeText, '')
-  await p.saveFridgeCapture()
-  assert.equal(p.data.editor, true)
+  assert.equal(p.data.fridgeCandidates[0].name, '苹果')
   assert.equal(p.local.fridgeItems, undefined)
   p.useFridgeSubject(event({ food: '番茄' }))
   assert.equal(p.data.fridgeText, '番茄')
@@ -267,40 +280,58 @@ test('a personal plan retains the photo even with a shared menu open', async t =
   assert.equal(room.mock.callCount(), 0)
 })
 
-test('failed shared write keeps the original for a text-only retry', async t => {
-  const { p, capture, room, removed, save } = setup(t, 'recipes')
+test('failed shared write keeps one cutout for a retry', async t => {
+  const { p, capture, room, removed, save, prepare } = setup(t, 'recipes', true)
   p.editorRoomCode = 'ABCDEFGH'
   p.data.room = { code: p.editorRoomCode, recipes: [] }
   room.mock.mockImplementationOnce(async () => ({ result: { error: '保存失败' } }))
   await capture()
-  p.useSubject()
+  p.editDraft(event({ field: 'title' }, '苹果派'))
   await p.saveDish()
   assert.equal(p.data.editor, true)
-  assert.equal(p.data.photo, image)
+  assert.equal(p.data.photoRef, ref)
   assert.deepEqual(removed, [])
   await p.saveDish()
   assert.equal(p.data.editor, false)
   assert.equal(room.mock.callCount(), 2)
-  for (const call of room.mock.calls) assert.ok(!('photo' in call.arguments[0].data.dish))
+  for (const call of room.mock.calls) assert.equal(call.arguments[0].data.dish.photo, ref)
+  assert.equal(prepare.mock.callCount(), 1)
   assert.equal(save.mock.callCount(), 0)
   assert.deepEqual(removed, [image])
 })
 
-test('a text edit keeps a shared cover or bundled asset but never syncs an old local file', async t => {
-  const { p, room, save } = setup(t, 'recipes')
-  p.editorRoomCode = 'ABCDEFGH'
-  for (const photo of [ref, '/assets/dishes/hz0067.jpg', saved]) {
-    p.data.room = { code: p.editorRoomCode, recipes: [{ id: 'old', title: '苹果派', photo }] }
-    p.editListedDish(event({ list: 'library', id: 'old' }))
-    p.editDraft(event({ field: 'remark' }, '少糖'))
-    await p.saveDish()
-    assert.equal(p.data.editor, false, p.data.editorMessage)
-    const { dish } = room.mock.calls.at(-1).arguments[0].data
-    assert.equal(dish.remark, '少糖')
-    assert.equal(dish.photo, photo === saved ? undefined : photo)
-  }
-  assert.equal(save.mock.callCount(), 0)
-})
+for (const target of ['fridge', 'menu', 'recipes']) {
+  test('shared ' + target + ' omits untouched photos and sends an empty string only on removal', async t => {
+    const { p, room, save } = setup(t, target)
+    const fridge = target === 'fridge'
+    for (const action of ['text', 'retake', 'remove']) {
+      for (const photo of [ref, '/assets/dishes/hz0067.jpg', saved]) {
+        const dish = { id: 'old', title: '苹果派', photo }
+        p.data.room = { code: 'ABCDEFGH', dishes: [dish], recipes: [dish] }
+        if (fridge) {
+          p.data.fridgeItems = [{ name: '苹果', photoRef: photo, photo: 'old.png' }]
+          p.editFridgeItem(event({ name: '苹果' }))
+          p.editFridgeRemark(event({}, '早餐'))
+        } else {
+          p.editListedDish(event({ list: target === 'menu' ? 'menu' : 'library', id: 'old' }))
+          p.editDraft(event({ field: 'remark' }, '早餐'))
+        }
+        if (action === 'retake') p.retakePhoto()
+        if (action === 'remove') p.removePhoto()
+        if (fridge) await p.saveFridgeCapture()
+        else await p.saveDish()
+        assert.equal(p.data.editor, false, p.data.editorMessage || p.data.fridgeMessage)
+        const body = room.mock.calls.at(-1).arguments[0].data
+        const row = fridge ? body.updated.item : body.dish
+        assert.equal(row.remark, '早餐')
+        assert.ok(!('photoRef' in row))
+        if (action === 'remove') assert.equal(row.photo, '')
+        else assert.ok(!('photo' in row), action + ' should leave the latest shared photo intact')
+      }
+    }
+    assert.equal(save.mock.callCount(), 0)
+  })
+}
 
 test('reopening a fridge item retains its category, storage age and personal photo', t => {
   const { p } = setup(t)
@@ -394,3 +425,291 @@ test('an unavailable local classifier falls back to manual entry with the photo 
   await p.saveFridgeCapture()
   assert.equal(p.local.fridgeItems[0].photo, saved)
 })
+
+test('cloud fridge recognition reuses the cutout, allows corrections and merges manual text', async t => {
+  const { p, capture, prepare, analyze, subject, removed } = setup(t, 'fridge', true)
+  p.editFridgeText(event({}, '苹果 2 个、鸡蛋'))
+  p.editFridgeRemark(event({}, '新买的'))
+  const result = deferred()
+  analyze.mock.mockImplementation(() => result.promise)
+  const scan = capture()
+  assert.equal(p.data.fridgePhoto, image)
+  await tick()
+  assert.equal(p.data.fridgePhotoRef, ref)
+  assert.equal(p.data.fridgePhoto, 'wxfile://usr/cutout.png')
+  assert.equal(p.data.processingPhoto, true)
+  assert.deepEqual(analyze.mock.calls[0].arguments, [{
+    media_id: 'm_1234567890abcdef', mode: 'fridge', text: '苹果 2 个、鸡蛋'
+  }])
+  result.resolve({ ingredients: [{ name: '热水壶' }, { name: '果汁' }, apple, { name: '未知' }] })
+  await scan
+  assert.equal(subject.mock.callCount(), 0)
+  assert.deepEqual(p.data.fridgeCandidates.map(row => row.category), ['生活用品', '饮品', '水果', '食材'])
+  p.editFridgeCandidate(event({ index: 0, field: 'name' }, '电热水壶'))
+  p.editFridgeCandidate(event({ index: 0, field: 'amount' }, '1'))
+  p.editFridgeCandidate(event({ index: 0, field: 'unit' }, '个'))
+  p.removeFridgeCandidate(event({ index: 3 }))
+  await p.saveFridgeCapture()
+  assert.deepEqual(p.local.fridgeItems.map(x => [x.name, x.amount, x.unit]), [
+    ['电热水壶', 1, '个'], ['果汁', null, ''], ['苹果', 2, '个'], ['鸡蛋', null, '']
+  ])
+  assert.ok(p.local.fridgeItems.every(x => x.photo === ref && x.remark === '新买的'))
+  assert.equal(prepare.mock.callCount(), 1)
+  assert.deepEqual(removed, [image])
+})
+
+test('cloud and fallback household candidates can be saved without typing or transferred to text', async t => {
+  const { p, capture, analyze, subject } = setup(t, 'fridge', true)
+  const cup = { name: '吸管杯', kind: '生活用品' }
+  analyze.mock.mockImplementationOnce(async () => ({ ingredients: [cup] }))
+  await capture()
+  assert.equal(p.data.fridgeText, '')
+  await p.saveFridgeCapture()
+  assert.equal(p.local.fridgeItems[0].name, cup.name)
+  p.data.tab = 'fridge'
+  p.openTabAdd()
+  const kettle = { name: '热水壶', kind: '生活用品' }
+  subject.mock.mockImplementation(async () => kettle)
+  analyze.mock.mockImplementationOnce(async () => ({ ingredients: [] }))
+  await capture()
+  assert.equal(p.data.fridgeCandidates[0].name, kettle.name)
+  p.useFridgeSubject()
+  assert.equal(p.data.fridgeText, kettle.name)
+  assert.deepEqual(p.data.fridgeCandidates, [])
+  p.editFridgeText(event({}, '保温壶'))
+  await p.saveFridgeCapture()
+  p.openTabAdd()
+  analyze.mock.mockImplementationOnce(async () => { throw Error('offline') })
+  await capture()
+  await p.saveFridgeCapture()
+  assert.deepEqual(p.local.fridgeItems.map(x => x.name), ['吸管杯', '保温壶', '热水壶'])
+  assert.ok(p.local.fridgeItems.every(x => x.photo === ref))
+  assert.deepEqual(p.fridgePlanInputs(), { fridgeNames: [], priorityFridgeNames: [] })
+})
+
+for (const target of ['menu', 'recipes', 'planner']) {
+  test(target + ' can request cloud ingredients during upload, saves a single media reference', async t => {
+    const { p, capture, prepare, analyze, subject } = setup(t, target, true)
+    if (target === 'planner') {
+      p.data.activePlanDay = { id: 'day1', dishes: [] }
+      p.data.planDays = [p.data.activePlanDay]
+    }
+    const upload = deferred()
+    prepare.mock.mockImplementation(() => upload.promise)
+    p.editDraft(event({ field: 'title' }, '苹果派'))
+    const scan = capture()
+    assert.equal(analyze.mock.callCount(), 0)
+    analyze.mock.mockImplementation(async () => ({ ingredients: [apple, { name: '保鲜盒' }] }))
+    const pending = p.analyzeDishPhoto()
+    upload.resolve(ref)
+    await Promise.all([scan, pending])
+    assert.deepEqual(analyze.mock.calls.map(call => call.arguments), [
+      [{ media_id: 'm_1234567890abcdef', mode: 'recipe', text: '苹果派' }]
+    ])
+    assert.deepEqual(p.data.dishPicks.map(row => row.name), ['苹果'])
+    p.pickIngredient(event({ index: 0 }))
+    await p.saveDish()
+    if (target === 'planner') {
+      assert.equal(p.data.activePlanDay.dishes[0].photoRef, ref)
+      await p.usePlanDay()
+    }
+    const [dish] = target === 'recipes' ? p.local.dishes : p.local.dayMenus[date]
+    assert.equal(dish.photo, ref)
+    assert.equal(dish.ingredients[0].name, '苹果')
+    assert.equal(prepare.mock.callCount(), 1)
+    assert.equal(subject.mock.callCount(), 0)
+  })
+}
+
+test('a quick save waits only for the cutout and never requests a second upload', async t => {
+  const { p, capture, prepare, analyze } = setup(t, 'fridge', true)
+  const upload = deferred()
+  prepare.mock.mockImplementation(() => upload.promise)
+  const scan = capture()
+  p.editFridgeText(event({}, '水杯'))
+  const pending = p.saveFridgeCapture()
+  assert.equal(prepare.mock.callCount(), 1)
+  upload.resolve(ref)
+  await Promise.all([scan, pending])
+  assert.equal(p.local.fridgeItems[0].photo, ref)
+  assert.equal(prepare.mock.callCount(), 1)
+  assert.equal(analyze.mock.callCount(), 0)
+})
+
+test('retaking or closing discards stale cloud previews and recognition responses', async t => {
+  const { p, capture, preview, analyze } = setup(t, 'fridge', true)
+  const lookup = deferred(), first = deferred()
+  preview.mock.mockImplementationOnce(() => lookup.promise)
+  analyze.mock.mockImplementationOnce(() => first.promise)
+  const scan = capture()
+  await tick()
+  p.retakePhoto()
+  await capture('wxfile://tmp_second.jpg')
+  lookup.resolve('stale.png')
+  first.resolve({ ingredients: [{ name: '水杯' }] })
+  await scan
+  assert.equal(p.data.fridgePhoto, 'wxfile://usr/cutout.png')
+  assert.deepEqual(p.data.fridgeCandidates.map(x => x.name), ['苹果'])
+  const last = deferred()
+  analyze.mock.mockImplementationOnce(() => last.promise)
+  const late = capture()
+  await tick()
+  p.closeEditor()
+  last.resolve({ ingredients: [apple] })
+  await late
+  assert.deepEqual(p.data.fridgeCandidates, [])
+  assert.equal(p.data.fridgePhotoRef, '')
+})
+
+test('an outage keeps a new personal photo as a persistent file, with local recognition', async t => {
+  const { p, capture, prepare, analyze, files } = setup(t, 'fridge', true)
+  prepare.mock.mockImplementation(async () => { throw Error('offline') })
+  await capture()
+  assert.equal(analyze.mock.callCount(), 0)
+  await p.saveFridgeCapture()
+  assert.equal(p.local.fridgeItems[0].photo, saved)
+  assert.equal(files.saveFile.mock.callCount(), 1)
+  assert.equal(prepare.mock.callCount(), 1)
+})
+
+test('failed replacement cannot erase an existing shared cover, and text edits omit it', async t => {
+  const { p, capture, prepare, room } = setup(t, 'recipes', true)
+  const original = { id: 'r1', title: '苹果派', photo: ref }
+  p.data.room = { code: 'ABCDEFGH', recipes: [original] }
+  const open = () => p.editListedDish(event({ list: 'library', id: 'r1' }))
+  open()
+  await p.saveDish()
+  assert.ok(!('photo' in room.mock.calls[0].arguments[0].data.dish))
+  assert.equal(prepare.mock.callCount(), 0)
+  open()
+  prepare.mock.mockImplementation(async () => { throw Error('offline') })
+  await capture()
+  await p.saveDish()
+  assert.equal(room.mock.callCount(), 1)
+  assert.equal(p.data.editor, true)
+  assert.equal(original.photo, ref)
+  assert.ok(p.data.editorMessage)
+})
+
+test('retake without another photo preserves the fridge and recipe originals, explicit removal still works', async t => {
+  const { p, prepare } = setup(t, 'fridge', true)
+  p.local.fridgeItems = [{ name: '苹果', storedDate: date, photo: ref }]
+  p.setData(p.fridgeDateData(date, p.local.fridgeItems))
+  p.local.dishes = [{ id: 'r', title: '苹果派', photo: ref }]
+  for (const remove of [false, true]) {
+    p.editFridgeItem(event({ name: '苹果' }))
+    if (remove) p.clearFridgePhoto()
+    else p.retakePhoto()
+    await p.saveFridgeCapture()
+    assert.equal(p.local.fridgeItems[0].photo, remove ? undefined : ref)
+    p.editListedDish(event({ list: 'library', id: 'r' }))
+    if (remove) p.removePhoto()
+    else p.retakePhoto()
+    await p.saveDish()
+    assert.equal(p.local.dishes[0].photo, remove ? undefined : ref)
+  }
+  assert.equal(prepare.mock.callCount(), 0)
+})
+
+test('a single cloud household subject can be moved into the text field with quantity', async t => {
+  const { p, capture, analyze } = setup(t, 'fridge', true)
+  analyze.mock.mockImplementation(async () => ({ ingredients: [{ name: '保鲜盒', amount: 2, unit: '个' }] }))
+  await capture()
+  assert.equal(p.data.subject.kind, '生活用品')
+  p.useFridgeSubject()
+  assert.equal(p.data.fridgeText, '保鲜盒 2个')
+  assert.deepEqual(p.data.fridgeCandidates, [])
+  await p.saveFridgeCapture()
+  assert.equal(p.local.fridgeItems[0].photo, ref)
+  assert.equal(p.local.fridgeItems[0].name, '保鲜盒')
+  assert.equal(p.local.fridgeItems[0].amount, 2)
+})
+
+test('a missing dish analysis response falls back locally and preserves the cloud ref', async t => {
+  const { p, capture, analyze, subject, prepare } = setup(t, 'recipes', true)
+  analyze.mock.mockImplementation(async () => { throw Error('offline') })
+  await capture()
+  assert.equal(subject.mock.callCount(), 0)
+  await p.analyzeDishPhoto()
+  assert.equal(subject.mock.callCount(), 1)
+  assert.equal(p.data.dishPicks[0].name, '苹果')
+  p.useSubject()
+  await p.saveDish()
+  assert.equal(p.local.dishes[0].photo, ref)
+  assert.equal(prepare.mock.callCount(), 1)
+})
+
+test('a shared upload outage stores a local retry file, never sends a local path and cleans it after success', async t => {
+  const { p, capture, prepare, files, room, removed } = setup(t, 'fridge', true)
+  p.data.room = { code: 'ABCDEFGH' }
+  prepare.mock.mockImplementation(async () => { throw Error('offline') })
+  await capture()
+  await p.saveFridgeCapture()
+  assert.equal(p.data.editor, true)
+  assert.equal(p.data.fridgePhoto, saved)
+  assert.equal(room.mock.callCount(), 0)
+  assert.equal(files.saveFile.mock.callCount(), 1)
+  assert.match(p.data.fridgeMessage, /暂存本机/)
+  prepare.mock.mockImplementation(async () => ref)
+  await p.saveFridgeCapture()
+  assert.equal(prepare.mock.calls.at(-1).arguments[0], saved)
+  assert.equal(room.mock.calls[0].arguments[0].data.added[0].photo, ref)
+  assert.equal(p.data.editor, false)
+  assert.deepEqual(removed, [image, saved])
+})
+
+test('removing a failed upload keeps corrected local detections and typed items for a shared text save', async t => {
+  const { p, capture, prepare, room, removed } = setup(t, 'fridge', true)
+  p.data.room = { code: 'ABCDEFGH' }
+  prepare.mock.mockImplementation(async () => { throw Error('offline') })
+  await capture()
+  assert.equal(p.data.fridgeCandidates[0].name, '苹果')
+  p.editFridgeCandidate(event({ index: 0, field: 'name' }, '青苹果'))
+  p.editFridgeCandidate(event({ index: 0, field: 'amount' }, '3'))
+  p.editFridgeCandidate(event({ index: 0, field: 'unit' }, '个'))
+  p.editFridgeText(event({}, '香蕉'))
+  p.editFridgeRemark(event({}, '刚买的'))
+  await p.saveFridgeCapture()
+  assert.equal(room.mock.callCount(), 0)
+  const uploads = prepare.mock.callCount()
+  p.removePhoto()
+  assert.deepEqual(removed, [image, saved])
+  assert.equal(p.data.fridgeCandidates[0].name, '青苹果')
+  assert.equal(p.data.fridgeText, '香蕉')
+  assert.equal(p.data.fridgePhoto, '')
+  await p.saveFridgeCapture()
+  assert.equal(prepare.mock.callCount(), uploads)
+  assert.deepEqual(room.mock.calls[0].arguments[0].data.added, [
+    { name: '青苹果', amount: 3, unit: '个', storedDate: date, remark: '刚买的' },
+    { name: '香蕉', amount: null, unit: '', storedDate: date, remark: '刚买的' }
+  ])
+  assert.equal(p.data.editor, false)
+  assert.deepEqual(p.data.fridgeCandidates, [])
+})
+
+for (const target of ['fridge', 'recipes']) {
+  test(target + ' times out a silent cloud classifier after 20s, falls back and ignores late results', async t => {
+    const { p, capture, analyze, subject } = setup(t, target, true)
+    const late = deferred()
+    analyze.mock.mockImplementation(() => late.promise)
+    t.mock.timers.enable({ apis: ['setTimeout'] })
+    const fridge = target === 'fridge'
+    if (!fridge) await capture()
+    const pending = fridge ? capture() : p.analyzeDishPhoto()
+    await tick()
+    const busy = fridge ? 'processingPhoto' : 'analyzing'
+    assert.equal(p.data[busy], true)
+    t.mock.timers.tick(19999)
+    await tick()
+    assert.equal(subject.mock.callCount(), 0)
+    t.mock.timers.tick(1)
+    await tick()
+    assert.equal(subject.mock.callCount(), 1)
+    await pending
+    assert.equal(p.data[busy], false)
+    assert.equal(p.data[fridge ? 'fridgePhotoRef' : 'photoRef'], ref)
+    late.resolve({ ingredients: [{ name: '香蕉' }] })
+    await tick()
+    assert.deepEqual(p.data[fridge ? 'fridgeCandidates' : 'dishPicks'].map(row => row.name), ['苹果'])
+  })
+}

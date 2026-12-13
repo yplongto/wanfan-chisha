@@ -1,9 +1,13 @@
 const rooms = require('./room-client')
+const { isUserMediaRef, isMediaRef } = require('./media-sync')
 
-// Copy ingredient records only after the owner opts in. Photos and personal notes stay local.
+// Only stable cloud references travel with a record. Never share a local preview path.
 function stockOf(items = []) {
   return items.filter(item => item.name && /^\d{4}-\d{2}-\d{2}$/.test(item.storedDate))
-    .map(({ name, amount, unit, storedDate }) => ({ name, amount, unit, storedDate }))
+    .map(({ name, amount, unit, storedDate, photoRef, photo, remark }) => {
+      const ref = [photoRef, photo].find(value => isUserMediaRef(value) && isMediaRef(value))
+      return { name, amount, unit, storedDate, ...(ref ? { photo: ref } : {}), ...(remark ? { remark } : {}) }
+    })
 }
 
 function confirm(title, content, confirmText, cancelText) {
@@ -19,7 +23,7 @@ async function initialize(room, items, restoring = false) {
   const current = await rooms.getFridge({ code })
   if (current.revision || current.items.length) return current
   if (!restoring && !await confirm('一起分享冰箱？',
-    '将 ' + items.length + ' 种食材的名称、用量和放入日期复制到「' + room.name + '」，所有成员可见。个人冰箱保持不变。',
+    '将 ' + items.length + ' 种物品及其用量、放入日期、备注和已上传的照片复制到「' + room.name + '」，所有成员可见。个人冰箱保持不变。',
     '一起分享', '只分享菜')) return current
   // Recheck after the modal, including on older servers without conditional writes.
   const latest = await rooms.getFridge({ code })
@@ -71,7 +75,7 @@ async function recover() {
   this.setData({ roomBusy: true })
   try {
     const ok = await confirm('从本机恢复共享菜单？',
-      '将恢复上次同步的菜单、拿手菜和冰箱文字，原邀请码可能继续有效。照片和成员权限无法恢复，请重新邀请好友。', '恢复共享', '取消')
+      '将恢复上次同步的菜单、拿手菜和冰箱记录。照片需云端文件仍可用，原邀请码可能继续有效，请重新邀请好友。', '恢复共享', '取消')
     if (!ok || this.data.room?.code !== room.code || this.data.room?.selfId !== room.selfId ||
         this.data.roomOffline !== 'ROOM_NOT_FOUND') return
     const items = stockOf(copy.fridge?.items?.length ? copy.fridge.items : copy.previous || [])
@@ -84,11 +88,7 @@ async function recover() {
       return
     }
     const old = copy.room
-    const clean = list => list.map(dish => {
-      const item = rooms.sharedDish(dish)
-      if (item.photo?.startsWith('collab-media://m_')) delete item.photo
-      return item
-    })
+    const clean = list => list.map(rooms.sharedDish)
     const next = await rooms.createRoom({
       hostName: this.data.nickname || old.members[0].name, name: old.name,
       recipesName: old.recipesName, fridgeName: old.fridgeName, accountMenu: true,
@@ -96,7 +96,6 @@ async function recover() {
       dayMenus: Object.fromEntries(Object.entries(old.dayMenus).map(([day, list]) => [day, clean(list)]))
     })
     const stock = await initialize(next, items, true)
-    this.saveLocal({ accountCode: next.code })
     this.applyRoom(next, stock)
     this.rememberRoom(next)
     wx.showToast({ title: '请重新邀请好友', icon: 'none' })

@@ -12,7 +12,7 @@ from collections.abc import Iterable
 from functools import lru_cache
 from io import BytesIO
 from pathlib import Path
-from typing import TypedDict
+from typing import Literal, NotRequired, TypedDict
 from unicodedata import normalize
 
 import httpx
@@ -57,7 +57,7 @@ _OCR_ALIASES = {
     "香油": ("芝麻油",),
     "酸奶": ("安慕希", "纯甄", "莫斯利安", "风味发酵乳"),
     "牛奶": ("纯牛奶", "鲜牛奶", "特仑苏", "金典"),
-    "豆浆": ("豆奶",),
+    "豆浆": ("醇豆浆", "豆奶", "豆乳", "豆浆饮料", "豆漿", "soy milk", "soymilk"),
     "椰奶": ("椰汁",),
     "芝士": ("干酪", "奶酪"),
     "淡奶油": ("稀奶油",),
@@ -65,21 +65,51 @@ _OCR_ALIASES = {
     "厨房纸": ("厨房用纸", "厨房纸巾"),
     "抽纸": ("面巾纸",),
     "密封袋": ("保鲜袋", "自封袋"),
+    "热水壶": ("电热水壶", "烧水壶", "电水壶", "恒温壶", "开水壶"),
+    "水杯": ("杯子", "随行杯"),
+    "吸管杯": ("带吸管杯",),
+    "保温壶": ("保温水壶",),
+    "茶壶": ("泡茶壶",),
+    "桶装水": ("农夫山泉", "怡宝", "大桶水"),
     "矿泉水": ("饮用天然水", "饮用纯净水"),
     "可乐": ("可口可乐", "百事可乐"),
 }
-_OCR_EXTRA_PRODUCTS = ("白醋", "菜籽油", "玉米油", "葵花籽油", "香醋")
+_OCR_ALIAS_NAMES = {alias: name for name, aliases in _OCR_ALIASES.items() for alias in aliases}
+_OCR_EXTRA_PRODUCTS = {
+    **dict.fromkeys(("白醋", "菜籽油", "玉米油", "葵花籽油", "香醋", "豆浆"), "瓶"),
+    "桶装水": "桶",
+    "椰子水": "",
+}
+_CONTAINER_UNITS = {
+    **dict.fromkeys((
+        "水杯", "保温杯", "吸管杯", "马克杯", "玻璃杯", "杯子", "热水壶", "保温壶", "茶壶", "冷水壶",
+        "保鲜盒", "收纳盒", "餐盒", "调料罐", "碗", "盘子", "厨房秤",
+    ), "个"),
+    **dict.fromkeys(("电饭煲", "空气炸锅", "咖啡机", "榨汁机"), "台"),
+    "锅": "口",
+    "矿泉水瓶": "瓶",
+}
+_HOUSEHOLD_PRODUCTS = _CONTAINER_UNITS.keys() | {
+    "砧板", "菜板", "菜刀", "筷子", "勺子", "抹布", "洗碗海绵", "保鲜膜", "锡纸", "烘焙纸",
+    "厨房纸", "抽纸", "垃圾袋", "密封袋", "一次性手套", "湿巾", "洗洁精", "洗碗块", "洗衣液",
+    "洗发水", "沐浴露", "洗手液", "护肤品", "面膜", "牙膏", "药品", "冰袋",
+}
 _OCR_METADATA = re.compile(
     r"配料(?:表)?|营养(?:成分)?|生产(?:日期|商|厂家)|保质期|(?:股份)?有限公司|"
     r"地址|电话|热线|标准(?:号|代号)?|许可证|贮存|储存|食用方法"
 )
+_OCR_NUTRITION = re.compile(r"^\s*(?:蛋白质|(?:反式|饱和)?脂肪|碳水|能量|每\s*100|nrv\b|(?:钠|钙|维生素\s*[a-z]*)\s*[:\d])")
 _OCR_QUALIFIERS = re.compile(r"原味|香甜|柔滑|特级|精选|风味|发酵|添加|含量|低糖|低脂|无糖|零糖")
-_OCR_PRODUCT_NAME = re.compile(r"[\u3400-\u9fff]{1,7}[酱油醋奶茶酒汁粉糖盐水面饼糕肉丸肠豆果瓜菜菇鱼虾纸膜袋精液膏盒罐杯块]")
+_OCR_PRODUCT_NAME = re.compile(r"[\u3400-\u9fff]{1,7}[酱油醋奶茶酒汁粉糖盐水面饼糕肉丸肠豆果瓜菜菇鱼虾纸膜袋精液膏盒罐杯块浆壶乳]")
+_OCR_HOUSEHOLD_SUFFIXES = tuple("盒壶杯锅碗盘袋膜纸机煲秤刀板布刷架桶瓶")
 _OCR_WORD = re.compile(r"[\u3400-\u9fff]+|[a-z]+(?:[ -]+[a-z]+)*")
-_OCR_UNITS = {"g": "克", "克": "克", "kg": "千克", "千克": "千克", "ml": "毫升", "毫升": "毫升", "l": "升", "升": "升"}
-_OCR_AMOUNT_PATTERN = r"(?<![0-9.a-z%-])(\d+(?:\.\d+)?)\s*(千克|毫升|kg|ml|g|克|l|升)(?![a-z])"
-_OCR_AMOUNT = re.compile(_OCR_AMOUNT_PATTERN)
-_OCR_AMOUNT_LABEL = r"净含量|规格"
+_OCR_UNITS = {
+    "g": "克", "克": "克", "kg": "千克", "千克": "千克",
+    "ml": "毫升", "mi": "毫升", "毫升": "毫升", "l": "升", "升": "升",
+}
+_OCR_AMOUNT_PATTERN = r"(\d+(?:\.\d+)?)\s*(千克|毫升|kg|ml|mi|g|克|l|升)(?![a-z])"
+_OCR_AMOUNT = re.compile(rf"(?<![0-9.a-z%-]){_OCR_AMOUNT_PATTERN}")
+_OCR_AMOUNT_LABEL = r"净含量|净重|规格|容量|net\s*wt|净量"
 _OCR_LABELED_AMOUNT = re.compile(rf"(?:{_OCR_AMOUNT_LABEL})[\s:()]*{_OCR_AMOUNT_PATTERN}")
 _RECIPE_DISH_TITLE = re.compile(r"[炒煎蒸炖焖烩拌][\u3400-\u9fff]+|红烧|清蒸|油炸|干锅|[汤羹煲炖焗]$")
 
@@ -89,6 +119,7 @@ class PhotoIngredient(TypedDict):
     amount: float | None
     unit: str
     confidence: float
+    kind: NotRequired[Literal["生活用品", "食材"]]
 
 
 def _find_model(filename: str) -> Path | None:
@@ -270,12 +301,10 @@ def _ocr_extract_lines(rgb: Image.Image) -> list[tuple[str, float]]:
 @lru_cache(maxsize=1)
 def _ocr_catalog() -> tuple[dict[str, str], dict[str, str], list[str]]:
     names, units, _ = _ingredient_embeddings()
-    units_by_name = dict(zip(names, units))
-    units_by_name.update(dict.fromkeys(_OCR_EXTRA_PRODUCTS, "瓶"))
-    names_by_keyword = {name: name for name in units_by_name}
-    for name, aliases in _OCR_ALIASES.items():
-        names_by_keyword.update(dict.fromkeys(aliases, name))
-    return units_by_name, names_by_keyword, sorted(names_by_keyword, key=len, reverse=True)
+    units_by_name = {**_CONTAINER_UNITS, **_OCR_EXTRA_PRODUCTS, **dict(zip(names, units))}
+    names_by_keyword = {**{name: name for name in units_by_name}, **_OCR_ALIAS_NAMES}
+    keywords = sorted((key for key in names_by_keyword if len(key) >= 2), key=len, reverse=True)
+    return units_by_name, names_by_keyword, keywords
 
 
 def _parse_ocr_items(lines: list[tuple[str, float]]) -> list[PhotoIngredient]:
@@ -289,30 +318,36 @@ def _parse_ocr_items(lines: list[tuple[str, float]]) -> list[PhotoIngredient]:
         label = _OCR_METADATA.search(line)
         if label:
             line = line[:label.start()]
-        if not re.search(r"蛋白质|脂肪|碳水|能量|钠|钙|维生素|每\s*100|营养|nrv", line):
-            quantity_lines.append(line)
+        if _OCR_NUTRITION.search(line):
+            continue
+        quantity_lines.append(line)
         line = re.split(_OCR_AMOUNT_LABEL, line, maxsplit=1)[0]
         for word in _OCR_WORD.findall(line):
-            # Take one longest match per word, e.g. 柠檬洗洁精 is one product.
-            # Require a catalogue name at the end so an unknown 椰子水 can retain its full name.
-            keyword = next((
-                key for key in keywords
-                if word == key or (
-                    len(key) > 1 and (
-                        word.endswith(key) or (key != names[key] and key in word)
-                    )
-                )
+            household_suffix = word.endswith(_OCR_HOUSEHOLD_SUFFIXES)
+            keyword = word if word in names else next((
+                key for key in keywords if word.endswith(key) and (not household_suffix or names[key] in _HOUSEHOLD_PRODUCTS)
             ), None)
+            if keyword is None and not household_suffix:
+                keyword = next((key for key in keywords if key in word), None)
+            unknown_household = keyword is None and household_suffix and 1 < len(word) <= 36
             if keyword is not None:
                 name, confidence = names[keyword], round(score, 3)
-            elif score >= 0.65 and _OCR_PRODUCT_NAME.fullmatch(word) and not _OCR_QUALIFIERS.search(word):
+            elif score >= 0.65 and (
+                unknown_household or (_OCR_PRODUCT_NAME.fullmatch(word) and not _OCR_QUALIFIERS.search(word))
+            ):
                 name, confidence = word, round(min(0.9, score), 3)
             else:
                 continue
             if name not in items or items[name]["confidence"] < confidence:
-                items[name] = {"name": name, "amount": None, "unit": units.get(name, ""), "confidence": confidence}
+                item: PhotoIngredient = {"name": name, "amount": None, "unit": units.get(name, ""), "confidence": confidence}
+                if unknown_household:
+                    item["kind"] = "生活用品"
+                items[name] = item
 
     if len(items) == 1:
+        item = next(iter(items.values()))
+        if item["name"] in _CONTAINER_UNITS or item.get("kind") == "生活用品":
+            return [item]
         text = "\n".join(quantity_lines)
         labeled_match = _OCR_LABELED_AMOUNT.search(text)
         match = labeled_match or _OCR_AMOUNT.search(text)
@@ -320,7 +355,6 @@ def _parse_ocr_items(lines: list[tuple[str, float]]) -> list[PhotoIngredient]:
             amount = float(match[1])
             unit = _OCR_UNITS[match[2]]
             if 0 < amount <= 1_000_000 and (labeled_match is not None or unit in ("千克", "升") or amount >= 15):
-                item = next(iter(items.values()))
                 item.update(amount=amount, unit=unit)
     return list(items.values())
 
@@ -374,13 +408,29 @@ def _photo_ingredient_key(name: str) -> str:
     return _CLOSE_INGREDIENTS.get(key, key)
 
 
-def _merge_ingredients(items: Iterable[PhotoIngredient], limit: int) -> list[PhotoIngredient]:
+def _photo_ingredient_kind(name: str, detected: str | None) -> Literal["生活用品", "食材"]:
+    return "生活用品" if name in _HOUSEHOLD_PRODUCTS or detected == "生活用品" else "食材"
+
+
+def _merge_ingredients(items: Iterable[PhotoIngredient], *, mode: str) -> list[PhotoIngredient]:
     unique: dict[str, PhotoIngredient] = {}
     for item in items:
         unique.setdefault(_photo_ingredient_key(item["name"]), item)
-        if len(unique) == limit:
+        if len(unique) == _MODES[mode]:
             break
-    return list(unique.values())
+    if mode != "fridge":
+        return list(unique.values())
+    classified: list[PhotoIngredient] = []
+    for item in unique.values():
+        name = normalize("NFKC", item["name"]).casefold()
+        name = _OCR_ALIAS_NAMES.get(name, name)
+        item = {**item, "kind": _photo_ingredient_kind(name, item.get("kind"))}
+        if default_unit := _CONTAINER_UNITS.get(name):
+            unit = normalize("NFKC", item["unit"]).strip().casefold()
+            if not unit or unit in _OCR_UNITS:
+                item.update(amount=None, unit=default_unit)
+        classified.append(item)
+    return classified
 
 
 def _text_ingredients(text: str, *, mode: str) -> list[PhotoIngredient]:
@@ -427,10 +477,17 @@ def _vision_llm(rgb: Image.Image, mode: str, text: str) -> list[PhotoIngredient]
     url = base_url.rstrip("/")
     if not url.endswith("/chat/completions"):
         url += "/chat/completions"
+    example: PhotoIngredient = {"name": "番茄", "amount": None, "unit": "个", "confidence": 0.8}
+    subject = "菜谱照片中的食材"
+    instructions = ""
+    if mode == "fridge":
+        subject = "冰箱照片中的食材、饮品包装及常见厨房日用品和生活用品"
+        example["kind"] = "食材"
+        instructions = "kind 只填写食材或生活用品，饮品归入食材。器皿的容量不作为库存数量。"
     prompt = (
-        f"识别{'冰箱照片' if mode == 'fridge' else '菜谱照片'}中的食材，最多返回 {_MODES[mode]} 项。"
-        '仅输出 JSON：{"ingredients":[{"name":"番茄","amount":null,"unit":"个","confidence":0.8}]}。'
-        "无法辨认时返回空数组，数量不确定时用 null。"
+        f"识别{subject}，最多返回 {_MODES[mode]} 项。"
+        f'仅输出 JSON：{json.dumps({"ingredients": [example]}, ensure_ascii=False)}。'
+        f"{instructions}无法辨认时返回空数组，数量不确定时用 null。"
     )
     response = httpx.post(
         url,
@@ -458,19 +515,22 @@ def _vision_llm(rgb: Image.Image, mode: str, text: str) -> list[PhotoIngredient]
             raise ValueError("Invalid vision LLM ingredient")
         amount = entry.get("amount")
         confidence = entry.get("confidence", 0.0)
-        items.append({
+        item: PhotoIngredient = {
             "name": entry["name"].strip()[:40],
             "amount": amount if type(amount) in (int, float) and 0 < amount <= 1_000_000 else None,
             "unit": str(entry.get("unit") or "")[:10],
             "confidence": round(float(confidence), 3) if type(confidence) in (int, float) and 0 <= confidence <= 1 else 0.0,
-        })
-    return _merge_ingredients(items, _MODES[mode])
+        }
+        kind = entry.get("kind")
+        if mode == "fridge" and kind in ("生活用品", "食材"):
+            item["kind"] = kind
+        items.append(item)
+    return _merge_ingredients(items, mode=mode)
 
 
 def analyze_food_photo(image_bytes: bytes, *, mode: str = "fridge", text: str = "") -> dict:
     if mode not in _MODES:
         raise ValueError("识图模式必须为 fridge 或 recipe。")
-    limit = _MODES[mode]
     text = text[:2000].strip()
     image = _read_image(image_bytes)
     single_subject = False
@@ -493,11 +553,11 @@ def analyze_food_photo(image_bytes: bytes, *, mode: str = "fridge", text: str = 
 
     typed = _text_ingredients(text, mode=mode) if text else []
     if recognized := _parse_ocr_items(_ocr_extract_lines(rgb)):
-        return {"ingredients": _merge_ingredients([*recognized, *typed], limit), "engine": "ocr"}
+        return {"ingredients": _merge_ingredients([*recognized, *typed], mode=mode), "engine": "ocr"}
     if (path := _find_model("mobileclip2_s0_vision.onnx")) is not None:
         try:
             predicted = _mobileclip_ingredients(rgb, path, single_subject=single_subject)
-            return {"ingredients": _merge_ingredients([*typed, *predicted], limit), "engine": "mobileclip"}
+            return {"ingredients": _merge_ingredients([*typed, *predicted], mode=mode), "engine": "mobileclip"}
         except Exception as error:
             _LOG.warning("MobileCLIP photo analysis failed (%s)", type(error).__name__)
-    return {"ingredients": _merge_ingredients(typed or _color_ingredients(rgb), limit), "engine": "fallback"}
+    return {"ingredients": _merge_ingredients(typed or _color_ingredients(rgb), mode=mode), "engine": "fallback"}

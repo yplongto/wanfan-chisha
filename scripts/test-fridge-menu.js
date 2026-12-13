@@ -147,3 +147,79 @@ test('普通推荐、周菜单和换菜仍兼容原接口', async () => {
   assert.notEqual(next.dishes[0].title, old.title)
   assert.ok(allRecipes.length > 0)
 })
+
+test('生活用品可入库，普通和优先做菜推荐均排除它们', () => {
+  const household = '水杯 杯子 保温杯 吸管杯 马克杯 玻璃杯 热水壶 电热水壶 保温壶 茶壶 咖啡壶 纸巾 洗洁精 保鲜膜 保鲜盒 垃圾袋 牙膏 洗衣液 洗发水 沐浴露 护肤品 面膜 药品 餐盒 抹布 洗碗海绵 电饭煲 空气炸锅 咖啡机 榨汁机 厨房秤'.split(' ')
+  const p = menu({}, [...household, '苹果', '鸡蛋'])
+  p.data.fridgeItems.forEach(row => { row.status = 'priority' })
+  assert.deepEqual(p.fridgePlanInputs(), { fridgeNames: ['苹果', '鸡蛋'], priorityFridgeNames: ['苹果', '鸡蛋'] })
+})
+
+test('按名称后缀识别生活用品，保留同后缀食品和明确的生活用品分类', () => {
+  const supplies = '恒温壶 随行杯 收纳盒 奶锅 汤碗 水果盘 牛奶袋 塑料膜 吸油纸 豆浆机 养生煲 电子秤 清洁刷 调料架 储米桶'.split(' ')
+  const food = ['肉盒', '蛋盒', '鸡架', '糯米纸', '鸡蛋']
+  const p = menu({}, [...supplies, ...food])
+  p.data.fridgeItems.push({ name: '未知物品', category: '生活用品' })
+  p.setData(p.fridgeDateData('2026-12-13'))
+  assert.deepEqual(p.data.fridgeItems.filter(i => i.category === '生活用品').map(i => i.name), [...supplies, '未知物品'])
+  for (const row of p.data.fridgeItems) row.status = 'priority'
+  p.data.fridgeItems.push({ name: '旧款暖奶壶', status: 'priority' })
+  assert.deepEqual(p.fridgePlanInputs(), { fridgeNames: food, priorityFridgeNames: food })
+})
+
+test('文字新增和旧默认图使用插画，真实照片保留且可重新载入', async t => {
+  const rooms = require('../miniprogram/utils/room-client')
+  const media = require('../miniprogram/utils/media-sync')
+  const p = menu()
+  const today = '2026-12-13'
+  p.data.fridgeStoredDate = p.data.todayKey = today
+  await p.addFridgeItems([{ name: '鸡蛋', amount: 2, unit: '个' }])
+  assert.equal(p.local.fridgeItems[0].photo, undefined)
+  assert.equal(p.data.fridgeItems[0].art, '/assets/fridge/egg.jpg')
+  const old = 'collab-media://ing_tomato'
+  const ref = 'collab-media://m_1234567890abcdee'
+  const fresh = { name: '土豆', storedDate: today, photo: ref }
+  const updated = rooms.applyFridgeChange([fresh], { added: [{ name: '土豆', storedDate: today, amount: 4 }] })
+  assert.equal(updated[0].photo, ref)
+  wx.env = { USER_DATA_PATH: 'wxfile://usr' }
+  wx.getFileSystemManager = () => ({ accessSync() {} })
+  t.after(() => { delete wx.getFileSystemManager; delete wx.env })
+  const { fridgeItems } = p.fridgeDateData(today, [
+    { name: '番茄', photo: old }, { name: '生菜', photoRef: old, photo: 'old-icon.png' }, fresh
+  ])
+  const item = name => fridgeItems.find(row => row.name === name)
+  for (const [name, art] of [['番茄', 'tomato'], ['生菜', 'lettuce']]) {
+    assert.equal(item(name).photo, undefined)
+    assert.equal(item(name).photoRef, undefined)
+    assert.equal(item(name).art, '/assets/fridge/' + art + '.jpg')
+  }
+  assert.equal(item('土豆').photoRef, ref)
+  assert.equal(item('土豆').photo, media.getCachedPath(ref))
+  assert.match(item('土豆').photo, /\.png$/)
+})
+
+test('保留双列插画、手绘引导、底栏图标与 Emoji，按分包目录计算主包体积', () => {
+  const fs = require('node:fs')
+  const { join } = require('node:path')
+  const root = join(__dirname, '../miniprogram')
+  const read = file => readFileSync(join(root, file), 'utf8')
+  const styles = read('pages/index/index.wxss')
+  assert.match(styles, /\.page-title \{[^}]*font-size: 52rpx/)
+  assert.match(styles, /\.fridge-card-list \{[^}]*grid-template-columns: repeat\(2,/)
+  assert.match(styles, /border-image-source: url\("data:image\/png/)
+  assert.match(read('pages/index/onboarding.wxml'), /onboarding-mascot.png/)
+  const index = read('pages/index/index.wxml')
+  for (const name of ['bowl', 'fridge', 'recipes']) assert.ok(index.includes('tab-' + name + '-active.png'))
+  assert.equal(fs.readdirSync(join(root, 'assets/fridge')).filter(n => n.endsWith('.jpg')).length, 33)
+  assert.equal(require('../miniprogram/utils/fridge').readFridgeText('🍅番茄')[0].name, '🍅番茄')
+  const packages = JSON.parse(read('app.json')).subPackages.map(entry => entry.root)
+  function size(directory) {
+    return fs.readdirSync(directory, { withFileTypes: true }).reduce((total, file) => {
+      if (directory === root && packages.includes(file.name)) return total
+      const path = join(directory, file.name)
+      return total + (file.isDirectory() ? size(path) : fs.statSync(path).size)
+    }, 0)
+  }
+  const bytes = size(root)
+  assert.ok(bytes < 2 * 1024 * 1024, 'main package: ' + bytes + ' bytes')
+})

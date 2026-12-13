@@ -27,9 +27,10 @@ test('explicit invite wins over nickname, short input invalidates in-flight prev
   assert.equal(p.data.invitePreviewLoading, false)
 })
 
-test('only Settings has rename actions and camera has no network mode', () => {
+test('only Settings has rename actions and camera automatically uploads', () => {
   const template = name => readFileSync(join(__dirname, '../miniprogram/pages/index', name + '.wxml'), 'utf8')
   assert.doesNotMatch(template('index') + template('fridge'), /bindtap="openRenameSheet"|联网抠图|photoOnline|enhancePhoto|TABLE628/)
+  assert.match(template('index'), /自动上传并抠图/)
   assert.match(template('settings'), /renameTargets.*bindtap="openRenameSheet"/)
   assert.deepEqual([...page.data.renameTargets].sort(), ['fridge', 'menu', 'recipes'])
 })
@@ -79,12 +80,16 @@ test('two phones share stock once, save local recognition, retry after a missing
     return send(db, user, payload)
   })
   t.mock.method(media, 'hydratePhotoItems', items => items)
+  const ref = 'collab-media://m_1234567890abcdef'
+  t.mock.method(media, 'preparePhotoForSync', async () => ref)
+  t.mock.method(media, 'resolveMediaRef', async () => 'wxfile://usr/preview.png')
+  t.mock.method(api, 'analyzeCollabPhoto', async () => ({ ingredients: [] }))
   t.mock.method(review, 'subject', async () => ({ name: '苹果', kind: '食物' }))
   const phone = who => {
     user = who
     const fridgeItems = (who === 'owner'
       ? '牛奶 豆浆 气泡水 生菜 白萝卜 老豆腐 鸡蛋 鸡腿肉 鸡胸肉 猪里脊 包子馒头 饺子 牛肋条 梅干菜饼' : '私人食材')
-      .split(' ').map(name => ({ name, storedDate: day, amount: 2, unit: '个', photo: 'wxfile://store_private', remark: '私人备注' }))
+      .split(' ').map(name => ({ name, storedDate: day, amount: 2, unit: '个', photo: 'wxfile://store_private', remark: '早餐备注' }))
     return {
       ...page, active: true, roomVersion: 0, skippedIngredients: new Set(), storageKey: 'local',
       local: wx.getStorageSync('local') || { fridgeItems, dayMenus: { [day]: [{ id: 'd', title: '蒸蛋' }] }, dishes: [{ id: 'r', title: '煎蛋' }] },
@@ -98,7 +103,12 @@ test('two phones share stock once, save local recognition, retry after a missing
     while (p.fridgeRead) await new Promise(resolve => setTimeout(resolve, 1))
   }
   let a = phone('owner')
+  a.local.dayMenus[day][0].photo = ref
+  a.local.dishes[0].photo = ref
+  a.local.fridgeItems[0].photo = ref
   await a.openCollabInviteSheet()
+  assert.equal(a.data.mainRoom.memberCount, 1)
+  assert.equal(a.data.menuCount, 1)
   assert.equal(a.data.fridgeItems.length, 14, a.data.roomMessage)
   const { code } = a.data.room
   const b = phone('friend')
@@ -107,20 +117,26 @@ test('two phones share stock once, save local recognition, retry after a missing
   await b.acceptInviteAndJoin()
   await idle(b)
   assert.equal(b.data.fridgeItems.length, 14)
+  assert.equal(b.data.fridgeItems[0].remark, '早餐备注')
   assert.equal(b.data.room.owned, false)
+  assert.equal(b.data.menuCount, 2)
+  assert.equal(b.data.extraRooms[0].code, code)
   assert.equal(b.data.offerStock, false)
   assert.equal(b.local.fridgeItems[0].name, '私人食材')
-  Object.assign(b.data, { editor: true, editorMode: 'camera', editorTarget: 'fridge' })
+  Object.assign(b.data, { editor: true, editorMode: 'camera', editorTarget: 'fridge', backendConfigured: true })
   await b.captureImage(({ success }) => success('wxfile://tmp_test.jpg'))
   b.useFridgeSubject()
   await b.persistFridgeCapture()
   assert.equal(b.data.fridgeItems.length, 15, b.data.fridgeMessage)
+  assert.equal(writes.at(-1).added[0].photo, ref)
   assert.doesNotMatch(JSON.stringify(writes), /wxfile|私人|data_base64/)
   user = 'owner'
   await a.refreshRoom()
   await a.refreshFridge()
   assert.equal(a.data.fridgeItems.length, 15)
   assert.equal(a.local.fridgeItems.length, 14)
+  assert.equal(a.data.mainRoom.memberCount, 2)
+  assert.equal(a.data.menuCount, 1)
   db = 'empty'
   await a.refreshFridge()
   await a.refreshRoom()
@@ -152,6 +168,11 @@ test('two phones share stock once, save local recognition, retry after a missing
   assert.equal(a.data.room.members.length, 1)
   assert.equal(a.data.room.dayMenus[day][0].title, '蒸蛋')
   assert.equal(a.data.room.recipes[0].title, '煎蛋')
+  const recovery = writes.filter(data => data.action === 'create').at(-1)
+  assert.equal(recovery.recipes[0].photo, ref)
+  assert.equal(recovery.dayMenus[day][0].photo, ref)
+  assert.equal(writes.filter(data => data.initializeOnly).at(-1).added.find(x => x.name === '牛奶').photo, ref)
+  assert.equal(a.data.fridgeItems.find(x => x.name === '牛奶').remark, '早餐备注')
   assert.equal(a.data.fridgeItems.length, 15)
   assert.equal(a.data.room.code, code)
   const fresh = phone('friend')
@@ -167,6 +188,55 @@ test('two phones share stock once, save local recognition, retry after a missing
   await fresh.refreshRoom()
   assert.equal(fresh.data.room, null)
   assert.equal(fresh.data.savedRooms.length, 0)
+})
+
+test('two members see replacements survive text updates and removals survive refresh across all three editors', async t => {
+  const send = await backend(t)
+  let user = 'owner'
+  t.mock.method(api, 'isConfigured', () => true)
+  t.mock.method(api, 'collabRoom', payload => send('photos', user, payload))
+  const date = '2026-12-13'
+  const original = 'collab-media://m_0123456789abcdef'
+  const replacement = 'collab-media://m_fedcba9876543210'
+  const dish = { id: 'dish', title: '煎蛋', photo: original }
+  const item = { name: '鸡蛋', amount: 3, unit: '个', storedDate: date }
+  const { code } = await rooms.createRoom({
+    hostName: '甲', name: '共享菜单', accountMenu: true,
+    dayMenus: { [date]: [dish] }, recipes: [{ ...dish, id: 'recipe' }]
+  })
+  await rooms.changeFridge({ code, added: [{ ...item, photo: original }] })
+  user = 'friend'
+  await rooms.joinRoom({ code, name: '乙' })
+  async function edit(patch) {
+    const room = await rooms.getRoom(code)
+    // Editors can still hold the preview reference they opened with.
+    const update = ({ id, version, title }) => ({ id, version, title, photoRef: original, ...patch })
+    await rooms.updateDish({ code, date, dish: update(room.dayMenus[date][0]) })
+    await rooms.updateRecipe({ code, dish: update(room.recipes[0]) })
+    await rooms.changeFridge({ code, updated: { originalName: item.name, item: { ...item, photoRef: original, ...patch } } })
+  }
+  async function refresh(expected) {
+    const room = await rooms.getRoom(code)
+    const stock = await rooms.getFridge({ code })
+    // A cleared fridge entry may carry a generated ingredient icon on the wire.
+    if (expected) assert.equal(stock.items[0].photo, expected)
+    else {
+      const [row] = page.fridgeDateData(date, stock.items).fridgeItems
+      assert.ok(!row.photo && !row.photoRef)
+    }
+    for (const record of [room.dayMenus[date][0], room.recipes[0]]) {
+      assert.equal(record.photo || '', expected)
+    }
+  }
+  await edit({ photo: replacement })
+  user = 'owner'
+  await refresh(replacement)
+  await edit({ remark: '早餐' })
+  user = 'friend'
+  await refresh(replacement)
+  await edit({ photo: '' })
+  user = 'owner'
+  await refresh('')
 })
 
 test('cancelling or a concurrent edit during confirmation never writes stock', async t => {
@@ -223,4 +293,179 @@ test('stale debug URL cannot send collaboration or media to another backend', as
   assert.deepEqual(paths, ['/api/v1/collab/room', '/api/v1/collab/media/example'])
   delete wx.cloud
   await assert.rejects(rooms.listMenus(), { code: 'ROOM_UNAVAILABLE' })
+})
+
+test('stock copies preserve valid user references and remarks, never hydrated paths or default icons', () => {
+  const shared = require('../miniprogram/utils/shared-stock')
+  const ref = 'collab-media://m_aabbccddaabbccdd'
+  const storedDate = '2026-12-13'
+  const items = [
+    { name: '水果', photoRef: ref, photo: 'wxfile://usr/cache.png', remark: '冷藏' },
+    { name: '鸡蛋', photo: ref, remark: '早餐' },
+    { name: '番茄', photo: 'collab-media://ing_tomato' },
+    { name: '牛奶', photo: 'collab-media://m_invalid' }
+  ].map(item => ({ ...item, storedDate }))
+  const result = shared.source({ local: { fridgeItems: items } }, { code: 'ABCDEFGH' })
+  assert.deepEqual(result.map(item => item.photo), [ref, ref, undefined, undefined])
+  assert.deepEqual(result.map(item => item.remark), ['冷藏', '早餐', undefined, undefined])
+})
+
+test('default, legacy and intentionally same-name menus have one stable switcher entry each', () => {
+  const name = '我的菜单'
+  const legacy = { name, code: 'AAAAAAAA', owned: true }
+  const main = { ...legacy, code: 'BBBBBBBB', accountMenu: true, independent: false, memberCount: 1 }
+  const extra = { ...main, code: 'CCCCCCCC', independent: true }
+  const joined = { ...main, code: 'DDDDDDDD', owned: false, memberCount: 2 }
+  const oldShared = { ...main, code: 'EEEEEEEE', accountMenu: false }
+  const ambiguous = { ...legacy, code: 'FFFFFFFF' }
+  assert.equal(rooms.menuCatalog([], name).menuCount, 1)
+  assert.equal(rooms.menuCatalog([legacy], name).mainRoom.code, legacy.code)
+  assert.equal(rooms.menuCatalog([extra], name).mainRoom, null)
+  assert.equal(rooms.menuCatalog([oldShared], name, oldShared.code).mainRoom, null)
+  assert.equal(rooms.menuCatalog([legacy], '另一个菜单', legacy.code).mainRoom, null)
+  const unresolved = rooms.menuCatalog([legacy, ambiguous, oldShared], name)
+  assert.equal(unresolved.mainRoom, null)
+  assert.deepEqual(unresolved.extraRooms, [legacy, ambiguous, oldShared])
+  const catalog = rooms.menuCatalog([legacy, extra, joined, main, oldShared, extra, joined], name, extra.code)
+  assert.equal(catalog.menuCount, 5)
+  assert.equal(catalog.mainRoom.code, main.code)
+  assert.deepEqual(catalog.extraRooms, [legacy, extra, joined, oldShared])
+  const template = name => readFileSync(join(__dirname, '../miniprogram/pages/index', name + '.wxml'), 'utf8')
+  assert.equal(page.data.buildLabel, 'v2.2.4')
+  assert.match(template('index'), /wx:for="{{extraRooms}}"/)
+  assert.doesNotMatch(template('index'), /wx:for="{{savedRooms}}"/)
+  assert.match(template('index'), /mainRoom.memberCount > 1/)
+  assert.match(template('index'), /＋ 新建菜单/)
+  assert.match(template('settings'), /menuCount \+ ' 个菜单/)
+})
+
+test('only confirmed default rooms change the account code on entry, restore and refresh', async t => {
+  const owner = { id: 'self', name: '甲' }
+  const base = {
+    code: 'AAAAAAAA', selfId: owner.id, ownerId: owner.id, members: [owner], name: '甲的菜单',
+    dishes: [], dayMenus: {}, recipes: [], accountMenu: true, revision: 1
+  }
+  const p = {
+    ...page, active: true, roomVersion: 0, skippedIngredients: new Set(),
+    local: { nickname: '甲' }, data: { ...structuredClone(page.data), signedIn: true, nickname: '甲' },
+    setData(patch) { Object.assign(this.data, patch) },
+    saveLocal(patch) { Object.assign(this.local, patch) },
+    applyDishes() {}, resetFridge() {}, startPolling() {}
+  }
+  let response = base
+  t.mock.method(rooms, 'getRoom', async () => response)
+  t.mock.method(rooms, 'getOwnedMenu', async () => response)
+  await p.enterRoom(async () => base)
+  assert.equal(p.local.accountCode, undefined)
+  response = { ...base, independent: true }
+  await p.restoreRoom()
+  assert.equal(p.local.accountCode, undefined)
+  assert.equal(p.data.mainRoom, null)
+  assert.equal(p.data.extraRooms[0].code, base.code)
+  const main = { ...base, code: 'BBBBBBBB', independent: false }
+  await p.enterRoom(async () => main)
+  assert.equal(p.local.accountCode, main.code)
+  await p.restoreRoom(base.code)
+  assert.equal(p.local.accountCode, main.code)
+  assert.equal(p.data.mainRoom.code, main.code)
+  response = { ...base, accountMenu: false, independent: false }
+  await p.refreshRoom()
+  assert.equal(p.data.extraRooms[0].accountMenu, false)
+  assert.equal(p.local.accountCode, main.code)
+  const joined = { ...main, code: 'CCCCCCCC', selfId: 'other' }
+  await p.enterRoom(async () => joined)
+  assert.equal(p.local.accountCode, main.code)
+  assert.equal(p.data.menuCount, 3)
+  const oldShared = { ...response, owned: true }
+  const independent = { ...main, code: 'DDDDDDDD', owned: true, independent: true }
+  const list = [oldShared, independent, { ...joined, owned: false }]
+  t.mock.method(rooms, 'listMenus', async () => list)
+  p.local.accountCode = independent.code
+  await p.fetchSavedMenus()
+  assert.equal(p.local.accountCode, '')
+  assert.equal(p.data.mainRoom, null)
+  assert.equal(p.data.menuCount, 4)
+  list.push({ ...main, owned: true })
+  await p.fetchSavedMenus()
+  assert.equal(p.local.accountCode, main.code)
+  assert.equal(p.data.mainRoom.code, main.code)
+  assert.equal(p.data.menuCount, 4)
+})
+
+test('one local default becomes the invitation room, only explicit creation adds a menu, deletion restores the default', async t => {
+  const config = require('../miniprogram/config')
+  const container = config.cloudContainer
+  config.cloudContainer = null
+  const storage = new Map()
+  global.wx = {
+    pageScrollTo() {}, showToast() {},
+    setStorageSync: (key, value) => storage.set(key, structuredClone(value)),
+    getStorageSync: key => structuredClone(storage.get(key)),
+    removeStorageSync: key => storage.delete(key)
+  }
+  t.after(() => { config.cloudContainer = container; delete global.wx })
+  const day = '2026-12-13'
+  function phone() {
+    const p = {
+      ...page, active: false, roomVersion: 0, skippedIngredients: new Set(), storageKey: 'local',
+      local: wx.getStorageSync('local') || { nickname: '甲', dishes: [], dayMenus: {}, fridgeItems: [] },
+      data: { ...structuredClone(page.data), tab: 'menu', signedIn: true, todayKey: day, menuDate: day },
+      applyDishes() {}, loadShoppingOffers() {}, startPolling() {},
+      setData(changes) { Object.assign(this.data, changes) }
+    }
+    p.setData(p.workspaceData())
+    return p
+  }
+  let p = phone()
+  await p.restoreRoom()
+  await p.fetchSavedMenus()
+  assert.equal(p.data.menuCount, 1)
+  assert.equal(p.data.mainRoom, null)
+  assert.deepEqual(await rooms.listMenus(), [])
+  await p.openMenuInvitation()
+  const main = p.data.mainRoom
+  assert.equal(main.name, '甲的菜单')
+  assert.equal(main.memberCount, 1)
+  assert.equal(main.independent, false)
+  assert.equal(main.accountMenu, true)
+  await p.openMenuInvitation()
+  assert.equal(p.data.room.code, main.code)
+  assert.deepEqual(await rooms.listMenus(), [main])
+  assert.equal(p.data.menuCount, 1)
+  p.openCreateMenuFromSwitcher()
+  assert.equal(p.data.tab, 'settings')
+  assert.equal(p.data.settingsPanel, 'createMenu')
+  assert.equal((await rooms.listMenus()).length, 1)
+  p.data.roomName = main.name
+  await p.createManagedMenu()
+  const independent = p.data.room
+  assert.equal(independent.independent, true)
+  assert.equal(p.data.menuCount, 2)
+  assert.deepEqual(p.data.extraRooms.map(item => item.code), [independent.code])
+  assert.equal(p.local.accountCode, main.code)
+  await p.openMenuInvitation()
+  assert.equal(p.data.room.code, independent.code)
+  p = phone()
+  await p.restoreRoom(p.local.roomCode)
+  assert.equal(p.data.room.code, independent.code)
+  assert.equal(p.data.mainRoom.code, main.code)
+  assert.equal(p.data.menuCount, 2)
+  await p.openPersonalMenu()
+  assert.equal(p.data.room.code, main.code)
+  await p.openSavedRoom({ currentTarget: { dataset: { code: independent.code } } })
+  await p.deleteManagedMenu(independent.code)
+  assert.equal(p.data.room.code, main.code)
+  assert.equal(p.data.menuCount, 1)
+  await p.deleteManagedMenu(main.code)
+  assert.equal(p.data.room, null)
+  assert.equal(p.data.mainRoom, null)
+  assert.equal(p.data.menuCount, 1)
+  assert.equal(p.local.accountCode, '')
+  assert.deepEqual(await rooms.listMenus(), [])
+  const joined = await rooms.joinRoom({ code: rooms.DEMO_INVITE, name: '甲' })
+  await p.fetchSavedMenus()
+  assert.equal(p.data.menuCount, 2)
+  assert.equal(p.data.extraRooms[0].code, joined.code)
+  assert.equal(p.data.extraRooms[0].memberCount, 2)
+  assert.equal(p.data.extraRooms[0].owned, false)
 })

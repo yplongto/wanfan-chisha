@@ -80,9 +80,13 @@ function fridgeMark(name) {
   return '🥕'
 }
 
+function fridgeCategory(item) {
+  return item.category === '生活用品' ? item.category : review.describe(item.name).kind
+}
+
 function inventoryDisplay(items, today) {
   return items.map(item => {
-    const { kind } = review.describe(item.name)
+    const kind = fridgeCategory(item)
     const group = ['水产', '肉禽', '蔬菜菌菇', '水果', '蛋奶豆品', '待分类'].includes(kind)
       ? foodGroups.find(entry => entry.pattern.test(item.name)) : null
     const age = daysStored(item.storedDate, today)
@@ -136,6 +140,7 @@ const similarFoods = [
 
 const fridgeDraft = {
   fridgeText: '',
+  fridgeCandidates: [],
   fridgeRemark: '',
   fridgePhoto: '',
   fridgePhotoRef: '',
@@ -245,9 +250,10 @@ const fridgeControls = {
     const scope = this.fridgeScope
     const view = this.fridgePhotoView = {}
     const rows = inventoryDisplay(Array.isArray(items) ? items : [], today)
-    const fridgeItems = mediaSync.hydratePhotoItems(rows.map(item => ({
-      ...item, photo: item.photoRef || item.photo || mediaSync.matchIngredientMediaRef(item.name)
-    })), fridgeItems => {
+    const fridgeItems = mediaSync.hydratePhotoItems(rows.map(({ photo, photoRef, ...item }) => {
+      const ref = photoRef || photo
+      return ref && !mediaSync.isDefaultIconRef(ref) && !ref.startsWith('/assets/') ? { ...item, photo: ref } : item
+    }), fridgeItems => {
       if (scope === this.fridgeScope && view === this.fridgePhotoView && this.data.fridgeStatus === 'ready') {
         this.setData({ fridgeItems })
       }
@@ -274,9 +280,10 @@ const fridgeControls = {
   },
 
   fridgePlanInputs() {
+    const food = this.data.fridgeItems.filter(item => item.status !== 'review' && fridgeCategory(item) !== '生活用品')
     return {
-      fridgeNames: this.data.fridgeItems.filter(item => item.status !== 'review').map(item => item.name),
-      priorityFridgeNames: this.data.fridgeItems.filter(item => item.status === 'priority').map(item => item.name)
+      fridgeNames: food.map(item => item.name),
+      priorityFridgeNames: food.filter(item => item.status === 'priority').map(item => item.name)
     }
   },
 
@@ -295,7 +302,7 @@ const fridgeControls = {
     const { todayKey } = this.data
     const fridgeStoredDate = item.storedDate || todayKey
     const ref = item.photoRef || item.photo || ''
-    const fridgePhotoRef = /^(?:collab-media:\/\/ing_|\/assets\/)/.test(ref) ? '' : ref
+    const fridgePhotoRef = mediaSync.isDefaultIconRef(ref) || ref.startsWith('/assets/') ? '' : ref
     this.releaseCapture()
     this.setData({
       ...fridgeDraft,
@@ -318,10 +325,11 @@ const fridgeControls = {
     const [, name, amount, unit = ''] = input
     this.stopPhotoScan()
     const scope = this.fridgeScope
-    const photo = fridgePhotoRef || await this.prepareFridgePhoto(fridgePhoto)
+    const photo = this.captureDraft ? fridgePhotoRef || await this.prepareFridgePhoto(fridgePhoto) : undefined
     if (photo === null || scope !== this.fridgeScope) return false
     return this.changeFridge({ updated: { originalName: editingFridgeName, item: {
-      name, amount: Number(amount) || null, unit, storedDate: fridgeStoredDate, remark: fridgeRemark.trim(), photo
+      name, amount: Number(amount) || null, unit, storedDate: fridgeStoredDate, remark: fridgeRemark.trim(),
+      ...this.editedPhotoFields(photo)
     } } })
   },
 
@@ -356,7 +364,7 @@ const fridgeControls = {
         const note = String(itemRemark || cleanRemark || '').trim().slice(0, 200)
         return {
           name, amount, unit, storedDate,
-          photo: photo || mediaSync.matchIngredientMediaRef(name),
+          ...(photo ? { photo } : {}),
           ...(note ? { remark: note } : {})
         }
       })
@@ -407,7 +415,8 @@ const fridgeControls = {
 
   clearFridgePhoto() {
     if (this.data.fridgeBusy) return
-    this.releaseCapture()
+    this.releaseCapture({ keepCandidates: true })
+    this.photoRemoved = true
     this.setData({ fridgePhoto: '', fridgePhotoRef: '', fridgeMessage: '' })
   }
 }

@@ -162,7 +162,7 @@ def test_ocr_ignores_label_noise_and_prefers_a_labeled_measurement() -> None:
     assert items == [{"name": "花生酱", "amount": 1.2, "unit": "千克", "confidence": 0.96}]
 
 
-@pytest.mark.parametrize("name", ["芥末酱", "照烧汁", "苏打水", "椰子水", "抹茶粉", "洗碗块"])
+@pytest.mark.parametrize("name", ["芥末酱", "照烧汁", "苏打水", "抹茶粉", "洗碗块"])
 def test_ocr_keeps_unknown_packaged_product_names(name: str) -> None:
     assert photo_vision._parse_ocr_items([(name, 0.99)]) == [
         {"name": name, "amount": None, "unit": "", "confidence": 0.9},
@@ -176,10 +176,55 @@ def test_ocr_leaves_amount_unknown_for_multiple_products() -> None:
     ]
 
 
-def test_embeddings_cover_all_227_products() -> None:
+@pytest.mark.parametrize(("text", "name", "amount", "unit", "kind"), [
+    ("醇豆浆净含量儿", "豆浆", None, "瓶", "食材"),
+    ("酵豆浆净量儿", "豆浆", None, "瓶", "食材"),
+    ("原味豆浆饮料", "豆浆", None, "瓶", "食材"),
+    ("清美5享醇豆浆", "豆浆", None, "瓶", "食材"),
+    ("甄选豆浆新品", "豆浆", None, "瓶", "食材"),
+    ("豆浆 净含量 250mI", "豆浆", 250, "毫升", "食材"),
+    ("豆乳 净量250MI", "豆浆", 250, "毫升", "食材"),
+    ("Soy Milk NET WT:1L", "豆浆", 1, "升", "食材"),
+    ("豆漿 净重1l", "豆浆", 1, "升", "食材"),
+    ("椰子水", "椰子水", None, "", "食材"),
+    ("水杯 容量500ml", "水杯", None, "个", "生活用品"),
+    ("电热水壶", "热水壶", None, "个", "生活用品"),
+    ("电饭煲 容量3L", "电饭煲", None, "台", "生活用品"),
+    ("怡宝 大桶水 容量18.9L", "桶装水", 18.9, "升", "食材"),
+    ("咖啡机专用抹布", "抹布", None, "块", "生活用品"),
+    ("鸡蛋收纳盒 容量500ml", "收纳盒", None, "个", "生活用品"),
+    ("番茄保鲜袋", "密封袋", None, "盒", "生活用品"),
+    ("牛奶保温杯", "保温杯", None, "个", "生活用品"),
+    ("玻璃恒温壶", "热水壶", None, "个", "生活用品"),
+    ("盒装牛奶 净含量250ml", "牛奶", 250, "毫升", "食材"),
+])
+def test_ocr_package_names_amounts_and_kinds(
+    monkeypatch: pytest.MonkeyPatch, text: str, name: str, amount: float | None, unit: str, kind: str,
+) -> None:
+    monkeypatch.setattr(photo_vision, "_ocr_extract_lines", lambda _: [(text, 0.95)])
+    result = photo_vision.analyze_food_photo(image_bytes(Image.new("RGB", (80, 60), "white")))
+    assert result == {"ingredients": [{
+        "name": name, "amount": amount, "unit": unit, "confidence": 0.95, "kind": kind,
+    }], "engine": "ocr"}
+
+
+def test_ocr_keeps_unknown_household_word_without_extracting_food() -> None:
+    assert photo_vision._parse_ocr_items([("草莓沥水架 容量500ml", 0.99)]) == [
+        {"name": "草莓沥水架", "amount": None, "unit": "", "confidence": 0.9, "kind": "生活用品"},
+    ]
+
+
+def test_ocr_substring_matching_skips_nutrition_and_ingredient_lines() -> None:
+    assert photo_vision._parse_ocr_items([
+        ("甄选豆浆新品", 0.95), ("配料表：添加白糖和黄豆", 0.99),
+        ("营养成分表：黄豆提取物", 0.99), ("蛋白质 18g 黄豆蛋白", 0.95), ("钠 25mg", 0.96),
+    ]) == [{"name": "豆浆", "amount": None, "unit": "瓶", "confidence": 0.95}]
+
+
+def test_embeddings_cover_all_254_products() -> None:
     names, units, embeddings = photo_vision._ingredient_embeddings()
-    assert len(set(names)) == len(units) == 227
-    assert embeddings.shape == (227, 512)
+    assert len(set(names)) == len(units) == 254
+    assert embeddings.shape == (254, 512)
     np.testing.assert_allclose(np.linalg.norm(embeddings, axis=1), 1, atol=3e-4)
     for name, unit in zip(names, units, strict=True):
         assert photo_vision._parse_ocr_items([(name, 0.95)]) == [
@@ -245,6 +290,24 @@ def test_configured_vision_llm_and_local_fallback(monkeypatch: pytest.MonkeyPatc
         assert result == {"ingredients": [{"name": "黄瓜", "amount": 1, "unit": "根", "confidence": 0.88}], "engine": "vision_llm"}
     else:
         assert result == {"ingredients": [{"name": "鸡蛋", "amount": None, "unit": "个", "confidence": 1.0}], "engine": "fallback"}
+
+
+def test_fridge_vision_llm_classifies_household_items_and_clears_capacity(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("VISION_API_KEY", "test-key")
+    monkeypatch.setenv("VISION_MODEL", "vision-test")
+    monkeypatch.setenv("VISION_API_BASE_URL", "https://example.test/v1")
+
+    def post(url: str, *, headers: dict, json: dict, timeout: float) -> httpx.Response:
+        prompt = json["messages"][0]["content"]
+        assert "饮品包装" in prompt and "生活用品" in prompt
+        message = '{"ingredients":[{"name":"电热水壶","amount":1.5,"unit":"L","confidence":0.91}]}'
+        return httpx.Response(200, request=httpx.Request("POST", url), json={"choices": [{"message": {"content": message}}]})
+
+    monkeypatch.setattr(photo_vision.httpx, "post", post)
+    result = photo_vision.analyze_food_photo(image_bytes(Image.new("RGB", (80, 60), "white")))
+    assert result == {"ingredients": [{
+        "name": "电热水壶", "amount": None, "unit": "个", "confidence": 0.91, "kind": "生活用品",
+    }], "engine": "vision_llm"}
 
 
 def test_real_u2netp_and_mobileclip_models(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:

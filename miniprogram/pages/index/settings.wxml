@@ -6,7 +6,7 @@
     <view wx:else class="settings-avatar settings-avatar-placeholder" aria-hidden="true">☺</view>
     <view class="settings-profile-copy">
       <text class="settings-profile-name">{{signedIn ? (nickname || '设置昵称') : '访客'}}</text>
-      <text class="settings-profile-meta">{{signedIn ? (1 + savedRooms.length) + ' 个菜单 · ' + recipeLibrary.length + ' 道拿手菜' : '登录后可使用共享菜单'}}</text>
+      <text class="settings-profile-meta">{{signedIn ? menuCount + ' 个菜单 · ' + recipeLibrary.length + ' 道拿手菜' : '登录后可使用共享菜单'}}</text>
       <text class="settings-build">{{buildLabel}}</text>
     </view>
     <view wx:if="{{signedIn}}" class="settings-chevron" aria-hidden="true"></view>
@@ -131,9 +131,9 @@
     </button>
   </view>
 
-  <text class="menu-manager-label">成员</text>
+  <text class="menu-manager-label">{{room && room.memberCount > 1 ? '协作成员（' + room.memberCount + '）' : '成员'}}</text>
   <view class="settings-group menu-manager-group">
-    <block wx:if="{{room}}">
+    <block wx:if="{{room && (!room.owned || room.memberCount > 1)}}">
       <view wx:for="{{room.members}}" wx:key="id" class="settings-row menu-manager-member">
         <image wx:if="{{item.id === room.selfId && avatarPath}}" class="menu-manager-avatar" src="{{avatarPath}}" mode="aspectFill" />
         <view wx:else class="menu-manager-avatar menu-manager-initial avatar-{{index % 4}}" aria-hidden="true">{{item.initial}}</view>
@@ -182,12 +182,8 @@
     <button class="primary menu-manager-invite" open-type="share" data-invite="{{true}}" disabled="{{roomOffline}}">微信分享</button>
   </view>
   <view wx:else class="surface form-card">
-    <view wx:if="{{!nicknameSaved}}" class="field">
-      <text class="field-label">我的昵称</text>
-      <input class="field-input" data-field="nickname" value="{{nickname}}" maxlength="20" placeholder="输入昵称" bindinput="editRoomField" />
-    </view>
-    <view class="muted-note menu-manager-share-note">开启共享后，好友可共同编辑每日菜单和拿手菜。你可以选择一起分享冰箱。</view>
-    <button class="primary menu-manager-invite" bindtap="createRoom" loading="{{roomBusy}}" disabled="{{roomBusy}}">开启共享</button>
+    <view class="muted-note menu-manager-share-note">好友加入后可共同编辑当前菜单。</view>
+    <button class="primary menu-manager-invite" bindtap="createRoom" loading="{{roomBusy}}" disabled="{{roomBusy}}">{{roomBusy ? '正在准备邀请' : '重试邀请'}}</button>
   </view>
   <view wx:if="{{roomMessage}}" class="message" aria-role="status">{{roomMessage}}</view>
 </block>

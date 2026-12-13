@@ -12,6 +12,7 @@ const ITEM = '生活用品'
 const cats = [282, 283, 284, 285, 286]
 const wildCats = [287, 288]
 const cups = [505, 648, 969]
+const pots = [726, 506, 850]
 const bottles = [441, 504, 654, 738, 774, 899, 900, 902, 908]
 const vessels = [...cups, ...bottles]
 const glasses = [442, 573]
@@ -24,7 +25,7 @@ const groups = [
   ['金鱼', [2], PET], ['鹦鹉', [88, 89, 90, 91], PET], ['兔子', [333], PET],
   ['仓鼠', [334], PET], ['豚鼠', [339], PET], ['龟', [36, 37, 38], PET],
   ['杯子', cups], ['瓶罐', bottles], ['酒杯', glasses], ['碗', [660, 810]],
-  ['盘子', [924]], ['水壶', [726]], ['咖啡壶', [506]], ['茶壶', [850]],
+  ['盘子', [924]], ['热水壶', pots],
   ['平底锅', [568]], ['炒锅', [910]], ['炖锅', [522, 545]], ['汤勺', [619]],
   ['锅铲', [814]], ['木勺', [911]], ['漏勺', [829]], ['菜刀', [500]],
   ['微波炉', [652]], ['冰箱', [761]], ['烤面包机', [860]], ['洗碗机', [535]],
@@ -128,6 +129,11 @@ function classify(scores, looks) {
   let winner = null
   for (const [name, ids, kind = ITEM] of groups) {
     let { best, sum } = support(scores, ids)
+    // The spout and handle can split votes between different kinds of pot.
+    if (ids === pots) {
+      if (best < Math.max(.14, peak * .65)) continue
+      sum *= 1.15
+    }
     // Space bar is supporting evidence only when the keyboard itself is visible.
     if (ids === keyboards && sum >= .15 && (top === SPACE_BAR || ids.includes(top))) {
       sum += scores[SPACE_BAR] || 0
@@ -137,7 +143,7 @@ function classify(scores, looks) {
     const threshold = name === '猫' ? .19 : kind === FOOD ? .26 : .30
     const relatedCat = name === '猫' && wildCats.includes(top) &&
       best >= .09 && sum >= Math.max(.19, peak * .88)
-    if (!relatedCat && (best < Math.max(peak * .72, .095) || sum < threshold)) continue
+    if (!relatedCat && ((ids !== pots && best < Math.max(peak * .72, .095)) || sum < threshold)) continue
     if (!winner || sum > winner.sum) winner = { name, ids, kind, sum, best }
   }
 
@@ -148,7 +154,10 @@ function classify(scores, looks) {
   const recognizedVessel = winner && (winner.name === '杯子' || winner.name === '瓶罐')
   const plausibleVessel = vesselRival && vesselEvidence >= .20 && vesselEvidence >= peak * .63
   const narrowBottle = top === 441 || top === 738 || top === 908
-  if ((recognizedVessel || plausibleVessel) && !narrowBottle) {
+  if (winner?.ids === pots) {
+    if (top === 506) winner.name = '咖啡壶'
+    if (top === 850) winner.name = '茶壶'
+  } else if ((recognizedVessel || plausibleVessel) && !narrowBottle) {
     // A dark background above an unmasked cup can look like a lid.
     if (looks.cap && (looks.tall || winner?.ids === bottles) && capEvidence >= (looks.tall ? .04 : .06)) {
       winner = { name: '疑似保温杯', ids: vessels, kind: ITEM, sum: vesselEvidence, best: support(scores, vessels).best }
@@ -165,7 +174,8 @@ function result(winner, looks) {
   if (!winner) return null
   const { kind } = winner
   let name = winner.name
-  let tip = '识别到的是物品。想找食材，可以单独拍一张食物的近照。'
+  let tip = '可以记录为生活用品，不参与做菜推荐。'
+  if (winner.ids === pots) tip = '请核对壶嘴、把手和底座，确认是电热水壶、保温壶、茶壶还是咖啡壶。'
   if (name === '猫' && looks.coat) name = looks.coat + '猫咪'
   if (kind === PET) tip = looks.coat === '金色' && winner.name === '猫'
     ? '这身毛泛着暖金色，有点像金渐层。仅凭毛色还不能确定。'

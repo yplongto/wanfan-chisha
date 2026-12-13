@@ -1,6 +1,6 @@
 <view style="padding:40rpx">
   <view>照片识别</view>
-  <view style="margin:20rpx 0;font-size:28rpx">本机快识用手机上的 MobileNet V1 0.5 辨认主体，识别时不上传照片。共享冰箱只同步食材记录。只有主动确认同步本机菜品照片时才上传这些照片。外观推测可能有误，请核对后保存。</view>
+  <view style="margin:20rpx 0;font-size:28rpx">联网时，拍摄或选择的照片会上传到云端抠图。冰箱会自动识别物品，菜品可点“识别食材”。云端不可用时，本机使用 MobileNet V1 0.5 辨认主体。共享菜单成员可查看保存的照片和备注。请核对识别结果后保存。</view>
   <text user-select="true" style="font-size:22rpx;word-break:break-all">Google Coral · google-coral/test_data · mobilenet_v1_0.5_160_quant.tflite
 
                                  Apache License

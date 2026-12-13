@@ -4,6 +4,7 @@ import base64
 import re
 from functools import lru_cache
 from pathlib import Path
+from unicodedata import normalize
 
 
 _ICON_DIR = Path(__file__).resolve().parent / "data" / "ingredient_icons"
@@ -80,7 +81,7 @@ _KEYWORDS_BY_SLUG = {
     "yogurt": "酸奶",
     "cheese": "奶酪 芝士",
     "butter": "黄油 奶油",
-    "milk_box": "盒装奶 豆浆 豆奶 椰奶 椰汁 果汁 饮料 茶饮料 抽纸 面巾纸 湿巾 厨房纸 厨房用纸 保鲜膜 锡纸 铝箔 烘焙纸 垃圾袋 密封袋 保鲜袋 一次性手套",
+    "milk_box": "盒装奶 豆浆 豆奶 豆乳 豆漿 soymilk 椰奶 椰汁 果汁 饮料 茶饮料 抽纸 面巾纸 湿巾 厨房纸 厨房用纸 保鲜膜 锡纸 铝箔 烘焙纸 垃圾袋 密封袋 保鲜袋 一次性手套",
     "milk": "牛奶 炼乳",
     "green_apple": "青苹果",
     "apple": "苹果 水果",
@@ -104,19 +105,25 @@ _KEYWORDS_BY_SLUG = {
     "chestnut": "板栗 栗子",
     "honey": "蜂蜜",
     "salt": "盐 糖 冰糖 花椒 八角 淀粉",
-    "cooking_oil": "食用油 花生油 橄榄油 菜籽油 玉米油 葵花籽油 香油 芝麻油 辣椒油 洗洁精 洗发水 洗衣液 矿泉水 油",
+    "cooking_oil": "食用油 花生油 橄榄油 菜籽油 玉米油 葵花籽油 香油 芝麻油 辣椒油 洗洁精 洗衣液 矿泉水 油",
     "sauce_jar": "番茄酱 豆瓣酱 蚝油 老干妈 辣椒酱 沙拉酱 花生酱 芝麻酱 甜面酱 黄豆酱 果酱 腐乳 酱 调料罐 保鲜盒 水杯 保温杯 咖啡 牙膏 洗碗块",
     "hotpot": "火锅底料 汤底",
     "canned": "午餐肉 罐头 可乐 雪碧 啤酒",
     "seasoning": "酱油 生抽 老抽 醋 料酒 调料",
+    "default": (
+        "热水壶 烧水壶 电水壶 恒温壶 开水壶 保温壶 茶壶 冷水壶 保温水壶 吸管杯 马克杯 玻璃杯 杯子 随行杯 "
+        "桶装水 大桶水 农夫山泉 怡宝 矿泉水瓶 电饭煲 空气炸锅 咖啡机 榨汁机 厨房秤 砧板 菜刀 抹布 洗碗海绵 餐盒 "
+        "洗发水 沐浴露 洗手液 护肤品 面膜 药品 冰袋 咖啡豆 蛋白粉"
+    ),
 }
 # A product suffix breaks ties between equally long keywords, as in 草莓果酱.
 _KEYWORDS = tuple(
     (keyword, slug) for slug, words in _KEYWORDS_BY_SLUG.items() for keyword in words.split()
-)
+) + (("soy milk", "milk_box"),)
 
 
 def match_ingredient_slug(name: str) -> str:
+    name = normalize("NFKC", name).casefold()
     matches = ((keyword, slug) for keyword, slug in _KEYWORDS if keyword in name)
     _, slug = max(matches, key=lambda match: (len(match[0]), name.endswith(match[0])), default=("", "default"))
     return slug

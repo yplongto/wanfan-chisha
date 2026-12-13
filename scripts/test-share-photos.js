@@ -85,7 +85,7 @@ test('opening the invitation creates text immediately even if media callbacks ne
   const opening = p.openCollabInviteSheet()
   await tick()
   assert.equal(p.data.roomBusy, false)
-  t.mock.timers.tick(8001)
+  t.mock.timers.tick(22001)
   await opening
   assert.equal(p.data.roomBusy, false)
   assert.equal(p.data.room?.code, 'ABCDEFGH', p.data.roomMessage)
@@ -120,7 +120,7 @@ test('settings requires explicit consent, cancel leaves text and original intact
   assert.equal(modal, undefined)
   const notice = p.data.sharePhotoNotice
   const pending = p.syncSharePhotos()
-  assert.match(modal.content, /拿手菜.*各日期.*1 张.*背景.*成员/)
+  assert.match(modal.content, /拿手菜.*各日期.*1 张.*抠图.*成员/)
   assert.equal(mediaRequests.length, 0)
   modal.success({ confirm: false })
   await pending
@@ -139,12 +139,12 @@ test('an opt-in timeout leaves the invite usable and retry links one upload to b
   await tick()
   await p.syncSharePhotos()
   assert.equal(mediaRequests.length, 1)
-  assert.equal(mediaRequests[0].data.remove_bg, undefined)
+  assert.equal(mediaRequests[0].data.remove_bg, true)
   assert.equal(p.data.roomBusy, false)
   assert.equal(p.data.sharePhotoBusy, true)
   await p.copyInviteLinkAction()
   assert.match(clipboard[0], /ABCDEFGH/)
-  t.mock.timers.tick(8001)
+  t.mock.timers.tick(22001)
   await pending
   assert.match(p.data.sharePhotoNotice, /重试/)
   assert.equal(p.data.sharePhotoBusy, false)
@@ -188,7 +188,7 @@ test('only failed attachments are retried and an accepted upload survives a fail
   const uploaded = []
   t.mock.method(media, 'preparePhotoForSync', async (file, online, options) => {
     assert.equal(online, true)
-    assert.equal(options.removeBg, false)
+    assert.equal(options.removeBg, true)
     uploaded.push(file)
     if (file === path) return newRef
     return uploaded.length > 2 ? ref : other
@@ -219,7 +219,9 @@ test('leaving the room cancels pending work, only the same account menu can resu
   const pending = p.syncSharePhotos()
   await tick()
   assert.equal(current(), true)
-  p.openPersonalMenu()
+  await p.openPersonalMenu()
+  assert.equal(current(), true, 'the default menu still points at this room')
+  p.clearActiveRoom()
   assert.equal(current(), false)
   p.applyRoom({ ...structuredClone(server()), code: 'BBBBBBBB' })
   finish(newRef)
@@ -233,13 +235,15 @@ test('leaving the room cancels pending work, only the same account menu can resu
   assert.equal(p.data.sharePhotoBusy, false)
 })
 
-test('idempotent create cannot reattach a personal photo to changed, replaced or foreign dishes', async t => {
-  const { p, mediaRequests, server } = setup(t)
+test('inviting again reopens the default room without attaching photos to changed or foreign dishes', async t => {
+  const { p, mediaRequests, server, requests } = setup(t)
   await p.createRoom()
-  p.openPersonalMenu()
+  p.clearActiveRoom()
   server().recipes[0].version++
   server().dayMenus[date][0].authorId = 'member'
   await p.createRoom()
+  assert.equal(requests.filter(r => r.action === 'create').length, 1)
+  assert.equal(requests.filter(r => r.action === 'get' && r.code === 'ABCDEFGH').length, 1)
   assert.equal(p.data.sharePhotoPending, 0)
   await p.syncSharePhotos()
   assert.deepEqual(mediaRequests, [])

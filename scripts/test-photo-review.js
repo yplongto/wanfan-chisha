@@ -3,7 +3,7 @@ const test = require('node:test')
 const { readFileSync } = require('node:fs')
 const { runInNewContext } = require('node:vm')
 const review = require('../miniprogram/utils/photo-review')
-const { captureModeData, captureModeControls } = require('../miniprogram/utils/capture-mode')
+const { captureModeControls } = require('../miniprogram/utils/capture-mode')
 
 // WeChat supplies a callback-based require for the local vision subpackage.
 function loadReview(loadScene, wx = { createOffscreenCanvas() {} }) {
@@ -18,11 +18,14 @@ function loadReview(loadScene, wx = { createOffscreenCanvas() {} }) {
   return module.exports
 }
 
-test('preview displays the local recognition build without network mode controls', () => {
-  assert.equal(captureModeData.buildLabel, '2.2.3')
-  assert.ok(!('photoOnline' in captureModeData))
-  assert.ok(!('changePhotoMode' in captureModeControls))
-  assert.ok(!('enhancePhoto' in captureModeControls))
+test('camera explains automatic uploads and supports confirmation of household objects', () => {
+  const template = readFileSync(require.resolve('../miniprogram/pages/index/index.wxml'), 'utf8')
+  assert.doesNotMatch(template, /不上传照片|照片不上传/)
+  assert.match(template, /自动上传并抠图/)
+  assert.match(template, /填入物品/)
+  assert.match(template, /fridgeText \|\| fridgeCandidates.length > 0/)
+  assert.match(template, /bindtap="analyzeDishPhoto"/)
+  assert.equal(typeof captureModeControls.analyzeDishPhoto, 'function')
 })
 
 test('the local subpackage reads the selected path once and returns its label', async t => {

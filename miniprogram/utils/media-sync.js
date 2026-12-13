@@ -1,6 +1,8 @@
 const api = require('./backend-client')
 
 const prefix = 'collab-media://'
+const isDefaultIconRef = ref => /^collab-media:\/\/ing_/i.test(ref)
+const isUserMediaRef = ref => /^collab-media:\/\/m_/i.test(ref)
 const cached = new Map()
 const pending = new Map()
 const keywords = Object.entries({
@@ -112,7 +114,7 @@ const matchIngredientMediaRef = name => prefix + 'ing_' + (keywords.find(([word]
 const cachePath = (ref, ext) => `${wx.env.USER_DATA_PATH}/${ref.startsWith(prefix + 'ing_') ? 'cm3d_' : 'cm_'}${ref.slice(prefix.length)}.${ext}`
 const singleLimit = 76000
 const chunkLength = 74000
-const maxCacheCount = 36
+const maxCacheCount = 80
 const isTempFile = path => /^(?:wxfile:\/\/tmp[_/]|https?:\/\/tmp\/|\/tmp\/)/.test(path)
 
 function removeTempFile(path) {
@@ -183,11 +185,11 @@ function polish(path) {
   return task
 }
 
-async function cachePhoto(ref, data, mime) {
+async function cachePhoto(ref, data, mime, cutout = false) {
   const png = mime === 'image/png' || data.startsWith('iVBOR') || ref.startsWith(prefix + 'ing_')
   const path = cachePath(ref, png ? 'png' : 'jpg')
   const fs = wx.getFileSystemManager()
-  if (png && ref.startsWith(prefix + 'm_') && wx.createOffscreenCanvas) {
+  if (!cutout && png && isUserMediaRef(ref) && wx.createOffscreenCanvas) {
     const temp = path + '.draft.png'
     try {
       fs.writeFileSync(temp, data, 'base64')
@@ -237,12 +239,12 @@ function compressPhoto(src, options, ms) {
   })
 }
 
-async function uploadPhoto(photo, maxSize, deadline, { current }) {
+async function uploadPhoto(photo, maxSize, deadline, { removeBg = true, current, onCutout }) {
   const uploadMedia = payload => {
     if (current && !current()) throw new Error('已取消上传')
     const left = deadline - Date.now()
     if (left <= 0) throw new Error('照片上传超时，请重试。')
-    return api.uploadCollabMedia(payload, left)
+    return api.uploadCollabMedia(payload, Math.min(20000, left))
   }
   let data_base64 = ''
   const byteSize = data => Math.floor(data.replace(/=+$/, '').length * 3 / 4)
@@ -262,7 +264,7 @@ async function uploadPhoto(photo, maxSize, deadline, { current }) {
         return compress()
       }) : compress())
       try {
-        if (keepSmaller(read(tempFilePath)) && data_base64.length <= singleLimit) break
+        if (keepSmaller(read(tempFilePath)) && (removeBg || data_base64.length <= singleLimit)) break
       } finally {
         if (tempFilePath !== photo) removeTempFile(tempFilePath)
       }
@@ -275,7 +277,7 @@ async function uploadPhoto(photo, maxSize, deadline, { current }) {
   const mime = detectMime(data_base64)
   if (!mime) throw new Error('请选择 JPEG、PNG 或 WebP 图片。')
   if (byteSize(data_base64) > maxSize) throw new Error('图片过大，请换一张较小的照片。')
-  const media = { mime }
+  const media = { mime, remove_bg: removeBg }
   let result
   if (data_base64.length <= singleLimit) result = await uploadMedia({ ...media, data_base64 })
   else {
@@ -291,12 +293,12 @@ async function uploadPhoto(photo, maxSize, deadline, { current }) {
     }
     result = await sendChunk(last)
   }
-  const { ref, mime: outMime, data_base64: outData } = result || {}
-  if (!isMediaRef(ref) || !ref.startsWith(prefix + 'm_')) throw new Error('服务未返回有效的照片引用。')
-  // Save the remote reference immediately. All previews share one local
-  // refinement job and can keep showing the original until it finishes.
-  if (!pending.has(ref) && !getCachedPath(ref)) {
-    pending.set(ref, cachePhoto(ref, outData || data_base64, outData ? outMime : mime)
+  const { ref, mime: outMime, data_base64: outData, cutout } = result || {}
+  if (!isMediaRef(ref) || !isUserMediaRef(ref)) throw new Error('服务未返回有效的照片引用。')
+  if (typeof cutout === 'boolean') onCutout?.(cutout)
+  // When only an ID is returned, fetch its cutout instead of caching the source JPEG.
+  if ((outData || !removeBg) && !pending.has(ref) && !getCachedPath(ref)) {
+    pending.set(ref, cachePhoto(ref, outData || data_base64, outData ? outMime : mime, removeBg)
       .catch(() => '').finally(() => pending.delete(ref)))
   }
   return ref
@@ -308,7 +310,7 @@ async function preparePhotoForSync(photo, remoteEnabled, options = {}) {
   const local = isTempFile(photo) || /^https?:\/\/(?:usr|store)\//.test(photo)
   if (!remoteEnabled || !api.isConfigured() || (!local && /^(?:\/assets\/|collab-media:\/\/|cloud:\/\/|https?:\/\/)/.test(photo))) return photo
   try {
-    const deadline = Date.now() + 8000
+    const deadline = Date.now() + 22000
     return await uploadPhoto(photo, 520 * 1024, deadline, options).catch(error => {
       if (error.status !== 422 || !/320\s*KB|1 到 12/.test(error.message)) throw error
       return uploadPhoto(photo, 320 * 1024, deadline, options)
@@ -318,9 +320,15 @@ async function preparePhotoForSync(photo, remoteEnabled, options = {}) {
   }
 }
 
-async function savePhoto(photo, remoteEnabled, options) {
-  const path = await preparePhotoForSync(photo, remoteEnabled, options)
-  if (remoteEnabled || !isTempFile(path)) return path
+async function savePhoto(photo, remoteEnabled, options = {}) {
+  let path = photo
+  try {
+    path = await preparePhotoForSync(photo, remoteEnabled, options)
+  } catch (error) {
+    if (options.current && !options.current()) throw error
+    // A personal menu can keep a persistent local copy during an outage.
+  }
+  if (!isTempFile(path)) return path
   let source = path
   try {
     if (wx.compressImage) {
@@ -365,4 +373,4 @@ function hydratePhotoItems(items, onResolved) {
   return result
 }
 
-module.exports = { isMediaRef, matchIngredientMediaRef, getCachedPath, preparePhotoForSync, savePhoto, resolveMediaRef, hydratePhotoItems, removeTempFile, evictMediaCache, pruneMediaCache }
+module.exports = { isMediaRef, isDefaultIconRef, isUserMediaRef, matchIngredientMediaRef, getCachedPath, preparePhotoForSync, savePhoto, resolveMediaRef, hydratePhotoItems, removeTempFile, evictMediaCache, pruneMediaCache }

@@ -35,7 +35,7 @@
     <text>{{room ? '共享菜单待同步，暂时只读。' : '上次的共享菜单未连上，入口已保留。'}}</text>
     <button class="text-button share-photo-sync" bindtap="retryRoom" disabled="{{roomBusy}}">重试</button>
     <button wx:if="{{canRecoverRoom}}" class="text-button share-photo-sync" bindtap="recoverSharedRoom" disabled="{{roomBusy}}">恢复共享</button>
-    <button wx:elif="{{!room}}" class="text-button share-photo-sync" bindtap="openPersonalMenu" disabled="{{roomBusy}}">用个人菜单</button>
+    <button wx:elif="{{!room && !mainRoom}}" class="text-button share-photo-sync" bindtap="openPersonalMenu" disabled="{{roomBusy}}">用个人菜单</button>
   </view>
   <block wx:if="{{tab === 'welcome' || tab === 'survey'}}">
     <include src="./onboarding.wxml" />
@@ -74,7 +74,7 @@
           <image class="share-svg" src="/assets/figma/action-share.png" mode="aspectFit" aria-hidden="true" />
         </button>
       </view>
-      <text class="page-count home-menu-count">{{isToday ? '今天的菜有' : menuDateLabel + '的菜有'}}（{{dishes.length}}）{{room && room.members.length > 1 ? ' · ' + room.members.length + '人协作' : ''}}</text>
+      <text class="page-count home-menu-count">{{isToday ? '今天的菜有' : menuDateLabel + '的菜有'}}（{{dishes.length}}）{{room && room.memberCount > 1 ? ' · ' + room.memberCount + '人协作' : ''}}</text>
     </view>
 
     <view wx:if="{{room && !room.canEdit}}" class="basket-source fridge-room-banner">{{readOnlyHint}}</view>
@@ -141,7 +141,7 @@
       <text class="page-count">拿手菜单有（{{recipeLibrary.length}}）</text>
     </view>
 
-    <view wx:if="{{room}}" class="basket-source fridge-room-banner"><text>{{room.canEdit ? displayMenuName + ' · 共享拿手菜' : readOnlyHint}}</text></view>
+    <view wx:if="{{room && (!room.owned || room.memberCount > 1)}}" class="basket-source fridge-room-banner"><text>{{room.canEdit ? displayMenuName + ' · 共享拿手菜' : readOnlyHint}}</text></view>
 
     <view class="stage-tray recipe-tray">
       <block wx:if="{{recipeLibrary.length}}">
@@ -341,15 +341,16 @@
     </view>
     <scroll-view class="sheet-scroll" scroll-y="{{true}}">
       <view class="sheet-body menu-switch-options">
-        <button class="menu-switch-option {{!room ? 'menu-switch-option-current' : ''}}" bindtap="openPersonalMenu" aria-pressed="{{!room}}" disabled="{{roomBusy}}">
-          <text wx:if="{{!room}}" class="menu-switch-check" aria-hidden="true">✓</text><text>{{personalName}}</text>
+        <button class="menu-switch-option {{!room || (mainRoom && mainRoom.code === room.code) ? 'menu-switch-option-current' : ''}}" bindtap="openPersonalMenu" aria-pressed="{{!room || (mainRoom && mainRoom.code === room.code)}}" disabled="{{roomBusy}}">
+          <text wx:if="{{!room || (mainRoom && mainRoom.code === room.code)}}" class="menu-switch-check" aria-hidden="true">✓</text><text>{{mainRoom ? mainRoom.name : personalName}}</text>
+          <text wx:if="{{mainRoom && mainRoom.memberCount > 1}}" class="menu-switch-badge">协作</text>
         </button>
-        <button wx:for="{{savedRooms}}" wx:key="code" class="menu-switch-option {{room && room.code === item.code ? 'menu-switch-option-current' : ''}}" data-code="{{item.code}}" bindtap="openSavedRoom" aria-pressed="{{!!room && room.code === item.code}}" disabled="{{roomBusy}}">
+        <button wx:for="{{extraRooms}}" wx:key="code" class="menu-switch-option {{room && room.code === item.code ? 'menu-switch-option-current' : ''}}" data-code="{{item.code}}" bindtap="openSavedRoom" aria-pressed="{{!!room && room.code === item.code}}" disabled="{{roomBusy}}">
           <text wx:if="{{room && room.code === item.code}}" class="menu-switch-check" aria-hidden="true">✓</text><text>{{item.name}}</text>
-          <text class="menu-switch-badge">协作</text>
+          <text wx:if="{{!item.owned || item.memberCount > 1}}" class="menu-switch-badge">协作</text>
         </button>
         <view class="menu-switch-collab-row">
-          <button class="menu-switch-action-btn" bindtap="openCollabInviteFromSwitcher" disabled="{{roomBusy}}">＋ 邀请好友一起编辑</button>
+          <button class="menu-switch-action-btn" bindtap="openCreateMenuFromSwitcher" disabled="{{roomBusy}}">＋ 新建菜单</button>
           <button class="menu-switch-action-btn menu-switch-action-outline" bindtap="openJoinSheetFromSwitcher" disabled="{{roomBusy}}">输入邀请码加入</button>
         </view>
         <view wx:if="{{roomMessage}}" class="message" aria-role="status">{{roomMessage}}</view>
@@ -554,7 +555,7 @@
         <cover-view class="capture-reticle"></cover-view>
       </camera>
       <text wx:else class="capture-camera-hint">实时预览暂不可用，可以用系统相机或相册</text>
-      <view class="capture-photo-mode">本机识别 · 不上传照片</view>
+      <view class="capture-photo-mode">{{backendConfigured ? '拍照或选图后自动上传并抠图' : '本机识别'}}</view>
       <view class="capture-camera-actions">
         <button class="capture-photo-chip capture-shutter" bindtap="captureWithCamera" disabled="{{fridgeBusy || saving || analyzing}}">{{cameraDenied ? '系统相机' : '拍照'}}</button>
         <button class="capture-photo-chip capture-photo-chip-muted" bindtap="chooseFromAlbum" disabled="{{fridgeBusy || saving || analyzing}}">从相册选</button>
@@ -570,11 +571,10 @@
               <text wx:else class="capture-camera-hint">{{processingPhoto ? '正在加载照片…' : '照片暂无法预览'}}</text>
             </view>
             <text wx:if="{{photoTiming}}" class="capture-photo-info">{{photoTiming}}</text>
-            <text wx:if="{{localPhoto && room && editorTarget !== 'planner'}}" class="capture-photo-info">共享菜单只保存填写的内容，照片不上传</text>
             <view class="capture-photo-bar">
-              <button class="capture-photo-chip" bindtap="retakePhoto" disabled="{{fridgeBusy || saving}}">重拍</button>
+              <button class="capture-photo-chip" bindtap="retakePhoto" disabled="{{fridgeBusy || saving || analyzing}}">重拍</button>
               <button wx:if="{{hasOriginal}}" class="capture-photo-chip capture-photo-chip-muted" bindtap="showOriginal">看原图</button>
-              <button class="capture-photo-chip capture-photo-chip-muted" bindtap="removePhoto" disabled="{{fridgeBusy || saving}}">移除</button>
+              <button class="capture-photo-chip capture-photo-chip-muted" bindtap="removePhoto" disabled="{{fridgeBusy || saving || analyzing}}">移除</button>
             </view>
           </block>
         </block>
@@ -587,7 +587,7 @@
           <view class="subject-actions">
             <button class="scan-small" bindtap="dismissSubject" disabled="{{fridgeBusy || analyzing || saving}}">忽略此结果</button>
             <navigator class="scan-small" url="/vision/about">外观推测 ›</navigator>
-            <button wx:if="{{localPhoto && subject.kind === '食物' && editorTarget === 'fridge' && !editingFridgeName && !fridgeText}}" class="scan-more" bindtap="useFridgeSubject">填入食材</button>
+            <button wx:if="{{subject.kind !== '宠物' && editorTarget === 'fridge' && !editingFridgeName && !fridgeText}}" class="scan-more" bindtap="useFridgeSubject" disabled="{{fridgeBusy}}">填入物品</button>
             <button wx:if="{{subject.kind === '食物' && editorTarget !== 'fridge' && !draft.title}}" class="scan-more" bindtap="useSubject" disabled="{{analyzing || saving}}">填入菜名</button>
           </view>
           <view wx:if="{{localPhoto && !editingFridgeName && !fridgeText && subject.alternatives.length}}" class="scan-meal">
@@ -602,6 +602,20 @@
           </view>
         </view>
         <block wx:if="{{editorTarget === 'fridge'}}">
+          <view wx:if="{{fridgeCandidates.length}}" class="scan-panel">
+            <view class="scan-heading">待确认物品 <text class="scan-small">可修改或移除</text></view>
+            <view class="scan-row" wx:for="{{fridgeCandidates}}" wx:key="rowId">
+              <text class="subject-kind">{{item.category}}</text>
+              <view class="scan-flex candidate-fields">
+                <input class="scan-name scan-title" value="{{item.name}}" data-index="{{index}}" data-field="name" bindinput="editFridgeCandidate" disabled="{{fridgeBusy}}" maxlength="30" placeholder="名称" aria-label="物品名称"/>
+                <view class="scan-quantity">
+                  <input type="digit" value="{{item.amount || ''}}" data-index="{{index}}" data-field="amount" bindinput="editFridgeCandidate" disabled="{{fridgeBusy}}" placeholder="数量" maxlength="9"/>
+                  <input class="scan-unit" value="{{item.unit}}" data-index="{{index}}" data-field="unit" bindinput="editFridgeCandidate" disabled="{{fridgeBusy}}" placeholder="单位" maxlength="6"/>
+                </view>
+                <button class="scan-check" bindtap="removeFridgeCandidate" data-index="{{index}}" disabled="{{fridgeBusy}}" aria-label="移除{{item.name}}">×</button>
+              </view>
+            </view>
+          </view>
           <view wx:if="{{editorMode === 'camera' && localPhoto && !subject && !processingPhoto && !editingFridgeName}}" class="scan-meal">
             <text class="scan-small">手动快填</text>
             <button class="scan-pick" wx:for="{{manualFoods}}" wx:key="*this" data-food="{{item}}" bindtap="appendFridgePreset" disabled="{{fridgeBusy}}">＋ {{item}}</button>
@@ -697,8 +711,12 @@
           </block>
 
           <view wx:if="{{editorMode === 'text' && editorMessage}}" class="capture-message" aria-role="status">{{editorMessage}}</view>
-          <view wx:if="{{draft.ingredients.length || ((photo || photoRef) && (!subject || subject.kind === '食物'))}}" class="scan-panel scan-dish">
-            <view class="scan-heading"><text>食材清单</text><button class="scan-more" bindtap="addIngredient" disabled="{{saving || analyzing}}">＋ 添加</button></view>
+          <view wx:if="{{draft.ingredients.length || photo || photoRef}}" class="scan-panel scan-dish">
+            <view class="scan-heading">
+              <text>食材清单</text>
+              <button wx:if="{{photo || photoRef}}" class="scan-more" bindtap="analyzeDishPhoto" loading="{{analyzing}}" disabled="{{saving || analyzing}}">识别食材</button>
+              <button class="scan-more" bindtap="addIngredient" disabled="{{saving || analyzing}}">＋ 添加</button>
+            </view>
             <view class="scan-flex scan-row" wx:for="{{draft.ingredients}}" wx:key="rowId">
               <input class="scan-name scan-title" value="{{item.name}}" data-index="{{index}}" data-field="name" bindinput="editIngredient" disabled="{{saving || analyzing}}" maxlength="28" placeholder="食材名称"/>
               <view class="scan-quantity">
@@ -719,7 +737,7 @@
       <button wx:if="{{editorMode === 'text'}}" class="capture-mid-btn" bindtap="switchToCameraMode" disabled="{{fridgeBusy}}">
         <view class="icon icon-camera" aria-hidden="true"></view><text>拍照识菜</text>
       </button>
-      <button class="capture-circle-btn capture-confirm {{fridgeText ? 'capture-confirm-ready' : ''}}" bindtap="saveFridgeCapture" loading="{{fridgeBusy}}" disabled="{{fridgeBusy}}" aria-label="{{editingFridgeName ? '保存食材' : '放入冰箱'}}">✓</button>
+      <button class="capture-circle-btn capture-confirm {{fridgeText || fridgeCandidates.length > 0 ? 'capture-confirm-ready' : ''}}" bindtap="saveFridgeCapture" loading="{{fridgeBusy}}" disabled="{{fridgeBusy || (!fridgeText && !fridgeCandidates.length)}}" aria-label="{{editingFridgeName ? '保存修改' : '放入冰箱'}}">✓</button>
     </view>
 
     <view wx:else class="capture-footer">

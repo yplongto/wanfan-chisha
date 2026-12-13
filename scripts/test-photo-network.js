@@ -24,24 +24,25 @@ function camera(t, sizes) {
   return { requests, removed }
 }
 
-test('photo cover fits a single upload, cleans both compressed files and retains source', async t => {
-  const { requests, removed } = camera(t, { 'wxfile://tmp_800': 82104, 'wxfile://tmp_640': 74120 })
+test('photo fits a single cutout upload, cleans compressed file and retains source', async t => {
+  const { requests, removed } = camera(t, { 'wxfile://tmp_800': 74120 })
   assert.equal(await media.preparePhotoForSync(path, true), ref)
   assert.equal(requests.length, 1)
   assert.equal(requests[0].data.data_base64.length, 74120)
-  assert.equal(requests[0].data.remove_bg, undefined)
-  assert.ok(requests[0].timeout <= 8000)
-  assert.deepEqual(removed, ['wxfile://tmp_800', 'wxfile://tmp_640'])
+  assert.equal(requests[0].data.remove_bg, true)
+  assert.equal(requests[0].timeout, 20000)
+  assert.deepEqual(removed, ['wxfile://tmp_800'])
 })
 
 test('large photos retain exact bytes across chunks, all sharing one upload deadline', async t => {
   const { requests } = camera(t, { 'wxfile://tmp_800': 190000, 'wxfile://tmp_640': 140000, 'wxfile://tmp_512': 150000 })
   t.mock.timers.enable({ apis: ['Date'], now: 1000 })
   const send = wx.cloud.callContainer
-  wx.cloud.callContainer = o => { t.mock.timers.tick(150); send(o) }
+  wx.cloud.callContainer = o => { t.mock.timers.tick(1100); send(o) }
   assert.equal(await media.preparePhotoForSync(path, true), ref)
-  assert.equal(requests.map(x => x.data.data_base64).join(''), jpeg(140000))
+  assert.equal(requests.map(x => x.data.data_base64).join(''), jpeg(190000))
   assert.ok(requests.length > 1)
+  assert.ok(requests.every(x => x.data.remove_bg && x.timeout <= 20000))
   assert.ok(requests.every(x => x.data.upload_id === requests[0].data.upload_id))
   assert.ok(requests.at(-1).timeout < requests[0].timeout)
 })
@@ -54,11 +55,15 @@ test('upload timeout does not replay a request that could have completed remotel
   assert.equal(calls, 1)
 })
 
-test('recognition API is absent and cancelled photo sync cannot send a request', async t => {
+test('cancelled photo sync cannot send a request, recognition uses only a media id', async t => {
   const { requests } = camera(t, { 'wxfile://tmp_800': 42000 })
-  assert.equal(api.analyzeCollabPhoto, undefined)
   await assert.rejects(media.preparePhotoForSync(path, true, { current: () => false }), /取消/)
   assert.deepEqual(requests, [])
+  const payload = { media_id: ref.slice(15), mode: 'fridge', text: '' }
+  await api.analyzeCollabPhoto(payload)
+  assert.equal(requests[0].path, '/api/v1/collab/analyze-photo')
+  assert.equal(requests[0].timeout, 20000)
+  assert.deepEqual(requests[0].data, payload)
 })
 
 test('if local compression stalls the original is saved and its late copy removed', async t => {
@@ -85,10 +90,78 @@ test('shared album photo on a virtual local host uses one compact request withou
   assert.equal(await media.preparePhotoForSync('http://usr/photo.jpg', true, { removeBg: false }), ref)
   assert.equal(requests.length, 1)
   assert.equal(requests[0].data.data_base64.length, 70000)
-  assert.equal(requests[0].data.remove_bg, undefined)
+  assert.equal(requests[0].data.remove_bg, false)
   assert.deepEqual(removed, ['wxfile://tmp_800', 'wxfile://tmp_640'])
   for (const existing of [ref, 'https://example.org/photo.jpg', 'cloud://env/img', '/assets/example.jpg']) {
     assert.equal(await media.preparePhotoForSync(existing, true), existing)
   }
   assert.equal(requests.length, 1)
+})
+
+test('the cutout PNG is cached immediately, never the original JPEG under a cutout ID', async t => {
+  const { requests } = camera(t, { 'wxfile://tmp_800': 42000 })
+  wx.env = { USER_DATA_PATH: 'wxfile://usr' }
+  const files = new Map()
+  wx.getFileSystemManager().writeFileSync = (path, data) => files.set(path, data)
+  const png = { mime: 'image/png', data_base64: 'iVBORw0KGgo=' }
+  const other = 'collab-media://m_aaaaaaaaaaaaaaaa'
+  wx.cloud.callContainer = request => {
+    requests.push(request)
+    const data = request.method === 'GET' ? png : requests.length === 1 ? { ref, ...png } : { ref: other }
+    request.success({ statusCode: 200, data })
+  }
+  assert.equal(await media.savePhoto(path, true), ref)
+  assert.equal(files.get(media.getCachedPath(ref)), png.data_base64)
+  assert.match(await media.resolveMediaRef(ref), /\.png$/)
+  assert.equal(requests.length, 1)
+  assert.equal(await media.savePhoto(path, true), other)
+  assert.equal(media.getCachedPath(other), '')
+  assert.equal(files.get(await media.resolveMediaRef(other)), png.data_base64)
+  assert.deepEqual(requests.map(r => r.method), ['POST', 'POST', 'GET'])
+  assert.ok(media.isDefaultIconRef('COLLAB-MEDIA://ING_egg'))
+  assert.ok(media.isUserMediaRef('COLLAB-MEDIA://M_123'))
+  assert.ok(!media.isUserMediaRef('collab-media://ing_egg'))
+})
+
+test('remote save falls back to a saved file when cloud transport fails', async t => {
+  camera(t, { 'wxfile://tmp_800': 42000 })
+  wx.cloud.callContainer = request => request.fail({ errMsg: 'offline' })
+  wx.getFileSystemManager().saveFile = ({ success }) => success({ savedFilePath: 'wxfile://store_saved' })
+  assert.equal(await media.savePhoto(path, true), 'wxfile://store_saved')
+})
+
+test('the capture UI reports an upload without promising a cutout when the service skipped it', async t => {
+  const { captureModeControls } = require('../miniprogram/utils/capture-mode')
+  camera(t, { 'wxfile://tmp_800': 42000 })
+  t.mock.method(media, 'resolveMediaRef', async () => '')
+  for (const cutout of [false, true]) {
+    wx.cloud.callContainer = o => o.success({ statusCode: 200, data: { ref, cutout } })
+    const p = {
+      ...captureModeControls, captureDraft: { path }, data: { editorTarget: 'menu' },
+      setData(changes) { Object.assign(this.data, changes) }
+    }
+    await p.processCapture(path)
+    assert.equal(p.data.photoRef, ref)
+    assert.equal(p.data.photoTiming, cutout ? '云端抠图完成' : '照片已上传')
+  }
+})
+
+test('a full fridge keeps 80 cached photos and only evicts the oldest on the next insert', t => {
+  const files = new Map()
+  const add = i => files.set('cm_m_' + i.toString(16).padStart(16, '0') + '.png', i)
+  const name = path => path.split('/').at(-1)
+  const fs = {
+    readdirSync: () => [...files.keys()],
+    statSync: path => ({ lastModifiedTime: files.get(name(path)) }),
+    unlinkSync: path => files.delete(name(path))
+  }
+  global.wx = { env: { USER_DATA_PATH: 'wxfile://usr' }, getFileSystemManager: () => fs }
+  t.after(() => { delete global.wx })
+  for (let i = 1; i <= 80; i++) add(i)
+  media.pruneMediaCache()
+  assert.equal(files.size, 80)
+  add(81)
+  media.pruneMediaCache()
+  assert.equal(files.size, 80)
+  assert.ok(!files.has('cm_m_0000000000000001.png'))
 })

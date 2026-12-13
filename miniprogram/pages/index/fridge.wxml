@@ -6,7 +6,7 @@
     <text wx:if="{{fridgeStatus === 'ready' || fridgeItems.length}}" class="page-count">{{fridgeStatus === 'ready' ? '冰箱现在有' : '上次同步'}}（{{fridgeItems.length}}）</text>
   </view>
 </view>
-<view wx:if="{{room}}" class="basket-source fridge-room-banner"><text>{{room.canEdit ? displayMenuName + ' · 共享库存' : readOnlyHint}}</text></view>
+<view wx:if="{{room && (!room.owned || room.memberCount > 1)}}" class="basket-source fridge-room-banner"><text>{{room.canEdit ? displayMenuName + ' · 共享库存' : readOnlyHint}}</text></view>
 
 <view class="stage-tray fridge-tray">
   <view wx:if="{{offerStock && fridgeStatus === 'ready' && !roomOffline}}" class="share-photo-row">

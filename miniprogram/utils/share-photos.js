@@ -65,7 +65,7 @@ async function sync() {
   try {
     confirmed = await new Promise(resolve => wx.showModal({
       title: '同步本机照片？',
-      content: '将上传拿手菜和各日期菜单中的 ' + job.photos.size + ' 张本机照片（含背景），本菜单成员均可查看。不上传个人冰箱。取消仍可分享文字。',
+      content: '将上传拿手菜和各日期菜单中的 ' + job.photos.size + ' 张本机照片并自动抠图，本菜单成员均可查看。取消仍可分享文字。',
       confirmText: '同意上传', cancelText: '暂不同步',
       success: res => resolve(res.confirm), fail: () => resolve(false)
     })).catch(() => false)
@@ -77,8 +77,8 @@ async function sync() {
       if (!current()) break
       try {
         if (!job.refs.has(path) && items.some(item => target(snapshot(), item))) {
-          const ref = await media.preparePhotoForSync(path, true, { removeBg: false, current })
-          if (!media.isMediaRef(ref) || !ref.startsWith('collab-media://m_')) continue
+          const ref = await media.preparePhotoForSync(path, true, { removeBg: true, current })
+          if (!media.isMediaRef(ref) || !media.isUserMediaRef(ref)) continue
           job.refs.set(path, ref)
         }
         for (const item of items) {

@@ -556,7 +556,7 @@
   filter: drop-shadow(8rpx 0 0 white) drop-shadow(-8rpx 0 0 white)
     drop-shadow(0 8rpx 0 white) drop-shadow(0 -8rpx 0 white) drop-shadow(0 9rpx 8rpx rgba(75,37,16,.17));
 }
-.capture-photo-bar { margin: 12rpx 0 20rpx; }
+.capture-photo-bar { margin: 12rpx 0 20rpx; flex-wrap: wrap; }
 .capture-photo-info { display: block; text-align: center; color: #795e4d; font-size: 24rpx; margin: 12rpx 0; }
 .capture-photo-chip { min-height: 76rpx; padding: 0 30rpx; border-radius: 999rpx; background: var(--espresso); color: #fff; font-size: 26rpx; font-weight: 600; display: flex; align-items: center; justify-content: center; }
 .capture-photo-chip-muted { background: #fffaf3; border: 1rpx solid #e5d6c4; color: var(--espresso); }
@@ -587,6 +587,7 @@
 .scan-row { padding: 18rpx 14rpx; margin-top: 14rpx; border: 2rpx solid #ece6e1; border-radius: 24rpx; }
 .scan-check { flex: none; width: 54rpx; height: 54rpx; line-height: 52rpx; border-radius: 50%; text-align: center; color: var(--green); border: 2rpx solid #ced9c7; font-size: 31rpx; }
 .scan-name { min-width: 0; flex: 1; }
+.candidate-fields { margin-top: 12rpx; }
 .scan-title { height: 54rpx; font-size: 32rpx; font-weight: 650; color: #30271e; }
 .scan-quantity { flex: none; gap: 0; background: #fff; border: 2rpx solid #ebe5dc; border-radius: 20rpx; padding: 10rpx 0; }
 .scan-quantity input { text-align: center; font-size: 27rpx; height: 48rpx; width: 116rpx; }

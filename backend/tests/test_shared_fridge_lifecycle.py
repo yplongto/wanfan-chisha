@@ -68,7 +68,15 @@ def test_shared_fridge_survives_reentry_invite_reuse_and_reopen(tmp_path: Path) 
 
         # Switch to personal stock, then reopen the saved menu without joining again.
         assert room(guest, "getFridge") == guest_stock
-        assert room(guest, "listMenus") == [{"code": code, "name": created["name"], "owned": False, "canEdit": True}]
+        assert room(guest, "listMenus") == [{
+            "code": code,
+            "name": created["name"],
+            "owned": False,
+            "canEdit": True,
+            "accountMenu": True,
+            "independent": False,
+            "memberCount": 2,
+        }]
         assert room(guest, "get", code=code, distinguishDeleted=True) == joined
         assert room(guest, "getFridge", code=code) == shared
 
@@ -109,6 +117,32 @@ def test_only_owner_can_initialize_once_even_if_members_empty_the_fridge(tmp_pat
         assert emptied == {"items": [], "revision": 3}
         assert room(owner, "changeFridge", **copy) == emptied
         assert room(guest, "getFridge", code=code) == emptied
+
+
+def test_shared_fridge_photo_intent_survives_reopen(tmp_path: Path) -> None:
+    db_path = tmp_path / "collab.sqlite"
+    stock = {"name": "鸡蛋", "amount": 4, "unit": "枚", "storedDate": "2026-12-10"}
+    first_photo = "collab-media://m_1111111111111111"
+    new_photo = "collab-media://m_2222222222222222"
+    with accounts(db_path) as (owner, guest):
+        code = room(owner, "createMenu", hostName="甲", name="家里")["code"]
+        room(guest, "join", code=code, name="乙")
+        room(owner, "changeFridge", code=code, added=[{**stock, "photo": first_photo}])
+        update = {"originalName": stock["name"], "item": {**stock, "photo": new_photo}}
+        room(guest, "changeFridge", code=code, updated=update)
+
+        stock["amount"] = 2
+        update["item"] = stock
+        assert room(owner, "changeFridge", code=code, updated=update)["items"] == [{**stock, "photo": new_photo}]
+        cleared = room(guest, "changeFridge", code=code, updated={**update, "item": {**stock, "photo": ""}})
+        assert cleared["items"] == [{**stock, "photo": "collab-media://ing_egg"}]
+
+    with accounts(db_path) as (owner, guest):
+        assert room(owner, "get", code=code)["independent"] is True
+        assert room(guest, "getFridge", code=code) == cleared
+        edited = room(owner, "changeFridge", code=code, updated={**update, "item": {**stock, "amount": 1}})
+        assert edited["items"] == [{**cleared["items"][0], "amount": 1}]
+        assert room(guest, "getFridge", code=code) == edited
 
 
 def test_shared_stock_is_scoped_to_room_and_requires_membership(tmp_path: Path) -> None:

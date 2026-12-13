@@ -1,6 +1,6 @@
 const api = require('./backend-client')
 const config = require('../config')
-const { matchIngredientMediaRef, isMediaRef } = require('./media-sync')
+const { isMediaRef, isDefaultIconRef } = require('./media-sync')
 const { currentWeek } = require('./menu-calendar')
 const LOCAL_ROOMS_KEY = 'wanfan_local_collab_rooms_v1'
 const LOCAL_FRIDGES_KEY = 'wanfan_local_collab_fridges_v1'
@@ -15,6 +15,24 @@ const localMember = room => room.members.find(member => member.id === LOCAL_SELF
 const canEdit = (room, member) => Boolean(member && (member.id === ownerIdOf(room) || member.canEdit !== false))
 const publicMembers = room => room.members.map(({ id, name, canEdit }, i) => ({ id, name, canEdit: i === 0 || canEdit !== false }))
 const roomNames = room => ({ fridgeName: room.fridgeName || '', recipesName: room.recipesName || '' })
+const localMenuInfo = room => ({
+  accountMenu: Boolean(room.accountMenu), independent: Boolean(room.independent), memberCount: room.members.length
+})
+
+function confirmedMainRoom(list, accountCode) {
+  const mains = list.filter(menu => menu?.code && menu.owned === true && menu.accountMenu === true && menu.independent === false)
+  return mains.find(menu => menu.code === accountCode) || mains[0]
+}
+
+function menuCatalog(list, personalName, accountCode) {
+  const savedRooms = [...new Map(list.filter(menu => menu?.code).map(menu => [menu.code, menu])).values()]
+  // A unique name can identify an old cache entry for display, never for writing accountCode.
+  const legacy = savedRooms.filter(menu => menu.owned === true && personalName && menu.name === personalName &&
+    !menu.independent && menu.accountMenu !== false && (menu.accountMenu == null || menu.independent == null))
+  const mainRoom = confirmedMainRoom(savedRooms, accountCode) || (legacy.length === 1 ? legacy[0] : null)
+  const extraRooms = savedRooms.filter(menu => menu !== mainRoom)
+  return { savedRooms, mainRoom, extraRooms, menuCount: 1 + extraRooms.length }
+}
 
 function deepCopy(value) {
   return JSON.parse(JSON.stringify(value))
@@ -40,13 +58,15 @@ function cleanNames(data) {
 function replaceFridgeItem(items, update) {
   const original = update?.originalName?.trim?.()
   const item = update?.item || {}
-  const { amount = null, unit = '', storedDate, remark, photo } = item
+  const { amount = null, unit = '', storedDate, remark } = item
   const name = item.name?.trim?.()
   if (!original || !name || name.length > 36 || !/^\d{4}-\d{2}-\d{2}$/.test(storedDate)) throw invalid('请填写有效的食材和放入日期。')
-  if (!items.some(item => item.name === original)) throw makeRoomError('FRIDGE_ITEM_MISSING', '这项食材已被移除。')
+  const previous = items.find(item => item.name === original)
+  if (!previous) throw makeRoomError('FRIDGE_ITEM_MISSING', '这项食材已被移除。')
   if (name !== original && items.some(item => item.name === name)) throw makeRoomError('FRIDGE_ITEM_EXISTS', '冰箱里已有同名食材，请更换名称。')
   const note = typeof remark === 'string' ? remark.trim().slice(0, 200) : ''
-  const next = { name, amount, unit, storedDate, photo: photo || matchIngredientMediaRef(name) }
+  const photo = item.photo ?? (previous.photoRef || previous.photo)
+  const next = { name, amount, unit, storedDate, ...(photo ? { photo } : {}) }
   if (note) next.remark = note
   return items.map(item => item.name === original ? next : item)
 }
@@ -61,8 +81,8 @@ function applyFridgeChange(items, { added, removed, updated }) {
     const known = byName.get(item.name)
     const stored = item.amount == null && known?.amount ? known : item
     const remark = item.remark || known?.remark
-    const photo = item.photo || known?.photo || matchIngredientMediaRef(item.name)
-    byName.set(item.name, { ...stored, storedDate: item.storedDate, ...(remark ? { remark } : {}), photo })
+    const photo = item.photo || known?.photo
+    byName.set(item.name, { ...stored, storedDate: item.storedDate, ...(remark ? { remark } : {}), ...(photo ? { photo } : {}) })
   }
   if (removed) byName.delete(removed)
   if (byName.size > 80) throw makeRoomError('FRIDGE_FULL', '冰箱最多记录 80 种食材，移除一项后再添加。')
@@ -162,8 +182,7 @@ function callLocalRoom(action, data = {}) {
   const rooms = readLocalRooms()
   const activeRooms = Object.values(rooms).filter(item => item && !item.retired)
   const pack = room => {
-    const { independent, ...rest } = room
-    return deepCopy({ ...rest, ...roomNames(room), members: publicMembers(room), canEdit: canEdit(room, localMember(room)),
+    return deepCopy({ ...room, ...roomNames(room), ...localMenuInfo(room), members: publicMembers(room), canEdit: canEdit(room, localMember(room)),
       recipes: room.recipes || [], ownerId: ownerIdOf(room), selfId: LOCAL_SELF_ID })
   }
   const saveRoom = room => {
@@ -204,7 +223,7 @@ function callLocalRoom(action, data = {}) {
   if (action === 'listMenus') {
     return activeRooms.flatMap(room => {
       const member = localMember(room)
-      return member ? [{ code: room.code, name: room.name, owned: ownerIdOf(room) === LOCAL_SELF_ID, canEdit: canEdit(room, member) }] : []
+      return member ? [{ code: room.code, name: room.name, ...localMenuInfo(room), owned: ownerIdOf(room) === LOCAL_SELF_ID, canEdit: canEdit(room, member) }] : []
     })
   }
   if (action === 'deleteAccount') {
@@ -272,11 +291,10 @@ function callLocalRoom(action, data = {}) {
       name: room.name,
       ...roomNames(room),
       ownerName: room.members[0]?.name || '好友',
-      memberCount: room.members.length,
+      ...localMenuInfo(room),
       members: publicMembers(room),
       dishCount: list.length,
-      alreadyMember: Boolean(member),
-      accountMenu: Boolean(room.accountMenu)
+      alreadyMember: Boolean(member)
     }
   }
 
@@ -347,7 +365,8 @@ function callLocalRoom(action, data = {}) {
     dishes = dishes.map(item => {
       if (item.id !== data.dish?.id) return item
       const next = { ...item, ...data.dish, pinned: item.pinned === true, authorId: item.authorId, authorName: item.authorName, version: (item.version || 1) + 1 }
-      if (!data.dish.photo) delete next.photo
+      if (data.dish.photo !== undefined) delete next.photoRef
+      if (data.dish.photo === '') delete next.photo
       return next
     })
   } else if (action === 'remove') {
@@ -386,6 +405,7 @@ function sharedPhoto({ photoRef, photo }) {
     if (typeof value === 'string' && value.length <= 4096 &&
       /^(?:cloud:\/\/|\/assets\/|https:\/\/[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}(?::\d+)?\/)[^\s\\]+$/.test(value)) return value
   }
+  if (photo === '') return ''
 }
 
 const fields = (item, keys) => Object.fromEntries(keys.split(' ')
@@ -395,7 +415,7 @@ function sharedDish(dish) {
   const photo = sharedPhoto(dish)
   return {
     ...fields(dish, 'id title notes remark backendRecipeId pinned planned version'),
-    ...(photo ? { photo } : {}),
+    ...(photo !== undefined ? { photo } : {}),
     ingredients: (dish.ingredients || []).map(ingredient),
     ...(dish.steps ? { steps: dish.steps.map(step => fields(step, 'text phase minutes timer')) } : {})
   }
@@ -403,8 +423,11 @@ function sharedDish(dish) {
 
 function fridgeEntry(item) {
   const photo = sharedPhoto(item)
-  return { ...ingredient(item), ...fields(item, 'storedDate remark'), ...(photo ? { photo } : {}) }
+  return { ...ingredient(item), ...fields(item, 'storedDate remark'), ...(photo !== undefined && !isDefaultIconRef(photo) ? { photo } : {}) }
 }
+
+// Updates carry intent in photo alone. A preview reference may already be stale.
+const editFields = ({ photoRef, ...changes }) => changes
 
 function roomPayload(action, data) {
   const payload = action === 'create' || action === 'createMenu'
@@ -412,12 +435,12 @@ function roomPayload(action, data) {
   if (data.recipes) payload.recipes = data.recipes.map(sharedDish)
   if (data.dayMenus) payload.dayMenus = Object.fromEntries(Object.entries(data.dayMenus)
     .map(([date, list]) => [date, list.map(sharedDish)]))
-  if (data.dish) payload.dish = sharedDish(data.dish)
+  if (data.dish) payload.dish = sharedDish(action.startsWith('update') ? editFields(data.dish) : data.dish)
   if (data.dishes && !data.accountMenu) payload.dishes = data.dishes.map(sharedDish)
   if (data.code) delete payload.seed
   else if (data.seed) payload.seed = data.seed.map(fridgeEntry)
   if (data.added) payload.added = data.added.map(fridgeEntry)
-  if (data.updated) payload.updated = { originalName: data.updated.originalName, item: fridgeEntry(data.updated.item) }
+  if (data.updated) payload.updated = { originalName: data.updated.originalName, item: fridgeEntry(editFields(data.updated.item)) }
   return payload
 }
 
@@ -459,9 +482,11 @@ module.exports = {
   extractInviteCode,
   isCloudEnabled,
   isRemoteEnabled,
+  confirmedMainRoom,
+  menuCatalog,
   sharedDish,
   createRoom: data => callRoom('create', data),
-  createMenu: data => callRoom('createMenu', data),
+  createMenu: async data => ({ ...await callRoom('createMenu', data), independent: true }),
   listMenus: () => callRoom('listMenus', {}),
   renameMenu: data => callRoom('renameMenu', data),
   setMemberPermission: data => callRoom('setMemberPermission', data),

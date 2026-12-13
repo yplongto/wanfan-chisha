@@ -171,13 +171,14 @@ def _clean_dish(value: Any, *, generate_id: bool = False) -> Json:
         dish_id = secrets.token_hex(16) if generate_id else ""
     remark = _clean_text(dish.get("remark"), 300, "备注")
     recipe_id = dish.get("backendRecipeId")
-    photo = _clean_photo(dish.get("photo"))
+    raw_photo = dish.get("photo")
+    photo = _clean_photo(raw_photo)
     cleaned = {"id": _check_dish_id(dish_id), "title": title, "notes": _clean_text(dish.get("notes"), 1500, "菜品说明")}
     if isinstance(recipe_id, str) and (recipe_id := _slice_text(recipe_id, 64)):
         cleaned["backendRecipeId"] = recipe_id
     if remark:
         cleaned["remark"] = remark
-    if photo:
+    if photo or raw_photo == "":
         cleaned["photo"] = photo
     cleaned["ingredients"] = [_clean_ingredient(item) for item in _clean_list(dish.get("ingredients"), 40, "每道菜的食材")]
     for flag in ("planned", "pinned"):
@@ -240,7 +241,9 @@ def _clean_fridge_items(value: Any, *, require_date: bool) -> list[Json]:
         remark = item.get("remark")
         if isinstance(remark, str) and (remark := _slice_text(remark, 200)):
             ingredient["remark"] = remark
-        if photo := _clean_photo(item.get("photo")):
+        raw_photo = item.get("photo")
+        photo = _clean_photo(raw_photo)
+        if photo or raw_photo == "":
             ingredient["photo"] = photo
         stored_date = item.get("storedDate")
         if require_date or (stored_date is not None and stored_date != ""):
@@ -363,6 +366,7 @@ class _Rooms:
             "selfId": member["id"],
             "canEdit": self._member_can_edit(room, member),
             "revision": room["revision"],
+            "independent": bool(room.get("independent", False)),
         }
         if room.get("accountMenu"):
             public.update(accountMenu=True, dayMenus={day: _public_dishes(dishes) for day, dishes in room["dayMenus"].items()})
@@ -415,13 +419,19 @@ class _Rooms:
     def _list_menus(self) -> list[Json]:
         rows = self.db.execute(
             """SELECT room.code, room.payload -> '$.name', member.key = 0,
-                      member.key = 0 OR json_type(member.value, '$.canEdit') IS NOT 'false'
+                      member.key = 0 OR json_type(member.value, '$.canEdit') IS NOT 'false',
+                      json_extract(room.payload, '$.accountMenu'), json_extract(room.payload, '$.independent'),
+                      json_array_length(room.payload, '$.members')
                FROM collab_rooms AS room
                JOIN json_each(room.payload, '$.members') AS member ON json_extract(member.value, '$.identity') = ?
                ORDER BY room.code""",
             (self.identity,),
         )
-        return [{"code": code, "name": json.loads(name), "owned": bool(owned), "canEdit": bool(can_edit)} for code, name, owned, can_edit in rows]
+        return [
+            {"code": code, "name": json.loads(name), "owned": bool(owned), "canEdit": bool(can_edit),
+             "accountMenu": bool(account_menu), "independent": bool(independent), "memberCount": member_count}
+            for code, name, owned, can_edit, account_menu, independent, member_count in rows
+        ]
 
     def _preview(self, code: str, day: Any) -> Json:
         room, member = self._read_room(code)
@@ -590,13 +600,17 @@ class _Rooms:
             original_name = _clean_text(updated.get("originalName"), 36, "原食材名")
             if not original_name:
                 raise _invalid("请填写原食材名。")
-            item = _clean_fridge_items([updated.get("item")], require_date=True)[0]
+            raw_item = updated.get("item")
+            item = _clean_fridge_items([raw_item], require_date=True)[0]
             items = current["items"].copy()
             index = next((index for index, existing in enumerate(items) if existing["name"] == original_name), None)
             if index is None:
                 raise RoomError("FRIDGE_ITEM_MISSING", "这项食材已被移除。")
             if item["name"] != original_name and any(existing["name"] == item["name"] for existing in items):
                 raise RoomError("FRIDGE_ITEM_EXISTS", "冰箱里已有同名食材，请更换名称。")
+            existing_photo = items[index]["photo"]
+            if "photo" not in raw_item and existing_photo != match_ingredient_media_ref(original_name):
+                item["photo"] = existing_photo
             items[index] = _with_fridge_photo(item)
         else:
             adding = "added" in event
@@ -609,8 +623,10 @@ class _Rooms:
                 known = by_name.get(item["name"], {})
                 stored = known if item["amount"] is None and known.get("amount") else item
                 remark = item.get("remark") or known.get("remark")
-                photo = item.get("photo") or known.get("photo") or match_ingredient_media_ref(item["name"])
-                by_name[item["name"]] = {**stored, "storedDate": item["storedDate"], "photo": photo, **({"remark": remark} if remark else {})}
+                by_name[item["name"]] = _with_fridge_photo({
+                    **stored, "storedDate": item["storedDate"], "photo": item.get("photo", known.get("photo")),
+                    **({"remark": remark} if remark else {}),
+                })
             if removed:
                 by_name.pop(removed, None)
             if len(by_name) > _MAX_FRIDGE_ITEMS:
@@ -648,17 +664,19 @@ class _Rooms:
 
     def _update(self, code: str, event: Json, *, recipes: bool = False) -> Json:
         def change(dishes: list[Json], member: Json) -> list[Json] | None:
-            raw = event.get("dish")
-            dish = _clean_dish(raw)
+            raw_dish = event.get("dish")
+            dish = _clean_dish(raw_dish)
             existing = next((item for item in dishes if item["id"] == dish["id"]), None)
             if existing is None:
                 raise RoomError("DISH_MISSING", "这道菜已被移除，请关闭编辑。")
             for field in ("remark", "backendRecipeId"):
-                if field not in raw and existing.get(field):
+                if field not in raw_dish and existing.get(field):
                     dish[field] = existing[field]
+            if "photo" not in raw_dish and "photo" in existing:
+                dish["photo"] = existing["photo"]
             if _same_dish(existing, dish):
                 return None
-            _check_version(existing, raw.get("version"))
+            _check_version(existing, raw_dish.get("version"))
             updated = {
                 **dish,
                 "pinned": existing.get("pinned") is True,
