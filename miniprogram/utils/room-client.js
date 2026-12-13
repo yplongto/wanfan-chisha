@@ -1,3 +1,7 @@
+const api = require('./backend-client')
+const config = require('../config')
+const { matchIngredientMediaRef, isMediaRef } = require('./media-sync')
+const { currentWeek } = require('./menu-calendar')
 const LOCAL_ROOMS_KEY = 'wanfan_local_collab_rooms_v1'
 const LOCAL_FRIDGES_KEY = 'wanfan_local_collab_fridges_v1'
 const ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789'
@@ -5,11 +9,12 @@ const DEMO_INVITE = 'TABLE628'
 const LOCAL_SELF_ID = 'local-self'
 const LOCAL_HOST_ID = 'local-host'
 const MAX_MEMBERS = 30
-
-function todayKeyString() {
-  const now = new Date()
-  return `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`
-}
+const READ_ONLY = '你当前仅有查看权限，无法修改共享菜单。'
+const ownerIdOf = room => room.ownerId || room.members[0]?.id
+const localMember = room => room.members.find(member => member.id === LOCAL_SELF_ID)
+const canEdit = (room, member) => Boolean(member && (member.id === ownerIdOf(room) || member.canEdit !== false))
+const publicMembers = room => room.members.map(({ id, name, canEdit }, i) => ({ id, name, canEdit: i === 0 || canEdit !== false }))
+const roomNames = room => ({ fridgeName: room.fridgeName || '', recipesName: room.recipesName || '' })
 
 function deepCopy(value) {
   return JSON.parse(JSON.stringify(value))
@@ -20,6 +25,49 @@ function makeRoomError(code, message) {
   error.code = code
   return error
 }
+const invalid = message => makeRoomError('INVALID_INPUT', message)
+const forbidden = message => makeRoomError('ROOM_FORBIDDEN', message)
+const mustJoin = '请先使用邀请码加入共享菜单。'
+
+function cleanNames(data) {
+  return Object.fromEntries(['name', 'fridgeName', 'recipesName'].filter(key => data[key] !== undefined).map(key => {
+    const value = data[key] ?? ''
+    if (typeof value !== 'string' || value.trim().length > 36) throw invalid('名称最多可填 36 个字符。')
+    return [key, value.trim()]
+  }))
+}
+
+function replaceFridgeItem(items, update) {
+  const original = update?.originalName?.trim?.()
+  const item = update?.item || {}
+  const { amount = null, unit = '', storedDate, remark, photo } = item
+  const name = item.name?.trim?.()
+  if (!original || !name || name.length > 36 || !/^\d{4}-\d{2}-\d{2}$/.test(storedDate)) throw invalid('请填写有效的食材和放入日期。')
+  if (!items.some(item => item.name === original)) throw makeRoomError('FRIDGE_ITEM_MISSING', '这项食材已被移除。')
+  if (name !== original && items.some(item => item.name === name)) throw makeRoomError('FRIDGE_ITEM_EXISTS', '冰箱里已有同名食材，请更换名称。')
+  const note = typeof remark === 'string' ? remark.trim().slice(0, 200) : ''
+  const next = { name, amount, unit, storedDate, photo: photo || matchIngredientMediaRef(name) }
+  if (note) next.remark = note
+  return items.map(item => item.name === original ? next : item)
+}
+
+function applyFridgeChange(items, { added, removed, updated }) {
+  if ([added, removed, updated].filter(value => value !== undefined).length !== 1 || !(Array.isArray(added) && added.length || removed || updated)) {
+    throw invalid('请选择放入、修改或移除食材。')
+  }
+  if (updated) return replaceFridgeItem(items, updated)
+  const byName = new Map(items.map(item => [item.name, item]))
+  for (const item of added || []) {
+    const known = byName.get(item.name)
+    const stored = item.amount == null && known?.amount ? known : item
+    const remark = item.remark || known?.remark
+    const photo = item.photo || known?.photo || matchIngredientMediaRef(item.name)
+    byName.set(item.name, { ...stored, storedDate: item.storedDate, ...(remark ? { remark } : {}), photo })
+  }
+  if (removed) byName.delete(removed)
+  if (byName.size > 80) throw makeRoomError('FRIDGE_FULL', '冰箱最多记录 80 种食材，移除一项后再添加。')
+  return [...byName.values()]
+}
 
 /**
  * 从任意输入文本、邀请口令或链接（如 `?code=TABLE628`）中智能提取 8 位有效邀请码
@@ -27,26 +75,21 @@ function makeRoomError(code, message) {
 function extractInviteCode(raw) {
   const text = String(raw || '').trim()
   if (!text) return ''
-  const queryMatch = text.match(/[?&]code=([A-Za-z0-9]{6,12})/i)
-  if (queryMatch) return queryMatch[1].toUpperCase().replace(/[^A-HJ-NP-Z2-9]/g, '').slice(0, 8)
   const upper = text.toUpperCase()
-  const exactMatch = upper.match(/(?<![A-Z0-9])[A-HJ-NP-Z2-9]{8}(?![A-Z0-9])/)
-  if (exactMatch) return exactMatch[0]
-  const loose = upper.replace(/[^A-HJ-NP-Z2-9]/g, '')
-  return loose.slice(0, 8)
+  const explicit = upper.match(/(?:[?&]CODE=|邀请码[：:\s]*)([A-HJ-NP-Z2-9]{8})(?![A-Z0-9])/)
+  if (explicit) return explicit[1]
+  const exact = upper.match(/(?:^|[^A-Z0-9])([A-HJ-NP-Z2-9]{8})(?![A-Z0-9])/)
+  if (exact) return exact[1]
+  const compact = upper.replace(/[\s-]/g, '')
+  return /^[A-HJ-NP-Z2-9]{1,8}$/.test(compact) ? compact : ''
 }
 
 function isCloudEnabled() {
   if (typeof wx === 'undefined' || !wx.cloud) return false
   try {
-    if (typeof getApp === 'function') {
-      const app = getApp()
-      if (app?.globalData && app.globalData.cloudReady === false) return false
-    }
-  } catch (_) {
-    // 忽略 getApp 未就绪异常
-  }
-  return true
+    if (typeof getApp === 'function') return getApp()?.globalData?.cloudReady === true
+  } catch (_) {}
+  return Boolean(config.cloudEnvId)
 }
 
 function createDemoRoom() {
@@ -58,7 +101,7 @@ function createDemoRoom() {
     dishes: [],
     accountMenu: true,
     dayMenus: {
-      [todayKeyString()]: [
+      [currentWeek().todayKey]: [
         {
           id: 'demo-braised-tofu',
           title: '葱烧豆腐',
@@ -68,10 +111,7 @@ function createDemoRoom() {
           ingredients: [
             { name: '豆腐', amount: 300, unit: '克' },
             { name: '葱', amount: 2, unit: '根' }
-          ],
-          authorId: LOCAL_HOST_ID,
-          authorName: '小岑',
-          version: 1
+          ]
         },
         {
           id: 'demo-tomato-egg',
@@ -82,12 +122,9 @@ function createDemoRoom() {
           ingredients: [
             { name: '番茄', amount: 2, unit: '个' },
             { name: '鸡蛋', amount: 3, unit: '个' }
-          ],
-          authorId: LOCAL_HOST_ID,
-          authorName: '小岑',
-          version: 1
+          ]
         }
-      ]
+      ].map(dish => annotateLocalDish(dish, '小岑', LOCAL_HOST_ID))
     },
     revision: 1,
     selfId: LOCAL_SELF_ID
@@ -95,102 +132,93 @@ function createDemoRoom() {
 }
 
 function readLocalRooms() {
-  let rooms = {}
-  try {
-    rooms = wx.getStorageSync(LOCAL_ROOMS_KEY) || {}
-  } catch (_) {
-    rooms = {}
-  }
+  const rooms = readLocal(LOCAL_ROOMS_KEY)
   if (!rooms[DEMO_INVITE]) {
     rooms[DEMO_INVITE] = createDemoRoom()
-    try { wx.setStorageSync(LOCAL_ROOMS_KEY, rooms) } catch (_) {}
+    writeLocal(LOCAL_ROOMS_KEY, rooms)
   }
   return rooms
 }
 
-function writeLocalRooms(rooms) {
-  try { wx.setStorageSync(LOCAL_ROOMS_KEY, rooms) } catch (_) {}
+function readLocal(key) {
+  try { return wx.getStorageSync(key) || {} } catch (_) { return {} }
 }
 
-function readLocalFridges() {
-  try { return wx.getStorageSync(LOCAL_FRIDGES_KEY) || {} } catch (_) { return {} }
+function writeLocal(key, value) {
+  try { wx.setStorageSync(key, value) } catch (_) {}
 }
 
-function writeLocalFridges(fridges) {
-  try { wx.setStorageSync(LOCAL_FRIDGES_KEY, fridges) } catch (_) {}
-}
-
-function annotateLocalDish(dish, authorName, overrides = {}) {
+function annotateLocalDish(dish, authorName, authorId = LOCAL_SELF_ID) {
   return {
     ...dish,
     id: dish.id || ('d-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 7)),
-    authorId: overrides.authorId || LOCAL_SELF_ID,
+    authorId,
     authorName,
-    version: overrides.version || 1
+    version: 1
   }
 }
 
 function callLocalRoom(action, data = {}) {
   const rooms = readLocalRooms()
   const activeRooms = Object.values(rooms).filter(item => item && !item.retired)
-  const ownerIdOf = room => room.ownerId || room.members[0]?.id
   const pack = room => {
     const { independent, ...rest } = room
-    return deepCopy({ ...rest, ownerId: ownerIdOf(room), selfId: LOCAL_SELF_ID })
+    return deepCopy({ ...rest, ...roomNames(room), members: publicMembers(room), canEdit: canEdit(room, localMember(room)),
+      recipes: room.recipes || [], ownerId: ownerIdOf(room), selfId: LOCAL_SELF_ID })
   }
   const saveRoom = room => {
     rooms[room.code] = room
-    writeLocalRooms(rooms)
+    writeLocal(LOCAL_ROOMS_KEY, rooms)
     return pack(room)
   }
-
-  if (action === 'getFridge') {
-    const fridges = readLocalFridges()
-    const key = data.code ? String(data.code).toUpperCase() : 'personal'
-    if (!fridges[key] && !data.code && Array.isArray(data.seed) && data.seed.length) {
-      fridges[key] = { items: deepCopy(data.seed), revision: 1 }
-      writeLocalFridges(fridges)
-    }
-    return deepCopy(fridges[key] || { items: [], revision: 0 })
+  const readRoom = code => {
+    const room = rooms[code]
+    if (room?.retired && data.distinguishDeleted) throw makeRoomError('ROOM_DELETED', '管理员已删除这个菜单。')
+    if (!room || room.retired) throw makeRoomError('ROOM_NOT_FOUND', '没有找到这个共享菜单，请确认邀请码。')
+    return room
   }
 
-  if (action === 'changeFridge') {
-    const fridges = readLocalFridges()
-    const key = data.code ? String(data.code).toUpperCase() : 'personal'
-    const current = fridges[key] || { items: [], revision: 0 }
-    const byName = new Map((current.items || []).map(item => [item.name, item]))
-    if (Array.isArray(data.added)) {
-      for (const item of data.added) {
-        if (!item?.name) continue
-        const prev = byName.get(item.name)
-        byName.set(item.name, { ...prev, ...item })
-      }
+  if (action === 'getFridge' || action === 'changeFridge') {
+    const fridges = readLocal(LOCAL_FRIDGES_KEY)
+    const key = data.code ? String(data.code).trim().toUpperCase() : 'personal'
+    if (data.code) {
+      const room = readRoom(key)
+      const member = localMember(room)
+      if (!member) throw forbidden(mustJoin)
+      if (data.initializeOnly && member.id !== ownerIdOf(room)) throw forbidden(READ_ONLY)
+      if (action === 'changeFridge' && !canEdit(room, member)) throw forbidden(READ_ONLY)
     }
-    if (data.removed) byName.delete(data.removed)
-    const next = { items: [...byName.values()], revision: (current.revision || 0) + 1 }
+    const current = fridges[key] || { items: [], revision: 0 }
+    if (data.initializeOnly && (current.revision || current.items.length)) return deepCopy(current)
+    const canSeed = !current.revision && !data.code && Array.isArray(data.seed)
+    const items = action === 'changeFridge' ? applyFridgeChange(current.items, data) : canSeed ? data.seed : current.items
+    if (JSON.stringify(items) === JSON.stringify(current.items)) return deepCopy(current)
+    const next = { items, revision: current.revision + 1 }
     fridges[key] = next
-    writeLocalFridges(fridges)
+    writeLocal(LOCAL_FRIDGES_KEY, fridges)
     return deepCopy(next)
   }
 
   const ownMenu = activeRooms.find(room => room.accountMenu && ownerIdOf(room) === LOCAL_SELF_ID && !room.independent)
   if (action === 'getOwnedMenu') return ownMenu ? pack(ownMenu) : null
   if (action === 'listMenus') {
-    return activeRooms
-      .filter(room => room.members.some(m => m.id === LOCAL_SELF_ID))
-      .map(room => ({ code: room.code, name: room.name, owned: ownerIdOf(room) === LOCAL_SELF_ID }))
+    return activeRooms.flatMap(room => {
+      const member = localMember(room)
+      return member ? [{ code: room.code, name: room.name, owned: ownerIdOf(room) === LOCAL_SELF_ID, canEdit: canEdit(room, member) }] : []
+    })
   }
   if (action === 'deleteAccount') {
     for (const room of activeRooms) {
-      if (!room.members.some(m => m.id === LOCAL_SELF_ID)) continue
+      if (!localMember(room)) continue
       if (ownerIdOf(room) === LOCAL_SELF_ID || room.members.length <= 1) {
         rooms[room.code] = { retired: true }
       } else {
         room.members = room.members.filter(m => m.id !== LOCAL_SELF_ID)
+        room.recipes = (room.recipes || []).filter(dish => dish.authorId !== LOCAL_SELF_ID)
         room.revision = (room.revision || 1) + 1
       }
     }
-    writeLocalRooms(rooms)
+    writeLocal(LOCAL_ROOMS_KEY, rooms)
     return null
   }
 
@@ -198,7 +226,8 @@ function callLocalRoom(action, data = {}) {
     const independent = action === 'createMenu'
     if (!independent && data.accountMenu && ownMenu) return pack(ownMenu)
     const hostName = String(data.hostName || '').trim() || '我'
-    const name = String(data.name || '').trim() || `${hostName}的菜单`
+    const names = cleanNames(data)
+    const name = names.name || `${hostName}的菜单`
     let code = ''
     do {
       code = Array.from({ length: 8 }, () => ALPHABET[Math.floor(Math.random() * ALPHABET.length)]).join('')
@@ -209,12 +238,13 @@ function callLocalRoom(action, data = {}) {
       : Object.fromEntries(Object.entries(data.dayMenus || {}).map(([date, list]) => [date, annotateList(list)]))
     return saveRoom({
       code,
+      ...names,
       name,
       members: [{ id: LOCAL_SELF_ID, name: hostName }],
       ownerId: LOCAL_SELF_ID,
       dishes: independent ? [] : annotateList(data.dishes),
-      accountMenu: true,
-      dayMenus,
+      recipes: annotateList(data.recipes),
+      ...(independent || data.accountMenu === true ? { accountMenu: true, dayMenus } : {}),
       ...(independent ? { independent: true } : {}),
       revision: 1,
       selfId: LOCAL_SELF_ID
@@ -225,23 +255,25 @@ function callLocalRoom(action, data = {}) {
   if (!/^[A-HJ-NP-Z2-9]{8}$/.test(code)) {
     throw makeRoomError('INVALID_CODE', '请输入 8 位菜单邀请码。')
   }
-  const room = rooms[code]
-  if (!room || room.retired) {
-    throw makeRoomError('ROOM_NOT_FOUND', `没有找到这个共享菜单，可试试示例码 ${DEMO_INVITE} 或检查邀请码是否正确。`)
+  const room = readRoom(code)
+  const member = localMember(room)
+  const saveChange = () => {
+    room.revision = (room.revision || 1) + 1
+    return saveRoom(room)
   }
-  const member = room.members.find(entry => entry.id === LOCAL_SELF_ID)
 
   if (action === 'preview') {
-    const dayKey = typeof data.date === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(data.date) ? data.date : todayKeyString()
+    const dayKey = /^\d{4}-\d{2}-\d{2}$/.test(data.date) ? data.date : currentWeek().todayKey
     const list = room.accountMenu
       ? (room.dayMenus?.[dayKey] || Object.values(room.dayMenus || {}).flat())
       : (room.dishes || [])
     return {
       code: room.code,
       name: room.name,
+      ...roomNames(room),
       ownerName: room.members[0]?.name || '好友',
       memberCount: room.members.length,
-      members: room.members.map(({ id, name }) => ({ id, name })),
+      members: publicMembers(room),
       dishCount: list.length,
       alreadyMember: Boolean(member),
       accountMenu: Boolean(room.accountMenu)
@@ -251,45 +283,73 @@ function callLocalRoom(action, data = {}) {
   if (action === 'join') {
     if (member) return pack(room)
     const joinName = String(data.name || '').trim()
-    if (!joinName) throw makeRoomError('INVALID_INPUT', '请填写你的昵称。')
+    if (!joinName) throw invalid('请填写你的昵称。')
     if (room.members.length >= MAX_MEMBERS) {
       throw makeRoomError('ROOM_FULL', `这个菜单最多支持 ${MAX_MEMBERS} 人协作。`)
     }
     room.members.push({ id: LOCAL_SELF_ID, name: joinName })
-    room.revision = (room.revision || 1) + 1
-    return saveRoom(room)
+    return saveChange()
   }
 
-  if (!member) throw makeRoomError('ROOM_FORBIDDEN', '请先接受邀请加入共享菜单。')
+  if (!member) throw forbidden(mustJoin)
   if (action === 'get') return pack(room)
 
+  const owned = ownerIdOf(room) === LOCAL_SELF_ID
+  if (action === 'deleteMenu' || action === 'setMemberPermission') {
+    if (!owned) throw forbidden('只有菜单管理员可以执行此操作。')
+  } else if (!canEdit(room, member)) throw forbidden(READ_ONLY)
+
   if (action === 'renameMenu') {
-    if (ownerIdOf(room) !== LOCAL_SELF_ID) throw makeRoomError('ROOM_FORBIDDEN', '只有菜单管理员可以修改名称。')
-    const nextName = String(data.name || '').trim()
-    if (!nextName) throw makeRoomError('INVALID_INPUT', '请填写菜单名称。')
-    room.name = nextName
-    room.revision = (room.revision || 1) + 1
-    return saveRoom(room)
+    const names = cleanNames(data)
+    if (!Object.keys(names).length) throw invalid('请填写要修改的名称。')
+    if (names.name === '') throw invalid('请填写菜单名称。')
+    if (!Object.entries(names).some(([key, value]) => (room[key] || '') !== value)) return pack(room)
+    Object.assign(room, names)
+    return saveChange()
+  }
+
+  if (action === 'setMemberPermission') {
+    if (typeof data.canEdit !== 'boolean') throw invalid('请指定成员编辑权限。')
+    if (!data.memberId?.trim?.()) throw invalid('请选择要修改权限的成员。')
+    const target = room.members.find(m => m.id === data.memberId)
+    if (!target) throw invalid('没有找到该成员。')
+    if (target === member) throw invalid('菜单管理员始终拥有编辑权限。')
+    if (canEdit(room, target) === data.canEdit) return pack(room)
+    target.canEdit = data.canEdit
+    return saveChange()
   }
 
   if (action === 'deleteMenu') {
-    if (ownerIdOf(room) !== LOCAL_SELF_ID) throw makeRoomError('ROOM_FORBIDDEN', '只有菜单管理员可以删除菜单。')
     rooms[code] = { retired: true }
-    writeLocalRooms(rooms)
+    writeLocal(LOCAL_ROOMS_KEY, rooms)
     return null
   }
 
-  const dateKey = data.date || todayKeyString()
-  let dishes = room.accountMenu ? (room.dayMenus[dateKey] || []) : (room.dishes || [])
+  const dateKey = data.date || currentWeek().todayKey
+  const recipes = action.endsWith('Recipe')
+  if (recipes) action = action.slice(0, -6)
+  let dishes = recipes ? (room.recipes || []) : room.accountMenu ? (room.dayMenus[dateKey] || []) : (room.dishes || [])
+  if (recipes && action !== 'add') {
+    const target = dishes.find(item => item.id === (data.dish?.id || data.dishId))
+    const version = data.dish?.version ?? data.version
+    if (!target && action === 'update') throw makeRoomError('DISH_MISSING', '这道菜已被移除，请关闭编辑。')
+    if (!target) return pack(room)
+    if (version != null && target.version !== version) {
+      throw makeRoomError('DISH_CONFLICT', '这道菜刚被其他成员修改，请关闭编辑后重新打开。')
+    }
+  }
 
   if (action === 'add') {
     if (!dishes.some(item => item.id === data.dish?.id)) {
       dishes = [...dishes, annotateLocalDish(data.dish, member.name)]
     }
   } else if (action === 'update') {
-    dishes = dishes.map(item => item.id === data.dish?.id
-      ? { ...item, ...data.dish, pinned: item.pinned === true, authorId: item.authorId, authorName: item.authorName, version: (item.version || 1) + 1 }
-      : item)
+    dishes = dishes.map(item => {
+      if (item.id !== data.dish?.id) return item
+      const next = { ...item, ...data.dish, pinned: item.pinned === true, authorId: item.authorId, authorName: item.authorName, version: (item.version || 1) + 1 }
+      if (!data.dish.photo) delete next.photo
+      return next
+    })
   } else if (action === 'remove') {
     dishes = dishes.filter(item => item.id !== data.dishId)
   } else if (action === 'setPinned') {
@@ -309,25 +369,83 @@ function callLocalRoom(action, data = {}) {
     dishes = kept
   }
 
-  if (room.accountMenu) room.dayMenus[dateKey] = dishes
+  if (recipes) room.recipes = dishes
+  else if (room.accountMenu) room.dayMenus[dateKey] = dishes
   else room.dishes = dishes
-  room.revision = (room.revision || 1) + 1
-  return saveRoom(room)
+  return saveChange()
+}
+
+function isRemoteEnabled() {
+  return isCloudEnabled() || api.isConfigured()
+}
+
+// Both room services accept these fields. Never send hydrated previews or local paths.
+function sharedPhoto({ photoRef, photo }) {
+  for (const value of [photoRef, photo]) {
+    if (isMediaRef(value)) return value
+    if (typeof value === 'string' && value.length <= 4096 &&
+      /^(?:cloud:\/\/|\/assets\/|https:\/\/[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}(?::\d+)?\/)[^\s\\]+$/.test(value)) return value
+  }
+}
+
+const fields = (item, keys) => Object.fromEntries(keys.split(' ')
+  .filter(key => ['string', 'number', 'boolean'].includes(typeof item[key])).map(key => [key, item[key]]))
+const ingredient = item => ({ ...fields(item, 'name amount unit'), ...(item.amount === null ? { amount: null } : {}) })
+function sharedDish(dish) {
+  const photo = sharedPhoto(dish)
+  return {
+    ...fields(dish, 'id title notes remark backendRecipeId pinned planned version'),
+    ...(photo ? { photo } : {}),
+    ingredients: (dish.ingredients || []).map(ingredient),
+    ...(dish.steps ? { steps: dish.steps.map(step => fields(step, 'text phase minutes timer')) } : {})
+  }
+}
+
+function fridgeEntry(item) {
+  const photo = sharedPhoto(item)
+  return { ...ingredient(item), ...fields(item, 'storedDate remark'), ...(photo ? { photo } : {}) }
+}
+
+function roomPayload(action, data) {
+  const payload = action === 'create' || action === 'createMenu'
+    ? fields(data, 'hostName name fridgeName recipesName accountMenu') : { ...data }
+  if (data.recipes) payload.recipes = data.recipes.map(sharedDish)
+  if (data.dayMenus) payload.dayMenus = Object.fromEntries(Object.entries(data.dayMenus)
+    .map(([date, list]) => [date, list.map(sharedDish)]))
+  if (data.dish) payload.dish = sharedDish(data.dish)
+  if (data.dishes && !data.accountMenu) payload.dishes = data.dishes.map(sharedDish)
+  if (data.code) delete payload.seed
+  else if (data.seed) payload.seed = data.seed.map(fridgeEntry)
+  if (data.added) payload.added = data.added.map(fridgeEntry)
+  if (data.updated) payload.updated = { originalName: data.updated.originalName, item: fridgeEntry(data.updated.item) }
+  return payload
 }
 
 async function callRoom(action, data) {
-  if (!isCloudEnabled()) {
+  const cloud = isCloudEnabled()
+  if (!cloud && !api.isConfigured()) {
+    if (config.cloudContainer?.service || config.cloudEnvId || config.apiBaseUrl) {
+      throw makeRoomError('ROOM_UNAVAILABLE', '无法连接共享服务，请检查微信版本和网络。')
+    }
     return callLocalRoom(action, data)
   }
-
-  let response
-  try {
-    response = await wx.cloud.callFunction({ name: 'menuRoom', data: { ...data, action } })
-  } catch (_) {
-    throw makeRoomError('ROOM_UNAVAILABLE', '暂时无法连接共享菜单，请稍后重试。')
+  const payload = { ...roomPayload(action, data), action }
+  let result
+  if (cloud) {
+    try {
+      const response = await wx.cloud.callFunction({ name: 'menuRoom', data: payload })
+      result = response?.result
+    } catch (_) {
+      throw makeRoomError('ROOM_UNAVAILABLE', '暂时无法连接共享菜单，请稍后重试。')
+    }
+  } else {
+    try {
+      result = await api.collabRoom(payload)
+    } catch (error) {
+      throw makeRoomError('ROOM_UNAVAILABLE', error?.message || '暂时无法连接共享菜单，请稍后重试。')
+    }
   }
 
-  const result = response?.result
   if (!result || !('room' in result) || result.error) {
     throw makeRoomError(result?.code || 'ROOM_UNAVAILABLE', result?.error || '无法读取共享菜单。')
   }
@@ -336,22 +454,30 @@ async function callRoom(action, data) {
 
 module.exports = {
   DEMO_INVITE,
+  READ_ONLY,
+  applyFridgeChange,
   extractInviteCode,
   isCloudEnabled,
+  isRemoteEnabled,
+  sharedDish,
   createRoom: data => callRoom('create', data),
   createMenu: data => callRoom('createMenu', data),
   listMenus: () => callRoom('listMenus', {}),
   renameMenu: data => callRoom('renameMenu', data),
+  setMemberPermission: data => callRoom('setMemberPermission', data),
   deleteMenu: code => callRoom('deleteMenu', { code }),
   previewRoom: data => callRoom('preview', data),
   joinRoom: data => callRoom('join', data),
   getOwnedMenu: () => callRoom('getOwnedMenu', {}),
   deleteAccount: () => callRoom('deleteAccount', {}),
-  getRoom: code => callRoom('get', { code }),
+  getRoom: code => callRoom('get', { code, distinguishDeleted: true }),
   getFridge: data => callRoom('getFridge', data),
   changeFridge: data => callRoom('changeFridge', data),
   addDish: data => callRoom('add', data),
   updateDish: data => callRoom('update', data),
+  addRecipe: data => callRoom('addRecipe', data),
+  updateRecipe: data => callRoom('updateRecipe', data),
+  removeRecipe: data => callRoom('removeRecipe', data),
   setPinned: data => callRoom('setPinned', data),
   applyPlan: data => callRoom('applyPlan', data),
   removeDish: data => callRoom('remove', data)

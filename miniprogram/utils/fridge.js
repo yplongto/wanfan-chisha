@@ -1,9 +1,12 @@
 const { analyzeText, normalizeIngredients } = require('./ingredients')
 const rooms = require('./room-client')
+const shared = require('./shared-stock')
+const mediaSync = require('./media-sync')
+const review = require('./photo-review')
 
 const quickFoods = ['鸡蛋4个', '番茄3颗', '青菜250g', '牛腩350g', '嫩豆腐300g']
 const foodGroups = [
-  { label: '肉禽水产', pattern: /猪|牛腩|牛肉|牛腱|肥牛|羊|鸡肉|鸡胸|鸡腿|鸡翅|鸭肉|排骨|鱼|虾|蟹|鱿鱼|蛤|扇贝|生蚝/, remindAfter: 1 },
+  { label: '肉禽水产', pattern: /猪|牛腩|牛肋条|牛里脊|牛肉|牛腱|肥牛|羊|鸡肉|鸡胸|鸡腿|鸡翅|鸭肉|排骨|鱼|虾|蟹|鱿鱼|蛤|扇贝|生蚝/, remindAfter: 1 },
   { label: '蛋奶豆品', pattern: /豆腐|豆干|牛奶|酸奶|奶油|豆浆|鸡蛋|鸭蛋|鹌鹑蛋|奶酪|芝士/, remindAfter: 3 },
   { label: '蔬果生鲜', pattern: /菜|茄|瓜|薯|豆角|豆芽|豌豆|菇|椒|芹|葱|蒜|萝卜|苹果|柠檬|玉米|山药|莲藕|西兰花|韭|笋|菠菜|香蕉|草莓|葡萄|芹菜/, remindAfter: 3 }
 ]
@@ -79,27 +82,29 @@ function fridgeMark(name) {
 
 function inventoryDisplay(items, today) {
   return items.map(item => {
-    const group = foodGroups.find(entry => entry.pattern.test(item.name))
+    const { kind } = review.describe(item.name)
+    const group = ['水产', '肉禽', '蔬菜菌菇', '水果', '蛋奶豆品', '待分类'].includes(kind)
+      ? foodGroups.find(entry => entry.pattern.test(item.name)) : null
     const age = daysStored(item.storedDate, today)
     const remindAfter = group?.remindAfter
     // Recording dates give a stock reminder. They cannot establish a use-by date.
     const priority = age !== null && age >= remindAfter
-    const review = priority && age >= remindAfter + 2
+    const needsReview = priority && age >= remindAfter + 2
     const ageText = storageAge(age)
     const shelfLabel = remindAfter
-      ? (age === 0 ? `保质期${remindAfter}天` : `保质期${remindAfter}天 · ${ageText}`)
+      ? (age === 0 ? `${remindAfter}天提醒` : `${remindAfter}天提醒 · ${ageText}`)
       : ageText
     return {
       ...item,
       quantity: item.amount ? `${item.amount}${item.unit}` : '',
       remark: String(item.remark || '').trim(),
-      category: group?.label || '其他食材',
+      category: kind === '待分类' ? group?.label || '其他食材' : kind,
       mark: fridgeMark(item.name || ''),
       art: fridgeIllustration(item.name || ''),
       age,
       ageLabel: ageText,
       shelfLabel,
-      status: review ? 'review' : priority ? 'priority' : age !== null ? 'fresh' : 'unknown'
+      status: needsReview ? 'review' : priority ? 'priority' : age !== null ? 'fresh' : 'unknown'
     }
   }).sort((a, b) => {
     const order = { priority: 0, review: 1, fresh: 2, unknown: 3 }
@@ -123,51 +128,66 @@ function readFridgeText(text) {
   }))
 }
 
-function fridgeRows(ingredients) {
-  return ingredients.map(({ name, amount, unit }) => ({
-    name, amount, unit, quantity: amount ? `${amount}${unit}` : ''
-  }))
+// These shortcuts are manual corrections, never extra model detections.
+const similarFoods = [
+  ['番茄', '苹果', '彩椒'], ['黄瓜', '丝瓜', '西葫芦'], ['西兰花', '菜花'],
+  ['柠檬', '橙子', '青柠'], ['土豆', '红薯', '芋头'], ['生菜', '青菜', '菠菜']
+]
+
+const fridgeDraft = {
+  fridgeText: '',
+  fridgeRemark: '',
+  fridgePhoto: '',
+  fridgePhotoRef: '',
+  editingFridgeName: '',
+  fridgeMessage: ''
 }
 
 const fridgeData = {
+  ...fridgeDraft,
   fridgeItems: [],
   fridgePresets: quickFoods,
   fridgeStoredDate: '',
   fridgeDateLabel: '今天放入',
-  fridgeText: '',
-  fridgeRemark: '',
-  fridgePhoto: '',
-  fridgeCandidates: [],
   fridgeBusy: false,
-  fridgeStatus: 'ready',
-  fridgeMessage: ''
+  offerStock: false,
+  fridgeStatus: 'ready'
 }
 
 const fridgeControls = {
+  localFoodAlternatives(name) {
+    const group = similarFoods.find(names => names.includes(name))
+    return group ? group.filter(other => other !== name) : []
+  },
+
   usesCloudFridge() {
-    return this.data.signedIn && this.data.cloudReady
+    return this.data.signedIn && (this.data.cloudReady || Boolean(this.data.room))
   },
 
   canEditFridge() {
     const { fridgeStatus, fridgeBusy, accountBusy } = this.data
-    return fridgeStatus === 'ready' && !fridgeBusy && !accountBusy
+    return this.canEditActiveMenu() && fridgeStatus === 'ready' && !fridgeBusy && !accountBusy && !this.data.saving
   },
 
-  resetFridge() {
+  resetFridge(snapshot) {
+    if (this.data.editorTarget === 'fridge') this.releaseCapture()
     this.fridgeScope = {}
+    this.fridgeCommit = null
     this.fridgeRead = null
     this.fridgeRevision = null
     const online = this.usesCloudFridge()
     this.setData({
       ...this.fridgeDateData(this.data.todayKey, online ? [] : this.local.fridgeItems, this.data.todayKey),
-      fridgeStatus: online ? 'loading' : 'ready',
-      fridgeText: '', fridgeRemark: '', fridgePhoto: '', fridgeCandidates: [], fridgeMessage: '', fridgeBusy: false
+      offerStock: false, fridgeStatus: online ? 'loading' : 'ready',
+      ...fridgeDraft, fridgeBusy: false,
+      ...(this.data.editorTarget === 'fridge' ? { editor: false, processingPhoto: false } : {})
     })
-    if (online) this.refreshFridge()
+    if (online && snapshot) this.applyFridgeSnapshot(snapshot)
+    else if (online) this.refreshFridge()
   },
 
   async refreshFridge() {
-    if (!this.fridgeScope || !this.usesCloudFridge() || this.fridgeRead || this.fridgeWrite || this.data.accountBusy) return
+    if (this.data.roomOffline || !this.fridgeScope || !this.usesCloudFridge() || this.fridgeRead || this.fridgeWrite || this.data.accountBusy) return
     const request = {}
     this.fridgeRead = request
     const { room, fridgeStatus } = this.data
@@ -181,27 +201,59 @@ const fridgeControls = {
       this.applyFridgeSnapshot(snapshot)
     } catch (_) {
       if (this.fridgeRead !== request) return
-      this.fridgeRevision = null
-      this.setData({ fridgeItems: [], fridgeStatus: 'error' })
-      this.applyDishes(this.activeMenuDishes())
+      this.setData({ fridgeStatus: 'error' })
     } finally {
       if (this.fridgeRead === request) this.fridgeRead = null
     }
   },
 
   applyFridgeSnapshot({ items, revision }) {
+    if (!Array.isArray(items) || !Number.isInteger(revision) || revision < this.fridgeRevision) {
+      throw new Error('冰箱数据尚未同步，请稍后重试。')
+    }
     if (revision === this.fridgeRevision && this.data.fridgeStatus === 'ready') return
     this.fridgeRevision = revision
-    this.setData({ ...this.fridgeDateData(this.data.todayKey, items), fridgeStatus: 'ready' })
+    const room = this.data.room
+    const offerStock = Boolean(room?.owned && room.accountMenu && !revision && !items.length && shared.source(this, room).length)
+    this.setData({ ...this.fridgeDateData(this.data.todayKey, items), offerStock, fridgeStatus: 'ready' })
+    if (room) shared.cache(this, room, { items, revision })
     this.applyDishes(this.activeMenuDishes())
     this.loadShoppingOffers()
+  },
+
+  async importPersonalStock() {
+    const { room, offerStock, roomBusy } = this.data
+    if (!offerStock || roomBusy || !room?.owned || !this.canEditFridge()) return
+    const scope = this.fridgeScope
+    this.fridgeRead = null
+    this.fridgeWrite = scope
+    this.setData({ fridgeBusy: true, roomBusy: true, fridgeMessage: '' })
+    try {
+      const stock = await shared.initialize(room, shared.source(this, room))
+      if (scope === this.fridgeScope && stock) this.applyFridgeSnapshot(stock)
+    } catch (error) {
+      if (scope === this.fridgeScope) this.setData({ fridgeMessage: error.message || '未能复制，请重试。' })
+    } finally {
+      this.fridgeWrite = null
+      this.setData({ fridgeBusy: false, roomBusy: false })
+    }
   },
 
   fridgeDateData(today, items = this.data.fridgeItems, selected = this.data.fridgeStoredDate) {
     const keepDate = selected !== this.data.todayKey && daysStored(selected, today) !== null
     const fridgeStoredDate = keepDate ? selected : today
+    const scope = this.fridgeScope
+    const view = this.fridgePhotoView = {}
+    const rows = inventoryDisplay(Array.isArray(items) ? items : [], today)
+    const fridgeItems = mediaSync.hydratePhotoItems(rows.map(item => ({
+      ...item, photo: item.photoRef || item.photo || mediaSync.matchIngredientMediaRef(item.name)
+    })), fridgeItems => {
+      if (scope === this.fridgeScope && view === this.fridgePhotoView && this.data.fridgeStatus === 'ready') {
+        this.setData({ fridgeItems })
+      }
+    })
     return {
-      fridgeItems: inventoryDisplay(Array.isArray(items) ? items : [], today),
+      fridgeItems,
       fridgeStoredDate,
       fridgeDateLabel: this.fridgeDateLabel(fridgeStoredDate, today)
     }
@@ -236,29 +288,75 @@ const fridgeControls = {
     this.setData({ fridgeRemark: event.detail.value, fridgeMessage: '' })
   },
 
-  async saveFridgeText() {
-    if (!this.canEditFridge()) return
+  editFridgeItem(event) {
+    if (!this.requireMenuEditor() || !this.canEditFridge()) return
+    const item = this.data.fridgeItems.find(item => item.name === event.currentTarget.dataset.name)
+    if (!item) return
+    const { todayKey } = this.data
+    const fridgeStoredDate = item.storedDate || todayKey
+    const ref = item.photoRef || item.photo || ''
+    const fridgePhotoRef = /^(?:collab-media:\/\/ing_|\/assets\/)/.test(ref) ? '' : ref
+    this.releaseCapture()
+    this.setData({
+      ...fridgeDraft,
+      editor: true, editorTarget: 'fridge', editorMode: 'text', editingFridgeName: item.name,
+      fridgeText: item.name + (item.quantity ? ' ' + item.quantity : ''), fridgeRemark: item.remark || '',
+      fridgeStoredDate, fridgeDateLabel: this.fridgeDateLabel(fridgeStoredDate, todayKey),
+      fridgePhoto: fridgePhotoRef ? item.photo : '', fridgePhotoRef, fridgeMessage: ''
+    })
+  },
+
+  async saveEditedFridgeItem() {
+    const { editingFridgeName, fridgeText, fridgePhoto, fridgePhotoRef, fridgeRemark, fridgeStoredDate } = this.data
+    const raw = fridgeText.trim()
+    const input = /^([^\n,，、;；]+?)\s+(\d+(?:\.\d+)?)\s*([^\s\d,，、;；]*)$/.exec(raw)
+      || /^([^\n,，、;；\d]+)(\d+(?:\.\d+)?)\s*([^\s\d,，、;；]*)$/.exec(raw)
+      || (/^[^\n,，、;；]+$/.test(raw) ? [raw, raw, '', ''] : null)
+    if (!input || input[1].length > 36 || Number(input[2]) > 1000000 || input[3]?.length > 16) {
+      return this.setData({ fridgeMessage: '请填写一项食材的名称和用量。' })
+    }
+    const [, name, amount, unit = ''] = input
+    this.stopPhotoScan()
     const scope = this.fridgeScope
-    const text = this.data.fridgeText
-    const added = readFridgeText(text)
-    if (!added.length) return this.setData({ fridgeMessage: '分行或用顿号写下食材，例如：鸡蛋 3 个、牛奶。' })
-    if (await this.addFridgeItems(added, '', this.data.fridgeRemark) && this.fridgeScope === scope && this.data.fridgeText === text) {
-      this.setData({ fridgeText: '', fridgeRemark: '' })
+    const photo = fridgePhotoRef || await this.prepareFridgePhoto(fridgePhoto)
+    if (photo === null || scope !== this.fridgeScope) return false
+    return this.changeFridge({ updated: { originalName: editingFridgeName, item: {
+      name, amount: Number(amount) || null, unit, storedDate: fridgeStoredDate, remark: fridgeRemark.trim(), photo
+    } } })
+  },
+
+  async prepareFridgePhoto(photo) {
+    if (!photo || mediaSync.isMediaRef(photo)) return photo || ''
+    const scope = this.fridgeScope
+    const draft = this.captureDraft
+    this.setData({ fridgeBusy: true, fridgeMessage: '' })
+    try {
+      photo = await this.saveCapturePhoto(photo)
+      return scope === this.fridgeScope && this.captureDraft === draft ? photo : null
+    } catch (error) {
+      if (scope === this.fridgeScope && this.captureDraft === draft) this.setData({ fridgeMessage: error.message || '无法保存照片，请重试。' })
+      return null
+    } finally {
+      if (scope === this.fridgeScope) this.setData({ fridgeBusy: false })
     }
   },
 
-  addFridgePreset(event) {
-    return this.addFridgeItems(readFridgeText(event.currentTarget.dataset.food))
-  },
-
-  addFridgeItems(added, photo = '', remark = '') {
+  async addFridgeItems(added, photo = '', remark = '') {
+    if (!this.requireMenuEditor() || !this.canEditFridge() || this.fridgeWrite) return false
+    this.stopPhotoScan()
+    const scope = this.fridgeScope
+    const storedDate = this.data.fridgeStoredDate
+    if (photo) {
+      photo = await this.prepareFridgePhoto(photo)
+      if (photo === null || scope !== this.fridgeScope) return false
+    }
     const cleanRemark = String(remark || '').trim().slice(0, 200)
     return this.changeFridge({
       added: added.map(({ name, amount, unit, remark: itemRemark }) => {
         const note = String(itemRemark || cleanRemark || '').trim().slice(0, 200)
         return {
-          name, amount, unit, storedDate: this.data.fridgeStoredDate,
-          ...(photo ? { photo } : {}),
+          name, amount, unit, storedDate,
+          photo: photo || mediaSync.matchIngredientMediaRef(name),
           ...(note ? { remark: note } : {})
         }
       })
@@ -270,24 +368,13 @@ const fridgeControls = {
   },
 
   async changeFridge(change) {
-    if (!this.canEditFridge() || this.fridgeWrite) return false
+    if (!this.requireMenuEditor() || !this.canEditFridge() || this.fridgeWrite) return false
     if (!this.usesCloudFridge()) {
-      const items = new Map((this.local.fridgeItems || []).map(item => [item.name, item]))
-      if (change.removed) items.delete(change.removed)
-      for (const item of change.added || []) {
-        const known = items.get(item.name)
-        const merged = !item.amount && known?.amount ? { ...known, storedDate: item.storedDate } : { ...item }
-        const mergedRemark = String(item.remark || known?.remark || '').trim()
-        if (mergedRemark) merged.remark = mergedRemark
-        else delete merged.remark
-        if (item.photo || known?.photo) merged.photo = item.photo || known.photo
-        items.set(item.name, merged)
-      }
-      if (items.size > 80) {
-        this.setData({ fridgeMessage: '冰箱最多记录 80 种食材，移除一项后再添加。' })
+      let fridgeItems
+      try { fridgeItems = rooms.applyFridgeChange(this.local.fridgeItems || [], change) } catch (error) {
+        this.setData({ fridgeMessage: error.message })
         return false
       }
-      const fridgeItems = [...items.values()]
       if (!this.saveLocal({ fridgeItems })) return false
       this.setData({ ...this.fridgeDateData(this.data.todayKey, fridgeItems), fridgeMessage: '' })
       this.applyDishes(this.activeMenuDishes())
@@ -315,50 +402,14 @@ const fridgeControls = {
   },
 
   chooseFridgePhoto() {
-    if (!this.canEditFridge()) return
-    const scope = this.fridgeScope
-    this.selectImage({
-      success: fridgePhoto => {
-        if (scope === this.fridgeScope) this.setData({ fridgePhoto, fridgeCandidates: [], fridgeMessage: '' })
-      },
-      fail: fridgeMessage => {
-        if (scope === this.fridgeScope) this.setData({ fridgeMessage })
-      }
-    })
+    this.chooseFromAlbum()
   },
 
   clearFridgePhoto() {
-    if (!this.data.fridgeBusy) this.setData({ fridgePhoto: '', fridgeCandidates: [], fridgeMessage: '' })
-  },
-
-  async identifyFridgePhoto() {
-    const { fridgePhoto, cloudReady } = this.data
-    if (!fridgePhoto || !this.canEditFridge()) return
-    if (!cloudReady) return this.setData({ fridgeMessage: '照片识别需要连接服务。也可以在上方手动输入。' })
-    const scope = this.fridgeScope
-    this.setData({ fridgeBusy: true, fridgeMessage: '' })
-    try {
-      const items = await this.analyzePhoto('', fridgePhoto, 'fridge')
-      if (scope !== this.fridgeScope) return
-      this.setData({
-        fridgeCandidates: fridgeRows(items),
-        fridgeMessage: items.length ? '请核对识别结果，再保存到冰箱。' : '未识别到食材，可以手动输入。'
-      })
-    } catch (error) {
-      if (scope === this.fridgeScope) this.setData({ fridgeMessage: error.message || '暂时无法识别，请重试或手动输入。' })
-    } finally {
-      if (scope === this.fridgeScope) this.setData({ fridgeBusy: false })
-    }
-  },
-
-  removeFridgeCandidate(event) {
-    this.setData({ fridgeCandidates: this.data.fridgeCandidates.filter(item => item.name !== event.currentTarget.dataset.name) })
-  },
-
-  async confirmFridgePhoto() {
-    const scope = this.fridgeScope
-    if (this.data.fridgeCandidates.length && await this.addFridgeItems(this.data.fridgeCandidates) && scope === this.fridgeScope) this.clearFridgePhoto()
+    if (this.data.fridgeBusy) return
+    this.releaseCapture()
+    this.setData({ fridgePhoto: '', fridgePhotoRef: '', fridgeMessage: '' })
   }
 }
 
-module.exports = { fridgeData, fridgeControls, readFridgeText }
+module.exports = { fridgeData, fridgeDraft, fridgeControls, readFridgeText }

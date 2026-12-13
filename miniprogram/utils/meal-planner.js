@@ -1,5 +1,5 @@
 const { recipes, hzRecipes, allRecipes, getIngredientInfo } = require('./planner-recipes')
-const { normalizeIngredients, ingredientSummary } = require('./ingredients')
+const { normalizeIngredients, ingredientSummary, analyzeText } = require('./ingredients')
 const { isPantryIngredient } = require('./shopping')
 const { AVOID_CATEGORY_PATTERNS, parseTasteAvoidText } = require('./onboarding')
 
@@ -17,6 +17,38 @@ const quickPacks = {
 }
 
 const spicyPattern = /辣|麻辣|剁椒|泡椒|藤椒|水煮|毛血旺|尖椒|小米辣|干椒|青椒|杭椒|酸辣|香辣/
+
+// 只在同桌去重时合并不同部位，库存与补买始终按实际食材匹配。
+function family(name) {
+  if (/蛋/.test(name)) return '蛋'
+  if (/豆腐$/.test(name)) return '豆腐'
+  if (/鸡/.test(name)) return '鸡肉'
+  if (/牛/.test(name)) return '牛肉'
+  if (/猪|五花肉|排骨|大排|大骨|里脊/.test(name)) return '猪肉'
+  return name
+}
+
+function fridgeParts(category, items) {
+  const foods = items.map(item => canonicalName(item.name)).filter(name => !isPantryIngredient(name))
+  const keys = foods.map(family)
+  const meat = foods.find((name, i) => keys[i] !== '蛋' && !/菇|菌/.test(name) && getIngredientInfo(name).animal)
+  // 蛋豆可替代汤位。缺荤菜时也可以补一份蛋豆，但同桌最多一道汤。
+  if (category === 'soup') keys.push('汤')
+  const side = !meat && keys.some(key => /蛋|豆腐|腐竹/.test(key))
+  const slot = category === 'soup' || side ? 'soup' : meat ? 'animal' : 'veg'
+  return { foods, keys, meat, slot }
+}
+
+function retainedDish(title, input, fridgeMenu) {
+  const recipe = allRecipes.find(entry => entry.title === title)
+  if (fridgeMenu) {
+    const kept = input.kept?.find(dish => dish.title === title)
+    const items = kept?.ingredients?.length ? kept.ingredients
+      : recipe ? recipe.items.map(([name]) => ({ name })) : analyzeText(title)
+    if (items.length) return fridgeParts(recipe?.category || kept?.category, items)
+  }
+  return { slot: recipe && recipeSlot(recipe.category), keys: [] }
+}
 
 function matchesAvoidKeyword(fullText, keyword) {
   const clean = String(keyword || '').trim()
@@ -45,7 +77,9 @@ function settings(input = {}) {
     ...(Array.isArray(input.avoidIngredients) ? input.avoidIngredients : []),
     ...(parsedText ? parsedText.avoidKeywords : [])
   ].filter(item => Boolean(item) && item !== '无忌口')
-  const avoidKeywords = [...new Set(rawAvoids)]
+  const avoidKeywords = [...new Set(rawAvoids.map(canonicalName))]
+  const fridgeMenu = input.fridgeMenu === true || input.fridgeOnly === true
+  const pinned = (input.pinnedTitles || []).map(title => retainedDish(title, input, fridgeMenu))
   return {
     servings: Number.isInteger(servings) ? Math.min(8, Math.max(1, servings)) : 2,
     meatRatio: [-1, 0, 25, 50, 75, 100].includes(ratio) ? ratio : 50,
@@ -53,9 +87,12 @@ function settings(input = {}) {
     budgetCents: Number.isFinite(budget) && budget > 0 ? Math.round(budget * 100) : Infinity,
     fridge: new Set((Array.isArray(input.fridgeNames) ? input.fridgeNames : []).map(canonicalName)),
     fridgeOnly: input.fridgeOnly === true,
+    fridgeMenu,
+    pinned,
+    used: new Set(pinned.flatMap(dish => dish.keys)),
+    recent: input.recent || [],
     priorityFridge: new Set((Array.isArray(input.priorityFridgeNames) ? input.priorityFridgeNames : []).map(canonicalName)),
     excludedTitles: new Set(input.excludedTitles || []),
-    pinnedTitles: input.pinnedTitles || [],
     previousTitles: new Set(input.previousTitles || []),
     flavors: new Set([...flavors, input.flavor].filter(flavor => typeof flavor === 'string').map(flavor => flavor.trim())),
     avoidSpicy: input.avoidSpicy === true || Boolean(parsedText?.avoidSpicy),
@@ -94,15 +131,14 @@ function availableRecipes(options) {
   return sourceList.filter(recipe => {
     if (recipe.stapleOnly && !options.fridgeOnly) return false
     if (options.excludedTitles.has(recipe.title)) return false
-    if (options.fridgeOnly) {
-      const required = recipe.items.map(([name]) => canonicalName(name)).filter(name => !isPantryIngredient(name))
-      if (!required.length || !required.every(name => options.fridge.has(name))) return false
-    }
+    if (options.fridgeMenu && (recipe.complexity > options.maxComp || !recipe.steps?.length ||
+      /空气炸锅|电饭煲|啫啫|伪炒饭|爆汁|万能|懒人|温沙拉|蔬菜卷|土豆粉/.test(recipe.title))) return false
     if (options.avoidSpicy) {
-      if ((recipe.tags || []).includes('微辣') || spicyPattern.test(recipe.title)) return false
+      if ((recipe.tags || []).includes('微辣') || spicyPattern.test(recipe.title) ||
+        recipe.items.some(([name]) => spicyPattern.test(name))) return false
     }
     if (options.avoidKeywords.length) {
-      const fullText = `${recipe.title} ${recipe.items.map(([name]) => name).join(' ')}`
+      const fullText = [recipe.title, ...recipe.items.flatMap(([name]) => [name, canonicalName(name), family(name)])].join(' ')
       for (const keyword of options.avoidKeywords) {
         if (matchesAvoidKeyword(fullText, keyword)) return false
       }
@@ -119,31 +155,38 @@ function availableRecipes(options) {
       cost += amount * item.price
       return { name, amount, unit: item.unit || '克' }
     })
-    const slot = recipeSlot(recipe.category)
-    const fridgeMatches = scaled.filter(item => options.fridge.has(canonicalName(item.name))).length
-    const priorityMatches = scaled.filter(item => options.priorityFridge.has(canonicalName(item.name))).length
-    return { ...recipe, scaled, slot, fridgeMatches, priorityMatches, costCents: Math.round(cost * 100) }
-  })
+    const parts = options.fridgeMenu ? fridgeParts(recipe.category, scaled)
+      : { slot: recipeSlot(recipe.category), foods: scaled.map(item => canonicalName(item.name)) }
+    const { foods, meat, keys } = parts
+    if (options.fridgeMenu) {
+      const missing = foods.filter(name => !options.fridge.has(name))
+      const limit = options.fridgeOnly ? 0 : recipe.home && missing.length < foods.length ? 2 : 1
+      if (!foods.length || missing.length > limit || missing.includes(meat) ||
+        keys.some(key => options.used.has(key)) || keys.length !== new Set(keys).size) return null
+      parts.missing = missing
+    }
+    const fridgeMatches = foods.filter(name => options.fridge.has(name)).length
+    const priorityMatches = foods.filter(name => options.priorityFridge.has(name)).length
+    return { ...recipe, scaled, ...parts, fridgeMatches, priorityMatches, costCents: Math.round(cost * 100) }
+  }).filter(Boolean)
 }
 
 function dishSlots(options, pool) {
   const { servings, meatRatio } = options
   const mains = servings <= 2 ? 2 : Math.ceil(servings / 2) + 1
   const effectiveRatio = meatRatio === -1 ? 50 : meatRatio
-  const animal = Math.round(mains * effectiveRatio / 100)
+  const animal = options.fridgeMenu && meatRatio === 25 ? Math.floor((mains + 1) / 4) : Math.round(mains * effectiveRatio / 100)
   const counts = { animal, veg: mains - animal, soup: servings >= 2 ? 1 : 0 }
-  let unmatched = options.pinnedTitles.length
-  const lookup = recipeLibraryFor(options.recipeSource)
-  for (const title of options.pinnedTitles) {
-    const recipe = lookup.find(entry => entry.title === title) || allRecipes.find(entry => entry.title === title)
-    if (!recipe || !counts[recipeSlot(recipe.category)]) continue
-    counts[recipeSlot(recipe.category)] -= 1
+  let unmatched = options.pinned.length
+  for (const { slot } of options.pinned) {
+    if (!counts[slot]) continue
+    counts[slot] -= 1
     unmatched -= 1
   }
   return Object.keys(counts).flatMap(slot => {
     const reserved = Math.min(counts[slot], unmatched)
     unmatched -= reserved
-    const available = pool.filter(recipe => recipe.slot === slot).length
+    const available = options.fridgeMenu ? pool.length : pool.filter(recipe => recipe.slot === slot).length
     return Array(Math.min(available, counts[slot] - reserved)).fill(slot)
   })
 }
@@ -157,14 +200,26 @@ function tieBreak(value) {
 }
 
 function rankRecipes(candidates, options, salt, useCounts, category) {
+  const { fridgeMenu, recent } = options
+  const lastMain = fridgeMenu && options.servings <= 2 &&
+    candidates.find(recipe => recipe.slot === 'animal' && options.previousTitles.has(recipe.title))
   return candidates.map(recipe => {
     const matches = recipe.tags.filter(tag => options.flavors.has(tag)).length
     const repeatPenalty = (useCounts.get(recipe.id) || 0) * 14
     const categoryBonus = recipe.category === category ? 3 : 0
     const staplePenalty = (recipe.dishType === '面食粉类' || recipe.dishType === '米饭杂粮') ? 4 : 0
     const variation = tieBreak(`${recipe.id}|${options.seed}|${salt}`) * 14
-    const previousPenalty = options.previousTitles.has(recipe.title) ? 24 : 0
-    const score = recipe.fridgeMatches * 22 + recipe.priorityMatches * 46 + matches * 16 + categoryBonus + variation - staplePenalty - repeatPenalty - previousPenalty
+    let score = recipe.priorityMatches * 46 + matches * 16 + categoryBonus + variation - staplePenalty - repeatPenalty
+    if (options.previousTitles.has(recipe.title)) score -= fridgeMenu ? 200 : 24
+    if (fridgeMenu) {
+      // 上一桌优先换掉。更早的菜按最近一次出现的位置逐渐恢复权重。
+      if (lastMain && family(recipe.meat) === family(lastMain.meat)) score -= 40
+      const index = recent.lastIndexOf(recipe.title)
+      if (index >= 0) score -= Math.max(0, 86 - (recent.length - index) * 4)
+      score += (recipe.home ? 54 : 0) + (matches ? 64 : 0) + recipe.fridgeMatches * 8 - recipe.missing.length * 26
+    } else {
+      score += recipe.fridgeMatches * 22
+    }
     return { recipe, score }
   }).sort((left, right) => right.score - left.score || left.recipe.costCents - right.recipe.costCents)
     .map(entry => entry.recipe)
@@ -180,21 +235,48 @@ function minimumCost(slots, candidates) {
   return slots.reduce((total, slot) => total + (costsBySlot[slot]?.pop() ?? Infinity), 0)
 }
 
+function prefer(candidates, condition) {
+  const matches = candidates.filter(condition)
+  return matches.length ? matches : candidates
+}
+
 function chooseDay(pool, slots, options, dayId, useCounts) {
   let available = pool
   let spent = 0
-  return slots.map((slot, index) => {
+  let missing = 0
+  const picked = slots.map((slot, index) => {
     const remaining = slots.slice(index + 1)
-    const candidates = available.filter(recipe => recipe.slot === slot)
+    let candidates = available.filter(recipe => recipe.slot === slot)
+    if (options.fridgeMenu) {
+      if (!candidates.length) candidates = available.filter(recipe => recipe.slot !== 'animal')
+      candidates = prefer(candidates, recipe => recipe.fridgeMatches)
+      if (slot === 'animal' && !candidates.some(recipe => recipe.meat)) {
+        candidates = prefer(candidates, recipe => recipe.category !== 'soup')
+        candidates = prefer(candidates, recipe => recipe.slot === 'soup')
+      }
+      // 有同类替代时，每桌尽量只补买一两样。
+      candidates = prefer(candidates, recipe => !recipe.missing.length || missing + recipe.missing.length <= 2)
+      if (!candidates.length) return null
+    }
     const ranked = rankRecipes(candidates, options, dayId + '-' + index, useCounts)
-    const candidate = ranked.find(recipe => {
-      const reserve = minimumCost(remaining, available.filter(other => other.id !== recipe.id))
+    const rest = recipe => available.filter(other => options.fridgeMenu
+      ? !other.keys.some(key => recipe.keys.includes(key)) : other.id !== recipe.id)
+    let candidate = ranked.find(recipe => {
+      if (options.budgetCents === Infinity) return true
+      const reserve = minimumCost(remaining, rest(recipe))
       return spent + recipe.costCents + reserve <= options.budgetCents
-    }) || ranked.slice().sort((left, right) => left.costCents - right.costCents)[0]
+    })
+    if (!candidate) {
+      // 无法满足预算时在低价菜之间轮换，仍由整桌估价标记超支。
+      const lowest = Math.min(...ranked.map(recipe => recipe.costCents))
+      candidate = ranked.find(recipe => recipe.costCents <= lowest * (options.fridgeMenu ? 1.1 : 1))
+    }
     spent += candidate.costCents
-    available = available.filter(recipe => recipe.id !== candidate.id)
+    if (options.fridgeMenu) missing += candidate.missing.length
+    available = rest(candidate)
     return candidate
-  })
+  }).filter(Boolean)
+  return options.fridgeMenu && !picked.some(recipe => recipe.fridgeMatches) ? [] : picked
 }
 
 const priceText = cents => '¥' + (cents / 100).toFixed(2)
@@ -209,6 +291,7 @@ function plannedDish(recipe, id, options) {
     id,
     recipeId: recipe.id,
     title: recipe.title,
+    ...(recipe.missing?.length ? { remark: '需补买：' + recipe.missing.join('、') } : {}),
     photo: recipe.photo || '',
     cuisine: recipe.cuisine,
     fridgeMatches: recipe.fridgeMatches,
@@ -258,10 +341,18 @@ function swapPlanDish(days, dayId, dishId, input) {
   const options = settings(input)
   const day = days.find(entry => entry.id === dayId)
   const old = day?.dishes.find(dish => dish.id === dishId)
-  if (!old) return days
+  if (!old || old.pinned) return days
   const blocked = new Set(day.dishes.map(dish => dish.recipeId))
-  const slot = recipeSlot(old.category)
-  const candidates = availableRecipes(options).filter(recipe => recipe.slot === slot && !blocked.has(recipe.id))
+  let slot = recipeSlot(old.category)
+  if (options.fridgeMenu) {
+    for (const dish of day.dishes) {
+      const parts = fridgeParts(dish.category, dish.ingredients || [])
+      if (dish === old) slot = parts.slot
+      else parts.keys.forEach(key => options.used.add(key))
+    }
+  }
+  let candidates = availableRecipes(options).filter(recipe => recipe.slot === slot && !blocked.has(recipe.id))
+  if (options.fridgeMenu) candidates = prefer(candidates, recipe => recipe.fridgeMatches)
   if (!candidates.length) return days
 
   const useCounts = new Map()

@@ -2,14 +2,19 @@ const { analyzeText, normalizeIngredients, ingredientSummary } = require('../../
 const { shoppingList, readCents, quoteSignature, displayOffers, checkoutTarget, platformCards, supportedPlatformsForArea } = require('../../utils/shopping')
 const { shoppingPlatformTargets } = require('../../config')
 const rooms = require('../../utils/room-client')
-const { fridgeData, fridgeControls, readFridgeText } = require('../../utils/fridge')
+const sharePhotos = require('../../utils/share-photos')
+const shared = require('../../utils/shared-stock')
+const mediaSync = require('../../utils/media-sync')
+const { captureModeData, captureModeControls } = require('../../utils/capture-mode')
+const review = require('../../utils/photo-review')
+const { fridgeData, fridgeDraft, fridgeControls, readFridgeText } = require('../../utils/fridge')
 const { plannerData, plannerControls } = require('../../utils/planner-controls')
 const { currentWeek, selectedDay } = require('../../utils/menu-calendar')
 const { shoppingControlsData, shoppingControls } = require('../../utils/shopping-controls')
 const { menuShareData, menuShareControls } = require('../../utils/menu-poster')
 const { onboardingData, onboardingControls, surveyFromLocal } = require('../../utils/onboarding')
 const { fullstackData, fullstackControls } = require('../../utils/fullstack-controls')
-const { allRecipes, getIngredientInfo } = require('../../utils/planner-recipes')
+const { searchRecipes, getIngredientInfo } = require('../../utils/planner-recipes')
 
 const DISH_SEARCH_QUICK_TERMS = ['红烧', '番茄', '鸡', '牛肉', '豆腐', '汤']
 
@@ -19,14 +24,14 @@ function searchRecommendRecipes(rawQuery) {
   const terms = clean.toLowerCase().split(/[\s,，、；;]+/).filter(Boolean)
   if (!terms.length) return { total: 0, results: [] }
   const scored = []
-  for (const recipe of allRecipes) {
+  for (const recipe of searchRecipes) {
     const title = String(recipe.title || '')
     const titleLower = title.toLowerCase()
     const ingNames = (recipe.items || []).map(([name]) => name)
     const metaParts = [recipe.dishType, recipe.flavor, recipe.cuisine, recipe.highlight, ...(recipe.tags || []), ...ingNames].filter(Boolean)
     const haystack = `${title} ${metaParts.join(' ')}`.toLowerCase()
     if (!terms.every(term => haystack.includes(term))) continue
-    let score = 0
+    let score = recipe.home ? 4 : 0
     for (const term of terms) {
       if (titleLower === term) score += 100
       else if (titleLower.startsWith(term)) score += 60
@@ -80,6 +85,7 @@ const settingsTitles = {
   main: '设置', profile: '编辑资料', manage: '管理菜单', join: '加入共享菜单', weekly: '5 日计划',
   createMenu: '创建新菜单', renameMenu: '编辑菜单名', menuInvite: '邀请'
 }
+const renameFields = { menu: 'name', fridge: 'fridgeName', recipes: 'recipesName' }
 const sampleDishes = [{
   id: 'sample-chicken',
   title: '彩椒鸡腿肉',
@@ -132,6 +138,10 @@ const legacySampleIds = new Set(['sample-tomato', 'sample-lettuce'])
 
 const emptyDraft = () => ({ title: '', remark: '', notes: '', ingredients: [] })
 const emptyQuote = () => ({ provider: '', goods: '', fee: '', url: '' })
+
+async function readSubject(path) {
+  try { return await review.subject(path) } catch (_) { return null }
+}
 
 function toast(title) {
   wx.showToast({ title, icon: 'none', duration: 2400 })
@@ -224,6 +234,7 @@ function displayDish(dish, index) {
 }
 
 Page({
+  ...captureModeControls,
   ...plannerControls,
   ...fridgeControls,
   ...shoppingControls,
@@ -232,10 +243,12 @@ Page({
   ...fullstackControls,
 
   data: {
+    ...captureModeData,
     ...plannerData,
     ...fridgeData,
     ...shoppingControlsData,
     ...menuShareData,
+    ...sharePhotos.empty,
     ...onboardingData,
     ...fullstackData,
     statusHeight: 20,
@@ -265,6 +278,9 @@ Page({
     selectedCount: 0,
     swipeOpen: '',
     menuSheet: false,
+    renameSheet: false,
+    renameTargets: Object.keys(renameFields),
+    readOnlyHint: '当前为仅查看权限，如需修改请联系管理员',
     shareActionSheet: false,
     inviteSheet: false,
     joinSheet: false,
@@ -275,12 +291,15 @@ Page({
     deletingDish: false,
     editor: false,
     editingDishId: '',
-    editorPersonal: false,
-    editorMenuOnly: false,
     editorTarget: 'menu',
     editorMode: 'text',
+    cameraDenied: false,
+    processingPhoto: false,
+    subject: null,
+    dishPicks: [],
     draft: emptyDraft(),
     photo: '',
+    photoRef: '',
     dishSearchQuery: '',
     dishSearchResults: [],
     dishSearchTotal: 0,
@@ -289,6 +308,7 @@ Page({
     saving: false,
     editorMessage: '',
     room: null,
+    roomOffline: '', pendingRoomCode: '', canRecoverRoom: false,
     roomBusy: false,
     roomName: '',
     nickname: '',
@@ -308,6 +328,7 @@ Page({
   },
 
   onLoad(query = {}) {
+    mediaSync.pruneMediaCache()
     const calendar = currentWeek()
     const signedIn = wx.getStorageSync(SESSION_STORAGE) !== 'signed-out'
     this.storageKey = signedIn ? STORAGE : GUEST_STORAGE
@@ -351,6 +372,7 @@ Page({
   workspaceData() {
     const area = this.local.area || '浙江省杭州市西湖区'
     return {
+      ...this.menuNames(null),
       area,
       backendCity: this.local.backendCity || null,
       platformCards: platformCards([], shoppingPlatformTargets, area),
@@ -366,7 +388,7 @@ Page({
     this.active = true
     this.startPolling()
     this.refreshCalendar()
-    if (this.data.room) this.refreshRoom()
+    if (this.data.room || this.data.pendingRoomCode) this.retryRoom()
     this.refreshFridge()
   },
 
@@ -377,7 +399,10 @@ Page({
   },
 
   onUnload() {
+    this.sharePhotos = null
+    this.releaseCapture()
     this.active = false
+    this.dishPhotoView = null
     this.menuShareRequest = null
     this.fridgeScope = null
     this.fridgeRead = null
@@ -388,10 +413,11 @@ Page({
 
   onShareAppMessage(event) {
     const room = this.data.room
-    if (room && event?.target?.dataset?.invite) {
+    if (room && !this.data.roomOffline && event?.target?.dataset?.invite) {
       const host = this.data.nickname || room.ownerName || '好友'
       return {
         title: `${host}邀请你共同编辑菜单「${room.name}」`,
+        imageUrl: '/assets/figma/poster-header.png',
         path: `/pages/index/index?code=${encodeURIComponent(room.code)}`
       }
     }
@@ -403,11 +429,33 @@ Page({
     try {
       wx.setStorageSync(this.storageKey, next)
       this.local = next
+      if (['nickname', 'personalMenuName', 'fridgeName', 'recipesName'].some(key => key in changes)) this.setData(this.menuNames())
       return true
     } catch (error) {
       toast('保存失败，请检查设备存储空间。')
       return false
     }
+  },
+
+  menuNames(room = this.data.room) {
+    const { nickname, personalMenuName, fridgeName, recipesName } = this.local
+    const personalName = personalMenuName || (nickname ? nickname + '的菜单' : '我的菜单')
+    return {
+      personalName,
+      displayMenuName: room ? room.name : personalName,
+      displayFridgeName: room ? room.fridgeName || '菜单冰箱' : fridgeName || '我的冰箱',
+      displayRecipesName: (room ? room.recipesName : recipesName) || '拿手菜单'
+    }
+  },
+
+  canEditActiveMenu() {
+    return !this.data.roomOffline && this.data.room?.canEdit !== false
+  },
+
+  requireMenuEditor() {
+    if (this.canEditActiveMenu()) return true
+    toast(this.data.roomOffline ? '共享菜单待同步，请先重试。' : rooms.READ_ONLY)
+    return false
   },
 
   refreshCalendar() {
@@ -479,12 +527,22 @@ Page({
       this.currentQuoteSignature = signature
       this.clearOffers()
     }
-    const displayed = dishes.slice().sort((a, b) => Number(b.pinned === true) - Number(a.pinned === true)).map(displayDish)
+    const view = this.dishPhotoView = {}
+    const library = this.data.room ? (this.data.room.recipes || []) : this.local.dishes.filter(dish => !dish.planned)
+    const menu = dishes.slice().sort((a, b) => Number(b.pinned === true) - Number(a.pinned === true))
+    const hydrated = mediaSync.hydratePhotoItems([...menu.map(displayDish), ...library.map(displayDish)], items => {
+      if (view !== this.dishPhotoView) return
+      const dishes = items.slice(0, menu.length)
+      this.setData({ dishes, recipeLibrary: items.slice(menu.length), collabCoverPhoto: dishes.find(item => item.photo)?.photo || '' })
+      const photo = mediaSync.getCachedPath(this.data.photoRef)
+      if (photo) this.setData({ photo })
+    })
+    const displayed = hydrated.slice(0, menu.length)
     const coverDish = displayed.find(item => item && item.photo)
     this.setData({
       dishes: displayed,
       collabCoverPhoto: coverDish ? coverDish.photo : '',
-      recipeLibrary: this.local.dishes.filter(dish => !dish.planned).map(displayDish),
+      recipeLibrary: hydrated.slice(menu.length),
       weekDates: this.decorateWeekDates(),
       ...selection
     })
@@ -531,6 +589,7 @@ Page({
   },
 
   async toggleDishPin(event) {
+    if (!this.requireMenuEditor()) return
     const { menuDate, roomBusy, planSaving, saving, deletingDish } = this.data
     if (roomBusy || planSaving || saving || deletingDish) return
     const { id } = event.currentTarget.dataset
@@ -559,7 +618,7 @@ Page({
   openSettingsPanel(event) {
     const { panel } = event.currentTarget.dataset
     if (!settingsTitles[panel] || (!this.data.signedIn && panel !== 'weekly')) return
-    if (panel === 'renameMenu' && !this.data.room?.owned) return
+    if (panel === 'renameMenu' && !this.requireMenuEditor()) return
     this.showSettingsPanel(panel)
   },
 
@@ -568,7 +627,7 @@ Page({
       profileNameDraft: this.data.nickname, profileAvatarDraft: this.data.avatarPath, profileMessage: ''
     } : {}
     const menuForm = ['createMenu', 'renameMenu', 'menuInvite'].includes(panel)
-      ? { roomName: panel === 'renameMenu' ? this.data.room?.name || '' : '' } : {}
+      ? { roomName: panel === 'renameMenu' ? this.data.displayMenuName : '' } : {}
     this.setData({ settingsPanel: panel, settingsTitle: settingsTitles[panel], roomMessage: '', swipeOpen: '', ...profile, ...menuForm })
     if (panel === 'weekly' && this.data.planOptions.mode !== 'weekly') this.refreshPlan({ mode: 'weekly' }, true)
     if (panel === 'manage') this.fetchSavedMenus()
@@ -595,7 +654,7 @@ Page({
     if (this.data.accountBusy) return
     this.selectImage({
       success: profileAvatarDraft => this.setData({ profileAvatarDraft, profileMessage: '' }),
-      fail: profileMessage => this.setData({ profileMessage })
+      fail: profileMessage => { if (profileMessage) this.setData({ profileMessage }) }
     })
   },
 
@@ -643,10 +702,13 @@ Page({
     this.skippedIngredients.clear()
     this.currentQuoteSignature = null
     this.clearOffers()
+    this.releaseCapture()
+    this.sharePhotos = null
     this.setData({
-      signedIn, room: null, roomName: '', roomMessage: '', basketScope: 'menu', menuSheet: false,
+      ...sharePhotos.empty,
+      signedIn, room: null, roomOffline: '', pendingRoomCode: '', canRecoverRoom: false, roomName: '', roomMessage: '', basketScope: 'menu', menuSheet: false, renameSheet: false,
       shareActionSheet: false, inviteSheet: false, joinSheet: false, invitePreview: null, invitePreviewLoading: false, invitePreviewError: '',
-      swipeOpen: '', quoteSheet: false, editor: false, draft: emptyDraft(), photo: '',
+      swipeOpen: '', quoteSheet: false, editor: false, analyzing: false, processingPhoto: false, cameraDenied: false, draft: emptyDraft(), photo: '', photoRef: '',
       profileAvatarDraft: '', profileNameDraft: '', profileMessage: '', settingsField: '',
       ...this.workspaceData()
     })
@@ -689,6 +751,7 @@ Page({
     try {
       if (cloudReady || !cloudMode) await rooms.deleteAccount()
       wx.removeStorageSync(STORAGE)
+      shared.forget()
       if (avatarPath) wx.getFileSystemManager?.()?.removeSavedFile({ filePath: avatarPath })
       if (this.changeSession(false)) toast('账号已删除')
     } catch (error) {
@@ -699,85 +762,45 @@ Page({
   },
 
   openTabAdd() {
-    const { tab, roomBusy, planSaving, deletingDish, selectedCount } = this.data
-    if (tab === 'fridge') {
-      if (this.data.fridgeStatus !== 'ready') return toast('冰箱同步完成后再添加食材。')
-      if (!this.canEditFridge()) return
-      this.setData({
-        editor: true,
-        editingDishId: '',
-        editorTarget: 'fridge',
-        editorPersonal: false,
-        editorMenuOnly: false,
-        editorMode: 'text',
-        swipeOpen: '',
-        fridgeRemark: '',
-        fridgeMessage: '',
-        editorMessage: ''
-      })
-      return
-    }
-    if (tab === 'compare' && selectedCount) {
-      return this.openQuoteSheet()
-    }
-    if (roomBusy || planSaving || deletingDish) return
-    const isRecipes = tab === 'recipes'
+    const { tab, selectedCount } = this.data
+    if (tab === 'compare' && selectedCount) return this.openQuoteSheet()
+    if (tab !== 'fridge') return this.openAddDish()
+    if (!this.requireMenuEditor()) return
+    if (this.data.fridgeStatus !== 'ready') return toast('冰箱同步完成后再添加食材。')
+    if (!this.canEditFridge()) return
+    const { todayKey } = this.data
+    this.releaseCapture()
     this.setData({
-      editor: true,
-      editingDishId: '',
-      editorTarget: isRecipes ? 'recipes' : 'menu',
-      editorPersonal: isRecipes,
-      editorMenuOnly: true,
-      editorMode: 'text',
-      draft: emptyDraft(),
-      swipeOpen: '',
-      photo: '',
-      dishSearchQuery: '',
-      dishSearchResults: [],
-      dishSearchTotal: 0,
-      editorMessage: ''
+      ...fridgeDraft, editor: true, editorTarget: 'fridge', editorMode: 'text', swipeOpen: '',
+      fridgeStoredDate: todayKey, fridgeDateLabel: this.fridgeDateLabel(todayKey, todayKey)
     })
   },
 
   openAddDish(event) {
-    if (this.data.roomBusy || this.data.deletingDish) return
-    const { menuOnly, photo } = event.currentTarget.dataset
-    const isRecipes = menuOnly !== true && this.data.tab === 'recipes'
+    if (!this.requireMenuEditor()) return
+    if (this.data.saving || this.data.fridgeBusy || this.data.roomBusy || this.data.deletingDish || this.data.planSaving) return
+    const { menuOnly, photo, planner } = event?.currentTarget.dataset || {}
+    this.releaseCapture()
+    this.editorRoomCode = this.data.room ? this.data.room.code : ''
     this.setData({
       editor: true,
       editingDishId: '',
-      editorTarget: isRecipes ? 'recipes' : 'menu',
-      editorPersonal: isRecipes,
-      editorMenuOnly: true,
+      editorTarget: planner ? 'planner' : !menuOnly && this.data.tab === 'recipes' ? 'recipes' : 'menu',
       editorMode: photo ? 'camera' : 'text',
+      cameraDenied: false,
       draft: emptyDraft(),
       swipeOpen: '',
       photo: '',
+      photoRef: '',
       dishSearchQuery: '',
       dishSearchResults: [],
       dishSearchTotal: 0,
       editorMessage: ''
     })
-    if (photo) this.choosePhoto()
   },
 
   openAddPlanDish() {
-    if (this.data.roomBusy || this.data.planSaving || this.data.deletingDish || !this.data.activePlanDay) return
-    this.setData({
-      editor: true,
-      editingDishId: '',
-      editorTarget: 'planner',
-      editorPersonal: true,
-      editorMenuOnly: true,
-      editorMode: 'text',
-      draft: emptyDraft(),
-      swipeOpen: '',
-      photo: '',
-      dishSearchQuery: '',
-      dishSearchResults: [],
-      dishSearchTotal: 0,
-      editorMessage: ''
-    })
+    if (this.data.activePlanDay) this.openAddDish({ currentTarget: { dataset: { planner: true } } })
   },
 
   editListedDish(event) {
@@ -790,17 +813,21 @@ Page({
       return
     }
     if (this.data.swipeOpen) this.setData({ swipeOpen: '' })
-    if (this.data.roomBusy || this.data.planSaving || this.data.saving || this.data.deletingDish) return
-    const source = list === 'library' ? this.local.dishes : this.activeMenuDishes()
+    if (!this.requireMenuEditor()) return
+    if (this.data.roomBusy || this.data.planSaving || this.data.saving || this.data.fridgeBusy || this.data.deletingDish) return
+    const isRecipes = list === 'library'
+    const { room } = this.data
+    const source = isRecipes ? (room ? room.recipes || [] : this.local.dishes) : this.activeMenuDishes()
     const dish = source.find(item => item.id === dishId)
     if (!dish) return
-    const isRecipes = list === 'library'
+    this.releaseCapture()
+    this.editingDishVersion = dish.version
+    this.editorRoomCode = room ? room.code : ''
+    const photoRef = mediaSync.isMediaRef(dish.photo) ? dish.photo : ''
     this.setData({
       editor: true,
       editingDishId: dish.id,
       editorTarget: isRecipes ? 'recipes' : 'menu',
-      editorPersonal: isRecipes,
-      editorMenuOnly: true,
       editorMode: 'text',
       draft: {
         title: dish.title || '',
@@ -813,7 +840,8 @@ Page({
           amount: item.amount ?? ''
         }))
       },
-      photo: dish.photo || '',
+      photo: photoRef ? mediaSync.getCachedPath(photoRef) : dish.photo || '',
+      photoRef,
       swipeOpen: '',
       editorMessage: ''
     })
@@ -823,12 +851,11 @@ Page({
     if (this.data.analyzing || this.data.saving || this.data.fridgeBusy) return
     const mode = event.currentTarget.dataset.mode === 'camera' ? 'camera' : 'text'
     if (mode === this.data.editorMode) return
-    this.setData({ editorMode: mode, editorMessage: '', fridgeMessage: '' })
+    this.setData({ editorMode: mode, cameraDenied: false, editorMessage: '', fridgeMessage: '' })
   },
 
   switchToCameraMode() {
-    if (this.data.analyzing || this.data.saving || this.data.fridgeBusy) return
-    this.setData({ editorMode: 'camera', editorMessage: '', fridgeMessage: '' })
+    this.switchEditorMode({ currentTarget: { dataset: { mode: 'camera' } } })
   },
 
   appendFridgePreset(event) {
@@ -843,11 +870,29 @@ Page({
   },
 
   async saveFridgeCapture() {
-    if (!this.canEditFridge()) return
+    if (this.captureSelection || this.fridgeCommit || !this.requireMenuEditor() || !this.canEditFridge()) return
+    const commit = this.fridgeCommit = {}
+    try {
+      await this.persistFridgeCapture()
+    } finally {
+      if (this.fridgeCommit === commit) this.fridgeCommit = null
+    }
+  },
+
+  async persistFridgeCapture() {
     const scope = this.fridgeScope
-    const typed = readFridgeText(this.data.fridgeText)
+    const draft = this.captureDraft
+    const current = () => this.fridgeScope === scope && this.captureDraft === draft
+    if (this.data.editingFridgeName) {
+      if (await this.saveEditedFridgeItem() && current()) {
+        this.releaseCapture(true)
+        this.closeEditor()
+        toast('已保存食材修改')
+      }
+      return
+    }
     const mergedMap = new Map()
-    for (const item of [...this.data.fridgeCandidates, ...typed]) {
+    for (const item of readFridgeText(this.data.fridgeText)) {
       if (!item?.name) continue
       const existing = mergedMap.get(item.name)
       mergedMap.set(item.name, existing && existing.amount && !item.amount ? existing : item)
@@ -855,29 +900,27 @@ Page({
     const merged = [...mergedMap.values()]
     if (!merged.length) {
       return this.setData({
-        fridgeMessage: this.data.fridgePhoto ? '先点下方「识别食材」，或直接输入食材名称。' : '写下要放入的食材，例如：番茄 3 颗、鸡蛋 6 个。'
+        fridgeMessage: '请填写要放入冰箱的物品，例如：花生酱 1 瓶。'
       })
     }
-    if (await this.addFridgeItems(merged, this.data.fridgePhoto, this.data.fridgeRemark) && this.fridgeScope === scope) {
-      this.setData({
-        fridgeText: '',
-        fridgeRemark: '',
-        fridgePhoto: '',
-        fridgeCandidates: [],
-        fridgeMessage: '',
-        editor: false,
-        editorMode: 'text'
-      })
+    const { fridgePhotoRef, fridgePhoto, fridgeRemark } = this.data
+    if (await this.addFridgeItems(merged, fridgePhotoRef || fridgePhoto, fridgeRemark) && current()) {
+      this.releaseCapture(true)
+      this.closeEditor()
       toast('已放入冰箱')
     }
   },
 
   closeEditor() {
-    if (this.data.saving || this.data.analyzing || this.data.fridgeBusy) return
+    if (this.data.saving || this.data.fridgeBusy) return
+    this.releaseCapture()
+    const { todayKey, editorTarget, editingFridgeName } = this.data
     this.setData({
-      editor: false, editingDishId: '', editorMode: 'text', photo: '',
+      editor: false, editingDishId: '', editorMode: 'text', cameraDenied: false, photo: '', photoRef: '',
+      analyzing: false, fridgeBusy: false, processingPhoto: false,
       dishSearchQuery: '', dishSearchResults: [], dishSearchTotal: 0,
-      fridgeRemark: '', editorMessage: '', fridgeMessage: ''
+      ...(editorTarget === 'fridge' || editingFridgeName ? { ...fridgeDraft, fridgeStoredDate: todayKey, fridgeDateLabel: this.fridgeDateLabel(todayKey, todayKey) } : {}),
+      editingFridgeName: '', fridgePhotoRef: '', fridgeRemark: '', editorMessage: '', fridgeMessage: ''
     })
   },
 
@@ -898,9 +941,11 @@ Page({
   },
 
   fillDishFromSearch(event) {
-    const recipe = allRecipes.find(item => item.id === event.currentTarget.dataset.id)
+    if (this.data.analyzing || this.data.saving) return
+    const recipe = searchRecipes.find(item => item.id === event.currentTarget.dataset.id)
     if (!recipe) return
     const next = recipeToDraftData(recipe)
+    this.releaseCapture()
     this.setData({
       draft: {
         title: next.title,
@@ -909,6 +954,7 @@ Page({
         ingredients: next.ingredients
       },
       photo: next.photo,
+      photoRef: '',
       dishSearchQuery: '',
       dishSearchResults: [],
       dishSearchTotal: 0,
@@ -919,9 +965,10 @@ Page({
 
   async quickAddDishFromSearch(event) {
     if (this.data.saving || this.data.analyzing || this.data.roomBusy) return
-    const recipe = allRecipes.find(item => item.id === event.currentTarget.dataset.id)
+    const recipe = searchRecipes.find(item => item.id === event.currentTarget.dataset.id)
     if (!recipe) return
     const next = recipeToDraftData(recipe)
+    this.releaseCapture()
     this.setData({
       draft: {
         title: next.title,
@@ -930,6 +977,7 @@ Page({
         ingredients: next.ingredients
       },
       photo: next.photo,
+      photoRef: '',
       dishSearchQuery: '',
       dishSearchResults: [],
       dishSearchTotal: 0,
@@ -946,37 +994,169 @@ Page({
 
   stopTap() {},
 
-  choosePhoto() {
-    if (this.data.analyzing || this.data.saving) return
-    this.selectImage({
-      success: photo => this.setData({ photo, editorMessage: '' }),
-      fail: editorMessage => this.setData({ editorMessage })
-    })
+  onCameraError() {
+    this.setData({ cameraDenied: true })
   },
 
-  selectImage({ success, fail }) {
+  captureWithCamera() {
+    if (this.data.cameraDenied) return this.choosePhoto(['camera'])
+    this.captureImage(({ success, fail }) => wx.createCameraContext().takePhoto({
+      quality: 'high',
+      success: ({ tempImagePath }) => success(tempImagePath),
+      fail: () => fail('CAMERA_ERROR')
+    }))
+  },
+
+  chooseFromAlbum() {
+    this.choosePhoto(['album'])
+  },
+
+  choosePhoto(sourceType) {
+    this.captureImage(callbacks => this.selectImage({
+      ...callbacks, original: true, sourceType: Array.isArray(sourceType) ? sourceType : ['album', 'camera']
+    }))
+  },
+
+  captureImage(select) {
+    const fridge = this.data.editorTarget === 'fridge'
+    if (!this.data.editor || this.captureSelection || this.data.saving || this.data.analyzing || (fridge && !this.canEditFridge())) return
+    const selection = this.captureSelection = {}
+    const message = fridge ? 'fridgeMessage' : 'editorMessage'
+    const callbacks = {
+      success: photo => {
+        if (this.captureSelection !== selection || this.data.saving || (fridge && this.data.fridgeBusy)) {
+          if (this.captureSelection === selection) this.captureSelection = null
+          if (photo !== this.captureDraft?.path) mediaSync.removeTempFile(photo)
+          return
+        }
+        this.captureSelection = null
+        if (!photo) return
+        this.releaseCapture(false, photo)
+        this.captureDraft = { path: photo }
+        this.setData({
+          localPhoto: true, hasOriginal: true, photoTiming: '',
+          ...(fridge ? { fridgePhoto: photo, fridgePhotoRef: '', fridgeMessage: '' }
+            : { photo, photoRef: '', editorMessage: '' })
+        })
+        return this.scanLocalPhoto(photo)
+      },
+      fail: error => {
+        if (this.captureSelection !== selection) return
+        this.captureSelection = null
+        if (error === 'CAMERA_ERROR') this.onCameraError()
+        else if (error) this.setData({ [message]: error })
+      }
+    }
+    try { return select(callbacks) } catch (_) { callbacks.fail('无法打开相机或相册，请检查微信权限。') }
+  },
+
+  selectImage({ success, fail, sourceType = ['album', 'camera'], original = false }) {
     wx.chooseMedia({
       count: 1,
       mediaType: ['image'],
-      sourceType: ['album', 'camera'],
-      sizeType: ['compressed'],
+      sourceType,
+      sizeType: [original ? 'original' : 'compressed'],
       success: result => {
-        const photo = result.tempFiles[0]
-        if (!photo) return
-        if (photo.size > 6 * 1024 * 1024) {
+        const photo = result.tempFiles?.[0]
+        if (!photo) return fail('')
+        if (!original && photo.size > 6 * 1024 * 1024) {
+          mediaSync.removeTempFile(photo.tempFilePath)
           fail('这张照片超过 6 MB，请换一张。')
           return
         }
         success(photo.tempFilePath)
       },
       fail: error => {
-        if (!error.errMsg?.includes('cancel')) fail('无法打开相机或相册，请检查微信权限。')
+        fail(error.errMsg?.includes('cancel') ? '' : '无法打开相机或相册，请检查微信权限。')
       }
     })
   },
 
   removePhoto() {
-    this.setData({ photo: '', editorMessage: '' })
+    if (this.data.editorTarget === 'fridge') return this.clearFridgePhoto()
+    if (this.data.analyzing || this.data.saving) return
+    this.releaseCapture()
+    this.setData({ photo: '', photoRef: '', editorMessage: '' })
+  },
+
+  retakePhoto() {
+    this.removePhoto()
+    this.switchToCameraMode()
+  },
+
+  async scanLocalPhoto(photo) {
+    const fridge = this.data.editorTarget === 'fridge'
+    const scope = this.fridgeScope
+    const started = Date.now()
+    const scan = this.photoScan = {}
+    const stopped = new Promise(resolve => { scan.stop = resolve })
+    scan.timer = setTimeout(() => {
+      if (this.photoScan !== scan) return
+      this.stopPhotoScan()
+      this.setData({ photoTiming: '本机识别超时，可手动填写或重拍' })
+    }, 5000)
+    this.setData({ processingPhoto: true })
+    try {
+      const subject = await Promise.race([readSubject(photo), stopped])
+      if (this.photoScan !== scan || (fridge && this.fridgeScope !== scope)) return
+      if (!subject) return this.setData({ photoTiming: '本机未看清，可手动填写或重拍' })
+      const seconds = ((Date.now() - started) / 1000).toFixed(1)
+      const alternatives = fridge && subject.kind === '食物' ? this.localFoodAlternatives(subject.name) : []
+      const [food] = !fridge && subject.kind === '食物' ? normalizeIngredients([subject]) : []
+      this.setData({
+        photoTiming: '本机识别 · ' + (seconds === '0.0' ? '不到 0.1' : seconds) + ' 秒',
+        subject: alternatives.length ? { ...subject, alternatives } : subject,
+        dishPicks: food && !this.data.draft.ingredients.some(row => row.name.trim() === food.name)
+          ? [{ ...food, source: '本机识别' }] : []
+      })
+    } finally {
+      if (this.photoScan === scan) this.stopPhotoScan()
+    }
+  },
+
+  stopPhotoScan() {
+    const scan = this.photoScan
+    if (!scan) return
+    this.photoScan = null
+    clearTimeout(scan.timer)
+    scan.stop()
+    this.setData({ processingPhoto: false })
+  },
+
+  releaseCapture(keep = false, nextPath = '') {
+    this.stopPhotoScan()
+    if (this.data.localPhoto || this.data.photoTiming || this.data.subject || this.data.dishPicks?.length) {
+      this.setData({ localPhoto: false, hasOriginal: false, photoTiming: '', subject: null, dishPicks: [] })
+    }
+    this.captureSelection = null
+    const draft = this.captureDraft
+    this.captureDraft = null
+    if (!draft) return
+    if (draft.path && draft.path !== nextPath) mediaSync.removeTempFile(draft.path)
+    if (!keep && draft.saved && draft.saved !== nextPath) wx.getFileSystemManager().unlink({ filePath: draft.saved, fail() {} })
+  },
+
+  async saveCapturePhoto(photo, room = this.data.room) {
+    const draft = this.captureDraft
+    const fridge = this.data.editorTarget === 'fridge'
+    if (fridge && this.usesCloudFridge()) return ''
+    if (!fridge && room && this.data.editorTarget !== 'planner') {
+      // New captures use the dish icon. Keep existing shared covers and bundled recipe assets.
+      return draft ? '' : rooms.sharedDish({ photo }).photo || ''
+    }
+    const key = fridge ? 'fridgePhoto' : 'photo'
+    const saved = await mediaSync.savePhoto(photo, false)
+    if (!saved || (draft?.path === photo && saved === photo) || /^(?:wxfile:\/\/tmp[_/]|https?:\/\/tmp\/|\/tmp\/)/.test(saved)) {
+      throw new Error('无法保存照片，请重试或移除照片。')
+    }
+    if (draft?.path === photo) {
+      mediaSync.removeTempFile(photo)
+      draft.path = ''
+      draft.saved = saved
+      if (draft === this.captureDraft) this.setData({ [key]: saved })
+      else wx.getFileSystemManager().unlink({ filePath: saved, fail() {} })
+    }
+    return saved
   },
 
   editDraft(event) {
@@ -998,75 +1178,41 @@ Page({
     this.setData({ 'draft.ingredients': this.data.draft.ingredients.filter((_, i) => i !== index) })
   },
 
-  async analyzeDraft() {
-    if (this.data.analyzing || this.data.saving) return
-    const { photo, draft, cloudReady } = this.data
-    const text = [draft.title.trim(), draft.notes.trim()].filter(Boolean).join('\n')
-    if (!text && !photo) return this.setData({ editorMessage: '先填写菜名、食材说明或添加照片。' })
-    this.setData({ analyzing: true, editorMessage: '' })
-    try {
-      let ingredients = []
-      let message = ''
-      if (photo && !cloudReady) {
-        message = '拍照识别需要云端服务，已尝试从填写的文字提取食材。'
-      } else if (photo) {
-        try {
-          ingredients = await this.analyzePhoto(text, photo)
-        } catch (error) {
-          message = error.message || '照片识别暂时不可用，可手动编辑食材。'
-        }
-      }
-      if (!ingredients.length && text) {
-        const listed = analyzeText(draft.notes)
-        ingredients = listed.length >= 2 || (listed.length && /^(?:食材|配料|用料)/.test(draft.notes.trim()))
-          ? listed
-          : analyzeText(text)
-      }
-      const existing = draft.ingredients.filter(item => item.name.trim())
-      const names = new Set(existing.map(item => item.name.trim()))
-      const added = ingredients.filter(item => !names.has(item.name.trim()))
-      if (ingredients.length) {
-        const merged = [...existing, ...added].slice(0, 40)
-        this.setData({
-          'draft.ingredients': merged.map(item => ({ ...item, rowId: item.rowId || id(), amount: item.amount ?? '' })),
-          editorMessage: message || (added.length ? '请确认识别结果和用量。' : '识别结果已在食材清单里。')
-        })
-      } else {
-        this.setData({ editorMessage: message || '没能识别到食材，可以直接添加。' })
-      }
-    } finally {
-      this.setData({ analyzing: false })
-    }
+  dismissSubject() {
+    if (this.data.fridgeBusy || this.data.analyzing || this.data.saving) return
+    this.stopPhotoScan()
+    this.setData({ subject: null, dishPicks: [] })
   },
 
-  async analyzePhoto(text, photo, mode = 'recipe') {
-    const extension = photo.match(/\.(jpe?g|png|webp)$/i)?.[1] || 'jpg'
-    const preparation = await wx.cloud.callFunction({
-      name: 'analyzeRecipe',
-      data: { action: 'prepareUpload', extension }
-    })
-    if (!preparation.result?.cloudPath) {
-      throw new Error(preparation.result?.error || '照片识别暂时不可用。')
-    }
-    const upload = await wx.cloud.uploadFile({ cloudPath: preparation.result.cloudPath, filePath: photo })
-    let response
-    try {
-      response = await wx.cloud.callFunction({ name: 'analyzeRecipe', data: { text, mode, fileID: upload.fileID } })
-    } catch (error) {
-      if (wx.cloud.deleteFile) await wx.cloud.deleteFile({ fileList: [upload.fileID] }).catch(() => {})
-      throw new Error('照片识别暂时不可用，请稍后重试。')
-    }
-    const { result } = response
-    if (!result || result.error) throw new Error(result?.error || '照片识别失败，请重试。')
-    return normalizeIngredients(result.ingredients)
+  useSubject() {
+    const { subject, draft, editorTarget, saving, analyzing } = this.data
+    if (saving || analyzing || editorTarget === 'fridge' || subject?.kind !== '食物' || draft.title.trim()) return
+    this.setData({ 'draft.title': subject.name })
+  },
+
+  pickIngredient(event) {
+    const { draft, dishPicks, saving, analyzing } = this.data
+    const row = dishPicks?.[event.currentTarget.dataset.index]
+    if (!row || saving || analyzing) return
+    if (draft.ingredients.length >= 40) return toast('每道菜最多记录 40 项食材。')
+    const next = draft.ingredients.slice()
+    if (!next.some(x => x.name.trim() === row.name)) next.push({ name: row.name, amount: row.amount ?? '', unit: row.unit, rowId: id() })
+    this.setData({ 'draft.ingredients': next, dishPicks: dishPicks.filter(x => x !== row), editorMessage: '' })
   },
 
   async saveDish() {
-    if (this.data.saving || this.data.analyzing || this.data.roomBusy) return
-    const { draft, editorTarget, editingDishId, photo } = this.data
+    if (this.captureSelection || this.data.saving || this.data.analyzing || this.data.roomBusy) return
+    if (!this.requireMenuEditor()) return
+    const { draft, editorTarget, editingDishId, photo, photoRef, menuDate } = this.data
     const isRecipes = editorTarget === 'recipes'
     const isPlanner = editorTarget === 'planner'
-    const room = (isRecipes || isPlanner) ? null : this.currentMenuRoom()
+    const room = isRecipes ? this.data.room : isPlanner ? null : this.currentMenuRoom()
+    if (!isPlanner && (this.data.room?.code || '') !== this.editorRoomCode) {
+      return this.setData({ editorMessage: '共享菜单已切换或失效，请关闭编辑后重试。' })
+    }
+    const list = isRecipes ? (room ? room.recipes || [] : this.local.dishes) : (room?.dishes || this.personalDayDishes())
+    const existing = editingDishId ? list.find(item => item.id === editingDishId) : null
+    if (editingDishId && !existing) return this.setData({ editorMessage: '这道菜已被移除，请关闭编辑。' })
     const title = draft.title.trim()
     if (!title) return this.setData({ editorMessage: '请填写菜名。' })
     const rawNotes = draft.notes.trim()
@@ -1083,17 +1229,7 @@ Page({
       if (inferred.length) ingredients = inferred
     }
     const remark = rawRemark
-    let savedPhoto = photo
-    const files = wx.getFileSystemManager?.()
-    if (savedPhoto && !savedPhoto.startsWith('/assets/') && !savedPhoto.startsWith('blob:') && !savedPhoto.startsWith('data:') && files) {
-      try {
-        savedPhoto = await new Promise((resolve, reject) => files.saveFile({
-          tempFilePath: savedPhoto, success: result => resolve(result.savedFilePath), fail: reject
-        }))
-      } catch (_) {
-        // Fallback to original path if persistent save is unavailable.
-      }
-    }
+    let savedPhoto = photoRef || photo
     const baseDish = {
       title: draft.title.trim(),
       notes: rawNotes,
@@ -1107,7 +1243,7 @@ Page({
           id: existing.id,
           ...(existing.pinned ? { pinned: true } : {}),
           ...(existing.planned ? { planned: true } : {}),
-          ...(existing.version != null ? { version: existing.version } : {})
+          ...(existing.version != null ? { version: this.editingDishVersion ?? existing.version } : {})
         } : { id: id() }),
         ...baseDish,
         ...(backendRecipeId ? { backendRecipeId } : {}),
@@ -1122,48 +1258,51 @@ Page({
       }
       return next
     }
+    const session = this.captureDraft
+    this.stopPhotoScan()
     this.setData({ saving: true, editorMessage: '' })
     try {
+      if (!photoRef && photo) savedPhoto = await this.saveCapturePhoto(photo, room)
+      if (session !== this.captureDraft) return
       const isEditing = Boolean(editingDishId)
       if (isPlanner) {
         const dish = displayDish(makeDish(null), 0)
+        if (mediaSync.isMediaRef(savedPhoto)) {
+          dish.photoRef = savedPhoto
+          dish.photo = mediaSync.getCachedPath(savedPhoto)
+        }
         if (!this.addCustomPlanDish(dish)) return
-      } else if (isRecipes) {
-        const existing = isEditing ? this.local.dishes.find(item => item.id === editingDishId) : null
-        const dish = makeDish(existing)
-        const nextList = existing
-          ? this.local.dishes.map(item => item.id === editingDishId ? dish : item)
-          : [...this.local.dishes, dish]
-        if (!this.saveLocal({ dishes: nextList })) return
-        this.applyDishes(this.activeMenuDishes())
       } else if (room) {
-        const existing = isEditing ? room.dishes.find(item => item.id === editingDishId) : null
         const dish = makeDish(existing)
-        if (existing) {
-          await this.mutateRoom(() => rooms.updateDish({ code: room.code, date: this.data.menuDate, dish }))
+        if (isRecipes) {
+          const write = existing ? rooms.updateRecipe : rooms.addRecipe
+          await this.mutateRoom(() => write({ code: room.code, dish }))
         } else {
-          await this.mutateRoom(() => rooms.addDish({ code: room.code, date: this.data.menuDate, dish }))
+          const write = existing ? rooms.updateDish : rooms.addDish
+          await this.mutateRoom(() => write({ code: room.code, date: menuDate, dish }))
         }
       } else {
-        const list = this.personalDayDishes()
-        const existing = isEditing ? list.find(item => item.id === editingDishId) : null
         const dish = makeDish(existing)
         const nextList = existing
           ? list.map(item => item.id === editingDishId ? dish : item)
           : [...list, dish]
-        if (!this.saveDayMenu(nextList)) return
+        if (!(isRecipes ? this.saveLocal({ dishes: nextList }) : this.saveDayMenu(nextList))) return
         this.applyDishes(this.activeMenuDishes())
       }
+      if (session !== this.captureDraft) return
+      this.releaseCapture(true)
       this.setData({
         editor: false,
         editingDishId: '',
         editorMode: 'text',
+        cameraDenied: false,
         photo: '',
+        photoRef: '',
         ...(!isRecipes && !isPlanner && this.data.tab !== 'menu' ? { tab: 'menu' } : {})
       })
       toast(isEditing ? '已保存修改' : isRecipes ? '已添加到拿手菜单' : isPlanner ? '已添加到 5 日计划' : '已加入菜单')
     } catch (error) {
-      this.setData({ editorMessage: error.message || '保存失败，请稍后重试。' })
+      if (session === this.captureDraft) this.setData({ editorMessage: error.message || '保存失败，请稍后重试。' })
     } finally {
       this.setData({ saving: false })
     }
@@ -1200,16 +1339,22 @@ Page({
     const { list, id } = event.currentTarget.dataset
     const { deletingDish, roomBusy, planSaving, saving } = this.data
     if (deletingDish || roomBusy || planSaving || saving || this.data.swipeOpen !== list + ':' + id) return
+    if (!this.requireMenuEditor()) return
 
     if (list === 'planner') return this.removePlannedDish(id)
     if (list !== 'menu' && list !== 'library') return
 
-    const room = list === 'menu' ? this.currentMenuRoom() : null
+    const room = list === 'library' ? this.data.room : this.currentMenuRoom()
     this.setData({ deletingDish: true, ...(room ? { roomBusy: true } : {}) })
     try {
       if (room) {
-        const dish = room.dishes.find(item => item.id === id)
-        if (dish) await this.mutateRoom(() => rooms.removeDish({ code: room.code, date: this.data.menuDate, dishId: id, version: dish.version }))
+        const dish = (list === 'library' ? room.recipes || [] : room.dishes).find(item => item.id === id)
+        if (dish) {
+          const payload = { code: room.code, dishId: id, version: dish.version }
+          await this.mutateRoom(() => list === 'library'
+            ? rooms.removeRecipe(payload)
+            : rooms.removeDish({ ...payload, date: this.data.menuDate }))
+        }
       } else if (list === 'library') {
         if (!this.saveLocal({ dishes: this.local.dishes.filter(dish => dish.id !== id) })) return
       } else {
@@ -1227,20 +1372,50 @@ Page({
   editRoomField(event) {
     const field = event.currentTarget.dataset.field
     const value = event.detail.value
-    this.setData({ [field]: field === 'invite' ? value.toUpperCase().replace(/[^0-9A-Z]/g, '') : value })
+    this.setData({ [field]: field === 'invite' ? rooms.extractInviteCode(value) : value })
+  },
+
+  recoverSharedRoom: shared.recover,
+
+  retryRoom() {
+    if (this.data.roomBusy) return
+    if (this.data.room) return this.refreshRoom()
+    if (this.data.pendingRoomCode) return this.restoreRoom(this.data.pendingRoomCode)
+  },
+
+  roomFailure(code, error) {
+    if (['ROOM_DELETED', 'ROOM_FORBIDDEN'].includes(error.code)) {
+      this.forgetSavedMenu(code)
+      toast(error.message || '请重新加入菜单')
+      return
+    }
+    const copy = this.local.accountCode === code && shared.read(code)
+    const offline = error.code || 'ROOM_UNAVAILABLE'
+    this.retryAt = Date.now() + 30000
+    this.setData({ roomOffline: offline, pendingRoomCode: code,
+      canRecoverRoom: Boolean(copy && offline === 'ROOM_NOT_FOUND') })
+    if (!this.data.room && copy) this.applyRoom(copy.room, copy.fridge, true)
+    if (this.data.room) this.setData({ fridgeStatus: 'error' })
   },
 
   async restoreRoom(code) {
-    if (!this.data.signedIn) return
+    if (!this.data.signedIn || this.data.roomBusy) return
+    const version = ++this.roomVersion
     this.setData({ roomBusy: true })
     try {
       const room = code ? await rooms.getRoom(code) : await rooms.getOwnedMenu()
+      if (version !== this.roomVersion) return
       if (room) {
-        this.rememberRoom(room)
+        if (!code || (room.accountMenu && room.selfId === room.ownerId && !this.local.accountCode &&
+          (this.local.sharePhotoRoom === sharePhotos.keyOf(room) || (await rooms.getOwnedMenu())?.code === room.code))) {
+          this.saveLocal({ accountCode: room.code })
+        }
         this.applyRoom(room)
+        this.rememberRoom(room)
       }
     } catch (error) {
-      if (code && ['ROOM_NOT_FOUND', 'ROOM_FORBIDDEN'].includes(error.code)) this.forgetSavedMenu(code)
+      if (version !== this.roomVersion) return
+      if (code) this.roomFailure(code, error)
       if (code) this.setData({ roomMessage: error.message || '恢复上次的共享菜单失败。' })
     } finally {
       this.setData({ roomBusy: false })
@@ -1249,17 +1424,22 @@ Page({
 
   async createRoom() {
     const { nickname, roomName } = this.data
-    if (!this.data.signedIn || this.data.roomBusy || this.data.saving) return
+    if (this.data.roomOffline || !this.data.signedIn || this.data.roomBusy || this.data.saving) return
     if (!nickname.trim()) return this.setData({ roomMessage: '请填写你的昵称。' })
-    await this.enterRoom(() => rooms.createRoom({
-      hostName: nickname.trim(),
-      name: roomName.trim(),
-      accountMenu: true,
-      dayMenus: Object.fromEntries(Object.entries(this.local.dayMenus).map(([date, dishes]) => [
-        date, dishes.filter(dish => !dish.sample || dish.pinned === true)
-      ]))
-    }))
+    await this.enterRoom(() => this.createAccountRoom(nickname.trim(), roomName.trim()))
   },
+
+  async createAccountRoom(hostName, name) {
+    const { photos, recipes, dayMenus } = sharePhotos.prepare(this.local)
+    const { personalMenuName, fridgeName, recipesName } = this.local
+    const room = await rooms.createRoom({ hostName, name: name || personalMenuName, fridgeName, recipesName, accountMenu: true, recipes, dayMenus })
+    const stock = await shared.initialize(room, shared.source(this, room, this.data.cloudReady ? this.data.fridgeItems : this.local.fridgeItems))
+    this.saveLocal({ accountCode: room.code })
+    this.sharePhotos = { key: sharePhotos.keyOf(room), photos }
+    return { room, stock }
+  },
+
+  syncSharePhotos: sharePhotos.sync,
 
   async fetchSavedMenus() {
     if (!this.data.signedIn || this.menuCatalogLoading) return
@@ -1272,7 +1452,7 @@ Page({
       const savedRooms = this.data.savedRooms.flatMap(menu => {
         const updated = catalog.get(menu.code)
         catalog.delete(menu.code)
-        return updated ? [updated] : []
+        return [updated || menu]
       }).concat([...catalog.values()])
       if (JSON.stringify(savedRooms) === JSON.stringify(this.data.savedRooms)) return
       this.saveLocal({ savedRooms })
@@ -1285,7 +1465,7 @@ Page({
   },
 
   openMenuInvitation() {
-    if (this.data.roomBusy || (this.data.room && !this.data.room.owned)) return
+    if (this.data.roomOffline || this.data.roomBusy || (this.data.room && !this.data.room.owned)) return
     this.showSettingsPanel('menuInvite')
   },
 
@@ -1313,10 +1493,10 @@ Page({
   },
 
   async openCollabInviteSheet() {
-    if (this.data.roomBusy || this.data.planSaving || this.data.deletingDish) return
+    if (this.data.roomBusy || this.data.planSaving || this.data.deletingDish || this.data.roomOffline) return
     if (!this.data.signedIn) return toast('请先在设置中登录后使用共同编辑。')
     this.cancelDishSwipe()
-    const defaultName = this.data.room?.name || (this.data.nickname ? `${this.data.nickname}的菜单` : '我的菜单')
+    const defaultName = this.data.room?.name || this.data.displayMenuName || (this.data.nickname ? `${this.data.nickname}的菜单` : '我的菜单')
     this.setData({
       shareActionSheet: false,
       inviteSheet: true,
@@ -1332,18 +1512,12 @@ Page({
   },
 
   async ensureCollabRoomReady(silent = false) {
+    if (this.data.roomOffline) return false
     if (this.data.room) return true
     if (!this.data.signedIn || this.data.roomBusy || this.data.saving) return false
     const hostName = (this.data.nickname || '').trim() || '我'
-    const menuName = (this.data.roomName || '').trim() || (hostName === '我' ? '我的菜单' : `${hostName}的菜单`)
-    const ok = await this.enterRoom(() => rooms.createRoom({
-      hostName,
-      name: menuName,
-      accountMenu: true,
-      dayMenus: Object.fromEntries(Object.entries(this.local.dayMenus).map(([date, dishes]) => [
-        date, dishes.filter(dish => !dish.sample || dish.pinned === true)
-      ]))
-    }))
+    const menuName = this.data.roomName.trim() || this.local.personalMenuName || (hostName === '我' ? '我的菜单' : `${hostName}的菜单`)
+    const ok = await this.enterRoom(() => this.createAccountRoom(hostName, menuName))
     if (ok && !this.data.nickname.trim()) {
       this.saveLocal({ nickname: hostName })
       this.setData({ nickname: hostName, nicknameSaved: true })
@@ -1396,6 +1570,7 @@ Page({
 
   closeCollabSheets() {
     if (this.data.roomBusy) return
+    this.invitePreviewReq = null
     this.setData({
       shareActionSheet: false,
       inviteSheet: false,
@@ -1412,14 +1587,12 @@ Page({
 
   copyInviteText() {
     const room = this.data.room
-    if (!room) return
+    if (!room || this.data.roomOffline) return
     const host = this.data.nickname || room.ownerName || '我'
     const shareUrl = typeof window !== 'undefined' && window.location && /^https?:/.test(window.location.href)
       ? `${window.location.origin}${window.location.pathname}?code=${encodeURIComponent(room.code)}`
       : ''
-    const text = shareUrl
-      ? `【今天吃啥】${host}邀请你共同编辑菜单「${room.name}」，点击链接加入：${shareUrl} （或输入邀请码 ${room.code}）`
-      : `【今天吃啥】${host}邀请你共同编辑菜单「${room.name}」，打开「今天吃啥」输入邀请码 ${room.code} 即可一起点菜！`
+    const text = `邀请码 ${room.code} · ${host}邀请你共同编辑「${room.name}」，打开「今天吃啥」粘贴口令加入。${shareUrl}`
     wx.setClipboardData({
       data: text,
       success: () => toast('已复制邀请口令，发给好友即可加入')
@@ -1427,6 +1600,7 @@ Page({
   },
 
   editInviteInput(event) {
+    this.invitePreviewReq = null
     const raw = String(event.detail.value || '')
     const extracted = rooms.extractInviteCode(raw)
     const display = extracted.length === 8 ? extracted : raw.toUpperCase().replace(/[^0-9A-Z]/g, '').slice(0, 8)
@@ -1434,14 +1608,9 @@ Page({
       invite: display,
       invitePreviewError: '',
       roomMessage: '',
-      ...(display.length < 8 ? { invitePreview: null } : {})
+      invitePreview: null, invitePreviewLoading: false
     })
-    if (display.length === 8) this.previewInviteCode(display)
-  },
-
-  fillDemoInviteCode() {
-    this.setData({ invite: rooms.DEMO_INVITE, invitePreviewError: '', roomMessage: '' })
-    this.previewInviteCode(rooms.DEMO_INVITE)
+    if (extracted.length === 8) this.previewInviteCode(extracted)
   },
 
   lookupInvitePreview() {
@@ -1478,14 +1647,15 @@ Page({
       this.setData({
         invitePreview: null,
         invitePreviewLoading: false,
-        invitePreviewError: error.message || '没有找到对应的共享菜单，请确认邀请码。'
+        invitePreviewError: error.code === 'ROOM_NOT_FOUND'
+          ? '暂时查不到这个邀请码，请重试或请管理员重新邀请。' : error.message || '暂时无法查询，请重试。'
       })
     }
   },
 
   async acceptInviteAndJoin() {
     const preview = this.data.invitePreview
-    if (!preview || this.data.invitePreviewLoading || this.data.roomBusy || this.data.saving) return
+    if (!preview || preview.code !== this.data.invite || this.data.invitePreviewLoading || this.data.roomBusy || this.data.saving) return
     if (preview.alreadyMember) {
       if (await this.enterRoom(() => rooms.getRoom(preview.code))) {
         this.setData({ joinSheet: false, invite: '', invitePreview: null, invitePreviewError: '' })
@@ -1511,15 +1681,43 @@ Page({
     if (!signedIn || roomBusy) return
     const name = roomName.trim()
     if (!name || !nickname.trim()) return this.setData({ roomMessage: '请填写菜单名和昵称。' })
-    if (await this.enterRoom(() => rooms.createMenu({ name, hostName: nickname.trim() }))) this.showSettingsPanel('manage')
+    if (await this.enterRoom(() => rooms.createMenu({ name, hostName: nickname.trim(), recipes: [] }))) this.showSettingsPanel('manage')
   },
 
-  async renameManagedMenu() {
-    const { room, roomBusy, roomName } = this.data
-    if (!room?.owned || roomBusy) return
-    const name = roomName.trim()
-    if (!name) return this.setData({ roomMessage: '请填写菜单名。' })
-    if (name === room.name || await this.enterRoom(() => rooms.renameMenu({ code: room.code, name }))) this.showSettingsPanel('manage')
+  openRenameSheet(event) {
+    const { target } = event.currentTarget.dataset
+    const { room, roomBusy } = this.data
+    if (roomBusy || !this.requireMenuEditor()) return
+    const key = renameFields[target]
+    const renameValue = target === 'menu' ? this.data.displayMenuName : (room || this.local)[key] || ''
+    this.setData({ renameSheet: true, renameTarget: target, renameValue, roomMessage: '' })
+  },
+
+  closeRenameSheet() {
+    if (!this.data.roomBusy) this.setData({ renameSheet: false, roomMessage: '' })
+  },
+
+  async saveMenuName() {
+    const { room, roomBusy, roomName, renameSheet, renameTarget, renameValue } = this.data
+    if (roomBusy || !this.requireMenuEditor()) return
+    const target = renameSheet ? renameTarget : 'menu'
+    const value = (renameSheet ? renameValue : roomName).trim()
+    if (target === 'menu' && !value) return this.setData({ roomMessage: '请填写菜单名。' })
+    const key = renameFields[target]
+    const saved = room ? await this.enterRoom(() => rooms.renameMenu({ code: room.code, [key]: value }))
+      : this.saveLocal({ [target === 'menu' ? 'personalMenuName' : key]: value })
+    if (saved) {
+      if (renameSheet) this.closeRenameSheet()
+      else this.showSettingsPanel('manage')
+    }
+  },
+
+  async toggleMemberPermission(event) {
+    const { room, roomBusy } = this.data
+    if (this.data.roomOffline || roomBusy || !room?.owned) return
+    const member = room.members.find(item => item.id === event.currentTarget.dataset.id)
+    if (!member || member.id === room.ownerId) return
+    await this.enterRoom(() => rooms.setMemberPermission({ code: room.code, memberId: member.id, canEdit: !member.canEdit }))
   },
 
   requestMenuDeletion() {
@@ -1535,7 +1733,7 @@ Page({
 
   async deleteManagedMenu(code) {
     const { room, roomBusy } = this.data
-    if (roomBusy || !room?.owned || room.code !== code) return
+    if (this.data.roomOffline || roomBusy || !room?.owned || room.code !== code) return
     this.roomVersion += 1
     this.setData({ roomBusy: true, roomMessage: '' })
     try {
@@ -1552,6 +1750,8 @@ Page({
   forgetSavedMenu(code) {
     const savedRooms = this.data.savedRooms.filter(menu => menu.code !== code)
     const wasActive = this.data.room?.code === code || this.local.roomCode === code
+    shared.forget(code)
+    if (this.local.accountCode === code) this.saveLocal({ accountCode: '' })
     this.saveLocal(wasActive ? { savedRooms, roomCode: '', usePersonalMenu: true } : { savedRooms })
     this.setData({ savedRooms })
     if (wasActive) this.clearActiveRoom()
@@ -1569,10 +1769,11 @@ Page({
   },
 
   rememberRoom(room) {
-    const ownerId = room.ownerId || room.members[0]?.id
-    const savedRooms = [{ code: room.code, name: room.name, owned: ownerId === room.selfId }, ...this.data.savedRooms.filter(item => item.code !== room.code)]
+    const { code, name, owned, canEdit } = this.data.room
+    const savedRooms = [{ code, name, owned, canEdit }, ...this.data.savedRooms.filter(item => item.code !== code)]
     const nickname = this.data.nickname.trim() || room.members.find(member => member.id === room.selfId)?.name || ''
     const roomState = { roomCode: room.code, savedRooms, nickname, usePersonalMenu: false }
+    if (this.sharePhotos) roomState.sharePhotoRoom = this.sharePhotos.key
     if (this.saveLocal(roomState)) this.setData({ savedRooms, nickname, nicknameSaved: Boolean(nickname) })
   },
 
@@ -1580,8 +1781,9 @@ Page({
     this.roomVersion += 1
     this.setData({ roomBusy: true, roomMessage: '' })
     try {
-      const room = await action()
-      this.applyRoom(room)
+      const result = await action()
+      const room = result?.room || result
+      this.applyRoom(room, result?.stock)
       this.rememberRoom(room)
       return true
     } catch (error) {
@@ -1592,22 +1794,43 @@ Page({
     }
   },
 
-  applyRoom(room) {
+  applyRoom(room, stock, offline = false) {
     if (!room || !Array.isArray(room.dishes)) throw new Error('无法读取共享菜单。')
-    const switching = this.data.room?.code !== room.code
+    const switching = this.data.room?.code !== room.code || this.data.room?.selfId !== room.selfId
+    const backup = this.local.accountCode === room.code && shared.read(room.code)
+    if (backup && !offline && backup.room.selfId === room.selfId &&
+        (backup.room.revision > room.revision || (stock && backup.fridge?.revision > stock.revision))) {
+      throw new Error('云端版本较旧，请稍后重试。')
+    }
+    const reconnect = this.data.roomOffline && !offline
     const ownerId = room.ownerId || room.members[0]?.id
+    const owned = ownerId === room.selfId
+    const selfMember = room.members.find(member => member.id === room.selfId)
+    const canEdit = owned || (room.canEdit !== false && selfMember?.canEdit !== false)
     if (switching) this.skippedIngredients.clear()
     this.setData({
       room: {
         ...room,
-        owned: ownerId === room.selfId,
+        ownerId, owned, canEdit,
         ownerName: room.members.find(member => member.id === ownerId)?.name || '',
-        members: room.members.map(member => ({ ...member, initial: Array.from(member.name)[0] || '友' }))
+        members: room.members.map((member, idx) => ({ ...member, canEdit: idx === 0 || member.canEdit !== false, initial: Array.from(member.name)[0] || '友' }))
       },
+      ...this.menuNames(room),
+      ...(!offline ? { roomOffline: '', pendingRoomCode: '', canRecoverRoom: false } : {}),
+      ...(switching ? sharePhotos.bind(this, room) : {}),
       roomMessage: '',
       ...(switching ? { basketScope: 'menu', swipeOpen: '' } : {})
     })
-    if (switching) this.resetFridge()
+    if (!offline) shared.cache(this, room, stock)
+    if (switching) {
+      const cached = backup?.room?.selfId === room.selfId && backup.fridge
+      this.resetFridge(stock || cached)
+      if (cached && !stock && !offline) {
+        this.setData({ fridgeStatus: 'loading' })
+        this.refreshFridge()
+      }
+    } else if (stock) this.applyFridgeSnapshot(stock)
+    else if (reconnect) this.refreshFridge()
     this.applyDishes(this.activeMenuDishes())
     this.startPolling()
   },
@@ -1615,6 +1838,7 @@ Page({
   startPolling() {
     if (!this.active || !this.usesCloudFridge() || this.pollTimer) return
     this.pollTimer = setInterval(() => {
+      if (this.data.roomOffline && Date.now() < this.retryAt) return
       if (this.data.room) this.refreshRoom()
       if (this.data.room || ['fridge', 'compare'].includes(this.data.tab)) this.refreshFridge()
     }, 5000)
@@ -1627,18 +1851,21 @@ Page({
 
   async refreshRoom() {
     const { room, roomBusy, saving } = this.data
-    if (!room || roomBusy || saving || this.polling) return
+    if (!room || roomBusy || saving || this.polling || this.fridgeWrite) return
     const version = this.roomVersion
     this.polling = true
     try {
       const next = await rooms.getRoom(room.code)
       if (this.active && version === this.roomVersion && room.code === this.data.room?.code) {
-        if (next.revision !== room.revision) this.applyRoom(next)
-        else if (this.data.roomMessage) this.setData({ roomMessage: '' })
+        if (next.selfId === room.selfId && next.revision < room.revision) throw new Error('菜单版本尚未同步。')
+        if (next.revision !== room.revision || next.selfId !== room.selfId || this.data.roomOffline) {
+          this.applyRoom(next)
+          if (next.name !== room.name || this.data.room.canEdit !== room.canEdit) this.rememberRoom(next)
+        } else if (this.data.roomMessage) this.setData({ roomMessage: '' })
       }
     } catch (error) {
       if (this.active && version === this.roomVersion) {
-        if (['ROOM_NOT_FOUND', 'ROOM_FORBIDDEN'].includes(error.code)) this.forgetSavedMenu(room.code)
+        this.roomFailure(room.code, error)
         this.setData({ roomMessage: error.message || '同步暂时失败。' })
       }
     } finally {
@@ -1661,10 +1888,11 @@ Page({
   },
 
   clearActiveRoom() {
+    this.sharePhotos = null
     this.roomVersion += 1
     const switching = Boolean(this.data.room)
     if (switching) this.skippedIngredients.clear()
-    this.setData({ room: null, invite: '', roomMessage: '', menuSheet: false, basketScope: 'menu', swipeOpen: '' })
+    this.setData({ ...sharePhotos.empty, room: null, roomOffline: '', pendingRoomCode: '', canRecoverRoom: false, ...this.menuNames(null), invite: '', roomMessage: '', menuSheet: false, renameSheet: false, basketScope: 'menu', swipeOpen: '' })
     if (switching) this.resetFridge()
     this.applyDishes(this.activeMenuDishes())
   },
@@ -1672,6 +1900,7 @@ Page({
   async openSavedRoom(event) {
     if (!this.data.signedIn || this.data.roomBusy || this.data.saving || this.data.planSaving || this.data.deletingDish) return
     const { code } = event.currentTarget.dataset
+    if (this.data.room?.code === code && this.data.roomOffline) return this.retryRoom()
     if (this.data.room?.code === code || await this.enterRoom(() => rooms.getRoom(code))) {
       if (this.data.tab === 'settings' && this.data.settingsPanel === 'manage') {
         if (!this.data.room?.accountMenu) this.selectMenuDate(this.data.todayKey)
@@ -1687,7 +1916,7 @@ Page({
   },
 
   copyInvite() {
-    if (this.data.room) wx.setClipboardData({ data: this.data.room.code })
+    if (this.data.room && !this.data.roomOffline) wx.setClipboardData({ data: this.data.room.code })
   },
 
   toggleIngredient(event) {

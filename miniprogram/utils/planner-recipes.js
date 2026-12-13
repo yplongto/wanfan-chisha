@@ -1,5 +1,14 @@
 // Approximate recipe costing assumptions in yuan per unit. These are local planning values.
 const ingredients = {
+  牛肋条: { price: 0.070, animal: true },
+  白萝卜: { price: 0.005 },
+  老豆腐: { price: 0.009 },
+  香醋: { price: 0.018, unit: '毫升', scale: 'seasoning' },
+  老抽: { price: 0.018, unit: '毫升', scale: 'seasoning' },
+  米醋: { price: 0.018, unit: '毫升', scale: 'seasoning' },
+  小米辣: { price: 0.025, scale: 'aromatic' },
+  洋葱: { price: 0.008 },
+  杏鲍菇: { price: 0.018 },
   五花肉: { price: 0.042, animal: true },
   排骨: { price: 0.058, animal: true },
   猪里脊: { price: 0.040, animal: true },
@@ -51,6 +60,7 @@ const ingredients = {
   冰糖: { price: 0.020, scale: 'seasoning' },
 }
 
+const homeRows = require('./home-recipes')
 const { hzDishRows } = require('./hz-dishes')
 const { xhsDishRows } = require('./xhs-dishes')
 
@@ -64,7 +74,6 @@ const TOFU_RE = /豆腐|豆干|香干|千张|豆皮|腐竹|烤麸|面筋|魔芋/
 const MUSHROOM_RE = /菇|菌|木耳|银耳|玉耳|竹荪|羊肚菌|姬松茸|虫草花/
 const DRIED_LIGHT_RE = /木耳|玉耳|紫菜|海带芽|笋干|竹荪|干贝|海米|虾皮|银鱼|干辣椒|花椒|藤椒|茶叶|龙井茶|桂花|陈皮|胡椒|黄花菜|海苔/
 const STAPLE_ING_RE = /大米|糙米|黑米|红米|紫米|糯米|小米|高粱|藜麦|燕麦|荞麦|杂粮|全麦|面粉|面条|米粉|米线|粉丝|粉条|年糕|元宵|饺子皮|馄饨|玉米面|玉米糁|蒸肉米粉/
-const PLAIN_STAPLE_TITLE_RE = /(?:米饭|元气饭|杂粮饭|杂粮拼盘)$/
 
 function getIngredientInfo(name) {
   if (ingredients[name]) return ingredients[name]
@@ -88,25 +97,6 @@ function defaultAmount(name, info, dishType, totalMain) {
   if (dishType === '汤羹') return info.animal ? 180 : 160
   if (info.animal) return totalMain === 1 ? 240 : 180
   return totalMain === 1 ? 280 : 160
-}
-
-function mapHzTags(dishType, method, flavor) {
-  const tags = new Set()
-  if (/辣|麻/.test(flavor)) { tags.add('微辣'); tags.add('下饭') }
-  if (/酸甜|酸鲜|甜香/.test(flavor)) tags.add('酸甜')
-  if (/酱香|咸鲜|蒜香|葱香|咖喱|甜面|酸咸|糟香|酒香/.test(flavor)) tags.add('下饭')
-  if (/原味|茶香/.test(flavor) || (['蒸', '煮', '焯', '拌'].includes(method) && /咸鲜|葱香|原味|酸鲜/.test(flavor))) {
-    tags.add('清淡')
-  }
-  if (dishType === '汤羹') { tags.add('汤煲'); tags.add('清淡') }
-  if (!tags.size) tags.add('下饭')
-  return Array.from(tags)
-}
-
-function mapHzComplexity(method) {
-  if (['拌', '焯'].includes(method)) return 1
-  if (['蒸', '煮', '炒', '煎', '浇汁'].includes(method)) return 2
-  return 3
 }
 
 const PHOTO_DISH = key => `/assets/dishes/${key}.jpg`
@@ -188,61 +178,7 @@ function pickHzDishPhoto(title, dishType, ingStr, method, flavor) {
   return PHOTO_DISH('hz0126')
 }
 
-function buildHzRecipe(row) {
-  const [rawId, title, dishType, ingStr, method, flavor, brand, highlight = '', photoKey = ''] = row
-  const rawNames = String(ingStr || '').split(/[、，,]/).map(s => s.trim()).filter(Boolean)
-  const names = rawNames.length ? rawNames : [title]
-  const infos = names.map(name => ({ name, info: getIngredientInfo(name) }))
-  const mainCount = Math.max(1, infos.filter(({ info }) => !info.scale).length)
-  const items = infos.map(({ name, info }) => [name, defaultAmount(name, info, dishType, mainCount)])
-  const hasAnimal = infos.some(({ info }) => info.animal)
-  const hasVeg = infos.some(({ info }) => !info.animal && !info.scale)
-  const stapleOnly = dishType === '粥与早餐'
-    || (dishType === '米饭杂粮' && method === '蒸' && PLAIN_STAPLE_TITLE_RE.test(title) && !hasAnimal)
-
-  let category = 'mixed'
-  if (dishType === '汤羹') category = 'soup'
-  else if (dishType === '蔬菜小菜' || dishType === '豆制品') category = hasAnimal ? 'mixed' : 'veg'
-  else if (dishType === '肉禽菜' || dishType === '鱼虾菜') category = hasVeg ? 'mixed' : 'meat'
-  else if (dishType === '蛋类菜') category = 'mixed'
-  else category = hasAnimal ? 'mixed' : 'veg'
-
-  const ingredientText = names.join('、')
-  const methodDesc = `${method || '家常'}制 · ${flavor || '咸鲜'}口味`
-  const steps = [
-    step('prep', 5, `准备主要食材：${ingredientText}，洗净切配备用。`),
-    step(['炖', '焖', '蒸', '煮', '烧', '卤', '焗', '烤'].includes(method) ? 'parallel_cook' : 'active_fry',
-      ['炖', '焖', '卤'].includes(method) ? 20 : 8,
-      `采用${methodDesc}，按家常火候烹饪至入味熟透即可出锅。`)
-  ]
-
-  const isXhs = brand === '小红书热门'
-  const idPrefix = isXhs ? '' : 'hz-'
-  const resolvedPhoto = photoKey ? PHOTO_DISH(photoKey) : PHOTO_DISH(String(rawId).toLowerCase())
-
-  return {
-    id: idPrefix + String(rawId).toLowerCase(),
-    title,
-    photo: resolvedPhoto,
-    cuisine: isXhs ? '小红书热门家常菜' : (brand ? `杭州快餐 · ${brand}` : '杭州中式快餐'),
-    dishType,
-    method,
-    flavor,
-    highlight,
-    category,
-    complexity: mapHzComplexity(method),
-    tags: mapHzTags(dishType, method, flavor),
-    items,
-    steps,
-    stapleOnly,
-    source: isXhs ? 'xhs' : 'hz'
-  }
-}
-
 const step = (phase, minutes, text, timer = 0) => ({ phase, minutes, text, timer })
-const hzRecipes = [...hzDishRows, ...xhsDishRows].map(buildHzRecipe)
-const hzTitleSet = new Set(hzRecipes.map(item => item.title))
-
 // Ingredient quantities are for two servings.
 const recipes = [
   {
@@ -491,6 +427,7 @@ const recipes = [
 
 const classicWithPhotos = recipes.map(item => ({
   ...item,
+  home: true,
   photo: item.photo || CLASSIC_PHOTO_MAP[item.id] || pickHzDishPhoto(
     item.title,
     item.category === 'soup' ? '汤羹' : item.category === 'veg' ? '蔬菜小菜' : '肉禽菜',
@@ -500,9 +437,70 @@ const classicWithPhotos = recipes.map(item => ({
   )
 }))
 
-const allRecipes = [
-  ...hzRecipes,
-  ...classicWithPhotos.filter(item => !hzTitleSet.has(item.title))
+// Two-serving dinners to round out the seed selection. Dish references:
+// https://home.meishichina.com/recipe-338425.html and https://home.meishichina.com/recipe-502793.html
+const household = [
+  ['teriyaki', '照烧鸡腿', 'meat', 30, 2, ['咸甜'],
+    [['鸡腿肉',320],['生抽',20],['料酒',10],['白糖',8],['生姜',5]],
+    [['prep',4,'鸡腿肉摊平，厚处划开。生抽、料酒、糖加半碗水调匀。'],
+     ['active_fry',7,'鸡皮朝下小火煎出油，翻面煎至两面金黄。'],
+     ['parallel_cook',10,'倒入酱汁和姜片，加盖焖至最厚处熟透。揭盖收浓，切条淋汁。',600]]],
+  ['pepper-strips', '青椒肉丝', 'mixed', 44, 2, ['快手'],
+    [['猪里脊',200],['青椒',180],['生抽',15],['玉米淀粉',5],['大蒜',6],['食用油',15]],
+    [['prep',6,'里脊切丝，用一半生抽、淀粉和一勺水抓匀。青椒去籽切丝，蒜切片。'],
+     ['active_fry',4,'热锅加油，滑散肉丝，炒至变色盛出。'],
+     ['active_fry',3,'蒜片炒香，加青椒炒至断生。肉丝回锅，淋余下生抽炒至熟透。']]],
+  ['radish-ribs', '白萝卜炖牛肋条', 'meat', 75, 2, ['清淡'],
+    [['牛肋条',350],['白萝卜',300],['生姜',10],['小葱',10],['盐',3]],
+    [['prep',10,'牛肋条切块，冷水下锅焯出血沫，捞出冲净。白萝卜切滚刀块。'],
+     ['parallel_cook',75,'牛肉和姜片加开水没过两指，烧开后小火炖至筷子能扎入。',4500],
+     ['parallel_cook',20,'放萝卜炖至透明，牛肉软烂时加盐，出锅撒葱花。',1200]]],
+  ['tomato-ribs', '番茄炖牛肋条', 'meat', 74, 2, ['酸甜'],
+    [['牛肋条',350],['番茄',400],['洋葱',80],['生姜',8],['盐',3]],
+    [['prep',8,'牛肋条切块焯水。洋葱切丁，番茄一半切丁一半切块。'],
+     ['active_fry',5,'煸香带脂肪的牛肋条，加姜片、洋葱和番茄丁炒出浓汁。'],
+     ['parallel_cook',90,'加热水盖过牛肉，小火炖至软烂。最后十分钟加入番茄块，加盐调味。',4800]]],
+  ['scallion-tofu', '葱烧老豆腐', 'veg', 207, 1, ['家常'],
+    [['老豆腐',350],['小葱',30],['生抽',15],['食用油',12]],
+    [['prep',3,'老豆腐切一厘米厚片，吸干表面水分，葱白和葱绿分开切段。'],
+     ['active_fry',6,'热锅下油，豆腐两面煎黄。拨到一侧，煸香葱白。'],
+     ['parallel_cook',4,'淋生抽，加半碗水焖入味，最后放葱绿收汁。',240]]],
+  ['blanched-lettuce', '白灼生菜', 'veg', 164, 1, ['清淡','快手'],
+    [['生菜',300],['蒸鱼豉油',12],['小葱',8],['食用油',6]],
+    [['prep',3,'掰开生菜，逐片冲洗。小葱切细丝，豉油加一勺温水稀释。'],
+     ['active_fry',2,'水滚后滴几滴油，分批烫生菜至叶片变亮，立刻捞出沥水。'],
+     ['active_fry',1,'沿盘边淋豉油，铺葱丝，烧热剩下的油浇在葱丝上。']]],
+  ['greens-tofu', '青菜豆腐汤', 'soup', 294, 1, ['清淡'],
+    [['上海青',150],['老豆腐',200],['盐',2],['生姜',4],['食用油',5]],
+    [['prep',3,'青菜洗净分开菜梗和叶，豆腐切小块，姜切丝。'],
+     ['parallel_cook',6,'用油煸香姜丝，加两碗水烧开，放入豆腐煮五分钟。',300],
+     ['active_fry',2,'先下菜梗，一分钟后放菜叶，煮软加盐。']]],
+  ['radish-saute', '清炒萝卜丝', 'veg', 0, 1, ['快手'],
+    [['白萝卜',320],['小葱',10],['盐',2],['食用油',10]],
+    [['prep',4,'白萝卜去皮切细丝，葱白切段，葱绿切末。'],
+     ['active_fry',5,'热油爆香葱白，倒入萝卜丝大火翻炒至半透明，沿锅边淋一勺水，焖软后加盐和葱末。']]]
 ]
 
-module.exports = { recipes: classicWithPhotos, hzRecipes, allRecipes, ingredients, getIngredientInfo, pickHzDishPhoto }
+const homeRecipes = [...homeRows, ...household].map(
+  ([id, title, category, photo, complexity, tags, items, steps]) => ({
+    id, title, category, complexity, tags, items, steps: steps.map(args => step(...args)),
+    home: true, cuisine: '家常菜', photo: photo ? PHOTO_DISH('hz' + String(photo).padStart(4, '0')) : ''
+  })
+)
+const allRecipes = [...classicWithPhotos, ...homeRecipes]
+const titles = new Set(allRecipes.map(r => r.title))
+
+// Keep old search IDs and shopping-list estimates without presenting guesses as cooking steps.
+function searchIdeas(rows, prefix) {
+  return rows.map(([title, text, photo], i) => {
+    const key = prefix + String(i + 1).padStart(prefix === 'hz' ? 4 : 3, '0')
+    const names = text.split(/[、，,]/).filter(Boolean)
+    const count = names.filter(n => !getIngredientInfo(n).scale).length
+    return {
+      title, id: prefix === 'hz' ? 'hz-' + key : key, photo: PHOTO_DISH(photo || key),
+      dishType: '配料参考', steps: [], items: names.map(n => [n, defaultAmount(n, getIngredientInfo(n), '', count)])
+    }
+  }).filter(r => !titles.has(r.title))
+}
+const searchRecipes = [...allRecipes, ...searchIdeas(hzDishRows, 'hz'), ...searchIdeas(xhsDishRows, 'xhs')]
+module.exports = { recipes: classicWithPhotos, hzRecipes: allRecipes, allRecipes, searchRecipes, ingredients, getIngredientInfo, pickHzDishPhoto }

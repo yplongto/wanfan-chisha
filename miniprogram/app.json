@@ -1,5 +1,6 @@
 {
   "pages": ["pages/index/index"],
+  "subPackages": [{"root":"vision","pages":["about"]}],
   "window": {
     "navigationStyle": "custom",
     "backgroundColor": "#ffffff",

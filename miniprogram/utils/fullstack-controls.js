@@ -74,10 +74,11 @@ const fullstackData = {
 const fullstackControls = {
   async probeBackendHealth(force = false) {
     const base = api.getApiBaseUrl()
+    const ok = api.isConfigured()
     const token = {}
     this.backendHealthToken = token
-    this.setData({ backendAddress: base, backendConfigured: Boolean(base), backendHealth: null, backendChecking: Boolean(base) })
-    if (!base) return
+    this.setData({ backendAddress: base, backendConfigured: ok, backendHealth: null, backendChecking: ok })
+    if (!ok) return
     const health = await api.checkHealth(force).catch(error => ({ ok: false, error: message(error) }))
     if (token !== this.backendHealthToken) return
     this.setData({ backendHealth: health, backendChecking: false })
@@ -85,9 +86,9 @@ const fullstackControls = {
 
     const [metrics, cities] = await Promise.all([
       health.recipesCount == null || health.llmReady == null
-        ? api.request({ path: '/api/v1/metrics', timeout: 3000 }).catch(() => null) : null,
+        ? api.request({ path: '/api/v1/metrics', timeout: 8000 }).catch(() => null) : null,
       health.cityCount == null
-        ? api.request({ path: '/api/v1/location/cities', timeout: 3000 }).catch(() => null) : null
+        ? api.request({ path: '/api/v1/location/cities', timeout: 8000 }).catch(() => null) : null
     ])
     if (token !== this.backendHealthToken) return
     if (Array.isArray(cities)) this.backendCityGroups = groupsOfCities(cities)
@@ -249,9 +250,9 @@ const fullstackControls = {
   },
 
   useFullstackDraft(dish, menuOnly) {
-    if (menuLocked(this.data)) return false
+    if (!this.requireMenuEditor() || menuLocked(this.data)) return false
     this.closeFullstack()
-    if (menuOnly && !this.data.isToday) this.selectMenuDate(this.data.todayKey)
+    if (menuOnly && this.data.room && !this.data.room.accountMenu && !this.data.isToday) this.selectMenuDate(this.data.todayKey)
     this.openAddDish({ currentTarget: { dataset: { menuOnly } } })
     this.setData({ draft: draftFromDish(dish) })
     return true
@@ -260,7 +261,10 @@ const fullstackControls = {
   saveFullstackRecipe(event) {
     const { fullstackRecipe: recipe, fullstackBusy } = this.data
     if (!recipe || fullstackBusy) return
-    if (this.useFullstackDraft(recipe, event.currentTarget.dataset.menu === true)) return this.saveDish()
+    const menuOnly = event.currentTarget.dataset.menu === true
+    if (!this.useFullstackDraft(recipe, menuOnly)) return
+    if (!menuOnly) this.setData({ editorTarget: 'recipes' })
+    return this.saveDish()
   },
 
   editFullstackBudget(event) {
@@ -283,12 +287,13 @@ const fullstackControls = {
   },
 
   async applyFullstackBox() {
+    if (!this.requireMenuEditor()) return
     const { fullstackBox, fullstackBusy, fullstackWriting } = this.data
     if (fullstackBusy || fullstackWriting || menuLocked(this.data) || !fullstackBox?.dishes.length) return
     this.setData({ fullstackWriting: true })
     let applied
     try {
-      if (!this.data.isToday) this.selectMenuDate(this.data.todayKey)
+      if (this.data.room && !this.data.room.accountMenu && !this.data.isToday) this.selectMenuDate(this.data.todayKey)
       applied = await this.applyMenuPlan(fullstackBox.dishes)
     } finally {
       this.setData({ fullstackWriting: false })
@@ -337,6 +342,7 @@ const fullstackControls = {
   },
 
   async applyFullstackOptimization() {
+    if (!this.requireMenuEditor()) return
     const context = this.fullstackOptimizationContext
     if (!context || this.data.fullstackBusy || this.data.fullstackWriting || menuLocked(this.data)) return
     const entries = context.entries.filter(({ dish, to }) => dish.backendRecipeId !== to)

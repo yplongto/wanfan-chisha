@@ -1,0 +1,368 @@
+const api = require('./backend-client')
+
+const prefix = 'collab-media://'
+const cached = new Map()
+const pending = new Map()
+const keywords = Object.entries({
+  tomato: '番茄 西红柿 圣女果',
+  fried_egg: '煎蛋 荷包蛋',
+  egg: '鸡蛋 鸭蛋 鹌鹑蛋 皮蛋 咸蛋 蛋',
+  spinach: '菠菜',
+  salad: '沙拉菜 混合生菜',
+  greens: '青菜 油菜 生菜 空心菜 上海青 小白菜 油麦菜 茼蒿 芥蓝 菜心 韭菜 苋菜',
+  cabbage: '大白菜 白菜 娃娃菜',
+  round_cabbage: '包菜 卷心菜 甘蓝 紫甘蓝',
+  broccoli: '西兰花 西蓝花 花菜 菜花',
+  pork: '五花肉 猪肉 里脊 肉末 肉丝 瘦肉',
+  bacon: '培根 腊肉 咸肉',
+  ribs: '排骨 肋排 小排',
+  bone_meat: '猪蹄 筒骨 大骨 羊排',
+  steak: '牛排',
+  beef: '牛肉 牛肋条 牛里脊 牛腩 肥牛 牛腱 羊肉',
+  drumstick: '鸡腿 鸭腿',
+  chicken: '鸡翅 鸡胸 鸡肉 鸭肉 鸡爪',
+  sausage: '香肠 火腿 烤肠 热狗',
+  fishball: '鱼丸 丸子 肉丸',
+  fish: '鱼 鲈鱼 三文鱼 鳕鱼 带鱼 鲫鱼 草鱼 黄鱼',
+  lobster: '小龙虾 龙虾',
+  crab: '螃蟹 蟹 大闸蟹',
+  squid: '鱿鱼 章鱼 墨鱼',
+  oyster: '生蚝 牡蛎 扇贝 蛤 花甲 贝 海鲜',
+  shrimp: '虾 虾仁 基围虾',
+  dried_tofu: '豆干 香干',
+  yuba: '腐竹 豆皮 千张 素鸡',
+  tofu: '豆腐 嫩豆腐 北豆腐',
+  sweet_potato: '红薯 地瓜 紫薯',
+  potato: '土豆 马铃薯',
+  carrot: '胡萝卜',
+  radish: '白萝卜 青萝卜 萝卜',
+  yam: '山药 芋头',
+  lotus: '莲藕 藕',
+  bamboo_shoot: '竹笋 春笋 冬笋 莴笋 芦笋',
+  eggplant: '茄子',
+  cucumber: '黄瓜 青瓜',
+  winter_melon: '冬瓜',
+  melon: '西葫芦 丝瓜 苦瓜 葫芦 佛手瓜',
+  pumpkin: '南瓜',
+  corn: '玉米',
+  shiitake: '香菇 花菇',
+  enoki: '金针菇',
+  wood_ear: '木耳 黑木耳 银耳',
+  king_oyster: '杏鲍菇 平菇',
+  mushroom: '口蘑 菌 菇 蘑菇',
+  kelp: '海带 紫菜',
+  chili: '小米辣 辣椒 小米椒 尖椒 线椒 泡椒 朝天椒',
+  bell_pepper: '青椒 彩椒 红椒 甜椒 灯笼椒',
+  onion: '洋葱',
+  garlic: '大蒜 蒜',
+  ginger: '生姜 姜',
+  celery: '芹菜 西芹 香菜',
+  scallion: '小葱 大葱 葱',
+  green_beans: '豆角 四季豆 豇豆',
+  bean_sprouts: '豆芽 黄豆芽 绿豆芽',
+  pea: '豌豆 荷兰豆 毛豆',
+  beans: '黄豆 红豆 绿豆 蚕豆 豆类',
+  avocado: '牛油果',
+  spaghetti: '意面 意大利面',
+  ramen: '拉面 方便面',
+  noodle: '面条 挂面 米粉 粉丝 粉条 河粉 宽粉',
+  rice_cake: '年糕 魔芋',
+  rice: '大米 米饭 小米 黑米 糙米 燕麦 杂粮 糯米 米',
+  dumpling: '饺子 水饺 馄饨 云吞 包子 馒头 汤圆 烧卖',
+  croissant: '牛角包 可颂',
+  flatbread: '手抓饼 煎饼 烙饼 饼',
+  bread: '吐司 面包 饼干 薯片 巧克力 蛋糕',
+  yogurt: '酸奶',
+  cheese: '奶酪 芝士',
+  butter: '黄油 奶油',
+  milk_box: '盒装奶 豆浆 饮料 咖啡 可乐 雪碧 果汁 茶饮料 矿泉水 气泡水 苏打水 啤酒',
+  milk: '牛奶 炼乳',
+  green_apple: '青苹果',
+  apple: '苹果 水果',
+  banana: '香蕉',
+  orange: '橙子 橘子 砂糖橘 柚子',
+  lime: '青柠',
+  lemon: '柠檬',
+  strawberry: '草莓',
+  blueberry: '蓝莓',
+  grape: '葡萄 提子',
+  peach: '桃子 水蜜桃 桃',
+  watermelon: '西瓜',
+  cantaloupe: '哈密瓜 甜瓜 蜜瓜',
+  mango: '芒果',
+  pineapple: '菠萝 凤梨',
+  pear: '梨 雪梨',
+  cherry: '樱桃 车厘子',
+  kiwi: '猕猴桃 奇异果',
+  coconut: '椰子 椰青',
+  peanut: '花生 坚果',
+  chestnut: '板栗 栗子',
+  honey: '蜂蜜',
+  salt: '盐 糖 冰糖 花椒 八角 淀粉',
+  cooking_oil: '食用油 花生油 橄榄油 菜籽油 香油 油',
+  sauce_jar: '番茄酱 豆瓣酱 蚝油 老干妈 沙拉酱 芝麻酱 花生酱 辣椒酱 甜面酱 黄豆酱 腐乳 果酱 拌饭酱 酱',
+  hotpot: '火锅底料 汤底',
+  canned: '午餐肉 罐头 纸巾 洗洁精 洗衣液 洗手液',
+  seasoning: '酱油 生抽 老抽 醋 料酒 调料'
+}).flatMap(([slug, words]) => words.split(' ').map(word => [word, slug]))
+  .sort(([a], [b]) => b.length - a.length)
+
+const isMediaRef = v => typeof v === 'string' && /^collab-media:\/\/(?:m_[a-f0-9]{16,32}|ing_[a-z0-9_]{1,32})$/.test(v)
+const matchIngredientMediaRef = name => prefix + 'ing_' + (keywords.find(([word]) => String(name).includes(word))?.[1] || 'default')
+const cachePath = (ref, ext) => `${wx.env.USER_DATA_PATH}/${ref.startsWith(prefix + 'ing_') ? 'cm3d_' : 'cm_'}${ref.slice(prefix.length)}.${ext}`
+const singleLimit = 76000
+const chunkLength = 74000
+const maxCacheCount = 36
+const isTempFile = path => /^(?:wxfile:\/\/tmp[_/]|https?:\/\/tmp\/|\/tmp\/)/.test(path)
+
+function removeTempFile(path) {
+  if (!isTempFile(path)) return
+  try { wx.getFileSystemManager().unlink({ filePath: path, fail() {} }) } catch (_) {}
+}
+
+function evictMediaCache(ref) {
+  if (!isMediaRef(ref) || !ref.startsWith(prefix + 'm_')) return
+  cached.delete(ref)
+  for (const ext of ['png', 'jpg']) {
+    try { wx.getFileSystemManager().unlinkSync(cachePath(ref, ext)) } catch (_) {}
+  }
+}
+
+function pruneMediaCache(maxCount = maxCacheCount) {
+  try {
+    const fs = wx.getFileSystemManager()
+    const dir = wx.env.USER_DATA_PATH
+    const files = fs.readdirSync(dir).filter(name => /^cm_m_[a-f0-9]{16,32}\.(png|jpg)$/.test(name))
+    if (files.length <= maxCount) return
+    files.map(name => ({ ref: prefix + name.slice(3, -4), modified: fs.statSync(dir + '/' + name).lastModifiedTime }))
+      .sort((a, b) => a.modified - b.modified)
+      .slice(0, files.length - maxCount)
+      .forEach(({ ref }) => evictMediaCache(ref))
+  } catch (_) {}
+}
+
+function detectMime(data) {
+  if (data.startsWith('/9j/')) return 'image/jpeg'
+  if (data.startsWith('iVBOR')) return 'image/png'
+  if (data.startsWith('UklGR')) return 'image/webp'
+  return ''
+}
+
+function getCachedPath(ref) {
+  if (!isMediaRef(ref)) return ''
+  if (cached.has(ref)) return cached.get(ref)
+  for (const ext of ['png', 'jpg']) {
+    try {
+      const path = cachePath(ref, ext)
+      wx.getFileSystemManager().accessSync(path)
+      cached.set(ref, path)
+      return path
+    } catch (_) {}
+  }
+  return ''
+}
+
+// Keep local refinements out of the server media ID and the OCR input.
+// Serialise canvas work when a shared album is hydrated all at once.
+let matteQueue = Promise.resolve()
+function polish(path) {
+  const until = Date.now() + 1600
+  const task = matteQueue.then(() => new Promise(resolve => {
+    const left = until - Date.now()
+    if (left <= 0) return resolve('')
+    let done = false
+    const finish = value => { done = true; clearTimeout(timer); resolve(value) }
+    const timer = setTimeout(() => finish(''), left)
+    try {
+      require('../vision/matte.js', mod => {
+        if (!done) Promise.resolve().then(() => mod.refine(path)).then(finish, () => finish(''))
+      }, () => finish(''))
+    } catch (_) { finish('') }
+  }))
+  matteQueue = task.then(() => {})
+  return task
+}
+
+async function cachePhoto(ref, data, mime) {
+  const png = mime === 'image/png' || data.startsWith('iVBOR') || ref.startsWith(prefix + 'ing_')
+  const path = cachePath(ref, png ? 'png' : 'jpg')
+  const fs = wx.getFileSystemManager()
+  if (png && ref.startsWith(prefix + 'm_') && wx.createOffscreenCanvas) {
+    const temp = path + '.draft.png'
+    try {
+      fs.writeFileSync(temp, data, 'base64')
+      const refined = await polish(temp)
+      if (refined && refined.startsWith('iVBOR') && refined.length <= 1024 * 1024) data = refined
+    } catch (_) { /* Unsupported canvas or full cache: use the original PNG. */ }
+    finally { try { fs.unlinkSync(temp) } catch (_) {} }
+  }
+  if (ref.startsWith(prefix + 'm_') && !getCachedPath(ref)) pruneMediaCache(maxCacheCount - 1)
+  fs.writeFileSync(path, data, 'base64')
+  cached.set(ref, path)
+  return path
+}
+
+async function encodeJpeg(src, keepSmaller) {
+  const canvas = wx.createOffscreenCanvas({ type: '2d' })
+  const image = canvas.createImage()
+  await new Promise((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error('图片解码超时')), 2000)
+    image.onload = () => { clearTimeout(timer); resolve() }
+    image.onerror = error => { clearTimeout(timer); reject(error) }
+    image.src = src
+  })
+  for (const [width, quality] of [[800, 0.78], [640, 0.68]]) {
+    const scale = Math.min(1, width / Math.max(image.width, image.height))
+    canvas.width = Math.max(1, Math.round(image.width * scale))
+    canvas.height = Math.max(1, Math.round(image.height * scale))
+    canvas.getContext('2d').drawImage(image, 0, 0, canvas.width, canvas.height)
+    try {
+      if (keepSmaller(canvas.toDataURL('image/jpeg', quality).split(',')[1])) break
+    } catch (_) {}
+  }
+}
+
+// Late platform callbacks must not delay a save or leave a compressed copy.
+function compressPhoto(src, options, ms) {
+  return new Promise((resolve, reject) => {
+    let expired = false
+    const timer = setTimeout(() => { expired = true; reject(new Error('照片压缩超时')) }, ms)
+    const success = result => {
+      clearTimeout(timer)
+      if (!expired) resolve(result)
+      else if (result.tempFilePath !== src) removeTempFile(result.tempFilePath)
+    }
+    const fail = error => { clearTimeout(timer); reject(error) }
+    try { wx.compressImage({ src, ...options, success, fail }) } catch (error) { fail(error) }
+  })
+}
+
+async function uploadPhoto(photo, maxSize, deadline, { current }) {
+  const uploadMedia = payload => {
+    if (current && !current()) throw new Error('已取消上传')
+    const left = deadline - Date.now()
+    if (left <= 0) throw new Error('照片上传超时，请重试。')
+    return api.uploadCollabMedia(payload, left)
+  }
+  let data_base64 = ''
+  const byteSize = data => Math.floor(data.replace(/=+$/, '').length * 3 / 4)
+  const target = Math.min(maxSize, 460 * 1024)
+  const keepSmaller = data => {
+    if (data && (!data_base64 || data.length < data_base64.length) && detectMime(data) && /^[A-Za-z0-9+/]+={0,2}$/.test(data) && data.length % 4 === 0) data_base64 = data
+    return data_base64 && byteSize(data_base64) <= target
+  }
+  const read = path => wx.getFileSystemManager().readFileSync(path, 'base64')
+  let useWidth = true
+  const sizes = [[800, 76], [640, 68], [512, 60]]
+  if (wx.compressImage && !data_base64) for (const [compressedWidth, quality] of sizes) {
+    const compress = size => compressPhoto(photo, { quality, ...size }, 1000)
+    try {
+      const { tempFilePath } = await (useWidth ? compress({ compressedWidth }).catch(() => {
+        useWidth = false
+        return compress()
+      }) : compress())
+      try {
+        if (keepSmaller(read(tempFilePath)) && data_base64.length <= singleLimit) break
+      } finally {
+        if (tempFilePath !== photo) removeTempFile(tempFilePath)
+      }
+    } catch (_) {}
+  }
+  if (!data_base64 || byteSize(data_base64) > target) {
+    if (wx.createOffscreenCanvas) await encodeJpeg(photo, keepSmaller).catch(() => {})
+    try { if (!data_base64 || byteSize(data_base64) > target) keepSmaller(read(photo)) } catch (_) {}
+  }
+  const mime = detectMime(data_base64)
+  if (!mime) throw new Error('请选择 JPEG、PNG 或 WebP 图片。')
+  if (byteSize(data_base64) > maxSize) throw new Error('图片过大，请换一张较小的照片。')
+  const media = { mime }
+  let result
+  if (data_base64.length <= singleLimit) result = await uploadMedia({ ...media, data_base64 })
+  else {
+    const upload_id = 'u_' + Date.now().toString(36) + Math.random().toString(36).slice(2, 10)
+    const total_chunks = Math.ceil(data_base64.length / chunkLength)
+    const sendChunk = chunk_index => {
+      const start = chunk_index * chunkLength
+      return uploadMedia({ ...media, upload_id, chunk_index, total_chunks, data_base64: data_base64.slice(start, start + chunkLength) })
+    }
+    const last = total_chunks - 1
+    for (let start = 0; start < last; start += 4) {
+      await Promise.all(Array.from({ length: Math.min(4, last - start) }, (_, offset) => sendChunk(start + offset)))
+    }
+    result = await sendChunk(last)
+  }
+  const { ref, mime: outMime, data_base64: outData } = result || {}
+  if (!isMediaRef(ref) || !ref.startsWith(prefix + 'm_')) throw new Error('服务未返回有效的照片引用。')
+  // Save the remote reference immediately. All previews share one local
+  // refinement job and can keep showing the original until it finishes.
+  if (!pending.has(ref) && !getCachedPath(ref)) {
+    pending.set(ref, cachePhoto(ref, outData || data_base64, outData ? outMime : mime)
+      .catch(() => '').finally(() => pending.delete(ref)))
+  }
+  return ref
+}
+
+async function preparePhotoForSync(photo, remoteEnabled, options = {}) {
+  if (!photo) return ''
+  // DevTools and some devices expose persisted local files as virtual HTTP hosts.
+  const local = isTempFile(photo) || /^https?:\/\/(?:usr|store)\//.test(photo)
+  if (!remoteEnabled || !api.isConfigured() || (!local && /^(?:\/assets\/|collab-media:\/\/|cloud:\/\/|https?:\/\/)/.test(photo))) return photo
+  try {
+    const deadline = Date.now() + 8000
+    return await uploadPhoto(photo, 520 * 1024, deadline, options).catch(error => {
+      if (error.status !== 422 || !/320\s*KB|1 到 12/.test(error.message)) throw error
+      return uploadPhoto(photo, 320 * 1024, deadline, options)
+    })
+  } catch (error) {
+    throw new Error('照片上传失败：' + (error.message || '请换一张照片后重试。'))
+  }
+}
+
+async function savePhoto(photo, remoteEnabled, options) {
+  const path = await preparePhotoForSync(photo, remoteEnabled, options)
+  if (remoteEnabled || !isTempFile(path)) return path
+  let source = path
+  try {
+    if (wx.compressImage) {
+      const result = await compressPhoto(path, { compressedWidth: 960, quality: 80 }, 1800).catch(() => null)
+      if (isTempFile(result?.tempFilePath)) source = result.tempFilePath
+    }
+    const file = await new Promise((success, fail) =>
+      wx.getFileSystemManager().saveFile({ tempFilePath: source, success, fail }))
+    return file.savedFilePath
+  } catch (_) {
+    throw new Error('无法保存照片，请检查本机空间或移除照片后重试。')
+  } finally {
+    if (source !== path) removeTempFile(source)
+  }
+}
+
+async function resolveMediaRef(ref) {
+  const path = getCachedPath(ref)
+  if (path || !isMediaRef(ref) || !api.isConfigured()) return path
+  if (!pending.has(ref)) {
+    pending.set(ref, api.getCollabMedia(ref.slice(prefix.length)).then(({ data_base64, mime }) =>
+      cachePhoto(ref, data_base64, mime)).finally(() => pending.delete(ref)))
+  }
+  return pending.get(ref)
+}
+
+function hydratePhotoItems(items, onResolved) {
+  const refs = new Set()
+  const result = items.map(item => {
+    const ref = item?.photoRef || item?.photo
+    if (typeof ref !== 'string' || !ref.startsWith(prefix)) return item
+    const photo = getCachedPath(ref)
+    if (!photo && isMediaRef(ref)) refs.add(ref)
+    return { ...item, photoRef: ref, photo }
+  })
+  if (refs.size && api.isConfigured()) {
+    Promise.all([...refs].map(ref => resolveMediaRef(ref).catch(() => ''))).then(paths => {
+      if (paths.some(Boolean)) onResolved?.(result.map(item => isMediaRef(item?.photoRef)
+        ? { ...item, photo: getCachedPath(item.photoRef) } : item))
+    })
+  }
+  return result
+}
+
+module.exports = { isMediaRef, matchIngredientMediaRef, getCachedPath, preparePhotoForSync, savePhoto, resolveMediaRef, hydratePhotoItems, removeTempFile, evictMediaCache, pruneMediaCache }
