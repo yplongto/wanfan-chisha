@@ -332,8 +332,9 @@ async function listMenus(openId) {
   }
 }
 
-async function readRoom(document, openId) {
+async function readRoom(document, openId, distinguishDeleted = false) {
   const { data: room } = await document.get()
+  if (room?.retired && distinguishDeleted) throw new RoomError('ROOM_DELETED', '管理员已删除这个菜单。')
   if (!room || room.retired) throw new RoomError('ROOM_NOT_FOUND', '没有找到这个共享菜单，请确认邀请码。')
   const member = room.members.find(item => item.openId === openId)
   return { room, member }
@@ -384,11 +385,12 @@ function fridgeDocument(database, scope, identity) {
   return database.collection(fridgeCollection).doc(key)
 }
 
-async function resolveFridge(database, code, openId, editing = false) {
+async function resolveFridge(database, code, openId, editing = false, initializing = false) {
   if (code == null || code === '') return fridgeDocument(database, 'personal', openId)
   const roomCode = checkCode(code)
   const { room, member } = await readRoom(database.collection(collection).doc(roomCode), openId)
-  if (editing) checkEditor(room, member)
+  if (initializing) checkOwner(room, member)
+  else if (editing) checkEditor(room, member)
   else checkMember(member)
   return fridgeDocument(database, 'menu', roomCode)
 }
@@ -416,12 +418,16 @@ async function getFridge(event, openId) {
 
 async function changeFridge(event, openId) {
   return runRoomTransaction(async transaction => {
-    const document = await resolveFridge(transaction, event.code, openId, true)
+    if (event.initializeOnly && (!event.code || event.added === undefined)) {
+      throw new RoomError('INVALID_INPUT', '请选择要分享的食材。')
+    }
+    const document = await resolveFridge(transaction, event.code, openId, true, event.initializeOnly)
     if (['added', 'removed', 'updated'].filter(key => event[key] !== undefined).length !== 1) {
       throw new RoomError('INVALID_INPUT', '请选择放入、修改或移除食材。')
     }
     const { data } = await document.get()
     const current = fridgeSnapshot(data)
+    if (event.initializeOnly && (current.revision || current.items.length)) return current
     let items
     if (event.updated !== undefined) {
       const { updated } = event
@@ -699,7 +705,7 @@ async function handle(event, openId) {
     case 'join':
       return joinRoom(code, openId, event.name)
     case 'get': {
-      const { room, member } = await readRoom(db.collection(collection).doc(code), openId)
+      const { room, member } = await readRoom(db.collection(collection).doc(code), openId, event.distinguishDeleted)
       checkMember(member)
       return publicRoom(room, member)
     }

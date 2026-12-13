@@ -575,6 +575,14 @@ class _Rooms:
         if sum(field in event for field in ("added", "removed", "updated")) != 1:
             raise _invalid("请选择放入、修改或移除食材。")
         current = self._fridge(key)
+        if event.get("initializeOnly") is True:
+            room, member = self._read_room(_check_code(event.get("code")))
+            self._check_owner(room, member)
+            if "added" not in event:
+                raise _invalid("请选择要分享的食材。")
+            # BEGIN IMMEDIATE serializes the check and first copy with all fridge edits.
+            if current["revision"] or current["items"]:
+                return current
         if "updated" in event:
             updated = event["updated"]
             if not isinstance(updated, dict):
@@ -739,6 +747,8 @@ class _Rooms:
             case "join":
                 return self._join(code, event.get("name"))
             case "get":
+                if event.get("distinguishDeleted") is True and (self._room(code) or {}).get("retired"):
+                    raise RoomError("ROOM_DELETED", "管理员已删除这个菜单。")
                 room, member = self._read_room(code)
                 return self._public_room(code, room, self._require_member(member))
             case "renameMenu":

@@ -237,7 +237,7 @@ function compressPhoto(src, options, ms) {
   })
 }
 
-async function uploadPhoto(photo, removeBg, maxSize, deadline, { views, current }) {
+async function uploadPhoto(photo, maxSize, deadline, { current }) {
   const uploadMedia = payload => {
     if (current && !current()) throw new Error('已取消上传')
     const left = deadline - Date.now()
@@ -253,12 +253,7 @@ async function uploadPhoto(photo, removeBg, maxSize, deadline, { views, current 
   }
   const read = path => wx.getFileSystemManager().readFileSync(path, 'base64')
   let useWidth = true
-  // The cutout is at most 640 px. Keep the separate OCR view sharp and
-  // prefer a single gateway request for the cover instead of 2–4 chunks.
-  const sizes = removeBg ? [[680, 74], [620, 68]] : [[800, 76], [640, 68], [512, 60]]
-  // The original-frame OCR JPEG is already sized for one gateway request.
-  const full = views && (await views)?.[0]
-  if (full && full.length <= singleLimit) keepSmaller(full)
+  const sizes = [[800, 76], [640, 68], [512, 60]]
   if (wx.compressImage && !data_base64) for (const [compressedWidth, quality] of sizes) {
     const compress = size => compressPhoto(photo, { quality, ...size }, 1000)
     try {
@@ -280,7 +275,7 @@ async function uploadPhoto(photo, removeBg, maxSize, deadline, { views, current 
   const mime = detectMime(data_base64)
   if (!mime) throw new Error('请选择 JPEG、PNG 或 WebP 图片。')
   if (byteSize(data_base64) > maxSize) throw new Error('图片过大，请换一张较小的照片。')
-  const media = { mime, ...(removeBg ? { remove_bg: true } : {}) }
+  const media = { mime }
   let result
   if (data_base64.length <= singleLimit) result = await uploadMedia({ ...media, data_base64 })
   else {
@@ -300,7 +295,7 @@ async function uploadPhoto(photo, removeBg, maxSize, deadline, { views, current 
   if (!isMediaRef(ref) || !ref.startsWith(prefix + 'm_')) throw new Error('服务未返回有效的照片引用。')
   // Save the remote reference immediately. All previews share one local
   // refinement job and can keep showing the original until it finishes.
-  if ((outData || !removeBg) && !pending.has(ref) && !getCachedPath(ref)) {
+  if (!pending.has(ref) && !getCachedPath(ref)) {
     pending.set(ref, cachePhoto(ref, outData || data_base64, outData ? outMime : mime)
       .catch(() => '').finally(() => pending.delete(ref)))
   }
@@ -308,16 +303,15 @@ async function uploadPhoto(photo, removeBg, maxSize, deadline, { views, current 
 }
 
 async function preparePhotoForSync(photo, remoteEnabled, options = {}) {
-  const { removeBg = true } = options
   if (!photo) return ''
   // DevTools and some devices expose persisted local files as virtual HTTP hosts.
   const local = isTempFile(photo) || /^https?:\/\/(?:usr|store)\//.test(photo)
   if (!remoteEnabled || !api.isConfigured() || (!local && /^(?:\/assets\/|collab-media:\/\/|cloud:\/\/|https?:\/\/)/.test(photo))) return photo
   try {
     const deadline = Date.now() + 8000
-    return await uploadPhoto(photo, removeBg, 520 * 1024, deadline, options).catch(error => {
+    return await uploadPhoto(photo, 520 * 1024, deadline, options).catch(error => {
       if (error.status !== 422 || !/320\s*KB|1 到 12/.test(error.message)) throw error
-      return uploadPhoto(photo, removeBg, 320 * 1024, deadline, options)
+      return uploadPhoto(photo, 320 * 1024, deadline, options)
     })
   } catch (error) {
     throw new Error('照片上传失败：' + (error.message || '请换一张照片后重试。'))

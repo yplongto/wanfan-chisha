@@ -55,9 +55,9 @@ function bind(page, room) {
 async function sync() {
   const job = this.sharePhotos
   const { room, signedIn, roomBusy, sharePhotoBusy, sharePhotoNotice } = this.data
-  if (!job || !room?.owned || !signedIn || roomBusy || sharePhotoBusy) return
+  if (this.data.roomOffline || !job || !room?.owned || !signedIn || roomBusy || sharePhotoBusy) return
   const version = this.roomVersion
-  const current = () => this.sharePhotos === job && version === this.roomVersion &&
+  const current = () => !this.data.roomOffline && this.sharePhotos === job && version === this.roomVersion &&
     this.data.signedIn && this.data.room?.owned && keyOf(this.data.room) === job.key &&
     !rooms.isCloudEnabled() && api.isConfigured()
   let confirmed = false, changed = false

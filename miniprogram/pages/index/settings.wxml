@@ -150,7 +150,7 @@
   </view>
 
   <view class="menu-manager-actions">
-    <button wx:if="{{!room || room.owned}}" class="primary menu-manager-invite" bindtap="openMenuInvitation" disabled="{{roomBusy}}">邀请</button>
+    <button wx:if="{{!room || room.owned}}" class="primary menu-manager-invite" bindtap="openMenuInvitation" disabled="{{roomBusy || roomOffline}}">邀请</button>
     <button class="secondary menu-manager-create" data-panel="createMenu" bindtap="openSettingsPanel" disabled="{{roomBusy}}">创建新菜单</button>
     <button wx:if="{{room && room.owned}}" class="text-button menu-manager-delete" bindtap="requestMenuDeletion" disabled="{{roomBusy}}">删除菜单</button>
   </view>
@@ -177,16 +177,16 @@
     <view class="invite-code" bindtap="copyInvite">邀请码 <text>{{room.code}}</text> <text class="copy-label">复制</text></view>
     <view wx:if="{{room && sharePhotoNotice}}" class="share-photo-row">
       <text aria-role="status">{{sharePhotoNotice}}</text>
-      <button wx:if="{{sharePhotoPending}}" class="text-button share-photo-sync" bindtap="syncSharePhotos" loading="{{sharePhotoBusy}}" disabled="{{sharePhotoBusy || roomBusy}}">{{sharePhotoBusy ? '同步中' : '同步照片'}}</button>
+      <button wx:if="{{sharePhotoPending}}" class="text-button share-photo-sync" bindtap="syncSharePhotos" loading="{{sharePhotoBusy}}" disabled="{{roomOffline || sharePhotoBusy || roomBusy}}">{{sharePhotoBusy ? '同步中' : '同步照片'}}</button>
     </view>
-    <button class="primary menu-manager-invite" open-type="share" data-invite="{{true}}">微信分享</button>
+    <button class="primary menu-manager-invite" open-type="share" data-invite="{{true}}" disabled="{{roomOffline}}">微信分享</button>
   </view>
   <view wx:else class="surface form-card">
     <view wx:if="{{!nicknameSaved}}" class="field">
       <text class="field-label">我的昵称</text>
       <input class="field-input" data-field="nickname" value="{{nickname}}" maxlength="20" placeholder="输入昵称" bindinput="editRoomField" />
     </view>
-    <view class="muted-note menu-manager-share-note">开启共享后，可发送微信邀请或邀请码。</view>
+    <view class="muted-note menu-manager-share-note">开启共享后，好友可共同编辑每日菜单和拿手菜。你可以选择一起分享冰箱。</view>
     <button class="primary menu-manager-invite" bindtap="createRoom" loading="{{roomBusy}}" disabled="{{roomBusy}}">开启共享</button>
   </view>
   <view wx:if="{{roomMessage}}" class="message" aria-role="status">{{roomMessage}}</view>
@@ -199,7 +199,7 @@
   </view>
   <view class="field">
     <text class="field-label">邀请码</text>
-    <input class="field-input invite-input" data-field="invite" value="{{invite}}" maxlength="8" placeholder="输入 8 位邀请码" bindinput="editRoomField" />
+    <input class="field-input invite-input" data-field="invite" value="{{invite}}" maxlength="512" placeholder="输入 8 位邀请码" bindinput="editRoomField" />
   </view>
   <button class="primary" bindtap="joinRoom" disabled="{{roomBusy}}" loading="{{roomBusy}}">加入菜单</button>
   <view wx:if="{{roomMessage}}" class="message" aria-role="status">{{roomMessage}}</view>

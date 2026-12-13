@@ -49,11 +49,14 @@ function getCloudContainer() {
   return { env, service }
 }
 
-function getTransportTarget() {
-  const storedUrl = normalizeBaseUrl(readStorage(BASE_URL_KEY))
+function getTransportTarget(collaboration = false) {
+  // An old debug endpoint must not split an invitation between two databases.
+  const pinned = collaboration && config.cloudContainer?.service
+  const storedUrl = !pinned && normalizeBaseUrl(readStorage(BASE_URL_KEY))
   if (storedUrl) return { kind: 'http', key: storedUrl, baseUrl: storedUrl }
   const container = getCloudContainer()
   if (container) return { kind: 'cloudContainer', key: `cloud://${container.env}/${container.service}`, container }
+  if (pinned) return null
   const configUrl = normalizeBaseUrl(config.apiBaseUrl)
   if (configUrl) return { kind: 'http', key: configUrl, baseUrl: configUrl }
   return null
@@ -170,7 +173,7 @@ function send(target, { path, method = 'GET', query, data, timeout = 15000 }) {
 }
 
 function request(options = {}) {
-  return send(getTransportTarget(), options)
+  return send(getTransportTarget(typeof options.path === 'string' && options.path.startsWith(API + '/collab/')), options)
 }
 
 function readCount(value) {
@@ -257,6 +260,5 @@ module.exports = {
   patchFridgeItem: (itemId, payload) => request({ path: `${API}/fridge/${encodeURIComponent(itemId)}`, method: 'PATCH', data: payload }),
   collabRoom: payload => post('/collab/room', payload),
   uploadCollabMedia: (data, ms = 8000) => photoRequest(post('/collab/media', data, ms), ms),
-  analyzeCollabPhoto: payload => photoRequest(post('/collab/analyze-photo', payload, 4500), 4500),
   getCollabMedia: mediaId => get(`/collab/media/${encodeURIComponent(mediaId)}`)
 }

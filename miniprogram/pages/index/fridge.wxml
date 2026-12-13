@@ -1,35 +1,39 @@
 <view class="subtab-header">
   <view class="subtab-heading-copy">
-    <view class="rename-heading" data-target="fridge" bindtap="openRenameSheet">
-      <text class="page-title">{{displayFridgeName}}</text><view wx:if="{{!room || room.canEdit}}" class="capture-date-pencil" aria-hidden="true"></view>
+    <view class="title-heading">
+      <text class="page-title">{{displayFridgeName}}</text>
     </view>
-    <text class="page-count">冰箱现在有（{{fridgeItems.length}}）</text>
+    <text wx:if="{{fridgeStatus === 'ready' || fridgeItems.length}}" class="page-count">{{fridgeStatus === 'ready' ? '冰箱现在有' : '上次同步'}}（{{fridgeItems.length}}）</text>
   </view>
 </view>
 <view wx:if="{{room}}" class="basket-source fridge-room-banner"><text>{{room.canEdit ? displayMenuName + ' · 共享库存' : readOnlyHint}}</text></view>
 
 <view class="stage-tray fridge-tray">
-  <view wx:if="{{fridgeStatus !== 'ready'}}" class="tray-empty-wrap" aria-role="status">
+  <view wx:if="{{offerStock && fridgeStatus === 'ready' && !roomOffline}}" class="share-photo-row">
+    <text>本机有可复制的食材</text>
+    <button class="text-button share-photo-sync" bindtap="importPersonalStock" disabled="{{roomBusy || fridgeBusy}}">复制到共享冰箱</button>
+  </view>
+  <view wx:if="{{fridgeStatus !== 'ready' && !roomOffline}}" class="{{fridgeItems.length ? 'share-photo-row' : 'tray-empty-wrap'}}" aria-role="status">
     <text class="fridge-hint">{{fridgeStatus === 'loading' ? '正在同步冰箱库存…' : '冰箱暂时无法同步。'}}</text>
     <button wx:if="{{fridgeStatus === 'error'}}" class="text-button" bindtap="refreshFridge">重试</button>
   </view>
 
-  <block wx:elif="{{fridgeItems.length}}">
+  <block wx:if="{{fridgeItems.length}}">
     <view class="fridge-card-list">
       <view class="fridge-item-card {{item.photo ? 'fridge-item-full' : 'fridge-item-compact'}}" wx:for="{{fridgeItems}}" wx:key="name" bindtap="editFridgeItem" data-name="{{item.name}}">
         <image wx:if="{{item.photo}}" class="dish-photo" mode="aspectFit" src="{{item.photo}}" />
         <view class="dish-copy">
           <view class="fridge-item-head">
             <text class="dish-title">{{item.name}}{{item.quantity ? ' ' + item.quantity : ''}}</text>
-            <button wx:if="{{!item.photo}}" class="fridge-used-mini" catchtap="removeFridgeItem" data-name="{{item.name}}" aria-label="{{item.name + '用完'}}" disabled="{{fridgeBusy}}">用完</button>
+            <button wx:if="{{!item.photo}}" class="fridge-used-mini" catchtap="removeFridgeItem" data-name="{{item.name}}" aria-label="{{item.name + '用完'}}" disabled="{{fridgeBusy || roomOffline || fridgeStatus !== 'ready' || (room && !room.canEdit)}}">用完</button>
           </view>
           <text class="dish-sub fridge-item-sub">{{item.category}} · {{item.ageLabel}}{{item.remark ? " · " + item.remark : ""}}</text>
         </view>
-        <button wx:if="{{item.photo}}" class="fridge-used-btn" catchtap="removeFridgeItem" data-name="{{item.name}}" aria-label="{{item.name + '用完'}}" disabled="{{fridgeBusy}}">用完</button>
+        <button wx:if="{{item.photo}}" class="fridge-used-btn" catchtap="removeFridgeItem" data-name="{{item.name}}" aria-label="{{item.name + '用完'}}" disabled="{{fridgeBusy || roomOffline || fridgeStatus !== 'ready' || (room && !room.canEdit)}}">用完</button>
       </view>
     </view>
 
-    <button class="tray-continue-btn" bindtap="openTabAdd" disabled="{{fridgeBusy}}">
+    <button class="tray-continue-btn" bindtap="openTabAdd" disabled="{{fridgeBusy || roomOffline || fridgeStatus !== 'ready' || (room && !room.canEdit)}}">
       <view class="ring-icon-sm" aria-hidden="true">
         <image class="ring-svg" src="/assets/figma/circle-sm.png" mode="aspectFit" />
         <text class="ring-plus-sm">+</text>
@@ -38,8 +42,8 @@
     </button>
   </block>
 
-  <view wx:else class="tray-empty-wrap">
-    <button class="tray-empty-btn" bindtap="openTabAdd" disabled="{{fridgeBusy}}">
+  <view wx:elif="{{fridgeStatus === 'ready' && !roomOffline}}" class="tray-empty-wrap">
+    <button class="tray-empty-btn" bindtap="openTabAdd" disabled="{{fridgeBusy || roomOffline || fridgeStatus !== 'ready' || (room && !room.canEdit)}}">
       <view class="ring-icon-lg" aria-hidden="true">
         <image class="ring-svg" src="/assets/figma/circle-lg.png" mode="aspectFit" />
         <text class="ring-plus-lg">+</text>

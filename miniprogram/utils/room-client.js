@@ -1,4 +1,5 @@
 const api = require('./backend-client')
+const config = require('../config')
 const { matchIngredientMediaRef, isMediaRef } = require('./media-sync')
 const { currentWeek } = require('./menu-calendar')
 const LOCAL_ROOMS_KEY = 'wanfan_local_collab_rooms_v1'
@@ -74,26 +75,21 @@ function applyFridgeChange(items, { added, removed, updated }) {
 function extractInviteCode(raw) {
   const text = String(raw || '').trim()
   if (!text) return ''
-  const queryMatch = text.match(/[?&]code=([A-Za-z0-9]{6,12})/i)
-  if (queryMatch) return queryMatch[1].toUpperCase().replace(/[^A-HJ-NP-Z2-9]/g, '').slice(0, 8)
   const upper = text.toUpperCase()
-  const exactMatch = upper.match(/(?<![A-Z0-9])[A-HJ-NP-Z2-9]{8}(?![A-Z0-9])/)
-  if (exactMatch) return exactMatch[0]
-  const loose = upper.replace(/[^A-HJ-NP-Z2-9]/g, '')
-  return loose.slice(0, 8)
+  const explicit = upper.match(/(?:[?&]CODE=|邀请码[：:\s]*)([A-HJ-NP-Z2-9]{8})(?![A-Z0-9])/)
+  if (explicit) return explicit[1]
+  const exact = upper.match(/(?:^|[^A-Z0-9])([A-HJ-NP-Z2-9]{8})(?![A-Z0-9])/)
+  if (exact) return exact[1]
+  const compact = upper.replace(/[\s-]/g, '')
+  return /^[A-HJ-NP-Z2-9]{1,8}$/.test(compact) ? compact : ''
 }
 
 function isCloudEnabled() {
   if (typeof wx === 'undefined' || !wx.cloud) return false
   try {
-    if (typeof getApp === 'function') {
-      const app = getApp()
-      if (app?.globalData && app.globalData.cloudReady === false) return false
-    }
-  } catch (_) {
-    // 忽略 getApp 未就绪异常
-  }
-  return true
+    if (typeof getApp === 'function') return getApp()?.globalData?.cloudReady === true
+  } catch (_) {}
+  return Boolean(config.cloudEnvId)
 }
 
 function createDemoRoom() {
@@ -177,6 +173,7 @@ function callLocalRoom(action, data = {}) {
   }
   const readRoom = code => {
     const room = rooms[code]
+    if (room?.retired && data.distinguishDeleted) throw makeRoomError('ROOM_DELETED', '管理员已删除这个菜单。')
     if (!room || room.retired) throw makeRoomError('ROOM_NOT_FOUND', '没有找到这个共享菜单，请确认邀请码。')
     return room
   }
@@ -188,9 +185,11 @@ function callLocalRoom(action, data = {}) {
       const room = readRoom(key)
       const member = localMember(room)
       if (!member) throw forbidden(mustJoin)
+      if (data.initializeOnly && member.id !== ownerIdOf(room)) throw forbidden(READ_ONLY)
       if (action === 'changeFridge' && !canEdit(room, member)) throw forbidden(READ_ONLY)
     }
     const current = fridges[key] || { items: [], revision: 0 }
+    if (data.initializeOnly && (current.revision || current.items.length)) return deepCopy(current)
     const canSeed = !current.revision && !data.code && Array.isArray(data.seed)
     const items = action === 'changeFridge' ? applyFridgeChange(current.items, data) : canSeed ? data.seed : current.items
     if (JSON.stringify(items) === JSON.stringify(current.items)) return deepCopy(current)
@@ -424,7 +423,12 @@ function roomPayload(action, data) {
 
 async function callRoom(action, data) {
   const cloud = isCloudEnabled()
-  if (!cloud && !api.isConfigured()) return callLocalRoom(action, data)
+  if (!cloud && !api.isConfigured()) {
+    if (config.cloudContainer?.service || config.cloudEnvId || config.apiBaseUrl) {
+      throw makeRoomError('ROOM_UNAVAILABLE', '无法连接共享服务，请检查微信版本和网络。')
+    }
+    return callLocalRoom(action, data)
+  }
   const payload = { ...roomPayload(action, data), action }
   let result
   if (cloud) {
@@ -466,7 +470,7 @@ module.exports = {
   joinRoom: data => callRoom('join', data),
   getOwnedMenu: () => callRoom('getOwnedMenu', {}),
   deleteAccount: () => callRoom('deleteAccount', {}),
-  getRoom: code => callRoom('get', { code }),
+  getRoom: code => callRoom('get', { code, distinguishDeleted: true }),
   getFridge: data => callRoom('getFridge', data),
   changeFridge: data => callRoom('changeFridge', data),
   addDish: data => callRoom('add', data),
