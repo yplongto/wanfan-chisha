@@ -1,4 +1,4 @@
-const chillFont = '"ChillRoundM", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif'
+const chillFont = '"ChillRoundM", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Apple Color Emoji", "Segoe UI Emoji", "Noto Color Emoji", sans-serif'
 const titleFont = chillFont
 const serifFont = chillFont
 const dateFont = chillFont
@@ -7,7 +7,7 @@ const HEADER_ASSET = '/assets/figma/poster-header.png'
 const ASTERISK_ASSET = '/assets/figma/poster-asterisk.png'
 
 const palette = {
-  paper: '#faf4ef',
+  paper: '#f8efea',
   ink: '#3c3939',
   muted: '#a29e9b',
   crimson: '#9e2422',
@@ -24,10 +24,18 @@ function cleanSingleLineText(text) {
   return String(text || '').replace(/[\r\n]+/g, ' ').replace(/\s+/g, ' ').trim()
 }
 
+function splitGraphemes(text) {
+  if (typeof Intl !== 'undefined' && typeof Intl.Segmenter === 'function') {
+    const seg = new Intl.Segmenter('zh-CN', { granularity: 'grapheme' })
+    return Array.from(seg.segment(text), item => item.segment)
+  }
+  return Array.from(text)
+}
+
 function fitSingleLine(context, rawText, maxWidth, maxChars) {
   const clean = cleanSingleLineText(rawText)
   if (!clean) return ''
-  const chars = Array.from(clean)
+  const chars = splitGraphemes(clean)
   let truncated = false
   let slice = chars
   if (maxChars > 0 && chars.length > maxChars) {
@@ -66,14 +74,49 @@ function dishSubtitle(dish) {
   return ''
 }
 
-function roundRectPath(context, x, y, w, h, r) {
+function deckledPaperPath(context, x, y, w, h, r) {
   const radius = Math.min(r, w / 2, h / 2)
+  const step = 4.5
+  let seed = 1337
+  const rand = () => {
+    seed = (seed * 1664525 + 1013904223) >>> 0
+    return seed / 4294967296
+  }
+  const jitter = () => (rand() - 0.5) * 4.4 + (rand() - 0.5) * 2.2
+  const pts = []
+  const pushEdge = (x1, y1, x2, y2, nx, ny) => {
+    const dist = Math.hypot(x2 - x1, y2 - y1)
+    const count = Math.max(2, Math.round(dist / step))
+    for (let i = 0; i < count; i++) {
+      const t = i / count
+      const d = jitter()
+      pts.push([x1 + (x2 - x1) * t + nx * d, y1 + (y2 - y1) * t + ny * d])
+    }
+  }
+  const pushArc = (cx, cy, startRad, endRad) => {
+    const arcLen = Math.abs(endRad - startRad) * radius
+    const count = Math.max(6, Math.round(arcLen / step))
+    for (let i = 0; i < count; i++) {
+      const a = startRad + (endRad - startRad) * (i / count)
+      const d = jitter() * 0.85
+      pts.push([cx + Math.cos(a) * (radius + d), cy + Math.sin(a) * (radius + d)])
+    }
+  }
+  // 顺时针绘制带自然毛边的圆角纸片轮廓
+  pushEdge(x + radius, y, x + w - radius, y, 0, -1)
+  pushArc(x + w - radius, y + radius, -Math.PI / 2, 0)
+  pushEdge(x + w, y + radius, x + w, y + h - radius, 1, 0)
+  pushArc(x + w - radius, y + h - radius, 0, Math.PI / 2)
+  pushEdge(x + w - radius, y + h, x + radius, y + h, 0, 1)
+  pushArc(x + radius, y + h - radius, Math.PI / 2, Math.PI)
+  pushEdge(x, y + h - radius, x, y + radius, -1, 0)
+  pushArc(x + radius, y + radius, Math.PI, Math.PI * 1.5)
+
   context.beginPath()
-  context.moveTo(x + radius, y)
-  context.arcTo(x + w, y, x + w, y + h, radius)
-  context.arcTo(x + w, y + h, x, y + h, radius)
-  context.arcTo(x, y + h, x, y, radius)
-  context.arcTo(x, y, x + w, y, radius)
+  pts.forEach((pt, idx) => {
+    if (idx === 0) context.moveTo(pt[0], pt[1])
+    else context.lineTo(pt[0], pt[1])
+  })
   context.closePath()
 }
 
@@ -249,8 +292,10 @@ function paintMenuPoster(canvas, dishes, _nickname, assets = {}, posterDate = ne
   context.scale(canvas.width / width, canvas.height / height)
 
   context.clearRect(0, 0, width, height)
+  context.fillStyle = '#ffffff'
+  context.fillRect(0, 0, width, height)
   context.save()
-  roundRectPath(context, 0, 0, width, height, 36)
+  deckledPaperPath(context, 6, 6, width - 12, height - 12, 34)
   context.fillStyle = palette.paper
   context.fill()
   context.clip()
@@ -386,7 +431,7 @@ const menuShareControls = {
           const winWidth = winInfo.windowWidth || 375
           const winHeight = winInfo.windowHeight || 667
           const width = winWidth * 626 / 750
-          const maxHeight = Math.min(Math.floor(winWidth * 980 / 750), Math.max(360, winHeight - 250))
+          const maxHeight = Math.min(Math.floor(winWidth * 980 / 750), Math.max(460, winHeight - 190))
           this.setData({ menuShareImage: path, menuShareHeight: Math.min(Math.ceil(width * ratio), maxHeight), menuShareLoading: false })
         }
       } catch (_) {

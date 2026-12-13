@@ -3,14 +3,7 @@
     <view class="onboarding-card welcome-card">
       <view class="welcome-top">
         <view class="onboarding-trio" aria-hidden="true">
-          <image class="trio-fridge" src="/assets/figma/tab-fridge-active.png" mode="aspectFit" />
-          <image class="trio-bowl" src="/assets/figma/tab-bowl-active.png" mode="aspectFit" />
-          <image class="trio-recipes" src="/assets/figma/tab-recipes-active.png" mode="aspectFit" />
-        </view>
-
-        <view class="welcome-subtitle">
-          <text class="welcome-subtitle-line">不要再问我</text>
-          <text class="welcome-subtitle-line">今天吃啥～</text>
+          <image class="onboarding-mascot" src="/assets/figma/onboarding-mascot.png" mode="aspectFit" />
         </view>
       </view>
 
@@ -18,7 +11,6 @@
         <text class="welcome-point">1、为定制自己每日菜单吧</text>
         <text class="welcome-point">2、不想思考，冰箱有啥吃啥</text>
         <text class="welcome-point">3、记录厨艺高光时刻</text>
-        <text class="welcome-point">4、买菜不用在比价</text>
       </view>
 
       <button class="welcome-go-btn" bindtap="startFromWelcome">Let’s go～</button>
@@ -30,12 +22,6 @@
   <view class="onboarding-shell survey-shell">
     <view class="onboarding-card survey-card">
       <view class="survey-body">
-        <view class="onboarding-trio onboarding-trio-sm" aria-hidden="true">
-          <image class="trio-fridge" src="/assets/figma/tab-fridge-active.png" mode="aspectFit" />
-          <image class="trio-bowl" src="/assets/figma/tab-bowl-active.png" mode="aspectFit" />
-          <image class="trio-recipes" src="/assets/figma/tab-recipes-active.png" mode="aspectFit" />
-        </view>
-
         <view class="survey-meta-row">
           <text class="survey-helper">{{surveySelectedCount ? '已设置 ' + surveySelectedCount + ' 项偏好' : '按今天的想法选，稍后也能修改'}}</text>
           <button wx:if="{{surveySelectedCount}}" class="survey-reset-link" bindtap="resetSurvey">重置</button>

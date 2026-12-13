@@ -2,7 +2,7 @@
 
 page {
   --page-bg: #ffffff;
-  --tray-bg: #faf4ef;
+  --tray-bg: #f8efea;
   --panel-bg: #ffffff;
   --pill-bg: #fcfaf9;
   --ink: #3c3939;
@@ -15,15 +15,16 @@ page {
   --green: #304e38;
   --sage: #e8efe1;
   --shadow-card: 0 4rpx 20rpx rgba(75, 37, 16, .04);
-  --display-font: "ChillRoundM", -apple-system, BlinkMacSystemFont, "PingFang SC", sans-serif;
+  --display-font: "ChillRoundM", -apple-system, BlinkMacSystemFont, "PingFang SC", "Apple Color Emoji", "Segoe UI Emoji", "Noto Color Emoji", sans-serif;
   background: var(--page-bg);
   color: var(--ink);
-  font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", sans-serif;
+  font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Apple Color Emoji", "Segoe UI Emoji", "Noto Color Emoji", sans-serif;
   font-size: 30rpx;
   line-height: 1.5;
   overflow-x: hidden;
 }
 view, text, button, input, textarea, image, scroll-view { box-sizing: border-box; }
+input, textarea { font-family: inherit; }
 button {
   width: auto;
   min-width: 0;

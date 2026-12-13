@@ -55,18 +55,18 @@
     </view>
 
     <view class="home-heading-wrap">
-      <view class="home-heading-copy">
+      <view class="home-heading-top">
         <view class="home-heading">
           <button class="home-menu-switch" bindtap="openMenuSwitcher" aria-label="切换菜单" aria-expanded="{{menuSheet}}" aria-haspopup="dialog" disabled="{{roomBusy || saving || planSaving || deletingDish}}">
             <image class="home-chevron-img" src="/assets/figma/chevron-down.png" mode="aspectFit" aria-hidden="true" />
           </button>
           <text class="page-title">{{room ? room.name : nicknameSaved && nickname ? nickname + '的菜单' : '我的菜单'}}</text>
         </view>
-        <text class="page-count home-menu-count">{{isToday ? '今天的菜有' : menuDateLabel + '的菜有'}}（{{dishes.length}}）{{room && room.members.length > 1 ? ' · ' + room.members.length + '人协作' : ''}}</text>
+        <button class="recipe-share-btn" bindtap="openShareActionSheet" aria-label="分享菜单" disabled="{{roomBusy || planSaving || deletingDish}}">
+          <image class="share-svg" src="/assets/figma/action-share.png" mode="aspectFit" aria-hidden="true" />
+        </button>
       </view>
-      <button class="recipe-share-btn" bindtap="openShareActionSheet" aria-label="分享菜单" disabled="{{roomBusy || planSaving || deletingDish}}">
-        <image class="share-svg" src="/assets/figma/action-share.png" mode="aspectFit" aria-hidden="true" />
-      </button>
+      <text class="page-count home-menu-count">{{isToday ? '今天的菜有' : menuDateLabel + '的菜有'}}（{{dishes.length}}）{{room && room.members.length > 1 ? ' · ' + room.members.length + '人协作' : ''}}</text>
     </view>
 
     <view class="stage-tray menu-tray">
@@ -121,13 +121,13 @@
 
   <block wx:elif="{{tab === 'recipes'}}">
     <view class="subtab-header recipe-subtab-header">
-      <view class="subtab-heading-copy">
+      <view class="subtab-heading-top">
         <text class="page-title">拿手菜单</text>
-        <text class="page-count">拿手菜单有（{{recipeLibrary.length}}）</text>
+        <button class="recipe-share-btn" data-source="recipes" bindtap="openMenuShare" aria-label="分享拿手菜单">
+          <image class="share-svg" src="/assets/figma/action-share.png" mode="aspectFit" aria-hidden="true" />
+        </button>
       </view>
-      <button class="recipe-share-btn" data-source="recipes" bindtap="openMenuShare" aria-label="分享拿手菜单">
-        <image class="share-svg" src="/assets/figma/action-share.png" mode="aspectFit" aria-hidden="true" />
-      </button>
+      <text class="page-count">拿手菜单有（{{recipeLibrary.length}}）</text>
     </view>
 
     <view class="stage-tray recipe-tray">
@@ -154,7 +154,6 @@
         </button>
       </view>
     </view>
-    <template is="fullstackEntries" data="{{section: 'recipes'}}" />
   </block>
 
   <block wx:elif="{{tab === 'share'}}">

@@ -200,16 +200,18 @@ const approximate = '少许|适量|若干|少量|一点点|一点'
 const quantity = `(约?\\s*${measure})\\s*(${unit})`
 const afterQuantity = new RegExp(`^\\s*[:：=]?\\s*[(（]?\\s*(?:(${approximate})|${quantity})(?![a-z])`, 'i')
 const beforeQuantity = new RegExp(`(?:^|\\b|[和与及加]\\s*)${quantity}\\s*$`, 'i')
-const ingredientCharacters = '[\\u3400-\\u9fffA-Za-z· -]'
-const standaloneIngredient = /^[\u3400-\u9fffA-Za-z][\u3400-\u9fffA-Za-z· -]{0,18}$/
-const standaloneWithSuffix = new RegExp(`^(${ingredientCharacters}{1,19}?)\\s*[:：=]?\\s*[(（]?\\s*((?:${approximate}|${quantity}))\\s*[)）]?\\s*$`, 'i')
-const standaloneWithPrefix = new RegExp(`^(${quantity})\\s*(${ingredientCharacters}{1,19})$`, 'i')
+const emojiChar = '(?:[\\u2600-\\u27bf\\u2b50\\u2b55\\ufe0f\\u200d]|[\\ud83c-\\ud83e][\\udc00-\\udfff])'
+const ingredientCharacters = `(?:[\\u3400-\\u9fffA-Za-z· -]|${emojiChar})`
+const standaloneIngredient = new RegExp(`^(?:[\\u3400-\\u9fffA-Za-z]|${emojiChar})${ingredientCharacters}{0,24}$`)
+const standaloneWithSuffix = new RegExp(`^(${ingredientCharacters}{1,25}?)\\s*[:：=]?\\s*[(（]?\\s*((?:${approximate}|${quantity}))\\s*[)）]?\\s*$`, 'i')
+const standaloneWithPrefix = new RegExp(`^(${quantity})\\s*(${ingredientCharacters}{1,25})$`, 'i')
 const section = /(^|[\n。；;])\s*(?:(?:所需)?食材|材料|原料|用料|主料|辅料|配料|调料)\s*[:：]\s*/g
 const direction = /(?:步骤|做法|(?:烹饪|制作)?方法|制作过程)\s*[:：]/
 
 function clean(value, limit) {
   if (typeof value !== 'string' && typeof value !== 'number') return ''
-  return String(value).replace(/[\u0000-\u001f\u007f]/g, ' ').trim().slice(0, limit)
+  const trimmed = String(value).replace(/[\u0000-\u001f\u007f]/g, ' ').trim()
+  return Array.from(trimmed).slice(0, limit).join('')
 }
 
 function toNarrow(value) {

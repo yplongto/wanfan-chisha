@@ -21,6 +21,50 @@ function storageAge(days) {
   return `已存 ${days} 天`
 }
 
+const fridgeArtRules = [
+  { pattern: /番茄|西红柿|圣女果|小番茄/, file: 'tomato.jpg' },
+  { pattern: /彩椒|甜椒|青椒|红椒|黄椒|辣椒|尖椒|杭椒|小米辣|线椒|泡椒|灯笼椒|柿子椒|椒/, file: 'pepper.jpg' },
+  { pattern: /鸡蛋|鸭蛋|鹌鹑蛋|皮蛋|咸蛋|咸鸭蛋|蛋/, file: 'egg.jpg' },
+  { pattern: /牛奶|酸奶|豆浆|燕麦奶|椰奶|奶油|炼乳|奶茶|果汁|饮品|奶/, file: 'milk.jpg' },
+  { pattern: /豆腐|千张|百叶|豆干|香干|腐竹|豆皮|芝士|奶酪|黄油|魔芋/, file: 'tofu.jpg' },
+  { pattern: /排骨|仔排|肋排|大骨|筒骨|棒骨|猪蹄|猪脚|羊排/, file: 'ribs.jpg' },
+  { pattern: /香肠|腊肠|火腿|烤肠|热狗|午餐肉|肉丸|丸子|贡丸/, file: 'sausage.jpg' },
+  { pattern: /牛肉|牛腩|牛腱|肥牛|牛柳|牛排|羊肉|羊腿|牛|羊/, file: 'beef.jpg' },
+  { pattern: /五花肉|猪肉|里脊|梅花肉|前腿肉|后腿肉|肉丝|肉片|肉末|肉馅|瘦肉|培根|腊肉|咸肉|猪肝|猪肚|肥肠|猪|肉/, file: 'pork.jpg' },
+  { pattern: /鸡|鸭|鹅|鸽/, file: 'chicken.jpg' },
+  { pattern: /虾|蟹|螃蟹|蛤|花甲|扇贝|生蚝|牡蛎|蛏|鱿鱼|八爪鱼|墨鱼|鲍鱼|海鲜/, file: 'shrimp.jpg' },
+  { pattern: /鱼|鳗|鳝/, file: 'fish.jpg' },
+  { pattern: /土豆|马铃薯|洋芋|红薯|地瓜|紫薯|芋头|芋艿/, file: 'potato.jpg' },
+  { pattern: /胡萝卜|红萝卜/, file: 'carrot.jpg' },
+  { pattern: /莲藕|藕/, file: 'lotus_root.jpg' },
+  { pattern: /萝卜|山药|冬瓜|竹笋|春笋|冬笋|莴笋|茭白|笋/, file: 'radish.jpg' },
+  { pattern: /茄子|紫茄|线茄|茄/, file: 'eggplant.jpg' },
+  { pattern: /西兰花|花菜|菜花/, file: 'broccoli.jpg' },
+  { pattern: /黄瓜|青瓜|丝瓜|西葫芦|苦瓜|节瓜|秋葵|豆角|四季豆|豇豆|荷兰豆|毛豆|豌豆|瓜/, file: 'cucumber.jpg' },
+  { pattern: /玉米|板栗|栗子/, file: 'corn.jpg' },
+  { pattern: /南瓜/, file: 'pumpkin.jpg' },
+  { pattern: /洋葱|红葱头/, file: 'onion.jpg' },
+  { pattern: /蒜苗|蒜苔|蒜薹|小葱|大葱|香葱|韭菜|韭黄|芹菜|西芹|香菜|芦笋|空心菜|葱/, file: 'scallion.jpg' },
+  { pattern: /大蒜|蒜头|蒜瓣|蒜/, file: 'garlic.jpg' },
+  { pattern: /生姜|老姜|仔姜|姜/, file: 'ginger.jpg' },
+  { pattern: /香菇|金针菇|平菇|杏鲍菇|口蘑|白玉菇|蟹味菇|茶树菇|海鲜菇|羊肚菌|木耳|银耳|竹荪|菇|菌/, file: 'mushroom.jpg' },
+  { pattern: /草莓|苹果|橙|橘|桔|柚|梨|桃|葡萄|提子|蓝莓|樱桃|车厘子|西瓜|芒果|香蕉|猕猴桃|柠檬|百香果|火龙果|水果/, file: 'strawberry.jpg' },
+  { pattern: /面条|挂面|拉面|乌冬|意面|粉丝|粉条|米线|河粉|米粉|饺子|水饺|馄饨|云吞|抄手|包子|馒头|花卷|吐司|面包|年糕|米饭|大米|小米|燕麦|面/, file: 'noodle.jpg' },
+  { pattern: /菠菜/, file: 'spinach.jpg' },
+  { pattern: /生菜|油麦菜|苦菊|茼蒿/, file: 'lettuce.jpg' },
+  { pattern: /青菜|小白菜|上海青|油菜|鸡毛菜|菜心|芥蓝|奶白菜|苋菜|豌豆尖|豆苗/, file: 'bokchoy.jpg' },
+  { pattern: /娃娃菜|大白菜|黄芽白|白菜/, file: 'baby_cabbage.jpg' },
+  { pattern: /包菜|卷心菜|圆白菜|莲花白|甘蓝/, file: 'cabbage.jpg' }
+]
+
+function fridgeIllustration(name) {
+  const clean = String(name || '').trim()
+  for (const rule of fridgeArtRules) {
+    if (rule.pattern.test(clean)) return `/assets/fridge/${rule.file}`
+  }
+  return '/assets/fridge/cabbage.jpg'
+}
+
 function fridgeMark(name) {
   if (/牛奶|酸奶|豆浆|奶油|椰奶/.test(name)) return '🥛'
   if (/鸡蛋|鸭蛋|鹌鹑蛋/.test(name)) return '🥚'
@@ -51,6 +95,7 @@ function inventoryDisplay(items, today) {
       remark: String(item.remark || '').trim(),
       category: group?.label || '其他食材',
       mark: fridgeMark(item.name || ''),
+      art: fridgeIllustration(item.name || ''),
       age,
       ageLabel: ageText,
       shelfLabel,
@@ -62,15 +107,19 @@ function inventoryDisplay(items, today) {
   })
 }
 
+const plainFridgeItem = /^(?:[\u3400-\u9fffA-Za-z]|[\u2600-\u27bf\u2b50\u2b55\ufe0f\u200d]|[\ud83c-\ud83e][\udc00-\udfff])(?:[\u3400-\u9fffA-Za-z ]|[\u2600-\u27bf\u2b50\u2b55\ufe0f\u200d]|[\ud83c-\ud83e][\udc00-\udfff]){0,29}$/
+
 function readFridgeText(text) {
   return normalizeIngredients(text.split(/[\n,，、；;]+/).flatMap(raw => {
     const part = raw.trim()
     if (!part) return []
-    if (/^[\u3400-\u9fffA-Za-z][\u3400-\u9fffA-Za-z ]{0,27}$/.test(part)
+    if (plainFridgeItem.test(part)
       && !/适量|少许|放入|加入|\S[个袋瓶盒根克斤颗条]\S|[一二两三四五六七八九十半][个袋瓶盒根克斤颗条]$/.test(part)) {
       return [{ name: part, amount: null, unit: '' }]
     }
-    return analyzeText(part)
+    const parsed = analyzeText(part)
+    if (parsed.length) return parsed
+    return Array.from(part).length <= 24 ? [{ name: part, amount: null, unit: '' }] : []
   }))
 }
 

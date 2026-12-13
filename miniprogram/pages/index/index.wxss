@@ -26,12 +26,12 @@
 .calendar-day-selected .calendar-number { color: #111111; font-weight: 600; }
 
 /* 首页标题栏（Figma 799:2984 / 799:2985） */
-.home-heading-wrap { display: flex; align-items: flex-start; justify-content: space-between; gap: 16rpx; padding: 0 32rpx; margin: 6rpx 0 22rpx; }
-.home-heading-copy { display: flex; flex-direction: column; min-width: 0; flex: 1; }
-.home-heading { display: flex; align-items: center; gap: 22rpx; margin: 0; }
-.home-heading .page-title { min-width: 0; flex: 1; overflow-wrap: break-word; }
+.home-heading-wrap { display: flex; flex-direction: column; padding: 0 32rpx; margin: 6rpx 0 22rpx; }
+.home-heading-top { display: flex; align-items: center; justify-content: space-between; gap: 16rpx; min-width: 0; }
+.home-heading { display: flex; align-items: center; gap: 18rpx; margin: 0; min-width: 0; flex: 1; }
+.home-heading .page-title { min-width: 0; flex: 1; }
 .home-heading-actions { display: flex; align-items: center; gap: 8rpx; flex: none; margin-top: 2rpx; }
-.home-menu-count { margin-top: 14rpx; }
+.home-menu-count { margin-top: 12rpx; }
 .home-menu-switch { display: flex; align-items: center; justify-content: center; flex: none; width: 52rpx; height: 52rpx; margin-left: -6rpx; background: transparent; }
 .home-chevron-img { width: 36rpx; height: 24rpx; display: block; }
 
@@ -116,16 +116,20 @@
 .collab-nick-field { margin-top: 4rpx; }
 
 /* 副标签页标题（我的冰箱 / 拿手菜单） */
-.subtab-header { display: flex; align-items: flex-start; justify-content: space-between; gap: 24rpx; padding: 10rpx 32rpx 26rpx; }
+.subtab-header { display: flex; flex-direction: column; padding: 10rpx 32rpx 26rpx; }
+.subtab-heading-top { display: flex; align-items: center; justify-content: space-between; gap: 16rpx; min-width: 0; }
 .subtab-heading-copy { display: flex; flex-direction: column; min-width: 0; flex: 1; }
-.page-title { display: block; font-size: 64rpx; line-height: 1.08; color: var(--ink); letter-spacing: 0; }
-.page-count { display: block; margin-top: 18rpx; font-size: 32rpx; line-height: 1.3; font-weight: 500; color: var(--muted-ink); opacity: .8; }
-.recipe-share-btn { flex: none; width: 88rpx; height: 88rpx; margin-top: 2rpx; margin-right: -14rpx; border-radius: 50%; display: flex; align-items: center; justify-content: center; transition: transform 120ms ease, background-color 120ms ease; }
+.page-title { display: block; min-width: 0; flex: 1; font-size: 52rpx; line-height: 1.15; color: var(--ink); letter-spacing: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.page-count { display: block; margin-top: 14rpx; font-size: 32rpx; line-height: 1.3; font-weight: 500; color: var(--muted-ink); opacity: .8; }
+.recipe-share-btn { flex: none; width: 72rpx; height: 72rpx; margin: -6rpx -12rpx -6rpx 0; border-radius: 50%; display: flex; align-items: center; justify-content: center; transition: transform 120ms ease, background-color 120ms ease; }
 .recipe-share-btn:active { transform: scale(.94); background: var(--tray-bg); }
-.share-svg { width: 48rpx; height: 48rpx; display: block; }
+.share-svg { width: 44rpx; height: 44rpx; display: block; }
 
-/* 暖米色主托盘（Figma Rectangle 31: #faf4ef, rounded 28px） */
-.stage-tray { margin: 0 32rpx; padding: 30rpx; border-radius: 56rpx; background: var(--tray-bg); display: flex; flex-direction: column; }
+/* 手工毛边暖纸卡片背景（9-slice 无缝缩放，兼容微信小程序 WebView 与 H5 预览） */
+.onboarding-card, .stage-tray, .share-poster-loading { border-style: solid; border-width: 2rpx; border-color: transparent; border-radius: 0; background: transparent; border-image-source: url("data:image/png;base64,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"); border-image-slice: 48 fill; border-image-width: 60rpx; border-image-repeat: round; }
+
+/* 暖米色毛边主托盘 */
+.stage-tray { margin: 0 32rpx; padding: 30rpx; display: flex; flex-direction: column; }
 .menu-tray { min-height: 826rpx; }
 .fridge-tray, .recipe-tray { min-height: 920rpx; }
 
@@ -164,10 +168,14 @@
 .fridge-room-banner { margin: 0 32rpx 20rpx; }
 .fridge-item-card { display: flex; align-items: center; gap: 24rpx; min-height: 160rpx; padding: 20rpx 24rpx 20rpx 20rpx; border-radius: 40rpx; background: #ffffff; min-width: 0; }
 .fridge-item-full { grid-column: 1 / -1; }
-.fridge-item-compact { grid-column: span 1; align-items: flex-start; padding: 26rpx 18rpx 26rpx 22rpx; min-height: 152rpx; gap: 0; }
+.fridge-item-compact { grid-column: span 1; flex-direction: column; align-items: stretch; justify-content: space-between; padding: 20rpx 20rpx 22rpx; min-height: 214rpx; gap: 14rpx; }
+.fridge-art-top { display: flex; align-items: flex-start; justify-content: space-between; gap: 12rpx; }
+.fridge-art-img { width: 108rpx; height: 108rpx; flex: none; display: block; border-radius: 18rpx; background: #ffffff; }
+.fridge-art-copy { gap: 6rpx; }
+.fridge-art-credit { display: block; margin-top: 24rpx; text-align: center; font-size: 20rpx; color: rgba(60, 57, 57, .32); }
 .fridge-item-head { display: flex; align-items: center; justify-content: space-between; gap: 8rpx 10rpx; min-width: 0; }
 .fridge-item-full .fridge-item-head { justify-content: flex-start; flex-wrap: wrap; }
-.fridge-item-compact .dish-title { flex: 1; min-width: 0; font-size: 32rpx; line-height: 1.25; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.fridge-item-compact .dish-title { display: block; font-size: 32rpx; line-height: 1.25; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .fridge-item-compact .fridge-item-sub { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .fridge-badge { padding: 4rpx 12rpx; border-radius: 999rpx; background: #fcefe9; color: #a8341b; font-size: 22rpx; font-weight: 600; white-space: nowrap; }
 .fridge-badge-review { background: #f5efe4; color: #76502a; }
@@ -197,12 +205,12 @@
 .tab-pill { pointer-events: auto; width: 454rpx; height: 136rpx; border-radius: 69rpx; background: var(--pill-bg); display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); align-items: center; justify-items: center; padding: 0 22rpx; box-shadow: 0 8rpx 28rpx rgba(75, 37, 16, .06); }
 .tab-item { width: 124rpx; height: 124rpx; display: flex; align-items: center; justify-content: center; border-radius: 50%; }
 .tab-img-fridge { width: 43rpx; height: 52rpx; display: block; }
-.tab-img-fridge-active { width: 60rpx; height: 104rpx; display: block; }
+.tab-img-fridge-active { width: 100rpx; height: 100rpx; display: block; }
 .tab-img-bowl { width: 64rpx; height: 64rpx; display: block; }
-.tab-bowl-active-clip { width: 108rpx; height: 124rpx; display: flex; align-items: center; justify-content: center; }
-.tab-img-bowl-active { width: 108rpx; height: 124rpx; display: block; }
+.tab-bowl-active-clip { width: 100rpx; height: 100rpx; display: flex; align-items: center; justify-content: center; }
+.tab-img-bowl-active { width: 100rpx; height: 100rpx; display: block; }
 .tab-img-recipes { width: 47rpx; height: 52rpx; display: block; }
-.tab-img-recipes-active { width: 77rpx; height: 99rpx; display: block; }
+.tab-img-recipes-active { width: 100rpx; height: 100rpx; display: block; }
 
 /* 通用圆润展示字体（ChillRoundM） */
 .brand, .page-title, .section-title, .card-title, .home-settings-link,
@@ -303,9 +311,9 @@
 .share-page { min-height: calc(100vh - 180rpx); padding: 20rpx 36rpx calc(48rpx + env(safe-area-inset-bottom)); background: var(--page-bg); display: flex; flex-direction: column; }
 .share-screen { flex: 1; display: flex; flex-direction: column; align-items: center; justify-content: flex-start; padding: 28rpx 0 40rpx; }
 .share-poster-stage { width: 100%; display: flex; flex-direction: column; align-items: center; }
-.share-poster-loading { width: 626rpx; height: 760rpx; border-radius: 48rpx; background: var(--tray-bg); display: flex; align-items: center; justify-content: center; color: var(--muted-ink); font-size: 28rpx; }
-.share-poster-frame { box-sizing: border-box; width: 626rpx; max-width: 100%; max-height: 980rpx; overflow-y: auto; overflow-x: hidden; -webkit-overflow-scrolling: touch; border-radius: 48rpx; background: var(--tray-bg); box-shadow: 0 14rpx 42rpx rgba(75, 37, 16, .08); }
-.share-poster-image { display: block; width: 100%; height: auto; border-radius: 48rpx; }
+.share-poster-loading { width: 626rpx; height: 760rpx; display: flex; align-items: center; justify-content: center; color: var(--muted-ink); font-size: 28rpx; }
+.share-poster-frame { box-sizing: border-box; width: 626rpx; max-width: 100%; max-height: 980rpx; overflow-y: auto; overflow-x: hidden; -webkit-overflow-scrolling: touch; border-radius: 0; background: transparent; box-shadow: none; }
+.share-poster-image { display: block; width: 100%; height: auto; border-radius: 0; }
 .menu-share-notice { display: block; margin-top: 20rpx; text-align: center; font-size: 24rpx; color: var(--muted-ink); }
 .share-bottom-actions { display: flex; align-items: flex-start; justify-content: center; gap: 112rpx; margin-top: 44rpx; }
 .share-action-btn { display: flex; flex-direction: column; align-items: center; gap: 18rpx; color: var(--ink); transition: transform 120ms ease; }

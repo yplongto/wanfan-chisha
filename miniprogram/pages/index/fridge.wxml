@@ -15,15 +15,26 @@
   <block wx:elif="{{fridgeItems.length}}">
     <view class="fridge-card-list">
       <view class="fridge-item-card {{item.photo ? 'fridge-item-full' : 'fridge-item-compact'}}" wx:for="{{fridgeItems}}" wx:key="name">
-        <image wx:if="{{item.photo}}" class="dish-photo" mode="aspectFill" src="{{item.photo}}" />
-        <view class="dish-copy">
-          <view class="fridge-item-head">
-            <text class="dish-title">{{item.name}}{{item.quantity ? ' ' + item.quantity : ''}}</text>
-            <button wx:if="{{!item.photo}}" class="fridge-used-mini" bindtap="removeFridgeItem" data-name="{{item.name}}" aria-label="{{item.name + '用完'}}" disabled="{{fridgeBusy}}">用完</button>
+        <block wx:if="{{item.photo}}">
+          <image class="dish-photo" mode="aspectFill" src="{{item.photo}}" />
+          <view class="dish-copy">
+            <view class="fridge-item-head">
+              <text class="dish-title">{{item.name}}{{item.quantity ? ' ' + item.quantity : ''}}</text>
+            </view>
+            <text wx:if="{{item.remark}}" class="dish-sub fridge-item-sub">{{item.remark}}</text>
           </view>
-          <text wx:if="{{item.remark}}" class="dish-sub fridge-item-sub">{{item.remark}}</text>
-        </view>
-        <button wx:if="{{item.photo}}" class="fridge-used-btn" bindtap="removeFridgeItem" data-name="{{item.name}}" aria-label="{{item.name + '用完'}}" disabled="{{fridgeBusy}}">用完</button>
+          <button class="fridge-used-btn" bindtap="removeFridgeItem" data-name="{{item.name}}" aria-label="{{item.name + '用完'}}" disabled="{{fridgeBusy}}">用完</button>
+        </block>
+        <block wx:else>
+          <view class="fridge-art-top">
+            <image class="fridge-art-img" mode="aspectFit" src="{{item.art}}" />
+            <button class="fridge-used-mini" bindtap="removeFridgeItem" data-name="{{item.name}}" aria-label="{{item.name + '用完'}}" disabled="{{fridgeBusy}}">用完</button>
+          </view>
+          <view class="dish-copy fridge-art-copy">
+            <text class="dish-title">{{item.name}}{{item.quantity ? ' ' + item.quantity : ''}}</text>
+            <text wx:if="{{item.remark}}" class="dish-sub fridge-item-sub">{{item.remark}}</text>
+          </view>
+        </block>
       </view>
     </view>
 
@@ -34,6 +45,7 @@
       </view>
       <text class="tray-action-label">继续添加</text>
     </button>
+    <text class="fridge-art-credit">部分食材插画素材：農民イラスト</text>
   </block>
 
   <view wx:else class="tray-empty-wrap">

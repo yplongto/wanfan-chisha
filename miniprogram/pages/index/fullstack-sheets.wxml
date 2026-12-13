@@ -1,16 +1,3 @@
-<template name="fullstackEntries">
-  <view class="stage-tray fullstack-entry-tray">
-    <view class="menu-entry-grid">
-      <button class="menu-entry-card" data-sheet="catalog" bindtap="openFullstack">
-        <text class="menu-entry-label">精选 250+ 菜谱</text>
-      </button>
-      <button class="menu-entry-card" data-sheet="note" bindtap="openFullstack">
-        <text class="menu-entry-label">笔记导入</text>
-      </button>
-    </view>
-  </view>
-</template>
-
 <template name="fullstackSettings">
   <view class="settings-group">
     <button class="settings-row" data-sheet="connection" bindtap="openFullstack">
@@ -120,61 +107,6 @@
         <block wx:elif="{{!backendConfigured}}">
           <text class="fullstack-meta">连接后端后即可使用此功能。</text>
           <button class="primary" data-sheet="connection" bindtap="openFullstack">设置后端连接</button>
-        </block>
-
-        <block wx:elif="{{fullstackSheet === 'catalog'}}">
-          <view class="fullstack-row">
-            <input class="field-input fullstack-search" aria-label="搜索菜谱" value="{{fullstackQuery}}" bindinput="editFullstackQuery" bindconfirm="searchFullstackRecipes" confirm-type="search" placeholder="搜菜名、食材或口味" />
-            <button class="delivery-loc-btn" bindtap="searchFullstackRecipes">搜索</button>
-          </view>
-          <picker mode="selector" range="{{fullstackCategories}}" value="{{fullstackCategory}}" bindchange="pickFullstackCategory" aria-label="菜谱分类">
-            <view class="fullstack-picker">分类 · {{fullstackCategories[fullstackCategory]}} <text>⌄</text></view>
-          </picker>
-          <button wx:for="{{fullstackRecipes}}" wx:key="backendRecipeId" class="fullstack-card fullstack-list-button"
-            data-id="{{item.backendRecipeId}}" bindtap="openFullstackRecipe">
-            <view class="fullstack-row">
-              <text class="fullstack-name">{{item.title}}</text>
-              <text class="fullstack-meta">{{item.categoryLabel}} · {{item.totalMinutes}} 分钟</text>
-            </view>
-          </button>
-          <text wx:if="{{fullstackCatalogLoaded && !fullstackRecipes.length}}" class="fullstack-meta">没有找到匹配的菜谱。</text>
-          <button wx:if="{{fullstackHasMore}}" class="secondary" bindtap="moreFullstackRecipes" disabled="{{fullstackBusy}}">加载更多</button>
-        </block>
-
-        <block wx:elif="{{fullstackSheet === 'recipe'}}">
-          <button class="text-button fullstack-back" bindtap="backFullstackCatalog">‹ 返回精选菜谱</button>
-          <text wx:if="{{fullstackRecipe}}" class="fullstack-heading">{{fullstackRecipe.title}}</text>
-          <template is="fullstackServingsStepper" data="{{servings: fullstackServings}}" />
-          <block wx:if="{{fullstackRecipe}}">
-            <text class="fullstack-meta">{{fullstackRecipe.categoryLabel}} · {{fullstackRecipe.totalMinutes}} 分钟 · 估算 {{fullstackRecipe.priceText}}</text>
-            <view class="fullstack-card">
-              <template is="fullstackIngredients" data="{{title: '主要食材', items: fullstackRecipe.mainIngredients}}" />
-              <template is="fullstackIngredients" data="{{title: '定量调料', items: fullstackRecipe.seasonings}}" />
-            </view>
-            <text wx:if="{{fullstackRecipe.tips}}" class="fullstack-card fullstack-best">一句话窍门 · {{fullstackRecipe.tips}}</text>
-            <text wx:for="{{fullstackRecipe.steps}}" wx:key="text">{{index + 1}}. {{item.text}}</text>
-            <view class="fullstack-actions">
-              <button class="primary" data-menu="{{true}}" bindtap="saveFullstackRecipe">加入今日菜单</button>
-              <button class="secondary" bindtap="saveFullstackRecipe">存入拿手菜</button>
-            </view>
-          </block>
-          <button wx:elif="{{fullstackError}}" class="secondary" bindtap="loadFullstackRecipe">重试菜谱详情</button>
-        </block>
-
-        <block wx:elif="{{fullstackSheet === 'note'}}">
-          <textarea class="field-input fullstack-textarea" value="{{fullstackNote}}" bindinput="editFullstackNote" disabled="{{fullstackBusy}}"
-            maxlength="6000" placeholder="粘贴含菜名、食材和步骤的做菜笔记" aria-label="做菜笔记" />
-          <button class="secondary" bindtap="parseFullstackNote" disabled="{{fullstackBusy}}">解析并预览</button>
-          <block wx:if="{{fullstackNotePreview}}">
-            <text class="fullstack-heading">{{fullstackNotePreview.title}}</text>
-            <text class="fullstack-meta">{{fullstackNotePreview.message}}</text>
-            <view class="fullstack-card">
-              <template is="fullstackIngredients" data="{{title: '主要食材', items: fullstackNotePreview.mainIngredients}}" />
-              <template is="fullstackIngredients" data="{{title: '调料', items: fullstackNotePreview.seasonings}}" />
-              <text wx:if="{{fullstackNotePreview.notes}}" class="fullstack-note">{{fullstackNotePreview.notes}}</text>
-            </view>
-            <button class="primary" bindtap="confirmFullstackNote" disabled="{{fullstackBusy}}">确认并打开编辑草稿</button>
-          </block>
         </block>
 
         <block wx:elif="{{fullstackSheet === 'cities'}}">

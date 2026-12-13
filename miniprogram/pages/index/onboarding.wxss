@@ -20,42 +20,28 @@
   display: flex;
   flex-direction: column;
   width: 100%;
-  border-radius: 56rpx;
-  background: var(--tray-bg);
 }
 
-/* 顶部三连倾斜手绘图标 */
+/* 顶部手绘猫咪主视觉插画（欢迎页 & 调查页） */
 .onboarding-trio {
   display: flex;
   align-items: center;
   justify-content: center;
-  gap: 14rpx;
 }
 
 .onboarding-trio-sm {
-  transform: scale(0.9);
-  margin-top: 4rpx;
+  margin-top: 0;
 }
 
-.trio-fridge {
-  width: 60rpx;
-  height: 104rpx;
+.onboarding-mascot {
+  width: 360rpx;
+  height: 398rpx;
   display: block;
-  transform: rotate(-14.3deg) translateY(8rpx);
 }
 
-.trio-bowl {
-  width: 108rpx;
-  height: 124rpx;
-  display: block;
-  margin-top: -8rpx;
-}
-
-.trio-recipes {
-  width: 78rpx;
-  height: 100rpx;
-  display: block;
-  transform: rotate(18.25deg) translateY(4rpx);
+.onboarding-mascot-sm {
+  width: 220rpx;
+  height: 244rpx;
 }
 
 /* 首页首次进入卡片：上/中/下自适应舒展铺满整屏，下方无多余留白 */
@@ -135,8 +121,8 @@
 /* 第二页调查卡片：自然填满可视高度，底部操作区贴近卡片底部 */
 .survey-card {
   justify-content: space-between;
-  padding: 36rpx 40rpx 36rpx;
-  gap: 28rpx;
+  padding: 44rpx 40rpx 40rpx;
+  gap: 36rpx;
 }
 
 .survey-body {
@@ -149,7 +135,7 @@
   align-items: center;
   justify-content: space-between;
   gap: 16rpx;
-  margin: 18rpx 0 4rpx;
+  margin: 4rpx 0 8rpx;
   min-height: 36rpx;
 }
 
@@ -173,8 +159,8 @@
 .survey-groups {
   display: flex;
   flex-direction: column;
-  gap: 24rpx;
-  margin-top: 18rpx;
+  gap: 48rpx;
+  margin-top: 28rpx;
 }
 
 .survey-group {
@@ -185,12 +171,12 @@
   display: flex;
   align-items: center;
   gap: 12rpx;
-  margin-bottom: 14rpx;
+  margin-bottom: 18rpx;
 }
 
 .survey-label {
   display: block;
-  margin-bottom: 14rpx;
+  margin-bottom: 18rpx;
   font-family: var(--display-font);
   font-size: 38rpx;
   line-height: 1.2;
