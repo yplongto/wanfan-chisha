@@ -6,7 +6,7 @@ const review = require('./photo-review')
 
 const quickFoods = ['鸡蛋4个', '番茄3颗', '青菜250g', '牛腩350g', '嫩豆腐300g']
 const foodGroups = [
-  { label: '肉禽水产', pattern: /猪|牛腩|牛肉|牛腱|肥牛|羊|鸡肉|鸡胸|鸡腿|鸡翅|鸭肉|排骨|鱼|虾|蟹|鱿鱼|蛤|扇贝|生蚝/, remindAfter: 1 },
+  { label: '肉禽水产', pattern: /猪|牛腩|牛肋条|牛里脊|牛肉|牛腱|肥牛|羊|鸡肉|鸡胸|鸡腿|鸡翅|鸭肉|排骨|鱼|虾|蟹|鱿鱼|蛤|扇贝|生蚝/, remindAfter: 1 },
   { label: '蛋奶豆品', pattern: /豆腐|豆干|牛奶|酸奶|奶油|豆浆|鸡蛋|鸭蛋|鹌鹑蛋|奶酪|芝士/, remindAfter: 3 },
   { label: '蔬果生鲜', pattern: /菜|茄|瓜|薯|豆角|豆芽|豌豆|菇|椒|芹|葱|蒜|萝卜|苹果|柠檬|玉米|山药|莲藕|西兰花|韭|笋|菠菜|香蕉|草莓|葡萄|芹菜/, remindAfter: 3 }
 ]

@@ -5,7 +5,7 @@ function buildLabel() {
   let info
   try { info = wx.getAccountInfoSync().miniProgram } catch (_) {}
   const channel = { develop: '开发版', trial: '体验版', release: '正式版' }[info?.envVersion]
-  return [channel, info?.envVersion === 'release' && info.version || '2.2.1'].filter(Boolean).join(' · ')
+  return [channel, info?.envVersion === 'release' && info.version || '2.2.2'].filter(Boolean).join(' · ')
 }
 
 const captureModeData = {

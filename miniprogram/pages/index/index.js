@@ -2,6 +2,7 @@ const { analyzeText, normalizeIngredients, ingredientSummary } = require('../../
 const { shoppingList, readCents, quoteSignature, displayOffers, checkoutTarget, platformCards, supportedPlatformsForArea } = require('../../utils/shopping')
 const { shoppingPlatformTargets } = require('../../config')
 const rooms = require('../../utils/room-client')
+const sharePhotos = require('../../utils/share-photos')
 const api = require('../../utils/backend-client')
 const mediaSync = require('../../utils/media-sync')
 const { captureModeData, captureModeControls } = require('../../utils/capture-mode')
@@ -13,7 +14,7 @@ const { shoppingControlsData, shoppingControls } = require('../../utils/shopping
 const { menuShareData, menuShareControls } = require('../../utils/menu-poster')
 const { onboardingData, onboardingControls, surveyFromLocal } = require('../../utils/onboarding')
 const { fullstackData, fullstackControls } = require('../../utils/fullstack-controls')
-const { allRecipes, getIngredientInfo } = require('../../utils/planner-recipes')
+const { searchRecipes, getIngredientInfo } = require('../../utils/planner-recipes')
 
 const DISH_SEARCH_QUICK_TERMS = ['红烧', '番茄', '鸡', '牛肉', '豆腐', '汤']
 
@@ -23,14 +24,14 @@ function searchRecommendRecipes(rawQuery) {
   const terms = clean.toLowerCase().split(/[\s,，、；;]+/).filter(Boolean)
   if (!terms.length) return { total: 0, results: [] }
   const scored = []
-  for (const recipe of allRecipes) {
+  for (const recipe of searchRecipes) {
     const title = String(recipe.title || '')
     const titleLower = title.toLowerCase()
     const ingNames = (recipe.items || []).map(([name]) => name)
     const metaParts = [recipe.dishType, recipe.flavor, recipe.cuisine, recipe.highlight, ...(recipe.tags || []), ...ingNames].filter(Boolean)
     const haystack = `${title} ${metaParts.join(' ')}`.toLowerCase()
     if (!terms.every(term => haystack.includes(term))) continue
-    let score = 0
+    let score = recipe.home ? 4 : 0
     for (const term of terms) {
       if (titleLower === term) score += 100
       else if (titleLower.startsWith(term)) score += 60
@@ -251,6 +252,7 @@ Page({
     ...fridgeData,
     ...shoppingControlsData,
     ...menuShareData,
+    ...sharePhotos.empty,
     ...onboardingData,
     ...fullstackData,
     statusHeight: 20,
@@ -400,6 +402,7 @@ Page({
   },
 
   onUnload() {
+    this.sharePhotos = null
     this.releaseCapture()
     this.active = false
     this.dishPhotoView = null
@@ -417,6 +420,7 @@ Page({
       const host = this.data.nickname || room.ownerName || '好友'
       return {
         title: `${host}邀请你共同编辑菜单「${room.name}」`,
+        imageUrl: '/assets/figma/poster-header.png',
         path: `/pages/index/index?code=${encodeURIComponent(room.code)}`
       }
     }
@@ -702,7 +706,9 @@ Page({
     this.currentQuoteSignature = null
     this.clearOffers()
     this.releaseCapture()
+    this.sharePhotos = null
     this.setData({
+      ...sharePhotos.empty,
       signedIn, room: null, roomName: '', roomMessage: '', basketScope: 'menu', menuSheet: false, renameSheet: false,
       shareActionSheet: false, inviteSheet: false, joinSheet: false, invitePreview: null, invitePreviewLoading: false, invitePreviewError: '',
       swipeOpen: '', quoteSheet: false, editor: false, analyzing: false, processingPhoto: false, cameraDenied: false, draft: emptyDraft(), photo: '', photoRef: '',
@@ -943,7 +949,7 @@ Page({
 
   fillDishFromSearch(event) {
     if (this.data.analyzing || this.data.saving) return
-    const recipe = allRecipes.find(item => item.id === event.currentTarget.dataset.id)
+    const recipe = searchRecipes.find(item => item.id === event.currentTarget.dataset.id)
     if (!recipe) return
     const next = recipeToDraftData(recipe)
     this.releaseCapture()
@@ -966,7 +972,7 @@ Page({
 
   async quickAddDishFromSearch(event) {
     if (this.data.saving || this.data.analyzing || this.data.roomBusy) return
-    const recipe = allRecipes.find(item => item.id === event.currentTarget.dataset.id)
+    const recipe = searchRecipes.find(item => item.id === event.currentTarget.dataset.id)
     if (!recipe) return
     const next = recipeToDraftData(recipe)
     this.releaseCapture()
@@ -1054,7 +1060,7 @@ Page({
           if (!current()) return
           const seconds = previous?.seconds || ((Date.now() - draft.started) / 1000).toFixed(1)
           draft.seconds = seconds
-          this.setData({ photoTiming: subject ? '本机识别 · ' + seconds + ' 秒'
+          this.setData({ photoTiming: subject ? '本机识别 · ' + (seconds === '0.0' ? '不到 0.1' : seconds) + ' 秒'
             : online ? '' : '本机未看清，可手动填写或联网识别' })
           if (subject) {
             draft.subject = subject
@@ -1572,19 +1578,14 @@ Page({
   },
 
   async createAccountRoom(hostName, name) {
-    const uploads = new Map()
-    const syncDishes = dishes => Promise.all(dishes.map(async dish => {
-      if (!dish.photo) return dish
-      if (!uploads.has(dish.photo)) uploads.set(dish.photo, mediaSync.preparePhotoForSync(dish.photo, rooms.isRemoteEnabled()))
-      return { ...dish, photo: await uploads.get(dish.photo) }
-    }))
-    const recipes = await syncDishes(this.local.dishes.filter(dish => !dish.planned))
-    const days = await Promise.all(Object.entries(this.local.dayMenus).map(async ([date, dishes]) => [
-      date, await syncDishes(dishes.filter(dish => !dish.sample || dish.pinned === true))
-    ]))
+    const { photos, recipes, dayMenus } = sharePhotos.prepare(this.local)
     const { personalMenuName, fridgeName, recipesName } = this.local
-    return rooms.createRoom({ hostName, name: name || personalMenuName, fridgeName, recipesName, accountMenu: true, recipes, dayMenus: Object.fromEntries(days) })
+    const room = await rooms.createRoom({ hostName, name: name || personalMenuName, fridgeName, recipesName, accountMenu: true, recipes, dayMenus })
+    this.sharePhotos = { key: sharePhotos.keyOf(room), photos }
+    return room
   },
+
+  syncSharePhotos: sharePhotos.sync,
 
   async fetchSavedMenus() {
     if (!this.data.signedIn || this.menuCatalogLoading) return
@@ -1919,6 +1920,7 @@ Page({
     const savedRooms = [{ code, name, owned, canEdit }, ...this.data.savedRooms.filter(item => item.code !== code)]
     const nickname = this.data.nickname.trim() || room.members.find(member => member.id === room.selfId)?.name || ''
     const roomState = { roomCode: room.code, savedRooms, nickname, usePersonalMenu: false }
+    if (this.sharePhotos) roomState.sharePhotoRoom = this.sharePhotos.key
     if (this.saveLocal(roomState)) this.setData({ savedRooms, nickname, nicknameSaved: Boolean(nickname) })
   },
 
@@ -1954,6 +1956,7 @@ Page({
         members: room.members.map((member, idx) => ({ ...member, canEdit: idx === 0 || member.canEdit !== false, initial: Array.from(member.name)[0] || '友' }))
       },
       ...this.menuNames(room),
+      ...(switching ? sharePhotos.bind(this, room) : {}),
       roomMessage: '',
       ...(switching ? { basketScope: 'menu', swipeOpen: '' } : {})
     })
@@ -2013,10 +2016,11 @@ Page({
   },
 
   clearActiveRoom() {
+    this.sharePhotos = null
     this.roomVersion += 1
     const switching = Boolean(this.data.room)
     if (switching) this.skippedIngredients.clear()
-    this.setData({ room: null, ...this.menuNames(null), invite: '', roomMessage: '', menuSheet: false, renameSheet: false, basketScope: 'menu', swipeOpen: '' })
+    this.setData({ ...sharePhotos.empty, room: null, ...this.menuNames(null), invite: '', roomMessage: '', menuSheet: false, renameSheet: false, basketScope: 'menu', swipeOpen: '' })
     if (switching) this.resetFridge()
     this.applyDishes(this.activeMenuDishes())
   },

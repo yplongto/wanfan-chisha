@@ -386,7 +386,7 @@
     <view class="collab-plan-head">
       <view class="collab-plan-title-wrap">
         <text class="collab-plan-title">邀请好友共同编辑菜单</text>
-        <text class="collab-plan-sub">邀请好友一起规划晚饭，每个人都可以添加自己的想法！</text>
+        <text class="collab-plan-sub">好友可共同编辑各日期的菜单和拿手菜。</text>
       </view>
       <button class="collab-plan-close" bindtap="closeCollabSheets" aria-label="关闭">×</button>
     </view>
@@ -428,12 +428,16 @@
 
       <view wx:if="{{roomMessage}}" class="message" aria-role="status">{{roomMessage}}</view>
 
+      <view wx:if="{{room && sharePhotoNotice}}" class="share-photo-row">
+        <text aria-role="status">{{sharePhotoNotice}}</text>
+        <button wx:if="{{sharePhotoPending}}" class="text-button share-photo-sync" bindtap="syncSharePhotos" loading="{{sharePhotoBusy}}" disabled="{{sharePhotoBusy || roomBusy}}">{{sharePhotoBusy ? '同步中' : '同步照片'}}</button>
+      </view>
       <view class="collab-plan-actions">
         <button class="collab-plan-btn collab-plan-btn-copy" bindtap="copyInviteLinkAction" loading="{{roomBusy}}" disabled="{{roomBusy}}">
           <text class="collab-btn-ico" aria-hidden="true">🔗</text>
-          <text>复制链接</text>
+          <text>{{!room && !roomBusy ? '重试邀请' : '复制链接'}}</text>
         </button>
-        <button class="collab-plan-btn collab-plan-btn-wechat" open-type="share" data-invite="{{true}}" disabled="{{roomBusy}}">
+        <button class="collab-plan-btn collab-plan-btn-wechat" open-type="share" data-invite="{{true}}" disabled="{{roomBusy || !room || !room.code}}">
           <text class="collab-btn-ico" aria-hidden="true">💬</text>
           <text>微信好友</text>
         </button>

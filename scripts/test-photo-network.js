@@ -94,3 +94,16 @@ test('if local compression stalls the original is saved and its late copy remove
   assert.deepEqual(removed, ['wxfile://tmp_late.jpg'])
   assert.deepEqual(requests, [])
 })
+
+test('shared album photo on a virtual local host uses one compact request without cutout', async t => {
+  const { requests, removed } = camera(t, { 'wxfile://tmp_800': 115000, 'wxfile://tmp_640': 70000 })
+  assert.equal(await media.preparePhotoForSync('http://usr/photo.jpg', true, { removeBg: false }), ref)
+  assert.equal(requests.length, 1)
+  assert.equal(requests[0].data.data_base64.length, 70000)
+  assert.equal(requests[0].data.remove_bg, undefined)
+  assert.deepEqual(removed, ['wxfile://tmp_800', 'wxfile://tmp_640'])
+  for (const existing of [ref, 'https://example.org/photo.jpg', 'cloud://env/img', '/assets/example.jpg']) {
+    assert.equal(await media.preparePhotoForSync(existing, true), existing)
+  }
+  assert.equal(requests.length, 1)
+})

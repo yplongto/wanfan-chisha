@@ -18,7 +18,7 @@ const keywords = Object.entries({
   ribs: '排骨 肋排 小排',
   bone_meat: '猪蹄 筒骨 大骨 羊排',
   steak: '牛排',
-  beef: '牛肉 牛腩 肥牛 牛腱 羊肉',
+  beef: '牛肉 牛肋条 牛里脊 牛腩 肥牛 牛腱 羊肉',
   drumstick: '鸡腿 鸭腿',
   chicken: '鸡翅 鸡胸 鸡肉 鸭肉 鸡爪',
   sausage: '香肠 火腿 烤肠 热狗',
@@ -75,7 +75,7 @@ const keywords = Object.entries({
   yogurt: '酸奶',
   cheese: '奶酪 芝士',
   butter: '黄油 奶油',
-  milk_box: '盒装奶 豆浆 饮料 咖啡 可乐 雪碧 果汁 茶饮料 矿泉水 啤酒',
+  milk_box: '盒装奶 豆浆 饮料 咖啡 可乐 雪碧 果汁 茶饮料 矿泉水 气泡水 苏打水 啤酒',
   milk: '牛奶 炼乳',
   green_apple: '青苹果',
   apple: '苹果 水果',
@@ -255,7 +255,7 @@ async function uploadPhoto(photo, removeBg, maxSize, deadline, { views, current 
   let useWidth = true
   // The cutout is at most 640 px. Keep the separate OCR view sharp and
   // prefer a single gateway request for the cover instead of 2–4 chunks.
-  const sizes = removeBg ? [[680, 74], [620, 68]] : [[960, 82], [800, 74], [680, 64]]
+  const sizes = removeBg ? [[680, 74], [620, 68]] : [[800, 76], [640, 68], [512, 60]]
   // The original-frame OCR JPEG is already sized for one gateway request.
   const full = views && (await views)?.[0]
   if (full && full.length <= singleLimit) keepSmaller(full)
@@ -267,7 +267,7 @@ async function uploadPhoto(photo, removeBg, maxSize, deadline, { views, current 
         return compress()
       }) : compress())
       try {
-        if (keepSmaller(read(tempFilePath)) && (!removeBg || data_base64.length <= singleLimit)) break
+        if (keepSmaller(read(tempFilePath)) && data_base64.length <= singleLimit) break
       } finally {
         if (tempFilePath !== photo) removeTempFile(tempFilePath)
       }
@@ -310,7 +310,9 @@ async function uploadPhoto(photo, removeBg, maxSize, deadline, { views, current 
 async function preparePhotoForSync(photo, remoteEnabled, options = {}) {
   const { removeBg = true } = options
   if (!photo) return ''
-  if (!remoteEnabled || !api.isConfigured() || (!isTempFile(photo) && /^(?:\/assets\/|collab-media:\/\/|cloud:\/\/|https?:\/\/)/.test(photo))) return photo
+  // DevTools and some devices expose persisted local files as virtual HTTP hosts.
+  const local = isTempFile(photo) || /^https?:\/\/(?:usr|store)\//.test(photo)
+  if (!remoteEnabled || !api.isConfigured() || (!local && /^(?:\/assets\/|collab-media:\/\/|cloud:\/\/|https?:\/\/)/.test(photo))) return photo
   try {
     const deadline = Date.now() + 8000
     return await uploadPhoto(photo, removeBg, 520 * 1024, deadline, options).catch(error => {

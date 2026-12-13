@@ -222,9 +222,7 @@ const plannerControls = {
   },
 
   planNormally() {
-    this.recommendStep = (this.recommendStep || 0) + 1
-    const seed = `${Date.now().toString(36)}-${this.recommendStep}-${Math.random().toString(36).slice(2, 6)}`
-    return this.planForMenu({ recipeSource: 'hz', seed })
+    return this.planForMenu({ recipeSource: 'hz' })
   },
 
   planFromFridge() {
@@ -237,10 +235,10 @@ const plannerControls = {
       const title = this.data.fridgeItems.length ? '请先检查库存，或放入新食材。' : '冰箱还没记录食材，先放几样吧。'
       return wx.showToast({ title, icon: 'none' })
     }
-    return this.planForMenu({ ...fridge, fridgeOnly: true, recipeSource: 'all' }, '库存里暂时凑不出符合条件的菜。')
+    return this.planForMenu({ ...fridge, fridgeMenu: true, recipeSource: 'all' }, '库存里暂时凑不出符合条件的菜。')
   },
 
-  planForMenu(overrides, emptyMessage) {
+  async planForMenu(overrides, emptyMessage) {
     if (!this.requireMenuEditor()) return
     const room = this.currentMenuRoom()
     const dishes = this.activeMenuDishes()
@@ -249,17 +247,22 @@ const plannerControls = {
       : !dish.sample && !dish.planned))
     const currentPlanned = dishes.filter(dish => dish.planned && dish.pinned !== true).map(dish => dish.title)
     const recent = Array.isArray(this.recentRecommended) ? this.recentRecommended : []
+    this.recommendStep = (this.recommendStep || 0) + 1
     const options = {
       ...this.data.planOptions, ...overrides, mode: 'daily',
-      pinnedTitles: dishes.filter(dish => dish.pinned === true).map(dish => dish.title),
+      seed: `${Date.now().toString(36)}-${this.recommendStep}`,
+      kept,
+      pinnedTitles: kept.filter(dish => overrides.fridgeMenu || dish.pinned === true).map(dish => dish.title),
       excludedTitles: kept.map(dish => dish.title),
-      previousTitles: [...new Set([...currentPlanned, ...recent])]
+      previousTitles: overrides.fridgeMenu ? currentPlanned : [...currentPlanned, ...recent],
+      recent
     }
     const picked = generatePlan(options)[0]?.dishes
-    if (picked?.length) {
+    const saved = await this.applyMenuPlan(picked, emptyMessage)
+    if (saved) {
       this.recentRecommended = [...recent, ...picked.map(d => d.title)].slice(-30)
     }
-    return this.applyMenuPlan(picked, emptyMessage)
+    return saved
   },
 
   usePlanDay() {

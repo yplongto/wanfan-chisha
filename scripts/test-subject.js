@@ -210,6 +210,88 @@ test('a close crop can corroborate a cat without trusting an uncertain canine vo
   assert.equal(predictions.length,0)
 })
 
+// Synthetic silhouettes keep the regression fixtures local and independent
+// of image decoding, framing and orientation.
+function redFruit(centres, flat = false, hole = false) {
+  return rgba((x, y) => {
+    for (const [cx, cy, r] of centres) {
+      const u = (x - cx) / r, v = (y - cy) / r
+      if (u * u + v * v > 1) continue
+      const d = Math.hypot(u - .14, v + .16)
+      if (d < .10) return [45, 32, 20, hole ? 0 : 255]
+      const red = flat ? 180 : 180 + 40 * u - 85 * Math.max(0, 1 - d * 2)
+      return [red, red * .48, 25, 255]
+    }
+    return [236, 236, 236, 255]
+  })
+}
+
+function bunch({ tips = 4, seams = true, shaded = true } = {}) {
+  return rgba((x, y) => {
+    // Horizontal bunch, dark stalk at one end and spaced tips at the other.
+    if (Math.hypot(x - 25, y - 89) < 9) return [52, 38, 24, 255]
+    const f = (x - 25) / 100
+    for (let i = 0; i < 4; i++) {
+      const offset = (i - 1.5) * 21
+      const distance = Math.abs(y - 89 - offset * (.35 + .65 * f))
+      if (i < tips && x > 122 && x <= 127 && distance < 3) return [40, 29, 15, 255]
+      if (f < 0 || f > .97 || distance > (seams ? 7 : 12)) continue
+      const red = shaded ? 150 + 85 * f : 210
+      return [red, red * .83, 14, 255]
+    }
+    if (f > 0 && f < .97 && Math.abs(y - 89) < 40 * f) return [100, 76, 62, 255]
+    return [230, 230, 230, 255]
+  })
+}
+
+test('repeated dimpled fruit and a shaded bunch skip both model and recrop', async () => {
+  for (const [pixels, name] of [
+    [redFruit([[38, 91, 26], [102, 71, 30]]), '苹果'],
+    [redFruit([[102, 40, 23], [102, 88, 24]]), '苹果'],
+    [bunch(), '香蕉'], [bunch({ tips: 3 }), '香蕉']
+  ]) {
+    const draws = useCanvas(pixels, [])
+    const item = await read('local')
+    assert.equal(item?.name, name)
+    assert.equal(item.kind, '食物')
+    assert.equal(calls, 0)
+    assert.equal(draws.length, 1)
+  }
+})
+
+test('partial fruit structure needs model support and cannot override a pet or household item', async () => {
+  const single = redFruit([[88, 80, 37]])
+  const partial = bunch({ tips: 2 })
+  for (const [pixels, vote, name] of [
+    [single, { 932: .42, 949: .06 }, '苹果'],
+    [partial, { 955: .24, 941: .16 }, '香蕉'],
+    [single, { 509: .82 }, '键盘'], [partial, { 282: .76 }, '猫']
+  ]) {
+    useCanvas(pixels, [scores(vote)])
+    const item = await read('local')
+    assert.ok(item?.name.includes(name))
+    assert.deepEqual(item, describe(scores(vote), pixels))
+    assert.equal(calls, 1)
+  }
+  useCanvas(single, [scores({}), scores({})])
+  assert.equal(await read('local'), null)
+  assert.equal(calls, 2)
+})
+
+test('solid colors, flat disks, holes and stripes do not supply fruit evidence', async () => {
+  const pair = [[38, 91, 26], [102, 71, 30]]
+  for (const pixels of [
+    rgba(() => [240, 190, 12, 255]), rgba(() => [200, 75, 32, 255]),
+    redFruit(pair, true), redFruit(pair, false, true),
+    bunch({ tips: 0 }), bunch({ seams: false }), bunch({ shaded: false })
+  ]) {
+    useCanvas(pixels, [scores({ 955: .24 }), scores({ 949: .20 })])
+    assert.equal(await read('local'), null)
+    assert.equal(calls, 2)
+    assert.equal(describe(scores({ 932: .58, 949: .06 }), pixels).name, '贝果')
+  }
+})
+
 test('batched MobileNet convolutions preserve reference scores on a synthetic gradient', () => {
   global.wx = { base64ToArrayBuffer: data => Uint8Array.from(Buffer.from(data, 'base64')).buffer }
   const prediction = infer(rgba((x, y) => [x, y, 255 - x, x + y]))
@@ -218,4 +300,16 @@ test('batched MobileNet convolutions preserve reference scores on a synthetic gr
   for (const [id, probability] of [[150, .08461352049], [979, .03035294980], [60, .02264591122]]) {
     assert.ok(Math.abs(prediction[id] - probability) < 1e-9, `ImageNet slot ${id}`)
   }
+})
+
+test('cooperative inference returns control and keeps simultaneous workspaces independent', async t => {
+  global.wx = { base64ToArrayBuffer: data => Uint8Array.from(Buffer.from(data, 'base64')).buffer }
+  const a = infer(cylinder), b = infer(gold)
+  // Advance only the slice clock. No wall-time assumptions about the host.
+  let ms = 0
+  t.mock.method(Date, 'now', () => ++ms)
+  const first = infer(cylinder, true)
+  const second = infer(gold, true)
+  assert.equal(typeof first.then, 'function')
+  assert.deepEqual(await Promise.all([first, second]), [a, b])
 })

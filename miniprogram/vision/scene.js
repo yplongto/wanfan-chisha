@@ -1,4 +1,5 @@
 const { infer } = require('./mobile')
+const { fruitEvidence } = require('./fruit')
 
 const SIZE = 160
 const FRAME = [0, 0, SIZE, SIZE]
@@ -178,9 +179,25 @@ function result(winner, looks) {
   return { name, kind, tip }
 }
 
+function confirmFruit(fruit, view) {
+  if (!fruit || !view) return null
+  const apple = fruit.name === '苹果'
+  const id = apple ? 949 : 955
+  // Partial structure needs a matching model vote. A shaded stem cavity
+  // can also explain a bagel or pretzel prediction on a single apple.
+  const pastry = apple && (view.top === 932 || view.top === 933)
+  if ((view.top === id && view.peak >= .18) ||
+      (pastry && (fruit.strong || (view.peak < .65 && view.scores[id] >= .025)))) {
+    return result({ name: fruit.name, kind: FOOD }, view.looks)
+  }
+  return null
+}
+
 function describe(scores, pixels) {
-  const looks = appearance(pixels, alphaBounds(pixels, FRAME))
-  return result(classify(scores, looks).winner, looks)
+  const outline = alphaBounds(pixels, FRAME)
+  const view = classify(scores, appearance(pixels, outline))
+  const fruit = fruitEvidence(pixels, SIZE, outline.area)
+  return confirmFruit(fruit, view) || result(view.winner, view.looks)
 }
 
 function draw(ctx, image, [x, y, w, h]) {
@@ -200,7 +217,7 @@ function draw(ctx, image, [x, y, w, h]) {
   return { pixels, frame }
 }
 
-function inspect(view, grayBackground = false) {
+async function inspect(view, grayBackground = false) {
   const outline = alphaBounds(view.pixels, view.frame)
   if (outline.area < 30) return null
   let input = view.pixels
@@ -212,7 +229,7 @@ function inspect(view, grayBackground = false) {
       input[i + 3] = 255
     }
   }
-  return classify(infer(input), appearance(view.pixels, outline))
+  return classify(await infer(input, true), appearance(view.pixels, outline))
 }
 
 function square(x, y, side) {
@@ -281,6 +298,8 @@ async function read(path) {
     const overview = draw(ctx, image, [0, 0, width, height])
     const outline = alphaBounds(overview.pixels, overview.frame)
     if (outline.area < 30) return null
+    const fruit = fruitEvidence(overview.pixels, SIZE, outline.area)
+    if (fruit?.strong) return result({ name: fruit.name, kind: FOOD }, {})
 
     const short = Math.min(width, height), long = Math.max(width, height)
     let primary, secondary
@@ -300,14 +319,16 @@ async function read(path) {
       primary = draw(ctx, image, square(width / 2, height / 2, short * .94))
       secondary = square(width / 2, height / 2, short * .80)
     }
-    const first = inspect(primary)
+    const first = await inspect(primary)
+    const confirmed = confirmFruit(fruit, first)
+    if (confirmed) return confirmed
     const initial = first && first.winner
     const confident = initial && (initial.ids === keyboards ? initial.sum >= .60 : initial.best >= .62)
     if (confident && first.top !== JACKFRUIT && initial.ids !== vessels && initial.ids !== bottles) {
       return result(initial, first.looks)
     }
     // A tighter crop on gray checks that the white matte did not drive the label.
-    const second = inspect(draw(ctx, image, secondary), outline.masked)
+    const second = await inspect(draw(ctx, image, secondary), outline.masked)
     let selected = crossCheck(first, second)
     // A broad silhouette can be ambiguous between cats and dogs. Use a
     // detail view only if one of the other views already supports a cat.
@@ -317,7 +338,7 @@ async function read(path) {
       const [sx, sy, sw] = secondary
       const box = outline.masked ? square(sx + sw / 2, sy + sw / 2, sw * .93)
         : square(width / 2, height / 2, long * .96)
-      const close = inspect(draw(ctx, image, box), true)
+      const close = await inspect(draw(ctx, image, box), true)
       if (close?.winner?.ids === cats && close.winner.sum >= .26) selected = close
     }
     return selected ? result(selected.winner, selected.looks) : null

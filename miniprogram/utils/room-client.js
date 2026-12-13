@@ -1,5 +1,5 @@
 const api = require('./backend-client')
-const { matchIngredientMediaRef } = require('./media-sync')
+const { matchIngredientMediaRef, isMediaRef } = require('./media-sync')
 const { currentWeek } = require('./menu-calendar')
 const LOCAL_ROOMS_KEY = 'wanfan_local_collab_rooms_v1'
 const LOCAL_FRIDGES_KEY = 'wanfan_local_collab_fridges_v1'
@@ -380,23 +380,66 @@ function isRemoteEnabled() {
   return isCloudEnabled() || api.isConfigured()
 }
 
+// Both room services accept these fields. Never send hydrated previews or local paths.
+function sharedPhoto({ photoRef, photo }) {
+  for (const value of [photoRef, photo]) {
+    if (isMediaRef(value)) return value
+    if (typeof value === 'string' && value.length <= 4096 &&
+      /^(?:cloud:\/\/|\/assets\/|https:\/\/[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}(?::\d+)?\/)[^\s\\]+$/.test(value)) return value
+  }
+}
+
+const fields = (item, keys) => Object.fromEntries(keys.split(' ')
+  .filter(key => ['string', 'number', 'boolean'].includes(typeof item[key])).map(key => [key, item[key]]))
+const ingredient = item => ({ ...fields(item, 'name amount unit'), ...(item.amount === null ? { amount: null } : {}) })
+function sharedDish(dish) {
+  const photo = sharedPhoto(dish)
+  return {
+    ...fields(dish, 'id title notes remark backendRecipeId pinned planned version'),
+    ...(photo ? { photo } : {}),
+    ingredients: (dish.ingredients || []).map(ingredient),
+    ...(dish.steps ? { steps: dish.steps.map(step => fields(step, 'text phase minutes timer')) } : {})
+  }
+}
+
+function fridgeEntry(item) {
+  const photo = sharedPhoto(item)
+  return { ...ingredient(item), ...fields(item, 'storedDate remark'), ...(photo ? { photo } : {}) }
+}
+
+function roomPayload(action, data) {
+  const payload = action === 'create' || action === 'createMenu'
+    ? fields(data, 'hostName name fridgeName recipesName accountMenu') : { ...data }
+  if (data.recipes) payload.recipes = data.recipes.map(sharedDish)
+  if (data.dayMenus) payload.dayMenus = Object.fromEntries(Object.entries(data.dayMenus)
+    .map(([date, list]) => [date, list.map(sharedDish)]))
+  if (data.dish) payload.dish = sharedDish(data.dish)
+  if (data.dishes && !data.accountMenu) payload.dishes = data.dishes.map(sharedDish)
+  if (data.code) delete payload.seed
+  else if (data.seed) payload.seed = data.seed.map(fridgeEntry)
+  if (data.added) payload.added = data.added.map(fridgeEntry)
+  if (data.updated) payload.updated = { originalName: data.updated.originalName, item: fridgeEntry(data.updated.item) }
+  return payload
+}
+
 async function callRoom(action, data) {
+  const cloud = isCloudEnabled()
+  if (!cloud && !api.isConfigured()) return callLocalRoom(action, data)
+  const payload = { ...roomPayload(action, data), action }
   let result
-  if (isCloudEnabled()) {
+  if (cloud) {
     try {
-      const response = await wx.cloud.callFunction({ name: 'menuRoom', data: { ...data, action } })
+      const response = await wx.cloud.callFunction({ name: 'menuRoom', data: payload })
       result = response?.result
     } catch (_) {
       throw makeRoomError('ROOM_UNAVAILABLE', '暂时无法连接共享菜单，请稍后重试。')
     }
-  } else if (api.isConfigured()) {
+  } else {
     try {
-      result = await api.collabRoom({ ...data, action })
+      result = await api.collabRoom(payload)
     } catch (error) {
       throw makeRoomError('ROOM_UNAVAILABLE', error?.message || '暂时无法连接共享菜单，请稍后重试。')
     }
-  } else {
-    return callLocalRoom(action, data)
   }
 
   if (!result || !('room' in result) || result.error) {
@@ -412,6 +455,7 @@ module.exports = {
   extractInviteCode,
   isCloudEnabled,
   isRemoteEnabled,
+  sharedDish,
   createRoom: data => callRoom('create', data),
   createMenu: data => callRoom('createMenu', data),
   listMenus: () => callRoom('listMenus', {}),
