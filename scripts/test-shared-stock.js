@@ -8,6 +8,7 @@ const rooms = require('../miniprogram/utils/room-client')
 const api = require('../miniprogram/utils/backend-client')
 const review = require('../miniprogram/utils/photo-review')
 const media = require('../miniprogram/utils/media-sync')
+const { currentWeek } = require('../miniprogram/utils/menu-calendar')
 let page
 global.Page = definition => { page = definition }
 require('../miniprogram/pages/index/index')
@@ -33,6 +34,188 @@ test('only Settings has rename actions and camera automatically uploads', () => 
   assert.match(template('index'), /自动上传并抠图/)
   assert.match(template('settings'), /renameTargets.*bindtap="openRenameSheet"/)
   assert.deepEqual([...page.data.renameTargets].sort(), ['fridge', 'menu', 'recipes'])
+})
+
+const savedMenu = { code: 'ABCDEFGH', name: '旧共享菜单', owned: false }
+const missingMenuMessage = '没有找到这个共享菜单，请确认邀请码。'
+
+function savedMenuPage(t, local, availableRoom) {
+  const storage = new Map([['dinner-menu-v1', { onboarded: true, dishes: [], dayMenus: {}, savedRooms: [savedMenu], ...local }]])
+  const modals = []
+  global.getApp = () => ({ globalData: { cloudReady: true } })
+  global.wx = {
+    showToast() {}, pageScrollTo() {}, showModal: options => modals.push(options),
+    getStorageSync: key => structuredClone(storage.get(key)),
+    setStorageSync: (key, value) => storage.set(key, structuredClone(value)),
+    removeStorageSync: key => storage.delete(key)
+  }
+  t.after(() => { delete global.wx; delete global.getApp })
+  t.mock.method(rooms, 'getRoom', async code => {
+    if (availableRoom && code === availableRoom.code) return availableRoom
+    throw Object.assign(new Error(missingMenuMessage), { code: 'ROOM_NOT_FOUND' })
+  })
+  const p = {
+    ...page, data: structuredClone(page.data),
+    setData(changes) { Object.assign(this.data, changes) },
+    refreshPlan() {}, probeBackendHealth() {}, syncBackendMarket() {}, loadShoppingOffers() {}
+  }
+  return { p, storage, modals }
+}
+
+test('removing a missing menu after member startup restores the default menu and editable fridge', async t => {
+  const { p, storage } = savedMenuPage(t, { roomCode: savedMenu.code, personalMenuName: '我的晚餐' })
+  const restore = t.mock.method(p, 'restoreRoom')
+  const refresh = t.mock.method(p, 'refreshFridge')
+  let fridgeAvailable = false
+  t.mock.method(rooms, 'getFridge', async ({ code }) => {
+    assert.equal(code, undefined)
+    if (!fridgeAvailable) throw new Error('同步中断')
+    return { items: [{ name: '牛奶', storedDate: p.data.todayKey }], revision: 1 }
+  })
+  p.onLoad()
+  await restore.mock.calls[0].result
+  await refresh.mock.calls[0].result
+  assert.equal(p.data.roomOffline, 'ROOM_NOT_FOUND')
+  assert.equal(p.data.pendingRoomCode, savedMenu.code)
+  assert.equal(p.data.canRecoverRoom, false)
+  assert.equal(p.data.fridgeItems.length, 0)
+  p.switchTab({ currentTarget: { dataset: { tab: 'fridge' } } })
+
+  fridgeAvailable = true
+  p.removeUnavailableRoom()
+  await refresh.mock.calls.at(-1).result
+  assert.equal(p.data.roomOffline, '')
+  assert.equal(p.data.pendingRoomCode, '')
+  assert.equal(p.data.displayMenuName, '我的晚餐')
+  assert.equal(p.data.tab, 'fridge')
+  assert.deepEqual(p.data.extraRooms, [])
+  assert.equal(storage.get(p.storageKey).roomCode, '')
+  assert.deepEqual(storage.get(p.storageKey).savedRooms, [])
+  assert.deepEqual(p.data.fridgeItems.map(item => item.name), ['牛奶'])
+  assert.equal(p.canEditFridge(), true)
+  p.openTabAdd()
+  assert.equal(p.data.editor, true)
+  assert.equal(p.data.editorTarget, 'fridge')
+  const index = readFileSync(join(__dirname, '../miniprogram/pages/index/index.wxml'), 'utf8')
+  const fridge = readFileSync(join(__dirname, '../miniprogram/pages/index/fridge.wxml'), 'utf8')
+  assert.match(index, /bindtap="removeUnavailableRoom"[^>]*>移除失效菜单/)
+  assert.match(fridge, /roomOffline && !fridgeItems.length/)
+})
+
+test('the menu switcher keeps a missing entry on cancel and removes it on confirmation', async t => {
+  const { p, storage, modals } = savedMenuPage(t, {})
+  const restore = t.mock.method(p, 'restoreRoom')
+  t.mock.method(rooms, 'getOwnedMenu', async () => null)
+  t.mock.method(rooms, 'getFridge', async () => ({ items: [], revision: 1 }))
+  t.mock.method(rooms, 'listMenus', async () => [savedMenu])
+  p.onLoad()
+  await restore.mock.calls[0].result
+  p.openMenuSwitcher()
+  assert.equal(p.data.menuSheet, true)
+  const event = { currentTarget: { dataset: { code: savedMenu.code } } }
+  await p.openSavedRoom(event)
+  assert.equal(p.data.roomMessage, missingMenuMessage)
+  assert.equal(modals[0].content, '该共享菜单已失效或已重置，是否从菜单列表移除？')
+  modals[0].success({ confirm: false })
+  assert.deepEqual(p.data.extraRooms, [savedMenu])
+  assert.deepEqual(storage.get(p.storageKey).savedRooms, [savedMenu])
+  assert.equal(p.data.roomOffline, '')
+
+  await p.openSavedRoom(event)
+  modals[1].success({ confirm: true })
+  assert.deepEqual(p.data.extraRooms, [])
+  assert.deepEqual(storage.get(p.storageKey).savedRooms, [])
+  assert.equal(p.data.roomMessage, '')
+  assert.equal(p.data.menuSheet, true)
+})
+
+test('a missing default room with an owner backup keeps the recovery action', async t => {
+  const owner = { id: 'owner', name: '甲' }
+  const room = {
+    ...savedMenu, owned: true, accountMenu: true, independent: false,
+    ownerId: owner.id, selfId: owner.id, members: [owner], dishes: [], recipes: [], dayMenus: {}, revision: 1
+  }
+  const { p, storage, modals } = savedMenuPage(t, { roomCode: room.code, accountCode: room.code, savedRooms: [room] })
+  const fridge = { items: [], revision: 1 }
+  storage.set('dinner-shared-owner-v1', { room, fridge })
+  t.mock.method(rooms, 'getFridge', async () => fridge)
+  t.mock.method(rooms, 'getOwnedMenu', async () => room)
+  const restore = t.mock.method(p, 'restoreRoom')
+  p.onLoad()
+  await restore.mock.calls[0].result
+  assert.equal(p.data.roomOffline, 'ROOM_NOT_FOUND')
+  assert.equal(p.data.canRecoverRoom, true)
+
+  p.removeUnavailableRoom()
+  await p.openSavedRoom({ currentTarget: { dataset: { code: room.code } } })
+  assert.equal(modals.length, 0)
+  assert.equal(p.data.canRecoverRoom, true)
+  const recovery = p.recoverSharedRoom()
+  assert.equal(modals[0].confirmText, '恢复共享')
+  modals[0].success({ confirm: true })
+  await recovery
+  assert.equal(p.data.roomOffline, '')
+  assert.equal(p.data.room.code, room.code)
+  assert.equal(p.data.room.owned, true)
+})
+
+test('the owner can switch from an independent menu to a missing default menu and recover its stock', async t => {
+  const owner = { id: 'owner', name: '甲' }
+  const { todayKey: day } = currentWeek()
+  const dish = { id: 'dinner', title: '蒸蛋' }
+  const room = {
+    ...savedMenu, name: '默认主菜单', owned: true, accountMenu: true, independent: false,
+    ownerId: owner.id, selfId: owner.id, members: [owner], dishes: [], dayMenus: { [day]: [dish] }, revision: 1
+  }
+  const independent = {
+    ...room, code: 'BCDEFGHJ', name: '独立菜单', accountMenu: false, independent: true,
+    dishes: [{ id: 'other', title: '炒饭' }], dayMenus: {}
+  }
+  const item = { name: '鸡蛋', amount: 3, unit: '个', storedDate: day, remark: '晚餐' }
+  const { p, storage, modals } = savedMenuPage(t, {
+    roomCode: independent.code, accountCode: room.code, savedRooms: [room, independent]
+  }, independent)
+  storage.set('dinner-shared-owner-v1', { room, fridge: { items: [item], revision: 2 } })
+  t.mock.method(rooms, 'listMenus', async () => [independent])
+  t.mock.method(rooms, 'getFridge', async () => ({ items: [], revision: 0 }))
+  t.mock.method(rooms, 'getOwnedMenu', async () => null)
+  const newOwner = { ...owner, id: 'restored-owner' }
+  t.mock.method(rooms, 'createRoom', async ({ name, accountMenu, dayMenus }) => ({
+    ...room, name, accountMenu, dayMenus, ownerId: newOwner.id, selfId: newOwner.id, members: [newOwner]
+  }))
+  const restoreStock = t.mock.method(rooms, 'changeFridge', async ({ added }) => ({ items: added, revision: 1 }))
+  const restore = t.mock.method(p, 'restoreRoom')
+  const fetchMenus = t.mock.method(p, 'fetchSavedMenus')
+  p.onLoad()
+  await restore.mock.calls[0].result
+  assert.equal(p.data.room.code, independent.code)
+  assert.equal(p.data.canRecoverRoom, false)
+  assert.deepEqual(p.data.dishes.map(dish => dish.title), ['炒饭'])
+
+  p.openMenuSwitcher()
+  await fetchMenus.mock.calls[0].result
+  assert.equal(p.data.menuSheet, true)
+  assert.equal(p.data.mainRoom.code, room.code)
+  await p.openPersonalMenu()
+  assert.equal(p.data.menuSheet, false)
+  assert.equal(p.data.room.code, room.code)
+  assert.equal(p.data.roomOffline, 'ROOM_NOT_FOUND')
+  assert.equal(p.data.canRecoverRoom, true)
+  assert.deepEqual(p.data.dishes.map(dish => dish.title), ['蒸蛋'])
+  assert.deepEqual(p.data.fridgeItems.map(item => item.name), ['鸡蛋'])
+  assert.equal(modals.length, 0)
+
+  const recovery = p.recoverSharedRoom()
+  assert.equal(modals[0].confirmText, '恢复共享')
+  modals[0].success({ confirm: true })
+  await recovery
+  assert.equal(p.data.roomOffline, '')
+  assert.equal(p.data.canRecoverRoom, false)
+  assert.equal(p.data.room.selfId, newOwner.id)
+  assert.deepEqual(p.data.dishes.map(dish => dish.title), ['蒸蛋'])
+  assert.deepEqual(p.data.fridgeItems.map(item => item.name), ['鸡蛋'])
+  assert.deepEqual(restoreStock.mock.calls[0].arguments, [{ code: room.code, added: [item], initializeOnly: true }])
+  assert.equal(p.canEditFridge(), true)
 })
 
 // Use the real action handler and temporary SQLite files. No application DB or network.
@@ -331,7 +514,7 @@ test('default, legacy and intentionally same-name menus have one stable switcher
   assert.equal(catalog.mainRoom.code, main.code)
   assert.deepEqual(catalog.extraRooms, [legacy, extra, joined, oldShared])
   const template = name => readFileSync(join(__dirname, '../miniprogram/pages/index', name + '.wxml'), 'utf8')
-  assert.equal(page.data.buildLabel, 'v2.2.4')
+  assert.equal(page.data.buildLabel, 'v2.2.5')
   assert.match(template('index'), /wx:for="{{extraRooms}}"/)
   assert.doesNotMatch(template('index'), /wx:for="{{savedRooms}}"/)
   assert.match(template('index'), /mainRoom.memberCount > 1/)

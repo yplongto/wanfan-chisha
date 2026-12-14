@@ -16,7 +16,7 @@ const { onboardingData, onboardingControls, surveyFromLocal } = require('../../u
 const { fullstackData, fullstackControls } = require('../../utils/fullstack-controls')
 const { searchRecipes, getIngredientInfo } = require('../../utils/planner-recipes')
 
-const BUILD_LABEL = 'v2.2.4'
+const BUILD_LABEL = 'v2.2.5'
 const DISH_SEARCH_QUICK_TERMS = ['红烧', '番茄', '鸡', '牛肉', '豆腐', '汤']
 
 function searchRecommendRecipes(rawQuery) {
@@ -1428,6 +1428,13 @@ Page({
     if (this.data.pendingRoomCode) return this.restoreRoom(this.data.pendingRoomCode)
   },
 
+  removeUnavailableRoom() {
+    const { roomBusy, roomOffline, canRecoverRoom, pendingRoomCode } = this.data
+    if (!roomBusy && roomOffline === 'ROOM_NOT_FOUND' && !canRecoverRoom && pendingRoomCode) {
+      this.forgetSavedMenu(pendingRoomCode)
+    }
+  },
+
   roomFailure(code, error) {
     if (['ROOM_DELETED', 'ROOM_FORBIDDEN'].includes(error.code)) {
       this.forgetSavedMenu(code)
@@ -1439,7 +1446,7 @@ Page({
     this.retryAt = Date.now() + 30000
     this.setData({ roomOffline: offline, pendingRoomCode: code,
       canRecoverRoom: Boolean(copy && offline === 'ROOM_NOT_FOUND') })
-    if (!this.data.room && copy) this.applyRoom(copy.room, copy.fridge, true)
+    if (copy && this.data.room?.code !== code) this.applyRoom(copy.room, copy.fridge, true)
     if (this.data.room) this.setData({ fridgeStatus: 'error' })
   },
 
@@ -1507,9 +1514,12 @@ Page({
       this.syncAccountCode(list)
       const previous = new Map(this.data.savedRooms.map(menu => [menu.code, menu]))
       const menus = list.map(menu => ({ ...previous.get(menu.code), ...menu }))
-      // A temporarily missing room still needs its retry and recovery entry.
+      // Keep retry and recovery entries for rooms missing from the server list.
       const pending = this.data.pendingRoomCode || this.data.room?.code
       if (previous.has(pending) && !menus.some(menu => menu.code === pending)) menus.push(previous.get(pending))
+      const { accountCode } = this.local
+      const defaultMenu = previous.get(accountCode)
+      if (defaultMenu && !menus.some(menu => menu.code === accountCode) && shared.read(accountCode)) menus.push(defaultMenu)
       const catalog = this.menuNames(this.data.room, menus)
       if (JSON.stringify(catalog.savedRooms) !== JSON.stringify(this.data.savedRooms)) {
         this.saveLocal({ savedRooms: catalog.savedRooms })
@@ -1817,14 +1827,14 @@ Page({
 
   forgetSavedMenu(code) {
     const savedRooms = this.data.savedRooms.filter(menu => menu.code !== code)
-    const wasActive = this.data.room?.code === code || this.local.roomCode === code
-    shared.forget(code)
-    this.saveLocal({
+    const wasActive = this.data.room?.code === code || this.data.pendingRoomCode === code || this.local.roomCode === code
+    if (!this.saveLocal({
       savedRooms,
       ...(this.local.accountCode === code ? { accountCode: '', sharePhotoRoom: '' } : {}),
       ...(wasActive ? { roomCode: '', usePersonalMenu: true } : {})
-    })
-    this.setData(this.menuNames(this.data.room, savedRooms))
+    })) return
+    shared.forget(code)
+    this.setData({ ...this.menuNames(this.data.room, savedRooms), roomMessage: '' })
     if (wasActive) this.clearActiveRoom()
     if (wasActive && this.data.mainRoom && !this.data.roomBusy) this.restoreRoom(this.data.mainRoom.code)
   },
@@ -1851,7 +1861,7 @@ Page({
     this.setData({ ...this.menuNames(this.data.room, savedRooms), nickname, nicknameSaved: Boolean(nickname) })
   },
 
-  async enterRoom(action) {
+  async enterRoom(action, { throwOnError = false } = {}) {
     this.roomVersion += 1
     this.setData({ roomBusy: true, roomMessage: '' })
     try {
@@ -1862,6 +1872,7 @@ Page({
       return true
     } catch (error) {
       this.setData({ roomMessage: error.message || '暂时进不了共享菜单，请稍后重试。' })
+      if (throwOnError) throw error
       return false
     } finally {
       this.setData({ roomBusy: false })
@@ -1974,7 +1985,7 @@ Page({
   clearActiveRoom() {
     this.sharePhotos = null
     this.roomVersion += 1
-    const switching = Boolean(this.data.room)
+    const switching = Boolean(this.data.room || this.data.roomOffline)
     if (switching) this.skippedIngredients.clear()
     this.setData({ ...sharePhotos.empty, room: null, roomOffline: '', pendingRoomCode: '', canRecoverRoom: false, ...this.menuNames(null), invite: '', roomMessage: '', menuSheet: false, renameSheet: false, basketScope: 'menu', swipeOpen: '' })
     if (switching) this.resetFridge()
@@ -1984,13 +1995,39 @@ Page({
   async openSavedRoom(event) {
     if (!this.data.signedIn || this.data.roomBusy || this.data.saving || this.data.planSaving || this.data.deletingDish) return
     const { code } = event.currentTarget.dataset
-    if (this.data.room?.code === code && this.data.roomOffline) return this.retryRoom()
-    if (this.data.room?.code === code || await this.enterRoom(() => rooms.getRoom(code))) {
-      if (this.data.tab === 'settings' && this.data.settingsPanel === 'manage') {
-        if (!this.data.room?.accountMenu) this.selectMenuDate(this.data.todayKey)
-        this.closeMenuSwitcher()
-      } else this.openSharedMenu()
+    if (this.data.room?.code === code && this.data.roomOffline) {
+      await this.retryRoom()
+      const { pendingRoomCode, roomOffline, canRecoverRoom } = this.data
+      if (pendingRoomCode === code && roomOffline === 'ROOM_NOT_FOUND' && !canRecoverRoom) this.confirmRemoveSavedMenu(code)
+      return
     }
+    try {
+      if (this.data.room?.code !== code) await this.enterRoom(() => rooms.getRoom(code), { throwOnError: true })
+    } catch (error) {
+      if (error.code !== 'ROOM_NOT_FOUND') return
+      if (this.local.accountCode === code && shared.read(code)) {
+        this.roomFailure(code, error)
+        this.openSharedMenu()
+      } else this.confirmRemoveSavedMenu(code)
+      return
+    }
+    if (this.data.tab === 'settings' && this.data.settingsPanel === 'manage') {
+      if (!this.data.room?.accountMenu) this.selectMenuDate(this.data.todayKey)
+      this.closeMenuSwitcher()
+    } else this.openSharedMenu()
+  },
+
+  confirmRemoveSavedMenu(code) {
+    if (this.local.accountCode === code && shared.read(code)) return
+    const version = this.roomVersion
+    wx.showModal({
+      title: '移除失效菜单？',
+      content: '该共享菜单已失效或已重置，是否从菜单列表移除？',
+      confirmText: '移除',
+      success: ({ confirm }) => {
+        if (confirm && version === this.roomVersion) this.forgetSavedMenu(code)
+      }
+    })
   },
 
   openSharedMenu() {

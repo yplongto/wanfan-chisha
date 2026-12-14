@@ -32,9 +32,10 @@
   </view>
 
   <view wx:if="{{roomOffline && (tab === 'menu' || tab === 'fridge' || tab === 'recipes')}}" class="share-photo-row fridge-room-banner" aria-role="status">
-    <text>{{room ? '共享菜单待同步，暂时只读。' : '上次的共享菜单未连上，入口已保留。'}}</text>
+    <text>{{roomOffline === 'ROOM_NOT_FOUND' && !canRecoverRoom ? '该共享菜单已失效或已重置。' : room ? '共享菜单待同步，暂时只读。' : '上次的共享菜单未连上，入口已保留。'}}</text>
     <button class="text-button share-photo-sync" bindtap="retryRoom" disabled="{{roomBusy}}">重试</button>
     <button wx:if="{{canRecoverRoom}}" class="text-button share-photo-sync" bindtap="recoverSharedRoom" disabled="{{roomBusy}}">恢复共享</button>
+    <button wx:elif="{{roomOffline === 'ROOM_NOT_FOUND'}}" class="text-button share-photo-sync" bindtap="removeUnavailableRoom" disabled="{{roomBusy}}">移除失效菜单</button>
     <button wx:elif="{{!room && !mainRoom}}" class="text-button share-photo-sync" bindtap="openPersonalMenu" disabled="{{roomBusy}}">用个人菜单</button>
   </view>
   <block wx:if="{{tab === 'welcome' || tab === 'survey'}}">

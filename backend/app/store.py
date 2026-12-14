@@ -17,6 +17,7 @@ from uuid import uuid4
 
 from pydantic import ValidationError
 
+from app.db_sync import schedule_sync
 from app.pricing import convert_amount, ingredient_key
 from app.schemas import (
     CookingLog,
@@ -436,7 +437,7 @@ class Store:
                     ON collab_menu_activities(menu_id, id DESC);
                 """
             )
-        with self._menu_transaction():
+        with self._menu_transaction(sync=False):
             columns = {row["name"] for row in self._conn.execute("PRAGMA table_info(custom_recipes)")}
             if "owner_openid" not in columns:
                 self._conn.execute("ALTER TABLE custom_recipes ADD COLUMN owner_openid TEXT NOT NULL DEFAULT ''")
@@ -595,12 +596,20 @@ class Store:
     # ==================== Collaborative Menus ====================
 
     @contextmanager
-    def _menu_transaction(self, *, write: bool = True, join_existing: bool = False) -> Iterator[None]:
+    def _commit(self, *, sync: bool = True) -> Iterator[None]:
+        before = self._conn.total_changes
+        with self._conn:
+            yield
+        if sync and self._conn.total_changes != before:
+            schedule_sync(self.db_path)
+
+    @contextmanager
+    def _menu_transaction(self, *, write: bool = True, join_existing: bool = False, sync: bool = True) -> Iterator[None]:
         with self._lock:
             if join_existing and self._conn.in_transaction:
                 yield
                 return
-            with self._conn:
+            with self._commit(sync=write and sync):
                 self._conn.execute("BEGIN IMMEDIATE" if write else "BEGIN")
                 yield
 
@@ -1011,7 +1020,7 @@ class Store:
         return saved
 
     def delete_price_observation(self, openid: str, obs_id: int) -> bool:
-        with self._lock, self._conn:
+        with self._lock, self._commit():
             result = self._conn.execute("DELETE FROM price_observations WHERE openid = ? AND id = ?", (openid, obs_id))
             return result.rowcount > 0
 
@@ -1268,7 +1277,7 @@ class Store:
         ]
 
     def create_saved_basket(self, openid: str, req: SavedBasketCreate) -> SavedBasketItem:
-        with self._lock, self._conn:
+        with self._lock, self._commit():
             basket = SavedBasketItem(id=uuid4().hex, created_at=_utc_now_iso(), **req.model_dump())
             self._conn.execute(
                 """
@@ -1280,7 +1289,7 @@ class Store:
         return basket
 
     def delete_saved_basket(self, openid: str, basket_id: str) -> bool:
-        with self._lock, self._conn:
+        with self._lock, self._commit():
             result = self._conn.execute("DELETE FROM saved_baskets WHERE openid = ? AND id = ?", (openid, basket_id))
             return result.rowcount > 0
 
@@ -1314,7 +1323,7 @@ class Store:
             ).fetchone()
 
     def delete_favorite(self, openid: str, recipe_id: str) -> bool:
-        with self._lock, self._conn:
+        with self._lock, self._commit():
             deleted = self._conn.execute("DELETE FROM user_favorites WHERE openid = ? AND recipe_id = ?", (openid, recipe_id))
         return deleted.rowcount > 0
 
@@ -1340,7 +1349,7 @@ class Store:
 
     def save_preferences(self, openid: str, prefs: UserPreferences) -> UserPreferences:
         payload = prefs.model_dump_json()
-        with self._lock, self._conn:
+        with self._lock, self._commit():
             self._conn.execute(
                 """
                 INSERT INTO user_preferences (openid, payload)
@@ -1472,7 +1481,7 @@ class Store:
         }
         if not records:
             return 0
-        with self._lock, self._conn:
+        with self._lock, self._commit():
             synced_at = _utc_now_iso()
             cursor = self._conn.executemany(
                 """
@@ -1499,7 +1508,7 @@ class Store:
         return [MarketBenchmarkItem.model_validate(dict(row)) for row in rows]
 
     def upsert_market_snapshots(self, items: Iterable[MarketBenchmarkItem]) -> int:
-        with self._lock, self._conn:
+        with self._lock, self._commit():
             cursor = self._conn.executemany(
                 """
                 INSERT INTO market_price_snapshots
@@ -1751,7 +1760,7 @@ class Store:
         return str(row["value"]) if row else None
 
     def set_setting(self, key: str, value: str) -> None:
-        with self._lock, self._conn:
+        with self._lock, self._commit():
             self._conn.execute(
                 """
                 INSERT INTO kv_settings (key, value)

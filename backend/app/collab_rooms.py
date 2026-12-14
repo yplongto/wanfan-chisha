@@ -8,11 +8,12 @@ import math
 import re
 import secrets
 import sqlite3
-from collections.abc import Callable
-from contextlib import closing
+from collections.abc import Callable, Iterator
+from contextlib import closing, contextmanager
 from datetime import date, datetime, timedelta, timezone
 from typing import Any
 
+from app.db_sync import schedule_sync
 from app.ingredient_icons import load_ingredient_icon_b64, match_ingredient_media_ref
 from app.photo_vision import remove_background_to_png
 
@@ -540,8 +541,7 @@ class _Rooms:
             if len(entries) < 5:
                 self.db.execute("DELETE FROM collab_fridges WHERE fridge_key = ?", (_fridge_key("personal", self.openid),))
                 return
-        # The cloud function keeps the completed batches when it asks the caller to retry.
-        self.db.commit()
+        # The caller commits the completed batches before asking the user to retry.
         raise RoomError("DELETE_PENDING", "还有共享资料需要清除，请再试一次。")
 
     def _resolve_fridge(self, raw_code: Any, *, require_edit: bool = False) -> str:
@@ -790,6 +790,15 @@ class _Rooms:
                 raise RoomError("INVALID_ACTION", "无法识别的菜单操作。")
 
 
+@contextmanager
+def _collab_transaction(db_path: str) -> Iterator[sqlite3.Connection]:
+    with closing(sqlite3.connect(db_path)) as db:
+        with db:
+            yield db
+        if db.total_changes:
+            schedule_sync(db_path)
+
+
 def handle_collab_action(db_path: str, openid: str, payload: dict) -> dict:
     try:
         if not openid:
@@ -798,13 +807,18 @@ def handle_collab_action(db_path: str, openid: str, payload: dict) -> dict:
             raise _invalid("无法读取菜单操作。")
         action = payload.get("action")
         writing = action in _WRITE_ACTIONS or (action == "getFridge" and _has_personal_seed(payload))
-        with closing(sqlite3.connect(db_path)) as db, db:
+        with _collab_transaction(db_path) as db:
             db.execute("PRAGMA busy_timeout = 5000")
             db.execute("PRAGMA journal_mode = WAL").fetchone()
             db.execute("CREATE TABLE IF NOT EXISTS collab_rooms (code TEXT PRIMARY KEY, payload TEXT NOT NULL, updated_at TEXT NOT NULL)")
             db.execute("CREATE TABLE IF NOT EXISTS collab_fridges (fridge_key TEXT PRIMARY KEY, payload TEXT NOT NULL, updated_at TEXT NOT NULL)")
             db.execute("BEGIN IMMEDIATE" if writing else "BEGIN")
-            return {"room": _Rooms(db, openid).handle(payload)}
+            try:
+                return {"room": _Rooms(db, openid).handle(payload)}
+            except RoomError as error:
+                if error.code != "DELETE_PENDING":
+                    raise
+                return {"room": None, "code": error.code, "error": str(error)}
     except RoomError as error:
         return {"room": None, "code": error.code, "error": str(error)}
     except (sqlite3.Error, json.JSONDecodeError) as error:
@@ -932,7 +946,7 @@ def _upload_media_chunk(db_path: str, openid: str, mime: str, payload: Json, rem
         raise ValueError("图片分片必须是有效的 Base64，且长度不能超过 80000。")
 
     upload = (openid, upload_id)
-    with closing(sqlite3.connect(db_path)) as db, db:
+    with _collab_transaction(db_path) as db:
         _ensure_media_table(db)
         db.execute("BEGIN IMMEDIATE")
         # Check and migrate under the same write lock so upgrades can accept concurrent uploads.
@@ -977,7 +991,7 @@ def _upload_media_chunk(db_path: str, openid: str, mime: str, payload: Json, rem
         db.execute("DELETE FROM collab_media_chunks WHERE openid = ? AND upload_id = ?", upload)
     # Run image decoding and background removal outside the SQLite write lock so concurrent menu/fridge edits stay fast.
     mime, data, cutout = _prepare_media(mime, assembled, remove_bg)
-    with closing(sqlite3.connect(db_path)) as db, db:
+    with _collab_transaction(db_path) as db:
         _ensure_media_table(db)
         db.execute("BEGIN IMMEDIATE")
         if not any(column[1] == "cutout" for column in db.execute("PRAGMA table_info(collab_media_uploads)")):
@@ -1012,7 +1026,7 @@ def upload_collab_media(db_path: str, openid: str, payload: dict) -> dict:
             raise ValueError("请选择 JPEG、PNG 或 WebP 图片。")
         return _upload_media_chunk(db_path, openid, mime, payload, remove_bg)
     mime, data, cutout = _prepare_media(mime, payload.get("data_base64"), bool(remove_bg))
-    with closing(sqlite3.connect(db_path)) as db, db:
+    with _collab_transaction(db_path) as db:
         _ensure_media_table(db)
         return _save_media(db, openid, mime, data, cutout)
 

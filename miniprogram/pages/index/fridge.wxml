@@ -17,6 +17,9 @@
     <text class="fridge-hint">{{fridgeStatus === 'loading' ? '正在同步冰箱库存…' : '冰箱暂时无法同步。'}}</text>
     <button wx:if="{{fridgeStatus === 'error'}}" class="text-button" bindtap="refreshFridge">重试</button>
   </view>
+  <view wx:elif="{{roomOffline && !fridgeItems.length}}" class="tray-empty-wrap" aria-role="status">
+    <text class="fridge-hint">{{canRecoverRoom ? '请点击上方的「恢复共享」恢复冰箱。' : roomOffline === 'ROOM_NOT_FOUND' ? '请点击上方的「移除失效菜单」，返回默认菜单和冰箱。' : '请点击上方的「重试」，重新同步冰箱。'}}</text>
+  </view>
 
   <block wx:if="{{fridgeItems.length}}">
     <view class="fridge-card-list">

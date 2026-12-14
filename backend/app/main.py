@@ -7,8 +7,11 @@ import json
 import logging
 import os
 import sqlite3
+import threading
 import time
 from collections import Counter, defaultdict
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
@@ -25,6 +28,7 @@ from starlette.concurrency import run_in_threadpool
 
 from app.collab_rooms import decode_collab_image, get_collab_media, handle_collab_action, upload_collab_media
 from app.collector import CHINA_CITIES, resolve_location_context, search_location_pois, search_nearby_markets, sync_live_market_prices, sync_open_recipe_sources
+from app.db_sync import flush_sync, get_sync_status, restore_if_needed
 from app.engine import (
     SCENE_PRESETS,
     LocatedSwapDishRequest as EngineLocatedSwapDishRequest,
@@ -162,6 +166,7 @@ from app.store import (
 APP_DIR = Path(__file__).resolve().parent
 STATIC_DIR = APP_DIR / "static"
 BOOT_TIME = time.monotonic()
+_STORE_INIT_LOCK = threading.Lock()
 _IDENTITY_REQUIRED_PATHS = (
     "/api/v1/fridge", "/api/v1/favorites", "/api/v1/menus", "/api/v1/recipes/private", "/api/v1/recipes/import-note",
     "/api/v1/preferences", "/api/v1/prices/calibrations", "/api/v1/prices/calibrate", "/api/v1/prices/trends", "/api/v1/prices/receipt-parse",
@@ -170,10 +175,25 @@ _IDENTITY_REQUIRED_PATHS = (
     "/api/v1/collab/room", "/api/v1/collab/media", "/api/v1/collab/analyze-photo",
 )
 
+
+@asynccontextmanager
+async def _lifespan(application: FastAPI) -> AsyncIterator[None]:
+    if get_sync_status()["enabled"]:
+        try:
+            await run_in_threadpool(_load_store, application)
+        except (OSError, sqlite3.Error) as error:
+            logging.getLogger(__name__).warning("SQLite startup check failed (%s)", type(error).__name__)
+    try:
+        yield
+    finally:
+        await run_in_threadpool(flush_sync, timeout=8.0)
+
+
 app = FastAPI(
     title="晚饭吃啥 (wanfan-chisha) 智能家庭餐饮决策与大模型调度 API",
     version="1.1.0",
     description="兼容微信小程序与极简 Web 端的智能排菜、我的冰箱库存、多菜并行统筹、买菜比价与多号池 LLM 调度服务",
+    lifespan=_lifespan,
 )
 
 app.add_middleware(
@@ -200,16 +220,25 @@ def _current_db_path() -> str:
     )
 
 
-def _get_store(request: Request) -> Store:
+def _load_store(application: FastAPI) -> Store:
     target_db = _current_db_path()
-    store: Store | None = request.app.state.store
-    if store is None or store.db_path != target_db:
-        new_store = Store(target_db)
-        if store is not None:
-            store.close()
-        request.app.state.store = store = new_store
-        request.app.state.llm = None
-    return store
+    store: Store | None = application.state.store
+    if store is not None and store.db_path == target_db:
+        return store
+    with _STORE_INIT_LOCK:
+        store = application.state.store
+        if store is None or store.db_path != target_db:
+            restore_if_needed(target_db)
+            new_store = Store(target_db)
+            if store is not None:
+                store.close()
+            application.state.store = store = new_store
+            application.state.llm = None
+        return store
+
+
+def _get_store(request: Request) -> Store:
+    return _load_store(request.app)
 
 
 def get_runtime(request: Request, *, menu_id: str | None = None) -> tuple[Store, LLMOrchestrator, str]:
@@ -328,7 +357,7 @@ def serve_root():
 
 
 @app.get("/health", tags=["System"])
-def health_check(request: Request) -> dict[str, str]:
+def health_check(request: Request) -> dict[str, Any]:
     try:
         _get_store(request).check_readable()
     except (OSError, sqlite3.Error) as exc:
@@ -338,6 +367,7 @@ def health_check(request: Request) -> dict[str, str]:
         "service": "wanfan-chisha-backend",
         "version": "1.1.0",
         "openid": getattr(request.state, "openid", "dev_local_openid"),
+        "storage_sync": get_sync_status(),
     }
 
 
