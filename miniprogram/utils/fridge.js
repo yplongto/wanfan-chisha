@@ -30,11 +30,14 @@ const fridgeArtRules = [
   { pattern: /鸡蛋|鸭蛋|鹌鹑蛋|皮蛋|咸蛋|咸鸭蛋|蛋/, file: 'egg.jpg' },
   { pattern: /牛奶|酸奶|豆浆|燕麦奶|椰奶|奶油|炼乳|奶茶|果汁|饮品|奶/, file: 'milk.jpg' },
   { pattern: /豆腐|千张|百叶|豆干|香干|腐竹|豆皮|芝士|奶酪|黄油|魔芋/, file: 'tofu.jpg' },
+  { pattern: /香菇|金针菇|平菇|杏鲍菇|口蘑|白玉菇|蟹味菇|茶树菇|海鲜菇|羊肚菌|木耳|银耳|竹荪|菇|菌/, file: 'mushroom.jpg' },
+  { pattern: /青菜|小白菜|上海青|油菜|鸡毛菜|菜心|芥蓝|奶白菜|苋菜|豌豆尖|豆苗/, file: 'bokchoy.jpg' },
+  { pattern: /面条|挂面|拉面|乌冬|意面|粉丝|粉条|米线|河粉|米粉|饺子|水饺|馄饨|云吞|抄手|包子|馒头|花卷|吐司|面包|年糕|米饭|大米|小米|燕麦/, file: 'noodle.jpg' },
   { pattern: /排骨|仔排|肋排|大骨|筒骨|棒骨|猪蹄|猪脚|羊排/, file: 'ribs.jpg' },
   { pattern: /香肠|腊肠|火腿|烤肠|热狗|午餐肉|肉丸|丸子|贡丸/, file: 'sausage.jpg' },
-  { pattern: /牛肉|牛腩|牛腱|肥牛|牛柳|牛排|羊肉|羊腿|牛|羊/, file: 'beef.jpg' },
-  { pattern: /五花肉|猪肉|里脊|梅花肉|前腿肉|后腿肉|肉丝|肉片|肉末|肉馅|瘦肉|培根|腊肉|咸肉|猪肝|猪肚|肥肠|猪|肉/, file: 'pork.jpg' },
-  { pattern: /鸡|鸭|鹅|鸽/, file: 'chicken.jpg' },
+  { pattern: /牛肉|牛腩|牛腱|牛里脊|牛肋条|肥牛|牛柳|牛排|羊肉|羊腿/, file: 'beef.jpg' },
+  { pattern: /鸡肉|鸡胸|鸡腿|鸡翅|琵琶腿|鸭肉|鹅肉|鸽肉|鸡|鸭|鹅|鸽/, file: 'chicken.jpg' },
+  { pattern: /五花肉|猪肉|里脊|梅花肉|前腿肉|后腿肉|肉丝|肉片|肉末|肉馅|瘦肉|培根|腊肉|咸肉|猪肝|猪肚|肥肠|猪/, file: 'pork.jpg' },
   { pattern: /虾|蟹|螃蟹|蛤|花甲|扇贝|生蚝|牡蛎|蛏|鱿鱼|八爪鱼|墨鱼|鲍鱼|海鲜/, file: 'shrimp.jpg' },
   { pattern: /鱼|鳗|鳝/, file: 'fish.jpg' },
   { pattern: /土豆|马铃薯|洋芋|红薯|地瓜|紫薯|芋头|芋艿/, file: 'potato.jpg' },
@@ -50,14 +53,14 @@ const fridgeArtRules = [
   { pattern: /蒜苗|蒜苔|蒜薹|小葱|大葱|香葱|韭菜|韭黄|芹菜|西芹|香菜|芦笋|空心菜|葱/, file: 'scallion.jpg' },
   { pattern: /大蒜|蒜头|蒜瓣|蒜/, file: 'garlic.jpg' },
   { pattern: /生姜|老姜|仔姜|姜/, file: 'ginger.jpg' },
-  { pattern: /香菇|金针菇|平菇|杏鲍菇|口蘑|白玉菇|蟹味菇|茶树菇|海鲜菇|羊肚菌|木耳|银耳|竹荪|菇|菌/, file: 'mushroom.jpg' },
-  { pattern: /草莓|苹果|橙|橘|桔|柚|梨|桃|葡萄|提子|蓝莓|樱桃|车厘子|西瓜|芒果|香蕉|猕猴桃|柠檬|百香果|火龙果|水果/, file: 'strawberry.jpg' },
-  { pattern: /面条|挂面|拉面|乌冬|意面|粉丝|粉条|米线|河粉|米粉|饺子|水饺|馄饨|云吞|抄手|包子|馒头|花卷|吐司|面包|年糕|米饭|大米|小米|燕麦|面/, file: 'noodle.jpg' },
+  { pattern: /草莓|苹果|橙|橘|桔|柚|梨|桃|葡萄|提子|蓝莓|樱桃|车厘子|西瓜|芒果|香蕉|猕猴桃|柠檬|百香果|火龙果|牛油果|水果/, file: 'strawberry.jpg' },
   { pattern: /菠菜/, file: 'spinach.jpg' },
   { pattern: /生菜|油麦菜|苦菊|茼蒿/, file: 'lettuce.jpg' },
-  { pattern: /青菜|小白菜|上海青|油菜|鸡毛菜|菜心|芥蓝|奶白菜|苋菜|豌豆尖|豆苗/, file: 'bokchoy.jpg' },
   { pattern: /娃娃菜|大白菜|黄芽白|白菜/, file: 'baby_cabbage.jpg' },
-  { pattern: /包菜|卷心菜|圆白菜|莲花白|甘蓝/, file: 'cabbage.jpg' }
+  { pattern: /包菜|卷心菜|圆白菜|莲花白|甘蓝/, file: 'cabbage.jpg' },
+  { pattern: /面/, file: 'noodle.jpg' },
+  { pattern: /牛|羊/, file: 'beef.jpg' },
+  { pattern: /肉/, file: 'pork.jpg' }
 ]
 
 function fridgeIllustration(name) {
@@ -180,6 +183,7 @@ const fridgeControls = {
     this.fridgeCommit = null
     this.fridgeRead = null
     this.fridgeRevision = null
+    this.fridgePollFailures = 0
     const online = this.usesCloudFridge()
     this.setData({
       ...this.fridgeDateData(this.data.todayKey, online ? [] : this.local.fridgeItems, this.data.todayKey),
@@ -192,7 +196,7 @@ const fridgeControls = {
   },
 
   async refreshFridge() {
-    if (this.data.roomOffline || !this.fridgeScope || !this.usesCloudFridge() || this.fridgeRead || this.fridgeWrite || this.data.accountBusy) return
+    if (this.data.editor || this.data.roomOffline || !this.fridgeScope || !this.usesCloudFridge() || this.fridgeRead || this.fridgeWrite || this.data.accountBusy) return
     const request = {}
     this.fridgeRead = request
     const { room, fridgeStatus } = this.data
@@ -201,11 +205,16 @@ const fridgeControls = {
       ? this.local.fridgeItems : undefined
     try {
       const snapshot = await rooms.getFridge({ ...(room ? { code: room.code } : {}), ...(seed ? { seed } : {}) })
-      if (this.fridgeRead !== request) return
+      if (this.fridgeRead !== request || this.data.editor) return
       if (seed) this.saveLocal({ fridgeCloudMigrated: true })
       this.applyFridgeSnapshot(snapshot)
-    } catch (_) {
-      if (this.fridgeRead !== request) return
+    } catch (error) {
+      if (this.fridgeRead !== request || this.data.editor) return
+      // A failed parallel stock poll must not disable an otherwise editable shared room.
+      if (room && fridgeStatus === 'ready' && this.fridgeRevision != null && !this.isTerminalRoomError(error.code)) {
+        this.fridgePollFailures = (this.fridgePollFailures || 0) + 1
+        if (this.fridgePollFailures < 3) return
+      }
       this.setData({ fridgeStatus: 'error' })
     } finally {
       if (this.fridgeRead === request) this.fridgeRead = null
@@ -216,6 +225,7 @@ const fridgeControls = {
     if (!Array.isArray(items) || !Number.isInteger(revision) || revision < this.fridgeRevision) {
       throw new Error('冰箱数据尚未同步，请稍后重试。')
     }
+    this.fridgePollFailures = 0
     if (revision === this.fridgeRevision && this.data.fridgeStatus === 'ready') return
     this.fridgeRevision = revision
     const room = this.data.room

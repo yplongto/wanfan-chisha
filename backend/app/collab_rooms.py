@@ -15,7 +15,7 @@ from typing import Any
 
 from app.db_sync import schedule_sync
 from app.ingredient_icons import load_ingredient_icon_b64, match_ingredient_media_ref
-from app.photo_vision import remove_background_to_png
+from app.photo_vision import cutout_and_analyze_photo, remove_background_to_png
 
 
 _ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
@@ -26,6 +26,7 @@ _MAX_FRIDGE_ITEMS = 80
 _MAX_MEDIA_BYTES = 520 * 1024
 _MAX_MEDIA_BASE64_LENGTH = 4 * ((_MAX_MEDIA_BYTES + 2) // 3)
 _MAX_INLINE_CUTOUT_BYTES = 460 * 1024
+_REMOVE_BG_UNSET = -1  # The legacy chunk column is NOT NULL. A final analysis request can supply the default.
 _MEDIA_PREFIX = "collab-media://"
 _MEDIA_ID_PATTERN = re.compile(r"(?:ing_[a-z0-9_]{1,32}|m_[a-f0-9]{16,32})")
 _MEDIA_TYPES = ("image/jpeg", "image/png", "image/webp")
@@ -869,6 +870,7 @@ def _ensure_media_table(db: sqlite3.Connection) -> None:
                size_bytes INTEGER NOT NULL,
                created_at TEXT NOT NULL,
                cutout INTEGER,
+               analysis TEXT,
                PRIMARY KEY (openid, upload_id)
            )"""
     )
@@ -900,12 +902,17 @@ def decode_collab_image(mime: Any, encoded: Any) -> bytes:
     return data
 
 
-def _prepare_media(mime: str, encoded: Any, remove_bg: bool) -> tuple[str, bytes, bool | None]:
+def _prepare_media(mime: str, encoded: Any, remove_bg: bool | None, mode: str | None, text: str) -> tuple[str, bytes, bool | None, Json]:
     data = decode_collab_image(mime, encoded)
+    if mode:
+        png, cutout, analysis = cutout_and_analyze_photo(data, mode=mode, text=text)
+        if remove_bg is False:
+            return mime, data, None, analysis
+        return "image/png", png, cutout, analysis
     if remove_bg:
         png, cutout = remove_background_to_png(data)
-        return "image/png", png, cutout
-    return mime, data, None
+        return "image/png", png, cutout, {}
+    return mime, data, None, {}
 
 
 def _media_upload_result(media_id: str, mime: str, size: int, cutout: int | None, encoded: str | None) -> Json:
@@ -931,7 +938,31 @@ def _save_media(db: sqlite3.Connection, openid: str, mime: str, data: bytes, cut
     return _media_upload_result(media_id, mime, size, cutout, encoded)
 
 
-def _upload_media_chunk(db_path: str, openid: str, mime: str, payload: Json, remove_bg: bool | None) -> Json:
+def _completed_media_upload(db: sqlite3.Connection, upload: tuple[str, str], mode: str | None) -> Json | None:
+    # Both callers hold BEGIN IMMEDIATE, including when upgrading a restored snapshot.
+    columns = {column[1] for column in db.execute("PRAGMA table_info(collab_media_uploads)")}
+    if "cutout" not in columns:
+        db.execute("ALTER TABLE collab_media_uploads ADD COLUMN cutout INTEGER")
+    if "analysis" not in columns:
+        db.execute("ALTER TABLE collab_media_uploads ADD COLUMN analysis TEXT")
+    row = db.execute(
+        """SELECT u.media_id, u.mime, u.size_bytes, u.cutout,
+                  CASE WHEN u.cutout IS NOT NULL AND u.size_bytes <= ? THEN m.data_base64 END, u.analysis
+           FROM collab_media_uploads u LEFT JOIN collab_media m ON m.media_id = u.media_id
+           WHERE u.openid = ? AND u.upload_id = ?""",
+        (_MAX_INLINE_CUTOUT_BYTES, *upload),
+    ).fetchone()
+    if row is None:
+        return None
+    result = _media_upload_result(*row[:5])
+    if mode and row[5]:
+        analysis = json.loads(row[5])
+        if analysis["mode"] == mode:
+            result.update(engine=analysis["engine"], ingredients=analysis["ingredients"])
+    return result
+
+
+def _upload_media_chunk(db_path: str, openid: str, mime: str, payload: Json, remove_bg: bool | None, mode: str | None, text: str) -> Json:
     upload_id = payload.get("upload_id")
     if not isinstance(upload_id, str) or not re.fullmatch(r"[A-Za-z0-9_-]{8,64}", upload_id):
         raise ValueError("图片分片上传编号无效。")
@@ -952,33 +983,29 @@ def _upload_media_chunk(db_path: str, openid: str, mime: str, payload: Json, rem
         # Check and migrate under the same write lock so upgrades can accept concurrent uploads.
         if not any(column[1] == "remove_bg" for column in db.execute("PRAGMA table_info(collab_media_chunks)")):
             db.execute("ALTER TABLE collab_media_chunks ADD COLUMN remove_bg INTEGER NOT NULL DEFAULT 0")
-        if not any(column[1] == "cutout" for column in db.execute("PRAGMA table_info(collab_media_uploads)")):
-            db.execute("ALTER TABLE collab_media_uploads ADD COLUMN cutout INTEGER")
         now = datetime.now(timezone.utc)
         cutoff = (now - timedelta(minutes=30)).isoformat()
         db.execute("DELETE FROM collab_media_chunks WHERE created_at < ?", (cutoff,))
         db.execute("DELETE FROM collab_media_uploads WHERE created_at < ?", (cutoff,))
-        completed = db.execute(
-            """SELECT u.media_id, u.mime, u.size_bytes, u.cutout,
-                      CASE WHEN u.cutout IS NOT NULL AND u.size_bytes <= ? THEN m.data_base64 END
-               FROM collab_media_uploads u LEFT JOIN collab_media m ON m.media_id = u.media_id
-               WHERE u.openid = ? AND u.upload_id = ?""",
-            (_MAX_INLINE_CUTOUT_BYTES, *upload),
-        ).fetchone()
+        completed = _completed_media_upload(db, upload, mode)
         if completed is not None:
-            return _media_upload_result(*completed)
+            return completed
         existing = db.execute(
-            "SELECT total_chunks, mime, remove_bg FROM collab_media_chunks WHERE openid = ? AND upload_id = ? LIMIT 1", upload,
+            "SELECT total_chunks, mime, MAX(remove_bg) FROM collab_media_chunks WHERE openid = ? AND upload_id = ? GROUP BY total_chunks, mime", upload,
         ).fetchone()
-        if remove_bg is None:
-            remove_bg = bool(existing[2]) if existing is not None else False
-        if existing is not None and existing != (total_chunks, mime, remove_bg):
-            raise ValueError("同一次上传的图片分片总数、格式和抠图设置必须一致。")
+        if existing is not None:
+            previous = None if existing[2] == _REMOVE_BG_UNSET else bool(existing[2])
+            expected = previous if previous is not None or mode else False
+            if existing[:2] != (total_chunks, mime) or (remove_bg is not None and expected is not None and remove_bg != expected):
+                raise ValueError("同一次上传的图片分片总数、格式和抠图设置必须一致。")
+            if remove_bg is None:
+                remove_bg = previous
+        setting = _REMOVE_BG_UNSET if remove_bg is None else int(remove_bg)
         db.execute(
             """INSERT INTO collab_media_chunks (openid, upload_id, chunk_index, total_chunks, mime, chunk_data, created_at, remove_bg)
                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-               ON CONFLICT(openid, upload_id, chunk_index) DO UPDATE SET chunk_data = excluded.chunk_data""",
-            (*upload, chunk_index, total_chunks, mime, encoded, now.isoformat(), remove_bg),
+               ON CONFLICT(openid, upload_id, chunk_index) DO UPDATE SET chunk_data = excluded.chunk_data, remove_bg = excluded.remove_bg""",
+            (*upload, chunk_index, total_chunks, mime, encoded, now.isoformat(), setting),
         )
         received = db.execute("SELECT COUNT(*) FROM collab_media_chunks WHERE openid = ? AND upload_id = ?", upload).fetchone()[0]
         if received < total_chunks:
@@ -990,45 +1017,44 @@ def _upload_media_chunk(db_path: str, openid: str, mime: str, payload: Json, rem
         assembled = "".join(chunk for (chunk,) in chunks)
         db.execute("DELETE FROM collab_media_chunks WHERE openid = ? AND upload_id = ?", upload)
     # Run image decoding and background removal outside the SQLite write lock so concurrent menu/fridge edits stay fast.
-    mime, data, cutout = _prepare_media(mime, assembled, remove_bg)
+    mime, data, cutout, analysis = _prepare_media(mime, assembled, remove_bg, mode, text)
     with _collab_transaction(db_path) as db:
         _ensure_media_table(db)
         db.execute("BEGIN IMMEDIATE")
-        if not any(column[1] == "cutout" for column in db.execute("PRAGMA table_info(collab_media_uploads)")):
-            db.execute("ALTER TABLE collab_media_uploads ADD COLUMN cutout INTEGER")
-        completed = db.execute(
-            """SELECT u.media_id, u.mime, u.size_bytes, u.cutout,
-                      CASE WHEN u.cutout IS NOT NULL AND u.size_bytes <= ? THEN m.data_base64 END
-               FROM collab_media_uploads u LEFT JOIN collab_media m ON m.media_id = u.media_id
-               WHERE u.openid = ? AND u.upload_id = ?""",
-            (_MAX_INLINE_CUTOUT_BYTES, *upload),
-        ).fetchone()
+        completed = _completed_media_upload(db, upload, mode)
         if completed is not None:
-            return _media_upload_result(*completed)
+            return completed
         saved = _save_media(db, openid, mime, data, cutout)
+        # Keep the result only on the uploader's expiring receipt, never on the shared media.
         db.execute(
-            """INSERT OR IGNORE INTO collab_media_uploads (openid, upload_id, media_id, mime, size_bytes, created_at, cutout)
-               VALUES (?, ?, ?, ?, ?, ?, ?)""",
-            (*upload, saved["media_id"], mime, saved["size_bytes"], now.isoformat(), cutout),
+            """INSERT OR IGNORE INTO collab_media_uploads (openid, upload_id, media_id, mime, size_bytes, created_at, cutout, analysis)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+            (*upload, saved["media_id"], mime, saved["size_bytes"], now.isoformat(), cutout, _json({"mode": mode, **analysis}) if analysis else None),
         )
-        return saved
+        return {**saved, **analysis}
 
 
-def upload_collab_media(db_path: str, openid: str, payload: dict) -> dict:
+def upload_collab_media(db_path: str, openid: str, payload: dict, *, analyze_mode: str | None = None, analyze_text: str = "") -> dict:
     if not isinstance(payload, dict):
         raise ValueError("请提供图片上传数据。")
     mime = payload.get("mime")
     remove_bg = payload.get("remove_bg")
     if "remove_bg" in payload and not isinstance(remove_bg, bool):
         raise ValueError("抠图设置必须为布尔值。")
+    analyze_mode = payload.get("analyze_mode", analyze_mode)
+    analyze_text = payload.get("analyze_text", analyze_text)
+    if ("analyze_mode" in payload or analyze_mode is not None) and analyze_mode not in ("fridge", "recipe"):
+        raise ValueError("识图模式必须为 fridge 或 recipe。")
+    if not isinstance(analyze_text, str):
+        raise ValueError("补充说明必须为文字。")
     if "upload_id" in payload:
         if mime not in _MEDIA_TYPES:
             raise ValueError("请选择 JPEG、PNG 或 WebP 图片。")
-        return _upload_media_chunk(db_path, openid, mime, payload, remove_bg)
-    mime, data, cutout = _prepare_media(mime, payload.get("data_base64"), bool(remove_bg))
+        return _upload_media_chunk(db_path, openid, mime, payload, remove_bg, analyze_mode, analyze_text)
+    mime, data, cutout, analysis = _prepare_media(mime, payload.get("data_base64"), remove_bg, analyze_mode, analyze_text)
     with _collab_transaction(db_path) as db:
         _ensure_media_table(db)
-        return _save_media(db, openid, mime, data, cutout)
+        return {**_save_media(db, openid, mime, data, cutout), **analysis}
 
 
 def _can_read_user_media(db: sqlite3.Connection, openid: str, owner_id: str, media_id: str, ref: str) -> bool:

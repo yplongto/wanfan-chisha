@@ -141,6 +141,69 @@ test('the system camera fallback uses the same local path', async t => {
   assert.equal(subject.mock.callCount(), 1)
 })
 
+test('a stalled embedded camera falls back once after 5s even when the room is offline', async t => {
+  const { p, removed, subject } = setup(t)
+  p.data.room = { code: 'ABCDEFGH', canEdit: true }
+  p.data.roomOffline = 'ROOM_UNAVAILABLE'
+  p.data.fridgeStatus = 'error'
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  let shot
+  wx.createCameraContext = () => ({ takePhoto: callbacks => { shot = callbacks } })
+  wx.chooseMedia = t.mock.fn()
+  p.captureWithCamera()
+  assert.ok(shot)
+  t.mock.timers.tick(4999)
+  assert.equal(wx.chooseMedia.mock.callCount(), 0)
+  t.mock.timers.tick(1)
+  assert.equal(wx.chooseMedia.mock.callCount(), 1)
+  const [picker] = wx.chooseMedia.mock.calls[0].arguments
+  assert.deepEqual(picker.sourceType, ['camera'])
+  shot.success({ tempImagePath: 'wxfile://tmp_late.jpg' })
+  shot.fail()
+  t.mock.timers.tick(10000)
+  assert.equal(wx.chooseMedia.mock.callCount(), 1, 'the system picker has no shutter timeout')
+  picker.success({ tempFiles: [{ tempFilePath: image }] })
+  await tick()
+  assert.equal(p.data.fridgePhoto, image)
+  assert.equal(p.captureSelection, null)
+  assert.deepEqual(removed, ['wxfile://tmp_late.jpg'])
+  assert.equal(subject.mock.callCount(), 1)
+})
+
+test('switching modes hides the keyboard and all camera exits cancel pending shots', t => {
+  const { p } = setup(t)
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  wx.hideKeyboard = t.mock.fn()
+  wx.chooseMedia = t.mock.fn()
+  const shots = []
+  wx.createCameraContext = () => ({ takePhoto: callbacks => shots.push(callbacks) })
+  for (const exit of ['switchEditorMode', 'retakePhoto', 'onCameraError', 'closeEditor']) {
+    p.data.cameraDenied = false
+    p.captureWithCamera()
+    assert.ok(p.captureSelection)
+    p[exit](event({ mode: 'text' }))
+    assert.equal(p.captureSelection, null, exit)
+    if (exit === 'switchEditorMode') p.switchToCameraMode()
+    t.mock.timers.tick(5000)
+    shots.at(-1).success({ tempImagePath: image })
+    assert.equal(p.data.fridgePhoto, '')
+  }
+  assert.equal(wx.hideKeyboard.mock.callCount(), 2)
+  assert.equal(wx.chooseMedia.mock.callCount(), 0)
+})
+
+test('read-only members get a visible explanation for both camera and album', t => {
+  const { p } = setup(t)
+  p.data.room = { code: 'ABCDEFGH', canEdit: false }
+  wx.showToast = t.mock.fn()
+  wx.chooseMedia = wx.createCameraContext = t.mock.fn()
+  p.captureWithCamera()
+  p.chooseFromAlbum()
+  assert.equal(wx.showToast.mock.callCount(), 2)
+  for (const call of wx.showToast.mock.calls) assert.match(call.arguments[0].title, /查看权限/)
+  assert.equal(wx.chooseMedia.mock.callCount(), 0)
+})
+
 for (const target of ['fridge', 'menu', 'recipes']) {
   test('personal ' + target + ' saves one persistent copy without waiting for recognition', async t => {
     const { p, capture, subject, removed, files, room } = setup(t, target)
@@ -173,7 +236,7 @@ for (const target of ['fridge', 'menu', 'recipes']) {
       const { p, capture, removed, room, save, prepare, analyze } = setup(t, target, true)
       const old = { id: 'old', version: 2, title: '原菜名', photo: 'collab-media://m_aabbccddeeff1122' }
       p.editorRoomCode = 'ABCDEFGH'
-      p.data.room = { code: p.editorRoomCode, dishes: [old], recipes: [old] }
+      p.data.room = { code: p.editorRoomCode, canEdit: true, dishes: [old], recipes: [old] }
       if (editing) {
         if (target === 'fridge') {
           p.data.fridgeItems = [{ name: '苹果', photoRef: old.photo, photo: 'old.png' }]
@@ -184,6 +247,7 @@ for (const target of ['fridge', 'menu', 'recipes']) {
       }
       await capture()
       assert.equal(prepare.mock.callCount(), 1)
+      assert.equal(prepare.mock.calls[0].arguments[2].analyzeMode, target === 'fridge' && !editing ? 'fridge' : undefined)
       assert.equal(analyze.mock.callCount(), target === 'fridge' && !editing ? 1 : 0)
       assert.equal(p.data[target === 'fridge' ? 'fridgePhoto' : 'photo'], 'wxfile://usr/cutout.png')
       assert.equal(room.mock.callCount(), 0)
@@ -270,7 +334,7 @@ test('pets and household objects never become food suggestions or a dish title',
 
 test('a personal plan retains the photo even with a shared menu open', async t => {
   const { p, capture, room } = setup(t, 'planner')
-  p.data.room = { code: 'ABCDEFGH', dishes: [] }
+  p.data.room = { code: 'ABCDEFGH', canEdit: true, dishes: [] }
   p.data.activePlanDay = { id: 'day1', dishes: [] }
   p.data.planDays = [p.data.activePlanDay]
   await capture()
@@ -283,7 +347,7 @@ test('a personal plan retains the photo even with a shared menu open', async t =
 test('failed shared write keeps one cutout for a retry', async t => {
   const { p, capture, room, removed, save, prepare } = setup(t, 'recipes', true)
   p.editorRoomCode = 'ABCDEFGH'
-  p.data.room = { code: p.editorRoomCode, recipes: [] }
+  p.data.room = { code: p.editorRoomCode, canEdit: true, recipes: [] }
   room.mock.mockImplementationOnce(async () => ({ result: { error: '保存失败' } }))
   await capture()
   p.editDraft(event({ field: 'title' }, '苹果派'))
@@ -575,7 +639,7 @@ test('an outage keeps a new personal photo as a persistent file, with local reco
 test('failed replacement cannot erase an existing shared cover, and text edits omit it', async t => {
   const { p, capture, prepare, room } = setup(t, 'recipes', true)
   const original = { id: 'r1', title: '苹果派', photo: ref }
-  p.data.room = { code: 'ABCDEFGH', recipes: [original] }
+  p.data.room = { code: 'ABCDEFGH', canEdit: true, recipes: [original] }
   const open = () => p.editListedDish(event({ list: 'library', id: 'r1' }))
   open()
   await p.saveDish()
@@ -641,7 +705,7 @@ test('a missing dish analysis response falls back locally and preserves the clou
 
 test('a shared upload outage stores a local retry file, never sends a local path and cleans it after success', async t => {
   const { p, capture, prepare, files, room, removed } = setup(t, 'fridge', true)
-  p.data.room = { code: 'ABCDEFGH' }
+  p.data.room = { code: 'ABCDEFGH', canEdit: true }
   prepare.mock.mockImplementation(async () => { throw Error('offline') })
   await capture()
   await p.saveFridgeCapture()
@@ -660,7 +724,7 @@ test('a shared upload outage stores a local retry file, never sends a local path
 
 test('removing a failed upload keeps corrected local detections and typed items for a shared text save', async t => {
   const { p, capture, prepare, room, removed } = setup(t, 'fridge', true)
-  p.data.room = { code: 'ABCDEFGH' }
+  p.data.room = { code: 'ABCDEFGH', canEdit: true }
   prepare.mock.mockImplementation(async () => { throw Error('offline') })
   await capture()
   assert.equal(p.data.fridgeCandidates[0].name, '苹果')

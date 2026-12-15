@@ -1243,6 +1243,10 @@ async def _read_collab_photo_payload(request: Request) -> Any:
 
 @app.post("/api/v1/collab/media", tags=["Collaborative Menus"])
 async def collab_media_upload(request: Request) -> dict:
+    """单包或完成上传的分片可在 JSON 中附带 analyze_mode（fridge 或 recipe）和 analyze_text。
+
+    识别成功时，媒体响应同时包含 engine 和 ingredients。显式 remove_bg=false 时保留原图。
+    """
     payload = await _read_collab_photo_payload(request)
     try:
         return await run_in_threadpool(upload_collab_media, _get_store(request).db_path, request.state.openid, payload)

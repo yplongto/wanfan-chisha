@@ -40,7 +40,14 @@ const captureModeControls = {
     const fridge = this.data.editorTarget === 'fridge'
     const current = () => this.captureDraft === draft
     const onCutout = cutout => { draft.cutout = cutout }
-    draft.upload = media.preparePhotoForSync(photo, true, { removeBg: true, current, onCutout }).then(ref => {
+    // Keep results on this draft: the same media ID can be analyzed with different text.
+    const options = { removeBg: true, current, onCutout }
+    if (fridge && !this.data.editingFridgeName && !draft.skipAnalysis) {
+      options.analyzeMode = 'fridge'
+      options.analyzeText = this.data.fridgeText.trim()
+      options.onAnalysis = analysis => { draft.analysis = analysis }
+    }
+    draft.upload = media.preparePhotoForSync(photo, true, options).then(ref => {
       if (!current()) return ''
       if (!media.isUserMediaRef(ref)) throw new Error('照片上传失败，请重试。')
       draft.ref = ref
@@ -68,8 +75,8 @@ const captureModeControls = {
       if (!fridge || this.data.editingFridgeName) {
         return this.setData({ photoTiming: draft.cutout === false ? '照片已上传' : '云端抠图完成' })
       }
-      this.setData({ photoTiming: '正在识别物品…' })
-      const rows = await analyze(ref, 'fridge', this.data.fridgeText.trim())
+      if (!draft.analysis) this.setData({ photoTiming: '正在识别物品…' })
+      const rows = draft.analysis ? candidates(draft.analysis.ingredients) : await analyze(ref, 'fridge', this.data.fridgeText.trim())
       if (!current()) return
       if (rows.length) {
         const single = rows.length === 1 && rows[0]

@@ -167,6 +167,25 @@ test('按名称后缀识别生活用品，保留同后缀食品和明确的生�
   assert.deepEqual(p.fridgePlanInputs(), { fridgeNames: food, priorityFridgeNames: food })
 })
 
+test('冰箱插画先匹配具体肉类，编辑器不自动聚焦，继续添加下方无署名', () => {
+  const groups = {
+    chicken: '鸡腿肉 鸡胸肉 鸭肉 鹅肉 鸽肉 琵琶腿 鸡肉丝',
+    pork: '猪里脊 五花肉 肉末 肉片 肉馅 培根 腊肉 瘦肉 肉',
+    beef: '牛腩 牛里脊 羊肉', ribs: '排骨 猪排骨 羊排', sausage: '香肠 牛肉丸',
+    egg: '鸡蛋 鸭蛋', fish: '鱼肉', shrimp: '虾肉'
+  }
+  const expected = new Map(Object.entries(groups).flatMap(([art, names]) => names.split(' ').map(name => [name, art])))
+  const { fridgeItems } = menu({}, [...expected.keys()]).fridgeDateData('2026-12-15')
+  for (const { name, art } of fridgeItems) assert.equal(art, '/assets/fridge/' + expected.get(name) + '.jpg', name)
+  const fridge = readFileSync(require.resolve('../miniprogram/pages/index/fridge.wxml'), 'utf8')
+  assert.match(fridge, /继续添加/)
+  assert.doesNotMatch(fridge, /fridge-art-credit|農民イラスト/)
+  const index = readFileSync(require.resolve('../miniprogram/pages/index/index.wxml'), 'utf8')
+  const inputs = index.match(/<(?:textarea|input)\b[^>]*\bclass="[^"]*(?:capture-fridge-input|dish-name-input)[^"]*"[^>]*>/g)
+  assert.equal(inputs.length, 3)
+  for (const tag of inputs) assert.doesNotMatch(tag, /\s(?:auto-)?focus\s*=/)
+})
+
 test('文字新增和旧默认图使用插画，真实照片保留且可重新载入', async t => {
   const rooms = require('../miniprogram/utils/room-client')
   const media = require('../miniprogram/utils/media-sync')

@@ -54,7 +54,6 @@
       </view>
       <text class="tray-action-label">继续添加</text>
     </button>
-    <text class="fridge-art-credit">部分食材插画素材：農民イラスト</text>
   </block>
 
   <view wx:elif="{{fridgeStatus === 'ready' && !roomOffline}}" class="tray-empty-wrap">

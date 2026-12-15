@@ -16,7 +16,7 @@ const { onboardingData, onboardingControls, surveyFromLocal } = require('../../u
 const { fullstackData, fullstackControls } = require('../../utils/fullstack-controls')
 const { searchRecipes, getIngredientInfo } = require('../../utils/planner-recipes')
 
-const BUILD_LABEL = 'v2.2.5'
+const BUILD_LABEL = 'v2.2.6'
 const DISH_SEARCH_QUICK_TERMS = ['红烧', '番茄', '鸡', '牛肉', '豆腐', '汤']
 
 function searchRecommendRecipes(rawQuery) {
@@ -391,6 +391,7 @@ Page({
   onShow() {
     this.active = true
     this.startPolling()
+    if (this.data.editor) return
     this.refreshCalendar()
     if (this.data.room || this.data.pendingRoomCode) this.retryRoom()
     this.refreshFridge()
@@ -859,6 +860,8 @@ Page({
     if (this.data.analyzing || this.data.saving || this.data.fridgeBusy) return
     const mode = event.currentTarget.dataset.mode === 'camera' ? 'camera' : 'text'
     if (mode === this.data.editorMode) return
+    this.clearCaptureSelection()
+    wx.hideKeyboard && wx.hideKeyboard()
     this.setData({ editorMode: mode, cameraDenied: false, editorMessage: '', fridgeMessage: '' })
   },
 
@@ -878,9 +881,11 @@ Page({
   },
 
   async saveFridgeCapture() {
-    if (this.captureSelection || this.fridgeCommit || !this.requireMenuEditor() || !this.canEditFridge()) return
+    if (this.captureSelection || this.fridgeCommit || this.data.fridgeBusy || this.data.roomBusy) return
     const commit = this.fridgeCommit = {}
     try {
+      if (this.data.roomOffline && !await this.reconnectForSave()) return
+      if (!this.requireMenuEditor() || !this.canEditFridge()) return
       await this.persistFridgeCapture()
     } finally {
       if (this.fridgeCommit === commit) this.fridgeCommit = null
@@ -1003,7 +1008,13 @@ Page({
 
   stopTap() {},
 
+  clearCaptureSelection() {
+    if (this.captureSelection?.timer != null) clearTimeout(this.captureSelection.timer)
+    this.captureSelection = null
+  },
+
   onCameraError() {
+    this.clearCaptureSelection()
     this.setData({ cameraDenied: true })
   },
 
@@ -1013,7 +1024,7 @@ Page({
       quality: 'high',
       success: ({ tempImagePath }) => success(tempImagePath),
       fail: () => fail('CAMERA_ERROR')
-    }))
+    }), { inlineCamera: true })
   },
 
   chooseFromAlbum() {
@@ -1026,19 +1037,26 @@ Page({
     }))
   },
 
-  captureImage(select) {
+  captureImage(select, { inlineCamera = false } = {}) {
     const fridge = this.data.editorTarget === 'fridge'
-    if (!this.data.editor || this.captureSelection || this.data.saving || this.data.analyzing || (fridge && !this.canEditFridge())) return
+    if (this.data.room && !this.data.room.canEdit) return toast(rooms.READ_ONLY)
+    if (!this.data.editor || this.captureSelection || this.data.saving || this.data.analyzing || (fridge && this.data.fridgeBusy)) return
     const selection = this.captureSelection = {}
+    // Only time out takePhoto. The user can spend as long as needed in the system picker.
+    if (inlineCamera) selection.timer = setTimeout(() => {
+      if (this.captureSelection !== selection) return
+      this.onCameraError()
+      this.choosePhoto(['camera'])
+    }, 5000)
     const message = fridge ? 'fridgeMessage' : 'editorMessage'
     const callbacks = {
       success: photo => {
         if (this.captureSelection !== selection || this.data.saving || (fridge && this.data.fridgeBusy)) {
-          if (this.captureSelection === selection) this.captureSelection = null
+          if (this.captureSelection === selection) this.clearCaptureSelection()
           if (photo !== this.captureDraft?.path) mediaSync.removeTempFile(photo)
           return
         }
-        this.captureSelection = null
+        this.clearCaptureSelection()
         if (!photo) return
         this.releaseCapture({ nextPath: photo })
         this.captureDraft = { path: photo }
@@ -1052,9 +1070,9 @@ Page({
       },
       fail: error => {
         if (this.captureSelection !== selection) return
-        this.captureSelection = null
-        if (error === 'CAMERA_ERROR') this.onCameraError()
-        else if (error) this.setData({ [message]: error })
+        if (error === 'CAMERA_ERROR') return this.onCameraError()
+        this.clearCaptureSelection()
+        if (error) this.setData({ [message]: error })
       }
     }
     try { return select(callbacks) } catch (_) { callbacks.fail('无法打开相机或相册，请检查微信权限。') }
@@ -1155,7 +1173,7 @@ Page({
         photoTiming: '', subject: null, dishPicks: [], ...(keepCandidates ? {} : { fridgeCandidates: [] })
       })
     }
-    this.captureSelection = null
+    this.clearCaptureSelection()
     const draft = this.captureDraft
     this.captureDraft = null
     if (!draft) return
@@ -1246,6 +1264,7 @@ Page({
 
   async saveDish() {
     if (this.captureSelection || this.data.saving || this.data.analyzing || this.data.roomBusy) return
+    if (this.data.roomOffline && !await this.reconnectForSave()) return
     if (!this.requireMenuEditor()) return
     const { draft, editorTarget, editingDishId, photo, photoRef, menuDate } = this.data
     const isRecipes = editorTarget === 'recipes'
@@ -1426,6 +1445,41 @@ Page({
     if (this.data.roomBusy) return
     if (this.data.room) return this.refreshRoom()
     if (this.data.pendingRoomCode) return this.restoreRoom(this.data.pendingRoomCode)
+  },
+
+  isTerminalRoomError(code) {
+    return ['ROOM_NOT_FOUND', 'ROOM_DELETED', 'ROOM_FORBIDDEN'].includes(code)
+  },
+
+  async reconnectForSave() {
+    const { room, roomOffline, editorTarget } = this.data
+    if (!room || this.isTerminalRoomError(roomOffline)) return this.requireMenuEditor()
+    const fridge = editorTarget === 'fridge'
+    const busy = fridge ? 'fridgeBusy' : 'saving'
+    const message = fridge ? 'fridgeMessage' : 'editorMessage'
+    const version = this.roomVersion
+    const scope = this.fridgeScope
+    const current = () => this.data.editor && this.data.room === room && this.roomVersion === version && this.fridgeScope === scope
+    this.setData({ [busy]: true, [message]: '' })
+    try {
+      const next = await rooms.getRoom(room.code)
+      if (!current()) return false
+      if (next.code !== room.code || next.selfId !== room.selfId || next.revision < room.revision) {
+        throw new Error('共享菜单已变化，请关闭编辑后重试。')
+      }
+      this.applyRoom(next)
+      // The editor opened on a ready snapshot. The atomic stock write returns the latest one.
+      if (fridge) this.setData({ fridgeStatus: 'ready' })
+      return true
+    } catch (error) {
+      if (current()) {
+        this.roomFailure(room.code, error)
+        this.setData({ [message]: error.message || '同步暂时失败，请再次保存。' })
+      }
+      return false
+    } finally {
+      this.setData({ [busy]: false })
+    }
   },
 
   removeUnavailableRoom() {
@@ -1888,6 +1942,7 @@ Page({
       throw new Error('云端版本较旧，请稍后重试。')
     }
     const reconnect = this.data.roomOffline && !offline
+    if (!offline || switching) this.roomPollFailures = 0
     const ownerId = room.ownerId || room.members[0]?.id
     const owned = Boolean(room.owned !== false && ownerId && ownerId === room.selfId)
     if (!offline) this.syncAccountCode([{ ...room, owned }])
@@ -1928,7 +1983,7 @@ Page({
   startPolling() {
     if (!this.active || !this.usesCloudFridge() || this.pollTimer) return
     this.pollTimer = setInterval(() => {
-      if (this.data.roomOffline && Date.now() < this.retryAt) return
+      if (this.data.editor || (this.data.roomOffline && Date.now() < this.retryAt)) return
       if (this.data.room) this.refreshRoom()
       if (this.data.room || ['fridge', 'compare'].includes(this.data.tab)) this.refreshFridge()
     }, 5000)
@@ -1941,13 +1996,15 @@ Page({
 
   async refreshRoom() {
     const { room, roomBusy, saving } = this.data
-    if (!room || roomBusy || saving || this.polling || this.fridgeWrite) return
+    if (this.data.editor || !room || roomBusy || saving || this.polling || this.fridgeWrite) return
     const version = this.roomVersion
     this.polling = true
     try {
       const next = await rooms.getRoom(room.code)
       if (this.active && version === this.roomVersion && room.code === this.data.room?.code) {
         if (next.selfId === room.selfId && next.revision < room.revision) throw new Error('菜单版本尚未同步。')
+        this.roomPollFailures = 0
+        if (this.data.editor) return
         const membersChanged = (next.memberCount ?? next.members.length) !== room.memberCount
         const menuChanged = next.selfId !== room.selfId || next.accountMenu !== room.accountMenu ||
           (next.independent != null && next.independent !== room.independent)
@@ -1957,7 +2014,12 @@ Page({
         } else if (this.data.roomMessage) this.setData({ roomMessage: '' })
       }
     } catch (error) {
-      if (this.active && version === this.roomVersion) {
+      if (this.active && version === this.roomVersion && room.code === this.data.room?.code) {
+        if (!this.isTerminalRoomError(error.code)) {
+          if (this.data.editor) return
+          this.roomPollFailures = (this.roomPollFailures || 0) + 1
+          if (this.roomPollFailures < 3 && !this.data.roomOffline) return
+        }
         this.roomFailure(room.code, error)
         this.setData({ roomMessage: error.message || '同步暂时失败。' })
       }

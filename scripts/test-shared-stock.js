@@ -62,6 +62,159 @@ function savedMenuPage(t, local, availableRoom) {
   return { p, storage, modals }
 }
 
+function editingPage(t) {
+  const room = {
+    ...savedMenu, ownerId: 'a', selfId: 'b', canEdit: true, revision: 1,
+    members: [{ id: 'a', name: '甲' }, { id: 'b', name: '乙' }], memberCount: 2, dishes: [], recipes: []
+  }
+  const { p } = savedMenuPage(t, {}, room)
+  const date = '2026-12-15'
+  Object.assign(p, { active: true, roomVersion: 0, fridgeScope: {}, fridgeRevision: 1, skippedIngredients: new Set(),
+    local: { dishes: [], dayMenus: {} }, applyDishes() {} })
+  Object.assign(p.data, { room, todayKey: date, menuDate: date, fridgeStoredDate: date })
+  t.mock.method(rooms, 'getFridge', async () => ({ items: [], revision: 1 }))
+  t.after(() => p.stopPolling())
+  return p
+}
+
+test('the 5s timer and direct refreshes skip an open editor, then resume after close', async t => {
+  t.mock.timers.enable({ apis: ['setInterval'] })
+  const p = editingPage(t)
+  p.startPolling()
+  p.openAddDish()
+  const menu = t.mock.method(p, 'refreshRoom')
+  const fridge = t.mock.method(p, 'refreshFridge')
+  t.mock.timers.tick(10000)
+  assert.equal(menu.mock.callCount() + fridge.mock.callCount(), 0)
+  await Promise.all([p.refreshRoom(), p.refreshFridge()])
+  p.onShow()
+  assert.equal(rooms.getRoom.mock.callCount() + rooms.getFridge.mock.callCount(), 0)
+  p.closeEditor()
+  t.mock.timers.tick(5000)
+  await Promise.all([menu.mock.calls.at(-1).result, fridge.mock.calls.at(-1).result])
+  assert.equal(rooms.getRoom.mock.callCount(), 1)
+  assert.equal(rooms.getFridge.mock.callCount(), 1)
+})
+
+test('late poll failures cannot lock an editor opened during the request', async t => {
+  const p = editingPage(t)
+  const fail = async () => { throw Error('timeout') }
+  rooms.getRoom.mock.mockImplementation(fail)
+  rooms.getFridge.mock.mockImplementation(fail)
+  await p.refreshRoom()
+  await p.refreshRoom()
+  const pending = [p.refreshRoom(), p.refreshFridge()]
+  p.data.tab = 'fridge'
+  p.openTabAdd()
+  await Promise.all(pending)
+  assert.equal(p.data.editor, true)
+  assert.equal(p.data.roomOffline, '')
+  assert.equal(p.canEditFridge(), true)
+})
+
+test('only three consecutive transient room failures take a room offline, even for unchanged revisions', async t => {
+  const p = editingPage(t)
+  const failure = t.mock.method(p, 'roomFailure')
+  for (const count of [2, 3]) {
+    for (let i = 1; i <= count; i++) {
+      rooms.getRoom.mock.mockImplementationOnce(async () => { throw Error('timeout') })
+      await p.refreshRoom()
+      assert.equal(failure.mock.callCount(), i === 3 ? 1 : 0)
+      assert.equal(p.data.roomOffline, i === 3 ? 'ROOM_UNAVAILABLE' : '')
+    }
+    await p.refreshRoom()
+    assert.equal(p.data.roomOffline, '')
+  }
+})
+
+test('a brief outage of both polls keeps the last confirmed shared fridge editable', async t => {
+  const p = editingPage(t)
+  const timeout = async () => { throw Object.assign(Error('timeout'), { code: 'ROOM_UNAVAILABLE' }) }
+  rooms.getRoom.mock.mockImplementationOnce(timeout)
+  rooms.getFridge.mock.mockImplementationOnce(timeout)
+  await Promise.all([p.refreshRoom(), p.refreshFridge()])
+  assert.equal(p.canEditFridge(), true)
+  await p.refreshFridge()
+  rooms.getFridge.mock.mockImplementation(timeout)
+  for (let i = 1; i <= 3; i++) {
+    await p.refreshFridge()
+    assert.equal(p.canEditFridge(), i < 3)
+  }
+  rooms.getFridge.mock.mockImplementationOnce(async () => ({ items: [], revision: 1 }))
+  await p.refreshFridge()
+  assert.equal(p.canEditFridge(), true)
+  rooms.getFridge.mock.mockImplementationOnce(async () => { throw Object.assign(Error('forbidden'), { code: 'ROOM_FORBIDDEN' }) })
+  await p.refreshFridge()
+  assert.equal(p.canEditFridge(), false)
+})
+
+test('missing, deleted and forbidden rooms fail immediately and never auto-reconnect on save', async t => {
+  const p = editingPage(t)
+  const failure = t.mock.method(p, 'roomFailure', () => {})
+  const write = t.mock.method(rooms, 'addDish', async () => p.data.room)
+  const stock = t.mock.method(rooms, 'changeFridge', async () => ({ items: [], revision: 2 }))
+  for (const code of ['ROOM_NOT_FOUND', 'ROOM_DELETED', 'ROOM_FORBIDDEN']) {
+    rooms.getRoom.mock.mockImplementationOnce(async () => { throw Object.assign(Error(code), { code }) })
+    await p.refreshRoom()
+    assert.equal(failure.mock.calls.at(-1).arguments[1].code, code)
+    const calls = rooms.getRoom.mock.callCount()
+    for (const tab of ['menu', 'fridge']) {
+      p.data.tab = tab
+      p.openTabAdd()
+      p.data.roomOffline = code
+      p.data.fridgeText = p.data.draft.title = '番茄'
+      await (tab === 'fridge' ? p.saveFridgeCapture() : p.saveDish())
+      assert.equal(rooms.getRoom.mock.callCount(), calls)
+      assert.equal(p.data.editor, true)
+      p.closeEditor()
+      p.data.roomOffline = ''
+    }
+  }
+  assert.equal(write.mock.callCount() + stock.mock.callCount(), 0)
+})
+
+for (const tab of ['fridge', 'menu']) {
+  test(tab + ' save reconnects once, keeps a failed draft and commits once on a double tap', async t => {
+    const p = editingPage(t)
+    p.data.tab = tab
+    p.openTabAdd()
+    p.data.fridgeText = p.data.draft.title = '鸡腿肉'
+    p.roomFailure(savedMenu.code, Error('timeout'))
+    const fridge = tab === 'fridge'
+    const save = () => fridge ? p.saveFridgeCapture() : p.saveDish()
+    const write = fridge
+      ? t.mock.method(rooms, 'changeFridge', async ({ added }) => ({ items: added, revision: 2 }))
+      : t.mock.method(rooms, 'addDish', async ({ dish }) => ({ ...p.data.room, dishes: [dish], revision: 2 }))
+    rooms.getRoom.mock.mockImplementationOnce(async () => { throw Error('网络中断') })
+    await save()
+    assert.equal(p.data.editor, true)
+    assert.match(fridge ? p.data.fridgeMessage : p.data.editorMessage, /网络中断/)
+    assert.equal(write.mock.callCount(), 0)
+    await Promise.all([save(), save()])
+    assert.deepEqual(rooms.getRoom.mock.calls.map(call => call.arguments), [[savedMenu.code], [savedMenu.code]])
+    assert.equal(rooms.getFridge.mock.callCount(), 0)
+    assert.equal(p.data.roomOffline, '')
+    assert.equal(p.data.editor, false)
+    assert.equal(write.mock.callCount(), 1)
+    const [payload] = write.mock.calls[0].arguments
+    assert.equal(payload.code, savedMenu.code)
+    assert.equal(fridge ? payload.added[0].name : payload.dish.title, '鸡腿肉')
+  })
+}
+
+test('reconnection rechecks permissions before saving a shared dish', async t => {
+  const p = editingPage(t)
+  p.openAddDish()
+  p.data.draft.title = '番茄'
+  p.roomFailure(savedMenu.code, Error('timeout'))
+  rooms.getRoom.mock.mockImplementationOnce(async () => ({ ...p.data.room, canEdit: false }))
+  const write = t.mock.method(rooms, 'addDish', async () => p.data.room)
+  await p.saveDish()
+  assert.equal(p.data.room.canEdit, false)
+  assert.equal(p.data.editor, true)
+  assert.equal(write.mock.callCount(), 0)
+})
+
 test('removing a missing menu after member startup restores the default menu and editable fridge', async t => {
   const { p, storage } = savedMenuPage(t, { roomCode: savedMenu.code, personalMenuName: '我的晚餐' })
   const restore = t.mock.method(p, 'restoreRoom')
@@ -514,7 +667,7 @@ test('default, legacy and intentionally same-name menus have one stable switcher
   assert.equal(catalog.mainRoom.code, main.code)
   assert.deepEqual(catalog.extraRooms, [legacy, extra, joined, oldShared])
   const template = name => readFileSync(join(__dirname, '../miniprogram/pages/index', name + '.wxml'), 'utf8')
-  assert.equal(page.data.buildLabel, 'v2.2.5')
+  assert.equal(page.data.buildLabel, 'v2.2.6')
   assert.match(template('index'), /wx:for="{{extraRooms}}"/)
   assert.doesNotMatch(template('index'), /wx:for="{{savedRooms}}"/)
   assert.match(template('index'), /mainRoom.memberCount > 1/)

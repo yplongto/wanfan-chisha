@@ -1,6 +1,9 @@
 from __future__ import annotations
 
+import base64
 import os
+import sys
+import weakref
 from io import BytesIO
 from pathlib import Path
 
@@ -10,6 +13,7 @@ import pytest
 from PIL import Image, ImageDraw, ImageFont
 
 from app import photo_vision
+from app.collab_rooms import upload_collab_media
 
 
 _ASSETS = Path(__file__).resolve().parents[2] / "miniprogram" / "assets" / "dishes"
@@ -20,6 +24,8 @@ _SCRATCH_MODELS = Path.home() / ".gemini/antigravity/brain/c0d9da25-46d6-4588-96
 def disable_external_vision(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("VISION_API_KEY", raising=False)
     monkeypatch.delenv("LLM_API_KEY", raising=False)
+    monkeypatch.setattr(photo_vision, "_U2NET_SESSION", None)
+    monkeypatch.setattr(photo_vision, "_U2NET_PATH", None)
 
 
 def image_bytes(image: Image.Image, format: str = "PNG", **kwargs) -> bytes:
@@ -35,8 +41,11 @@ def test_image_decode_preserves_960_px_and_rejects_oversized_images() -> None:
         photo_vision._read_image(image_bytes(Image.new("RGB", (2001, 2000))))
 
 
-def test_background_fallback_crops_centers_and_preserves_enclosed_foreground(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("with_opencv", [True, False])
+def test_background_fallback_crops_centers_and_preserves_enclosed_foreground(monkeypatch: pytest.MonkeyPatch, with_opencv: bool) -> None:
     monkeypatch.setattr(photo_vision, "_find_model", lambda _: None)
+    if not with_opencv:
+        monkeypatch.setitem(sys.modules, "cv2", None)
     image = Image.new("RGB", (640, 360), "white")
     draw = ImageDraw.Draw(image)
     draw.rectangle((50, 65, 260, 195), fill=(199, 52, 28))
@@ -47,12 +56,12 @@ def test_background_fallback_crops_centers_and_preserves_enclosed_foreground(mon
     assert applied
     with Image.open(BytesIO(png)) as cutout:
         assert cutout.format == "PNG" and cutout.mode == "RGBA"
-        assert cutout.size == (640, 640)
+        assert cutout.size == (512, 512)
         alpha = cutout.getchannel("A")
         left, top, right, bottom = alpha.point(lambda value: 255 if value > 24 else 0).getbbox()
         assert abs(left + right - cutout.width) <= 1
         assert abs(top + bottom - cutout.height) <= 1
-        assert 38 <= left <= 44
+        assert 30 <= left <= 36
         assert alpha.getextrema() == (0, 255)
         assert alpha.getpixel((cutout.width // 2, cutout.height // 2)) == 255
 
@@ -89,7 +98,7 @@ def test_cutout_preserves_a_fully_transparent_input() -> None:
 
 
 @pytest.mark.parametrize(("subject_height", "side", "mode"), [
-    (180, 640, "RGBA"), (280, 560, "RGBA"), (395, 512, "RGBA"), (600, 512, "P"),
+    (180, 512, "RGBA"), (220, 448, "RGBA"), (255, 448, "RGBA"), (600, 448, "P"),
 ])
 def test_cutout_prefers_truecolor_and_bounds_png_size(subject_height: int, side: int, mode: str) -> None:
     pixels = np.zeros((720, 800, 4), dtype=np.uint8)
@@ -98,7 +107,7 @@ def test_cutout_prefers_truecolor_and_bounds_png_size(subject_height: int, side:
     subject[:, :, :3] = np.random.default_rng(11).integers(0, 256, size=(subject_height, 600, 3), dtype=np.uint8)
     subject[:, :, 3] = 255
     png, applied = photo_vision.remove_background_to_png(image_bytes(Image.fromarray(pixels)))
-    assert applied and 150 * 1024 < len(png) <= 460 * 1024
+    assert applied and 100 * 1024 < len(png) <= 220 * 1024
     with Image.open(BytesIO(png)) as cutout:
         assert cutout.format == "PNG" and cutout.mode == mode
         assert cutout.size == (side, side)
@@ -129,6 +138,7 @@ def chinese_font() -> Path:
     (("老干妈", "风味豆豉"), "老干妈", None, "瓶"),
     (("黑松露菌菇酱",), "黑松露菌菇酱", None, ""),
     (("柠檬洗洁精", "500ml"), "洗洁精", 500, "毫升"),
+    (("正大食品", "生鲜鸡琵琶腿", "净含量：2.6千克"), "鸡琵琶腿", 2.6, "千克"),
 ])
 def test_real_ocr_recognizes_packaging_without_visual_guesses(
     chinese_font: Path, monkeypatch: pytest.MonkeyPatch, label: tuple[str, ...], name: str, amount: float | None, unit: str,
@@ -162,7 +172,7 @@ def test_ocr_ignores_label_noise_and_prefers_a_labeled_measurement() -> None:
     assert items == [{"name": "花生酱", "amount": 1.2, "unit": "千克", "confidence": 0.96}]
 
 
-@pytest.mark.parametrize("name", ["芥末酱", "照烧汁", "苏打水", "抹茶粉", "洗碗块"])
+@pytest.mark.parametrize("name", ["芥末酱", "照烧汁", "鸭胸", "牛杂煲", "抹茶粉", "洗碗块"])
 def test_ocr_keeps_unknown_packaged_product_names(name: str) -> None:
     assert photo_vision._parse_ocr_items([(name, 0.99)]) == [
         {"name": name, "amount": None, "unit": "", "confidence": 0.9},
@@ -174,6 +184,35 @@ def test_ocr_leaves_amount_unknown_for_multiple_products() -> None:
     assert [(item["name"], item["amount"], item["unit"]) for item in items] == [
         ("香醋", None, "瓶"), ("豆瓣酱", None, "瓶"),
     ]
+
+
+def test_ocr_discards_package_sponsors_before_assigning_net_weight() -> None:
+    lines = [("正大食品", 1.0), ("世界乒联", 0.99), ("官方合作伙伴", 0.99), ("生鲜鸡琵琶腿", 1.0), ("净含量：2.6千克", 0.97)]
+    assert photo_vision._parse_ocr_items(lines) == [{"name": "鸡琵琶腿", "amount": 2.6, "unit": "千克", "confidence": 1.0}]
+
+
+@pytest.mark.parametrize(("name", "unit", "labels"), [
+    ("鸡琵琶腿", "袋", ("生鲜鸡琵琶腿", "琵琶腿", "鸡小腿", "Chicken Drumsticks", "drumsticks", "drumsticys")),
+    ("鸡胸肉", "袋", ("生鲜鸡胸肉", "鸡大胸", "鸡小胸", "CHICKEN BREAST")),
+    ("鸡腿肉", "袋", ("无骨鸡腿肉", "去骨鸡腿肉", "鸡上腿")),
+    ("红酸汤", "瓶", ("玉梦红酸汤", "凯里红酸汤", "贵州红酸汤", "酸汤")),
+    ("牛奶", "瓶", ("优诺", "鲜牛奶", "纯牛奶", "巴氏杀菌乳", "调制乳", "每日鲜语", "光明", "特仑苏", "金典")),
+    ("豆腐", "盒", ("内酯豆腐", "嫩豆腐", "老豆腐", "北豆腐", "南豆腐", "卤水豆腐", "盒装豆腐", "绢豆腐", "千页豆腐")),
+    ("肉桂面包", "个", ("肉桂面包", "肉桂卷", "肉桂包", "肉桂吐司")),
+    ("面包", "个", ("全麦面包", "欧包", "贝果", "可颂", "法棍", "吐司面包", "手撕面包")),
+    ("魔芋面", "袋", ("代餐魔芋面", "魔芋凉面", "魔芋丝")),
+    ("牛筋丸", "袋", ("牛肉丸", "潮汕牛筋丸", "手打牛筋丸")),
+    ("冻饺子", "袋", ("速冻水饺", "水饺", "手工水饺")),
+    ("苹果苏打", "瓶", ("苹果苏打", "苹果苏打水")),
+    ("柑橘苏打", "瓶", ("柑橘苏打水",)),
+    ("苏打水", "瓶", ("苏打水", "气泡水", "苏打气泡水")),
+    ("苹果汁", "瓶", ("苹果NFC", "nfc苹果汁", "NFC 果汁")),
+    ("白萝卜", "根", ("白玉萝卜", "青萝卜")),
+    ("年糕", "袋", ("切片年糕", "水磨年糕", "宁波年糕")),
+])
+def test_ocr_packaged_products_and_units(name: str, unit: str, labels: tuple[str, ...]) -> None:
+    for label in labels:
+        assert photo_vision._parse_ocr_items([(label, 0.98)]) == [{"name": name, "amount": None, "unit": unit, "confidence": 0.98}], label
 
 
 @pytest.mark.parametrize(("text", "name", "amount", "unit", "kind"), [
@@ -221,14 +260,16 @@ def test_ocr_substring_matching_skips_nutrition_and_ingredient_lines() -> None:
     ]) == [{"name": "豆浆", "amount": None, "unit": "瓶", "confidence": 0.95}]
 
 
-def test_embeddings_cover_all_254_products() -> None:
+def test_embeddings_cover_all_261_products() -> None:
     names, units, embeddings = photo_vision._ingredient_embeddings()
-    assert len(set(names)) == len(units) == 254
-    assert embeddings.shape == (254, 512)
+    assert len(set(names)) == len(units) == 261
+    assert embeddings.shape == (261, 512)
+    assert {"肉桂面包", "鸡琵琶腿", "苏打水", "果汁", "红酸汤", "魔芋面"} <= set(names)
     np.testing.assert_allclose(np.linalg.norm(embeddings, axis=1), 1, atol=3e-4)
+    package_units = {"豆腐": "盒", "牛奶": "瓶", "鸡胸肉": "袋", "年糕": "袋"}
     for name, unit in zip(names, units, strict=True):
         assert photo_vision._parse_ocr_items([(name, 0.95)]) == [
-            {"name": name, "amount": None, "unit": unit, "confidence": 0.95},
+            {"name": name, "amount": None, "unit": package_units.get(name, unit), "confidence": 0.95},
         ]
 
 
@@ -265,6 +306,98 @@ def test_mobileclip_uses_two_views_only_for_cutouts(
     result = photo_vision.analyze_food_photo(image_bytes(image))
     assert result["engine"] == "mobileclip"
     assert [item["name"] for item in result["ingredients"]] == expected
+
+
+@pytest.mark.parametrize(("target", "distractor"), [
+    ("鸡蛋", "鹌鹑蛋"), ("鸡蛋", "鸭蛋"), ("鸡琵琶腿", "鸡精"), ("白萝卜", "海带"), ("白萝卜", "芋头"),
+    ("牛奶", "洗发水"), ("青菜", "密封袋"), ("热水壶", "一次性手套"), ("保温壶", "沐浴露"),
+    ("吸管杯", "洗手液"), ("保温杯", "湿巾"), ("水杯", "洗洁精"),
+])
+@pytest.mark.parametrize("single_subject", [True, False])
+def test_mobileclip_prior_only_affects_visual_ranking(monkeypatch: pytest.MonkeyPatch, target: str, distractor: str, single_subject: bool) -> None:
+    assert photo_vision._parse_ocr_items([(distractor, 0.97)])[0]["confidence"] == 0.97
+    monkeypatch.setattr(photo_vision, "_ingredient_embeddings", lambda: ([distractor, target], ["", ""], np.eye(3, dtype=np.float32)[:2]))
+    feature = np.array([[0.245, 0.230, (1 - 0.245**2 - 0.230**2)**0.5]], dtype=np.float32)
+    monkeypatch.setattr(photo_vision, "_run_model", lambda path, inputs: [feature for _ in inputs])
+    items = photo_vision._mobileclip_ingredients(Image.new("RGB", (80, 80)), Path("model"), single_subject=single_subject)
+    assert items[0]["name"] == target and items[0]["confidence"] == 0.230
+
+
+def test_only_u2net_session_is_cached_and_reloads_on_path_change(monkeypatch: pytest.MonkeyPatch) -> None:
+    import onnxruntime as ort
+
+    sessions = []
+
+    class Session:
+        name = "tensor"
+
+        def __init__(self, path, **kwargs):
+            sessions.append(weakref.ref(self))
+
+        def get_inputs(self):
+            return [self]
+
+        get_outputs = get_inputs
+
+        def run(self, outputs, inputs):
+            return [inputs["tensor"]]
+
+    monkeypatch.setattr(ort, "InferenceSession", Session)
+    first, second = Path("a/u2netp.onnx"), Path("b/u2netp.onnx")
+    inputs = [np.ones(1)]
+    for path in (first, first, Path("mobileclip2_s0_vision.onnx")):
+        photo_vision._run_model(path, inputs)
+    assert len(sessions) == 2 and sessions[0]() is photo_vision._U2NET_SESSION and sessions[1]() is None
+    photo_vision._run_model(second, inputs)
+    assert len(sessions) == 3 and sessions[0]() is None and sessions[2]() is photo_vision._U2NET_SESSION
+    assert photo_vision._U2NET_PATH == second
+
+
+@pytest.mark.parametrize("package", [True, False])
+def test_combined_upload_reads_original_once_and_classifies_in_memory(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, package: bool) -> None:
+    import rapidocr_onnxruntime
+
+    events = []
+    image = Image.new("RGB", (1600, 1000), "white")
+    ImageDraw.Draw(image).rectangle((650, 300, 950, 700), fill="red")
+    payload = {"mime": "image/jpeg", "data_base64": base64.b64encode(image_bytes(image, format="JPEG")).decode("ascii")}
+    read = photo_vision._read_image
+
+    def decode(data):
+        events.append("decode")
+        return read(data)
+
+    class OCR:
+        def __init__(self, **kwargs):
+            assert kwargs["det_limit_side_len"] == kwargs["max_side_len"] == 960
+
+        def __call__(self, rgb):
+            events.append(("ocr", rgb.size))
+            return ([(None, "生鲜鸡琵琶腿", 1.0), (None, "净含量：2.6千克", 0.97)] if package else []), None
+
+    def mask(rgb, path):
+        events.append(("cutout", rgb.size))
+        alpha = Image.new("L", rgb.size)
+        ImageDraw.Draw(alpha).rectangle((390, 180, 570, 420), fill=255)
+        return alpha
+
+    def predict(rgb, path, *, single_subject):
+        events.append(("mobileclip", rgb.size, single_subject, rgb.getpixel((0, 0))))
+        return [{"name": "番茄", "amount": None, "unit": "个", "confidence": 0.27}]
+
+    monkeypatch.setattr(photo_vision, "_read_image", decode)
+    monkeypatch.setattr(rapidocr_onnxruntime, "RapidOCR", OCR)
+    monkeypatch.setattr(photo_vision, "_find_model", Path)
+    monkeypatch.setattr(photo_vision, "_model_mask", mask)
+    monkeypatch.setattr(photo_vision, "_mobileclip_ingredients", predict)
+    saved = upload_collab_media(str(tmp_path / "media.sqlite"), "owner", payload, analyze_mode="fridge")
+    expected = ["decode", ("ocr", (960, 600)), ("cutout", (960, 600))]
+    if not package:
+        expected.append(("mobileclip", (512, 512), True, (255, 255, 255)))
+    assert events == expected
+    assert saved["cutout"] and saved["mime"] == "image/png" and saved["data_base64"]
+    assert saved["engine"] == ("ocr" if package else "mobileclip")
+    assert [item["name"] for item in saved["ingredients"]] == (["鸡琵琶腿"] if package else ["番茄"])
 
 
 @pytest.mark.parametrize("provider_succeeds", [True, False])
@@ -332,11 +465,13 @@ def test_real_u2netp_and_mobileclip_models(monkeypatch: pytest.MonkeyPatch, tmp_
 
     monkeypatch.setattr(photo_vision, "_border_mask", unexpected_border_fallback)
     png, applied = photo_vision.remove_background_to_png((_ASSETS / "hz0224.jpg").read_bytes())
-    assert applied
+    assert applied and len(png) <= 220 * 1024
     with Image.open(BytesIO(png)) as cutout:
-        assert cutout.size == (640, 640) and cutout.mode == "RGBA"
+        assert cutout.size == (448, 448)
         assert cutout.convert("RGBA").getchannel("A").getextrema() == (0, 255)
-    assert photo_vision._MODEL_SESSION is None and photo_vision._MODEL_PATH is None
+    assert photo_vision._U2NET_PATH == tmp_path / "u2netp.onnx"
+    session = photo_vision._U2NET_SESSION
+    assert session is not None
 
     soup = (_ASSETS / "classic_tomato_tofu_soup.jpg").read_bytes()
     result = photo_vision.analyze_food_photo(soup, mode="recipe", text="西红柿、番茄")
@@ -348,7 +483,7 @@ def test_real_u2netp_and_mobileclip_models(monkeypatch: pytest.MonkeyPatch, tmp_
     titled = photo_vision.analyze_food_photo(soup, mode="recipe", text="番茄豆腐汤")
     assert titled["engine"] == "mobileclip"
     assert "番茄豆腐汤" not in {item["name"] for item in titled["ingredients"]}
-    assert photo_vision._MODEL_SESSION is None and photo_vision._MODEL_PATH is None
+    assert photo_vision._U2NET_SESSION is session
     options = photo_vision._session_options()
     assert options.intra_op_num_threads == options.inter_op_num_threads == 1
     assert options.execution_mode == ort.ExecutionMode.ORT_SEQUENTIAL

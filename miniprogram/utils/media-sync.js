@@ -239,7 +239,7 @@ function compressPhoto(src, options, ms) {
   })
 }
 
-async function uploadPhoto(photo, maxSize, deadline, { removeBg = true, current, onCutout }) {
+async function uploadPhoto(photo, maxSize, deadline, { removeBg = true, current, onCutout, analyzeMode, analyzeText = '', onAnalysis }) {
   const uploadMedia = payload => {
     if (current && !current()) throw new Error('已取消上传')
     const left = deadline - Date.now()
@@ -278,24 +278,28 @@ async function uploadPhoto(photo, maxSize, deadline, { removeBg = true, current,
   if (!mime) throw new Error('请选择 JPEG、PNG 或 WebP 图片。')
   if (byteSize(data_base64) > maxSize) throw new Error('图片过大，请换一张较小的照片。')
   const media = { mime, remove_bg: removeBg }
+  const analysis = ['fridge', 'recipe'].includes(analyzeMode)
+    ? { analyze_mode: analyzeMode, analyze_text: analyzeText.trim().slice(0, 500) } : {}
   let result
-  if (data_base64.length <= singleLimit) result = await uploadMedia({ ...media, data_base64 })
+  if (data_base64.length <= singleLimit) result = await uploadMedia({ ...media, ...analysis, data_base64 })
   else {
     const upload_id = 'u_' + Date.now().toString(36) + Math.random().toString(36).slice(2, 10)
     const total_chunks = Math.ceil(data_base64.length / chunkLength)
+    const last = total_chunks - 1
     const sendChunk = chunk_index => {
       const start = chunk_index * chunkLength
-      return uploadMedia({ ...media, upload_id, chunk_index, total_chunks, data_base64: data_base64.slice(start, start + chunkLength) })
+      return uploadMedia({ ...media, ...(chunk_index === last ? analysis : {}),
+        upload_id, chunk_index, total_chunks, data_base64: data_base64.slice(start, start + chunkLength) })
     }
-    const last = total_chunks - 1
     for (let start = 0; start < last; start += 4) {
       await Promise.all(Array.from({ length: Math.min(4, last - start) }, (_, offset) => sendChunk(start + offset)))
     }
     result = await sendChunk(last)
   }
-  const { ref, mime: outMime, data_base64: outData, cutout } = result || {}
+  const { ref, mime: outMime, data_base64: outData, cutout, engine, ingredients } = result || {}
   if (!isMediaRef(ref) || !isUserMediaRef(ref)) throw new Error('服务未返回有效的照片引用。')
   if (typeof cutout === 'boolean') onCutout?.(cutout)
+  if (engine) onAnalysis?.({ engine, ingredients })
   // When only an ID is returned, fetch its cutout instead of caching the source JPEG.
   if ((outData || !removeBg) && !pending.has(ref) && !getCachedPath(ref)) {
     pending.set(ref, cachePhoto(ref, outData || data_base64, outData ? outMime : mime, removeBg)

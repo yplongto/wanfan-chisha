@@ -623,7 +623,7 @@
           </view>
           <view wx:if="{{editorMode === 'text' && fridgeMessage}}" class="scan-note {{fridgeBusy ? 'scan-working' : ''}}" aria-role="status">{{fridgeMessage}}</view>
           <view class="capture-card {{editorMode === 'camera' ? 'capture-camera-card' : ''}}">
-            <textarea class="capture-notes-input capture-fridge-input {{editorMode === 'camera' ? 'capture-notes-compact' : ''}}" value="{{fridgeText}}" disabled="{{fridgeBusy}}" maxlength="900" placeholder="{{editingFridgeName ? '如：番茄 3 颗（修改名称或数量）' : '如：牛奶 1 盒、番茄 3 颗、鸡蛋 6 个'}}" bindinput="editFridgeText" focus="{{editorMode === 'text'}}" aria-label="冰箱食材" />
+            <textarea class="capture-notes-input capture-fridge-input {{editorMode === 'camera' ? 'capture-notes-compact' : ''}}" value="{{fridgeText}}" disabled="{{fridgeBusy}}" maxlength="900" placeholder="{{editingFridgeName ? '如：番茄 3 颗（修改名称或数量）' : '如：牛奶 1 盒、番茄 3 颗、鸡蛋 6 个'}}" bindinput="editFridgeText" aria-label="冰箱食材" />
             <view wx:if="{{editorMode === 'text' && !editingFridgeName}}" class="capture-presets">
               <button class="capture-preset-chip" wx:for="{{fridgePresets}}" wx:key="*this" data-food="{{item}}" bindtap="appendFridgePreset" disabled="{{fridgeBusy}}">＋ {{item}}</button>
             </view>
@@ -688,7 +688,7 @@
             </view>
 
             <view class="capture-card">
-              <input class="capture-title-input dish-name-input" data-field="title" value="{{draft.title}}" disabled="{{saving}}" maxlength="40" placeholder="如：番茄炒蛋" bindinput="editDraft" focus="{{editor && editorTarget !== 'fridge' && editorMode === 'text' && !dishSearchQuery}}" confirm-type="done" bindconfirm="submitQuickDish" aria-label="菜名" />
+              <input class="capture-title-input dish-name-input" data-field="title" value="{{draft.title}}" disabled="{{saving}}" maxlength="40" placeholder="如：番茄炒蛋" bindinput="editDraft" confirm-type="done" bindconfirm="submitQuickDish" aria-label="菜名" />
               <view class="capture-divider"></view>
               <textarea class="capture-remark-input capture-remark-area" data-field="remark" value="{{draft.remark}}" disabled="{{saving}}" maxlength="300" placeholder="备注" bindinput="editDraft" aria-label="备注" />
               <view wx:if="{{photo || photoRef}}" class="capture-attached-photo">

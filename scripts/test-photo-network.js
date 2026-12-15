@@ -30,16 +30,69 @@ test('photo fits a single cutout upload, cleans compressed file and retains sour
   assert.equal(requests.length, 1)
   assert.equal(requests[0].data.data_base64.length, 74120)
   assert.equal(requests[0].data.remove_bg, true)
+  assert.ok(!('analyze_mode' in requests[0].data) && !('analyze_text' in requests[0].data))
   assert.equal(requests[0].timeout, 20000)
   assert.deepEqual(removed, ['wxfile://tmp_800'])
+})
+
+test('fridge upload returns the preview and candidates in one request, with a per-upload legacy fallback', async t => {
+  const { captureModeControls } = require('../miniprogram/utils/capture-mode')
+  const { requests } = camera(t, { 'wxfile://tmp_800': 42000 })
+  wx.env = { USER_DATA_PATH: 'wxfile://usr' }
+  const files = new Map()
+  wx.getFileSystemManager().writeFileSync = (path, data) => files.set(path, data)
+  const preview = { ref: 'collab-media://m_bbbbbbbbbbbbbbbb', cutout: true, mime: 'image/png', data_base64: 'iVBORw0KGgo=' }
+  const combined = { engine: 'cloud', ingredients: [{ name: '鸡腿肉', amount: 2, unit: '块' }] }
+  const replies = [{ ...preview, ...combined }, { ...preview, engine: 'cloud', ingredients: [] }, preview, { ingredients: ['苹果'] }]
+  wx.cloud.callContainer = request => {
+    requests.push(request)
+    request.success({ statusCode: 200, data: replies.shift() })
+  }
+  const p = {
+    ...captureModeControls, data: { editorTarget: 'fridge', fridgeText: ' 鸡腿肉 ' },
+    setData(changes) { Object.assign(this.data, changes) }, scanLocalPhoto: t.mock.fn()
+  }
+  const capture = async () => {
+    p.captureDraft = { path }
+    p.data.fridgeCandidates = []
+    await p.processCapture(path)
+  }
+  await capture()
+  assert.equal(requests.length, 1)
+  assert.equal(requests[0].path, '/api/v1/collab/media')
+  assert.equal(requests[0].data.analyze_mode, 'fridge')
+  assert.equal(requests[0].data.analyze_text, '鸡腿肉')
+  assert.equal(p.data.fridgePhotoRef, preview.ref)
+  assert.equal(files.get(p.data.fridgePhoto), preview.data_base64)
+  assert.equal(p.captureDraft.cutout, true)
+  assert.deepEqual(p.data.fridgeCandidates.map(x => [x.name, x.amount, x.unit]), [['鸡腿肉', 2, '块']])
+  assert.equal(p.scanLocalPhoto.mock.callCount(), 0)
+  await capture()
+  assert.equal(requests.length, 2, 'an empty result from a new server must not trigger another cloud analysis')
+  assert.equal(p.scanLocalPhoto.mock.callCount(), 1)
+  await capture()
+  assert.equal(requests.length, 4)
+  assert.equal(requests[3].path, '/api/v1/collab/analyze-photo')
+  assert.deepEqual(requests[3].data, { media_id: preview.ref.slice(15), mode: 'fridge', text: '鸡腿肉' })
+  assert.deepEqual(p.data.fridgeCandidates.map(x => x.name), ['苹果'])
 })
 
 test('large photos retain exact bytes across chunks, all sharing one upload deadline', async t => {
   const { requests } = camera(t, { 'wxfile://tmp_800': 190000, 'wxfile://tmp_640': 140000, 'wxfile://tmp_512': 150000 })
   t.mock.timers.enable({ apis: ['Date'], now: 1000 })
-  const send = wx.cloud.callContainer
-  wx.cloud.callContainer = o => { t.mock.timers.tick(1100); send(o) }
-  assert.equal(await media.preparePhotoForSync(path, true), ref)
+  const result = { engine: 'cloud', ingredients: ['辣椒'] }
+  wx.cloud.callContainer = o => {
+    requests.push(o)
+    t.mock.timers.tick(1100)
+    const last = o.data.chunk_index === o.data.total_chunks - 1
+    o.success({ statusCode: 200, data: last ? { ref, ...result } : {} })
+  }
+  const onAnalysis = t.mock.fn()
+  assert.equal(await media.preparePhotoForSync(path, true, { analyzeMode: 'recipe', analyzeText: '辣椒炒肉', onAnalysis }), ref)
+  assert.deepEqual(onAnalysis.mock.calls.map(call => call.arguments), [[result]])
+  assert.ok(requests.slice(0, -1).every(({ data }) => !('analyze_mode' in data) && !('analyze_text' in data)))
+  assert.equal(requests.at(-1).data.analyze_mode, 'recipe')
+  assert.equal(requests.at(-1).data.analyze_text, '辣椒炒肉')
   assert.equal(requests.map(x => x.data.data_base64).join(''), jpeg(190000))
   assert.ok(requests.length > 1)
   assert.ok(requests.every(x => x.data.remove_bg && x.timeout <= 20000))

@@ -675,7 +675,7 @@ def test_media_chunk_metadata_expiration_and_uploader_isolation(client: TestClie
     b_headers = {"X-Wx-Openid": B}
     first, second = media_chunks("image/png", upload_id, ["AA", "AAA"])
     assert client.post(MEDIA_PATH, headers=a_headers, json=first).json()["received"] == 1
-    for mismatch in ({"total_chunks": 3}, {"mime": "image/jpeg"}):
+    for mismatch in ({"total_chunks": 3}, {"mime": "image/jpeg"}, {"remove_bg": True}):
         assert client.post(MEDIA_PATH, headers=a_headers, json={**second, **mismatch}).status_code == 422
     assert client.post(MEDIA_PATH, headers=b_headers, json={**first, "mime": "image/jpeg"}).json()["received"] == 1
     with closing(sqlite3.connect(app.state.store.db_path)) as db, db:
@@ -822,6 +822,8 @@ def test_photo_urls_are_limited_to_shareable_refs(client: TestClient) -> None:
     ("柠檬洗洁精", "cooking_oil"), ("保鲜膜", "milk_box"), ("厨房用纸", "milk_box"), ("牙膏", "sauce_jar"),
     ("豆乳", "milk_box"), ("Soy Milk", "milk_box"), ("电热水壶", "default"), ("柠檬洗发水", "default"),
     ("桶装水", "default"), ("矿泉水瓶", "default"), ("咖啡机", "default"), ("咖啡豆", "default"), ("蛋白粉", "default"),
+    ("鸡琵琶腿", "drumstick"), ("肉桂面包", "bread"), ("魔芋面", "noodle"), ("红酸汤", "hotpot"),
+    ("苏打水", "canned"), ("苹果苏打水", "canned"), ("柑橘苏打", "canned"), ("苹果汁", "milk_box"), ("牛筋丸", "fishball"),
 ])
 def test_ingredient_icon_prefers_specific_keywords(name: str, slug: str) -> None:
     assert match_ingredient_slug(name) == slug
@@ -965,6 +967,7 @@ def test_media_cutout_upload_and_replay_after_legacy_schema_upgrade(client: Test
     with closing(sqlite3.connect(app.state.store.db_path)) as db, db:
         db.execute("ALTER TABLE collab_media_chunks DROP COLUMN remove_bg")
         db.execute("ALTER TABLE collab_media_uploads DROP COLUMN cutout")
+        db.execute("ALTER TABLE collab_media_uploads DROP COLUMN analysis")
     assert client.post(MEDIA_PATH, headers=headers, json=legacy_last).json() == legacy_result
 
     assert client.post(MEDIA_PATH, headers=headers, json={**payload, "remove_bg": "true"}).status_code == 422
@@ -975,7 +978,7 @@ def test_media_cutout_upload_and_replay_after_legacy_schema_upgrade(client: Test
     raw = base64.b64decode(saved["data_base64"], validate=True)
     assert saved["size_bytes"] == len(raw) <= 460 * 1024
     with Image.open(BytesIO(raw)) as cutout:
-        assert cutout.mode == "RGBA" and cutout.size == (640, 640)
+        assert cutout.mode == "RGBA" and cutout.size == (512, 512)
         assert cutout.getchannel("A").getextrema() == (0, 255)
 
     first, last = media_chunks("image/jpeg", "cutout_photo", [encoded[:mid], encoded[mid:]])
@@ -1001,10 +1004,105 @@ def test_media_returns_large_truecolor_cutout_inline(client: TestClient) -> None
     result = response.json()
     raw = base64.b64decode(result["data_base64"], validate=True)
     assert result["cutout"] is True and result["size_bytes"] == len(raw)
-    assert 260 * 1024 < len(raw) <= 460 * 1024
+    assert 150 * 1024 < len(raw) <= 220 * 1024
     assert len(response.content) < 1_000_000
     with Image.open(BytesIO(raw)) as cutout:
-        assert cutout.size == (640, 640) and cutout.mode == "RGBA"
+        assert cutout.size == (512, 512) and cutout.mode == "RGBA"
+
+
+@pytest.mark.parametrize("chunked", [False, True])
+@pytest.mark.parametrize("mode", ["fridge", "recipe"])
+def test_upload_and_analyze_original_image_in_one_response(client: TestClient, monkeypatch: pytest.MonkeyPatch, chunked: bool, mode: str) -> None:
+    headers = {"X-Wx-Openid": A}
+    calls = []
+
+    def read_label(rgb):
+        with closing(sqlite3.connect(app.state.store.db_path, timeout=0)) as db:
+            db.execute("BEGIN IMMEDIATE")
+            db.rollback()
+        calls.append(rgb.size)
+        return [("正大食品", 1.0), ("生鲜鸡琵琶腿", 1.0), ("净含量：2.6千克", 0.97)]
+
+    monkeypatch.setattr(photo_vision, "_find_model", lambda _: None)
+    monkeypatch.setattr(photo_vision, "_ocr_extract_lines", read_label)
+    image = Image.new("RGBA", (1200, 800))
+    ImageDraw.Draw(image).rectangle((300, 125, 900, 675), fill="red")
+    with BytesIO() as buffer:
+        image.save(buffer, format="PNG")
+        payload = media_payload("image/png", buffer.getvalue())
+    if chunked:
+        encoded = payload["data_base64"]
+        first, payload = media_chunks("image/png", "analyze_upload", [encoded[:101], encoded[101:]])
+        partial = client.post(MEDIA_PATH, headers=headers, json={**first, "remove_bg": True})
+        assert partial.json() == {"complete": False, "upload_id": "analyze_upload", "received": 1, "total_chunks": 2}
+        assert calls == []
+
+    final = {**payload, "analyze_mode": mode, "analyze_text": "鸡蛋3个"}
+    response = client.post(MEDIA_PATH, headers=headers, json=final)
+    assert response.status_code == 200
+    saved = response.json()
+    assert saved["mime"] == "image/png" and saved["cutout"] is True and saved["engine"] == "ocr"
+    kind = {"kind": "食材"} if mode == "fridge" else {}
+    assert saved["ingredients"] == [
+        {"name": "鸡琵琶腿", "amount": 2.6, "unit": "千克", "confidence": 1.0, **kind},
+        {"name": "鸡蛋", "amount": 3, "unit": "个", "confidence": 1.0, **kind},
+    ]
+    raw = base64.b64decode(saved["data_base64"], validate=True)
+    assert len(raw) == saved["size_bytes"] and saved["media_id"] == "m_" + hashlib.sha256(raw).hexdigest()[:20]
+    assert saved["ref"] == "collab-media://" + saved["media_id"]
+    media = f"{MEDIA_PATH}/{saved['media_id']}"
+    assert client.get(media, headers=headers).json() == {key: saved[key] for key in ("media_id", "ref", "mime", "data_base64")}
+    assert client.get(media, headers={"X-Wx-Openid": B}).status_code == 404
+    if chunked:
+        assert client.post(MEDIA_PATH, headers=headers, json=final).json() == saved
+        assert client.post(MEDIA_PATH, headers=headers, json=payload).json() == {k: v for k, v in saved.items() if k not in ("ingredients", "engine")}
+    assert calls == [(960, 640)]
+
+
+@pytest.mark.parametrize("fields", [{"analyze_mode": "invalid"}, {"analyze_mode": []}, {"analyze_mode": None}, {"analyze_mode": "fridge", "analyze_text": 5}])
+def test_media_rejects_invalid_analysis_before_consuming_last_chunk(client: TestClient, fields: dict) -> None:
+    headers = {"X-Wx-Openid": A}
+    payload = media_payload("image/png", (ICON_DIR / "tomato.png").read_bytes())
+    encoded = payload["data_base64"]
+    first, last = media_chunks("image/png", "bad_analysis", [encoded[:100], encoded[100:]])
+    assert client.post(MEDIA_PATH, headers=headers, json={**payload, **fields}).status_code == 422
+    assert client.post(MEDIA_PATH, headers=headers, json=first).json()["received"] == 1
+    assert client.post(MEDIA_PATH, headers=headers, json={**last, **fields}).status_code == 422
+    assert client.post(MEDIA_PATH, headers=headers, json=last).json()["size_bytes"] == len((ICON_DIR / "tomato.png").read_bytes())
+
+
+def test_media_analysis_failure_preserves_saved_cutout(client: TestClient, monkeypatch: pytest.MonkeyPatch) -> None:
+    def fail(*args, **kwargs):
+        raise RuntimeError("recognizer unavailable")
+
+    monkeypatch.setattr(photo_vision, "_ocr_extract_lines", fail)
+    monkeypatch.setattr(photo_vision, "_local_analysis", fail)
+    headers = {"X-Wx-Openid": A}
+    payload = media_payload("image/png", (ICON_DIR / "tomato.png").read_bytes())
+    response = client.post(MEDIA_PATH, headers=headers, json={**payload, "remove_bg": True, "analyze_mode": "fridge"})
+    assert response.status_code == 200
+    saved = response.json()
+    assert saved["cutout"] and "engine" not in saved and "ingredients" not in saved
+    assert client.get(f"{MEDIA_PATH}/{saved['media_id']}", headers=headers).json()["data_base64"] == saved["data_base64"]
+
+
+@pytest.mark.parametrize("setting", [False, None])
+def test_final_chunk_analysis_honors_original_media_setting(client: TestClient, monkeypatch: pytest.MonkeyPatch, setting: bool | None) -> None:
+    monkeypatch.setattr(photo_vision, "_ocr_extract_lines", lambda rgb: [("玉梦红酸汤", 0.98)])
+    headers = {"X-Wx-Openid": A}
+    png = (ICON_DIR / "tomato.png").read_bytes()
+    encoded = media_payload("image/png", png)["data_base64"]
+    first, last = media_chunks("image/png", "original_upload", [encoded[:100], encoded[100:]])
+    if setting is not None:
+        first["remove_bg"] = setting
+    assert client.post(MEDIA_PATH, headers=headers, json=first).json()["received"] == 1
+    saved = client.post(MEDIA_PATH, headers=headers, json={**last, "analyze_mode": "fridge"}).json()
+    assert saved["engine"] == "ocr" and saved["ingredients"][0]["name"] == "红酸汤"
+    if setting is False:
+        assert "cutout" not in saved and "data_base64" not in saved
+        assert saved["media_id"] == "m_" + hashlib.sha256(png).hexdigest()[:20]
+    else:
+        assert saved["cutout"] and saved["data_base64"] != encoded
 
 
 def test_analyze_photo_checks_auth_media_access_and_request_size(client: TestClient) -> None:

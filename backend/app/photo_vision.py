@@ -1,12 +1,14 @@
 from __future__ import annotations
 
 import base64
+import ctypes
 import gc
 import json
 import logging
 import math
 import os
 import re
+import sys
 import threading
 from collections.abc import Iterable
 from functools import lru_cache
@@ -25,13 +27,21 @@ from app.store import infer_fridge_defaults
 
 
 _LOG = logging.getLogger(__name__)
-_MODEL_LOCK = threading.Lock()
-_MODEL_SESSION = None
-_MODEL_PATH: Path | None = None
+# Serialize the whole local pipeline so waiting requests do not retain decoded images.
+_MODEL_LOCK = threading.RLock()
+_U2NET_SESSION = None
+_U2NET_PATH: Path | None = None
+# The slim Linux image uses glibc. Return free inference buffers between models on small workers.
+_MALLOC_TRIM = getattr(ctypes.CDLL(None), "malloc_trim", None) if sys.platform == "linux" else None
 _EMBEDDINGS_PATH = Path(__file__).resolve().parent / "data" / "ingredient_embeddings.npz"
 _MAX_IMAGE_PIXELS = 4_000_000
-_MAX_CUTOUT_PNG_BYTES = 460 * 1024
+_MAX_CUTOUT_PNG_BYTES = 220 * 1024
 _MODES = {"fridge": 6, "recipe": 5}
+_VISUAL_PRIOR_PENALTY = {
+    **dict.fromkeys(("一次性手套", "湿巾", "抽纸", "垃圾袋", "密封袋", "冰袋", "洗发水", "沐浴露", "洗手液", "洗洁精", "面膜"), 0.075),
+    **dict.fromkeys(("鸡精", "五香粉", "八角", "紫菜", "海带", "鹌鹑蛋", "鸭蛋", "皮蛋", "蛋白粉"), 0.060),
+    **dict.fromkeys(("汤圆", "茶叶", "淀粉", "榨菜", "火锅底料", "红豆", "黄豆", "板栗", "红枣", "芋头"), 0.045),
+}
 _CLOSE_INGREDIENTS = {
     "西红柿": "番茄", "圣女果": "番茄", "油菜": "青菜", "生菜": "青菜",
     "卷心菜": "包菜", "甘蓝": "包菜", "彩椒": "青椒", "甜椒": "青椒",
@@ -56,7 +66,23 @@ _OCR_ALIASES = {
     "咖喱块": ("咖喱", "百梦多"),
     "香油": ("芝麻油",),
     "酸奶": ("安慕希", "纯甄", "莫斯利安", "风味发酵乳"),
-    "牛奶": ("纯牛奶", "鲜牛奶", "特仑苏", "金典"),
+    "牛奶": ("优诺", "鲜牛奶", "纯牛奶", "巴氏杀菌乳", "调制乳", "每日鲜语", "光明", "特仑苏", "金典"),
+    "鸡琵琶腿": ("生鲜鸡琵琶腿", "琵琶腿", "鸡小腿", "chicken drumsticks", "drumsticks", "drumsticys"),
+    "鸡胸肉": ("生鲜鸡胸肉", "鸡大胸", "鸡小胸", "chicken breast"),
+    "鸡腿肉": ("无骨鸡腿肉", "去骨鸡腿肉", "鸡上腿"),
+    "红酸汤": ("玉梦红酸汤", "凯里红酸汤", "贵州红酸汤", "酸汤"),
+    "豆腐": ("内酯豆腐", "嫩豆腐", "老豆腐", "北豆腐", "南豆腐", "卤水豆腐", "盒装豆腐", "绢豆腐", "千页豆腐"),
+    "肉桂面包": ("肉桂卷", "肉桂包", "肉桂吐司"),
+    "面包": ("全麦面包", "欧包", "贝果", "可颂", "法棍", "吐司面包", "手撕面包"),
+    "魔芋面": ("代餐魔芋面", "魔芋凉面", "魔芋丝"),
+    "牛筋丸": ("牛肉丸", "潮汕牛筋丸", "手打牛筋丸"),
+    "冻饺子": ("速冻水饺", "水饺", "手工水饺"),
+    "苹果苏打": ("苹果苏打水",),
+    "柑橘苏打": ("柑橘苏打水",),
+    "苏打水": ("气泡水", "苏打气泡水"),
+    "苹果汁": ("苹果nfc", "nfc苹果汁", "nfc果汁"),
+    "白萝卜": ("白玉萝卜", "青萝卜"),
+    "年糕": ("切片年糕", "水磨年糕", "宁波年糕"),
     "豆浆": ("醇豆浆", "豆奶", "豆乳", "豆浆饮料", "豆漿", "soy milk", "soymilk"),
     "椰奶": ("椰汁",),
     "芝士": ("干酪", "奶酪"),
@@ -76,7 +102,12 @@ _OCR_ALIASES = {
 }
 _OCR_ALIAS_NAMES = {alias: name for name, aliases in _OCR_ALIASES.items() for alias in aliases}
 _OCR_EXTRA_PRODUCTS = {
-    **dict.fromkeys(("白醋", "菜籽油", "玉米油", "葵花籽油", "香醋", "豆浆"), "瓶"),
+    **dict.fromkeys(("白醋", "菜籽油", "玉米油", "葵花籽油", "香醋", "豆浆", "红酸汤", "牛奶", "苹果苏打", "柑橘苏打", "苏打水", "苹果汁"), "瓶"),
+    **dict.fromkeys(("鸡琵琶腿", "鸡胸肉", "鸡腿肉", "魔芋面", "牛筋丸", "冻饺子", "年糕"), "袋"),
+    "豆腐": "盒",
+    "肉桂面包": "个",
+    "面包": "个",
+    "白萝卜": "根",
     "桶装水": "桶",
     "椰子水": "",
 }
@@ -100,9 +131,12 @@ _OCR_METADATA = re.compile(
 )
 _OCR_NUTRITION = re.compile(r"^\s*(?:蛋白质|(?:反式|饱和)?脂肪|碳水|能量|每\s*100|nrv\b|(?:钠|钙|维生素\s*[a-z]*)\s*[:\d])")
 _OCR_QUALIFIERS = re.compile(r"原味|香甜|柔滑|特级|精选|风味|发酵|添加|含量|低糖|低脂|无糖|零糖")
-_OCR_PRODUCT_NAME = re.compile(r"[\u3400-\u9fff]{1,7}[酱油醋奶茶酒汁粉糖盐水面饼糕肉丸肠豆果瓜菜菇鱼虾纸膜袋精液膏盒罐杯块浆壶乳]")
-_OCR_HOUSEHOLD_SUFFIXES = tuple("盒壶杯锅碗盘袋膜纸机煲秤刀板布刷架桶瓶")
-_OCR_WORD = re.compile(r"[\u3400-\u9fff]+|[a-z]+(?:[ -]+[a-z]+)*")
+_OCR_NOISE = re.compile(r"正大食品|世界乒联|官方合作(?:伙伴)?")
+_OCR_PRODUCT_NAME = re.compile(
+    r"[\u3400-\u9fff]{1,7}[腿翅胸排爪肚肝筋腱腩条片块丝丁馅丸饺包卷饼糕腐干皮竹汤煲粥面粉米线奶酪乳浆汁水茶咖酒醋油酱盐糖精料椒葱蒜姜菜瓜果豆菇菌笋藕薯芋蛋鱼虾蟹贝蛤蚝螺肉肠纸膜袋液膏盒罐杯壶]"
+)
+_OCR_HOUSEHOLD_SUFFIXES = tuple("盒壶杯锅碗盘袋膜纸机秤刀板布刷架桶瓶")
+_OCR_WORD = re.compile(r"[\u3400-\u9fff]+(?:nfc)?|nfc[\u3400-\u9fff]+|[a-z]+(?:[ -]+[a-z]+)*")
 _OCR_UNITS = {
     "g": "克", "克": "克", "kg": "千克", "千克": "千克",
     "ml": "毫升", "mi": "毫升", "毫升": "毫升", "l": "升", "升": "升",
@@ -143,20 +177,28 @@ def _session_options():
 
 
 def _run_model(path: Path, inputs: Iterable[np.ndarray]) -> list[np.ndarray]:
-    global _MODEL_PATH, _MODEL_SESSION
+    global _U2NET_PATH, _U2NET_SESSION
     import onnxruntime as ort
 
     with _MODEL_LOCK:
-        _MODEL_SESSION = ort.InferenceSession(str(path), sess_options=_session_options(), providers=["CPUExecutionProvider"])
-        _MODEL_PATH = path
+        cache = path.name == "u2netp.onnx"
+        if cache and path != _U2NET_PATH:
+            _U2NET_SESSION = _U2NET_PATH = None
+        session = _U2NET_SESSION if cache else None
+        if session is None:
+            session = ort.InferenceSession(str(path), sess_options=_session_options(), providers=["CPUExecutionProvider"])
+            if cache:
+                _U2NET_SESSION, _U2NET_PATH = session, path
         try:
-            input_name = _MODEL_SESSION.get_inputs()[0].name
-            output_name = _MODEL_SESSION.get_outputs()[0].name
-            return [_MODEL_SESSION.run([output_name], {input_name: value})[0] for value in inputs]
+            input_name = session.get_inputs()[0].name
+            output_name = session.get_outputs()[0].name
+            return [session.run([output_name], {input_name: value})[0] for value in inputs]
         finally:
-            _MODEL_SESSION = None
-            _MODEL_PATH = None
-            gc.collect()
+            if not cache:
+                del session
+                gc.collect()
+            if _MALLOC_TRIM is not None:
+                _MALLOC_TRIM(ctypes.c_size_t(0))
 
 
 def _read_image(image_bytes: bytes) -> Image.Image:
@@ -176,10 +218,12 @@ def _read_image(image_bytes: bytes) -> Image.Image:
 
 
 def _model_mask(rgb: Image.Image, path: Path) -> Image.Image | None:
-    pixels = np.asarray(rgb.resize((320, 320), Image.Resampling.BILINEAR), dtype=np.float32) / 255.0
+    pixels = np.asarray(rgb.resize((320, 320), Image.Resampling.BILINEAR), dtype=np.float32)
+    pixels /= 255.0
     pixels -= np.array([0.485, 0.456, 0.406], dtype=np.float32)
     pixels /= np.array([0.229, 0.224, 0.225], dtype=np.float32)
-    output = _run_model(path, [np.ascontiguousarray(pixels.transpose(2, 0, 1)[None])])[0][0, 0]
+    pixels = np.ascontiguousarray(pixels.transpose(2, 0, 1)[None])
+    output = _run_model(path, [pixels])[0][0, 0]
     low, high = float(output.min()), float(output.max())
     if not math.isfinite(high - low) or high - low < 1e-6:
         return None
@@ -191,16 +235,25 @@ def _model_mask(rgb: Image.Image, path: Path) -> Image.Image | None:
 
 def _border_mask(rgb: Image.Image) -> Image.Image:
     with _MODEL_LOCK:
-        pixels = np.asarray(rgb, dtype=np.float32)
+        pixels = np.array(rgb, dtype=np.float32)
         border = np.concatenate((pixels[0], pixels[-1], pixels[:, 0], pixels[:, -1]))
         color = np.median(border, axis=0)
         spread = np.percentile(np.linalg.norm(border - color, axis=1), 70)
         tolerance = float(np.clip(spread + 14, 25, 70))
-        similar = np.linalg.norm(pixels - color, axis=2) <= tolerance
+        pixels -= color
+        similar = np.einsum("ijk,ijk->ij", pixels, pixels) <= tolerance**2
+        del pixels
         # The padded rim connects all four sides. Flood fill leaves enclosed color matches as foreground.
-        padded = ImageOps.expand(Image.fromarray(similar.astype(np.uint8) * 255), border=1, fill=255)
-        ImageDraw.floodfill(padded, (0, 0), 128)
-        connected = np.asarray(padded)[1:-1, 1:-1] == 128
+        padded = np.pad(similar.astype(np.uint8), 1, constant_values=1)
+        try:
+            import cv2
+        except ImportError:
+            fallback = Image.fromarray(padded).copy()
+            ImageDraw.floodfill(fallback, (0, 0), 2)
+            padded = np.asarray(fallback)
+        else:
+            cv2.floodFill(padded, None, (0, 0), 2, flags=4)
+        connected = padded[1:-1, 1:-1] == 2
         return Image.fromarray(np.where(connected, 0, 255).astype(np.uint8)).filter(ImageFilter.GaussianBlur(0.8))
 
 
@@ -221,13 +274,18 @@ def _cutout_canvas(image: Image.Image, size: int) -> Image.Image:
 
 def _png_bytes(image: Image.Image) -> bytes:
     with BytesIO() as buffer:
-        image.save(buffer, format="PNG", optimize=True)
+        image.save(buffer, format="PNG", compress_level=3)
         return buffer.getvalue()
 
 
 def remove_background_to_png(image_bytes: bytes) -> tuple[bytes, bool]:
-    image = _read_image(image_bytes)
-    rgb = image.convert("RGB")
+    with _MODEL_LOCK:
+        png, cutout, _ = _cutout_png(_read_image(image_bytes))
+        return png, cutout
+
+
+def _cutout_png(image: Image.Image) -> tuple[bytes, bool, Image.Image]:
+    rgb = image if image.mode == "RGB" else image.convert("RGB")
     alpha = image.getchannel("A") if image.mode == "RGBA" else None
     if alpha is None or alpha.getextrema() == (255, 255):
         alpha = None
@@ -251,13 +309,13 @@ def remove_background_to_png(image_bytes: bytes) -> tuple[bytes, bool]:
         image = rgb.convert("RGBA")
 
     cutout = box is not None
-    for size, limit in ((640, 430 * 1024), (560, _MAX_CUTOUT_PNG_BYTES), (512, _MAX_CUTOUT_PNG_BYTES)):
+    for size in (512, 448):
         canvas = _cutout_canvas(image, size)
         png = _png_bytes(canvas)
-        if len(png) <= limit:
-            return png, cutout
+        if len(png) <= _MAX_CUTOUT_PNG_BYTES:
+            return png, cutout, canvas
 
-    # A 512 px indexed PNG fits the limit even with incompressible foreground pixels.
+    # Keep the truecolor canvas for classification even when the stored PNG needs a palette.
     indexed = canvas.quantize(colors=255, method=Image.Quantize.FASTOCTREE)
     # Reserve palette index 255 for fully transparent pixels so quantization cannot tint them.
     indexed.paste(255, mask=canvas.getchannel("A").point([255] + [0] * 255))
@@ -265,7 +323,7 @@ def remove_background_to_png(image_bytes: bytes) -> tuple[bytes, bool]:
     palette.extend([0] * (1024 - len(palette)))
     palette[-4:] = [0, 0, 0, 0]
     indexed.putpalette(palette, rawmode="RGBA")
-    return _png_bytes(indexed), cutout
+    return _png_bytes(indexed), cutout, canvas
 
 
 @lru_cache(maxsize=1)
@@ -280,13 +338,15 @@ def _ocr_extract_lines(rgb: Image.Image) -> list[tuple[str, float]]:
     with _MODEL_LOCK:
         ocr = None
         try:
+            import cv2
             from rapidocr_onnxruntime import RapidOCR
 
+            cv2.setNumThreads(1)
             ocr = RapidOCR(
                 det_use_cuda=False, rec_use_cuda=False, cls_use_cuda=False,
                 use_angle_cls=False, use_cls=False,
                 intra_op_num_threads=1, inter_op_num_threads=1,
-                det_limit_side_len=640, det_limit_type="max", max_side_len=640,
+                det_limit_side_len=960, det_limit_type="max", max_side_len=960, rec_batch_num=1,
             )
             results, _ = ocr(rgb)
             return [(text, float(score)) for _, text, score in results or []]
@@ -296,12 +356,14 @@ def _ocr_extract_lines(rgb: Image.Image) -> list[tuple[str, float]]:
         finally:
             del ocr
             gc.collect()
+            if _MALLOC_TRIM is not None:
+                _MALLOC_TRIM(ctypes.c_size_t(0))
 
 
 @lru_cache(maxsize=1)
 def _ocr_catalog() -> tuple[dict[str, str], dict[str, str], list[str]]:
     names, units, _ = _ingredient_embeddings()
-    units_by_name = {**_CONTAINER_UNITS, **_OCR_EXTRA_PRODUCTS, **dict(zip(names, units))}
+    units_by_name = {**dict(zip(names, units)), **_CONTAINER_UNITS, **_OCR_EXTRA_PRODUCTS}
     names_by_keyword = {**{name: name for name in units_by_name}, **_OCR_ALIAS_NAMES}
     keywords = sorted((key for key in names_by_keyword if len(key) >= 2), key=len, reverse=True)
     return units_by_name, names_by_keyword, keywords
@@ -321,7 +383,8 @@ def _parse_ocr_items(lines: list[tuple[str, float]]) -> list[PhotoIngredient]:
         if _OCR_NUTRITION.search(line):
             continue
         quantity_lines.append(line)
-        line = re.split(_OCR_AMOUNT_LABEL, line, maxsplit=1)[0]
+        line = _OCR_NOISE.sub(" ", re.split(_OCR_AMOUNT_LABEL, line, maxsplit=1)[0])
+        line = re.sub(r"\s*nfc\s*", "nfc", line)
         for word in _OCR_WORD.findall(line):
             household_suffix = word.endswith(_OCR_HOUSEHOLD_SUFFIXES)
             keyword = word if word in names else next((
@@ -381,6 +444,7 @@ def _mobileclip_ingredients(rgb: Image.Image, path: Path, *, single_subject: boo
     if not np.isfinite(norms).all() or (norms == 0).any():
         raise ValueError("Invalid MobileCLIP embeddings")
     scores = (features / norms) @ embeddings.T
+    scores -= np.array([_VISUAL_PRIOR_PENALTY.get(name, 0.0) for name in names], dtype=np.float32)
     full, peaks = scores[0], scores[1:].max(axis=0)
     if single_subject:
         best_scores = np.maximum(full, peaks)
@@ -528,6 +592,50 @@ def _vision_llm(rgb: Image.Image, mode: str, text: str) -> list[PhotoIngredient]
     return _merge_ingredients(items, mode=mode)
 
 
+def _on_white(image: Image.Image) -> Image.Image:
+    if image.mode == "RGB":
+        return image
+    rgb = Image.new("RGB", image.size, "white")
+    rgb.paste(image, mask=image.getchannel("A"))
+    return rgb
+
+
+def _recognize_package(image: Image.Image) -> list[PhotoIngredient]:
+    try:
+        return _parse_ocr_items(_ocr_extract_lines(_on_white(image)))
+    except Exception as error:
+        _LOG.warning("Package recognition failed (%s)", type(error).__name__)
+        return []
+
+
+def _local_analysis(image: Image.Image, recognized: list[PhotoIngredient], *, mode: str, text: str, single_subject: bool) -> dict:
+    typed = _text_ingredients(text, mode=mode) if text else []
+    if recognized:
+        return {"ingredients": _merge_ingredients([*recognized, *typed], mode=mode), "engine": "ocr"}
+    rgb = _on_white(image)
+    if (path := _find_model("mobileclip2_s0_vision.onnx")) is not None:
+        try:
+            predicted = _mobileclip_ingredients(rgb, path, single_subject=single_subject)
+            return {"ingredients": _merge_ingredients([*typed, *predicted], mode=mode), "engine": "mobileclip"}
+        except Exception as error:
+            _LOG.warning("MobileCLIP photo analysis failed (%s)", type(error).__name__)
+    return {"ingredients": _merge_ingredients(typed or _color_ingredients(rgb), mode=mode), "engine": "fallback"}
+
+
+def cutout_and_analyze_photo(image_bytes: bytes, *, mode: str, text: str = "") -> tuple[bytes, bool, dict]:
+    with _MODEL_LOCK:
+        image = _read_image(image_bytes)
+        recognized = _recognize_package(image)
+        png, cutout, canvas = _cutout_png(image)
+        del image
+        try:
+            analysis = _local_analysis(canvas, recognized, mode=mode, text=text[:2000].strip(), single_subject=True)
+        except Exception as error:
+            _LOG.warning("Cutout analysis failed (%s)", type(error).__name__)
+            analysis = {}
+        return png, cutout, analysis
+
+
 def analyze_food_photo(image_bytes: bytes, *, mode: str = "fridge", text: str = "") -> dict:
     if mode not in _MODES:
         raise ValueError("识图模式必须为 fridge 或 recipe。")
@@ -541,23 +649,11 @@ def analyze_food_photo(image_bytes: bytes, *, mode: str = "fridge", text: str = 
         total_transparent = alpha.histogram()[0] / max(1, image.width * image.height)
         inner_transparent = inner.histogram()[0] / max(1, inner.width * inner.height)
         single_subject = total_transparent >= 0.28 or inner_transparent >= 0.08
-        rgb = Image.new("RGB", image.size, "white")
-        rgb.paste(image, mask=alpha)
-    else:
-        rgb = image
+    rgb = _on_white(image)
     try:
         if (ingredients := _vision_llm(rgb, mode, text)) is not None:
             return {"ingredients": ingredients, "engine": "vision_llm"}
     except Exception as error:
         _LOG.warning("Vision LLM photo analysis failed (%s)", type(error).__name__)
-
-    typed = _text_ingredients(text, mode=mode) if text else []
-    if recognized := _parse_ocr_items(_ocr_extract_lines(rgb)):
-        return {"ingredients": _merge_ingredients([*recognized, *typed], mode=mode), "engine": "ocr"}
-    if (path := _find_model("mobileclip2_s0_vision.onnx")) is not None:
-        try:
-            predicted = _mobileclip_ingredients(rgb, path, single_subject=single_subject)
-            return {"ingredients": _merge_ingredients([*typed, *predicted], mode=mode), "engine": "mobileclip"}
-        except Exception as error:
-            _LOG.warning("MobileCLIP photo analysis failed (%s)", type(error).__name__)
-    return {"ingredients": _merge_ingredients(typed or _color_ingredients(rgb), mode=mode), "engine": "fallback"}
+    with _MODEL_LOCK:
+        return _local_analysis(rgb, _recognize_package(rgb), mode=mode, text=text, single_subject=single_subject)
