@@ -417,10 +417,16 @@ test('two phones share stock once, save local recognition, retry after a missing
   })
   t.mock.method(media, 'hydratePhotoItems', items => items)
   const ref = 'collab-media://m_1234567890abcdef'
-  t.mock.method(media, 'preparePhotoForSync', async () => ref)
+  let finishUpload
+  const pendingUpload = new Promise(resolve => { finishUpload = resolve })
+  const upload = t.mock.method(media, 'preparePhotoForSync', async (_, remote, options) => {
+    await pendingUpload
+    options.onAnalysis({ engine: 'mobileclip', ingredients: ['香蕉', '梨'] })
+    return ref
+  })
   t.mock.method(media, 'resolveMediaRef', async () => 'wxfile://usr/preview.png')
-  t.mock.method(api, 'analyzeCollabPhoto', async () => ({ ingredients: [] }))
-  t.mock.method(review, 'subject', async () => ({ name: '苹果', kind: '食物' }))
+  const analyze = t.mock.method(api, 'analyzeCollabPhoto', async () => ({ ingredients: [] }))
+  const local = t.mock.method(review, 'subject', async () => ({ name: '苹果', kind: '食物' }))
   const phone = who => {
     user = who
     const fridgeItems = (who === 'owner'
@@ -460,16 +466,26 @@ test('two phones share stock once, save local recognition, retry after a missing
   assert.equal(b.data.offerStock, false)
   assert.equal(b.local.fridgeItems[0].name, '私人食材')
   Object.assign(b.data, { editor: true, editorMode: 'camera', editorTarget: 'fridge', backendConfigured: true })
-  await b.captureImage(({ success }) => success('wxfile://tmp_test.jpg'))
-  b.useFridgeSubject()
-  await b.persistFridgeCapture()
+  const capture = b.captureImage(({ success }) => success('wxfile://tmp_test.jpg'))
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(b.data.fridgeCandidates[0].name, '苹果')
+  assert.equal(b.data.fridgePhotoRef, '')
+  const save = b.saveFridgeCapture()
+  assert.equal(b.data.fridgeBusy, true)
+  finishUpload()
+  await Promise.all([capture, save])
+  assert.equal(local.mock.callCount(), 1)
+  assert.equal(upload.mock.callCount(), 1)
+  assert.equal(analyze.mock.callCount(), 0)
   assert.equal(b.data.fridgeItems.length, 15, b.data.fridgeMessage)
+  assert.deepEqual(writes.at(-1).added.map(row => row.name), ['苹果'])
   assert.equal(writes.at(-1).added[0].photo, ref)
   assert.doesNotMatch(JSON.stringify(writes), /wxfile|私人|data_base64/)
   user = 'owner'
   await a.refreshRoom()
   await a.refreshFridge()
   assert.equal(a.data.fridgeItems.length, 15)
+  assert.ok(a.data.fridgeItems.some(item => item.name === '苹果' && item.photo === ref))
   assert.equal(a.local.fridgeItems.length, 14)
   assert.equal(a.data.mainRoom.memberCount, 2)
   assert.equal(a.data.menuCount, 1)
@@ -667,7 +683,7 @@ test('default, legacy and intentionally same-name menus have one stable switcher
   assert.equal(catalog.mainRoom.code, main.code)
   assert.deepEqual(catalog.extraRooms, [legacy, extra, joined, oldShared])
   const template = name => readFileSync(join(__dirname, '../miniprogram/pages/index', name + '.wxml'), 'utf8')
-  assert.equal(page.data.buildLabel, 'v2.2.6')
+  assert.equal(page.data.buildLabel, 'v2.3.0')
   assert.match(template('index'), /wx:for="{{extraRooms}}"/)
   assert.doesNotMatch(template('index'), /wx:for="{{savedRooms}}"/)
   assert.match(template('index'), /mainRoom.memberCount > 1/)

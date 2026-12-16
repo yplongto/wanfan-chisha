@@ -43,14 +43,16 @@ test('fridge upload returns the preview and candidates in one request, with a pe
   wx.getFileSystemManager().writeFileSync = (path, data) => files.set(path, data)
   const preview = { ref: 'collab-media://m_bbbbbbbbbbbbbbbb', cutout: true, mime: 'image/png', data_base64: 'iVBORw0KGgo=' }
   const combined = { engine: 'cloud', ingredients: [{ name: '鸡腿肉', amount: 2, unit: '块' }] }
-  const replies = [{ ...preview, ...combined }, { ...preview, engine: 'cloud', ingredients: [] }, preview, { ingredients: ['苹果'] }]
+  const replies = [{ ...preview, ...combined }, { ...preview, engine: 'cloud', ingredients: [] }, preview,
+    { engine: 'mobileclip', ingredients: ['苹果', '番茄'] }, { ...preview, ingredients: [] },
+    { ...preview, engine: 'mobileclip', single_subject: false, ingredients: ['黄瓜', '生菜'] }]
   wx.cloud.callContainer = request => {
     requests.push(request)
     request.success({ statusCode: 200, data: replies.shift() })
   }
   const p = {
     ...captureModeControls, data: { editorTarget: 'fridge', fridgeText: ' 鸡腿肉 ' },
-    setData(changes) { Object.assign(this.data, changes) }, scanLocalPhoto: t.mock.fn()
+    setData(changes) { Object.assign(this.data, changes) }, scanLocalPhoto: t.mock.fn(), stopPhotoScan: t.mock.fn()
   }
   const capture = async () => {
     p.captureDraft = { path }
@@ -66,15 +68,23 @@ test('fridge upload returns the preview and candidates in one request, with a pe
   assert.equal(files.get(p.data.fridgePhoto), preview.data_base64)
   assert.equal(p.captureDraft.cutout, true)
   assert.deepEqual(p.data.fridgeCandidates.map(x => [x.name, x.amount, x.unit]), [['鸡腿肉', 2, '块']])
-  assert.equal(p.scanLocalPhoto.mock.callCount(), 0)
+  assert.equal(p.scanLocalPhoto.mock.callCount(), 1)
   await capture()
   assert.equal(requests.length, 2, 'an empty result from a new server must not trigger another cloud analysis')
-  assert.equal(p.scanLocalPhoto.mock.callCount(), 1)
+  assert.equal(p.scanLocalPhoto.mock.callCount(), 2, 'no second local scan on empty upload results')
   await capture()
   assert.equal(requests.length, 4)
   assert.equal(requests[3].path, '/api/v1/collab/analyze-photo')
   assert.deepEqual(requests[3].data, { media_id: preview.ref.slice(15), mode: 'fridge', text: '鸡腿肉' })
   assert.deepEqual(p.data.fridgeCandidates.map(x => x.name), ['苹果'])
+  assert.deepEqual(p.data.fridgeAlternatives.map(x => x.name), ['番茄'])
+  await capture()
+  assert.equal(requests.length, 5, 'an explicit ingredients array is final even without an engine')
+  await capture()
+  assert.equal(requests.length, 6)
+  assert.deepEqual(p.data.fridgeCandidates.map(x => x.name), ['黄瓜', '生菜'])
+  assert.deepEqual(p.data.fridgeAlternatives, [])
+  assert.equal(p.scanLocalPhoto.mock.callCount(), 5)
 })
 
 test('large photos retain exact bytes across chunks, all sharing one upload deadline', async t => {

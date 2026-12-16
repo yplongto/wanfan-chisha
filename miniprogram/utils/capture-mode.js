@@ -1,11 +1,17 @@
 const { normalizeIngredients } = require('./ingredients')
+const { readFridgeText } = require('./fridge')
 const api = require('./backend-client')
 const media = require('./media-sync')
 const review = require('./photo-review')
 
 const captureModeData = {
-  localPhoto: false, hasOriginal: false, photoTiming: '',
+  localPhoto: false, hasOriginal: false, photoTiming: '', fridgeAlternatives: [],
   manualFoods: ['鸡蛋', '番茄', '土豆', '红薯', '青菜']
+}
+
+function photoDuration(started) {
+  const ms = Date.now() - started
+  return ms < 100 ? Math.max(0, ms) + ' 毫秒' : (ms / 1000).toFixed(1) + ' 秒'
 }
 
 function candidates(items) {
@@ -21,10 +27,37 @@ function candidates(items) {
 }
 
 async function analyze(ref, mode, text) {
-  if (!media.isUserMediaRef(ref)) return []
+  if (!media.isUserMediaRef(ref)) return null
   const media_id = ref.slice('collab-media://'.length)
-  const result = await api.photoRequest(api.analyzeCollabPhoto({ media_id, mode, text }))
-  return candidates(result?.ingredients || result?.items)
+  return api.photoRequest(api.analyzeCollabPhoto({ media_id, mode, text }))
+}
+
+// Earlier servers sometimes return the filling or a truncated product
+// name. Only combine these with a corroborating local package match.
+const packageNames = {
+  小米: '小米椒', 猪肉: '猪肉梅干菜锅盔', 梅干菜: '猪肉梅干菜锅盔', 锅盔: '猪肉梅干菜锅盔',
+  豆腐: '老豆腐', 鲜牛乳: '鲜牛奶', 巴氏杀菌牛乳: '鲜牛奶',
+  苹果: '苹果汁', 果汁: '苹果汁', 馒头: '南瓜馒头', 芹菜: '芹菜碎'
+}
+
+function fridgeResults(result, text, singleSubject) {
+  const items = result?.ingredients || result?.items
+  const visual = ['grocery', 'mobileclip', 'fallback'].includes(result?.engine)
+  // The server may echo manually entered items. Never let a stale echo
+  // survive as a second, independently savable candidate after a retry.
+  const typed = new Set(text ? readFridgeText(text).map(item => item.name) : [])
+  let rows = candidates(items).filter(row => !typed.has(row.name) || !(visual || result?.engine === 'ocr'))
+  if (result?.engine === 'ocr') {
+    // One drink can be named twice by the brand panel and ingredient list.
+    // Preserve separately measured products in a multi-item picture.
+    const names = new Set(rows.map(row => row.name))
+    rows = rows.filter(row => row.amount || !(names.has('苹果汁') && ['苹果', '果汁'].includes(row.name)) &&
+      !(names.has('鲜牛乳') && row.name === '巴氏杀菌牛乳'))
+  }
+  if (!visual || !(result.single_subject ?? singleSubject)) {
+    return { fridgeCandidates: rows, fridgeAlternatives: [] }
+  }
+  return { fridgeCandidates: rows.slice(0, 1), fridgeAlternatives: rows.slice(1) }
 }
 
 const captureModeControls = {
@@ -38,18 +71,20 @@ const captureModeControls = {
     const draft = this.captureDraft
     if (draft.upload) return draft.upload
     const fridge = this.data.editorTarget === 'fridge'
-    const current = () => this.captureDraft === draft
+    const scope = this.fridgeScope
+    const current = () => this.captureDraft === draft && (!fridge || this.fridgeScope === scope)
     const onCutout = cutout => { draft.cutout = cutout }
     // Keep results on this draft: the same media ID can be analyzed with different text.
     const options = { removeBg: true, current, onCutout }
-    if (fridge && !this.data.editingFridgeName && !draft.skipAnalysis) {
+    if (fridge && draft.fridgeScan) {
       options.analyzeMode = 'fridge'
-      options.analyzeText = this.data.fridgeText.trim()
+      options.analyzeText = draft.fridgeScan.text
       options.onAnalysis = analysis => { draft.analysis = analysis }
     }
     draft.upload = media.preparePhotoForSync(photo, true, options).then(ref => {
       if (!current()) return ''
       if (!media.isUserMediaRef(ref)) throw new Error('照片上传失败，请重试。')
+      draft.failed = false
       draft.ref = ref
       this.setData({ [fridge ? 'fridgePhotoRef' : 'photoRef']: ref })
       media.resolveMediaRef(ref).then(path => {
@@ -64,26 +99,98 @@ const captureModeControls = {
     return draft.upload
   },
 
+  // Stop automatic suggestions, but let the same upload finish for preview and persistence.
+  keepFridgeEdits() {
+    const draft = this.captureDraft
+    if (!draft?.fridgeScan) {
+      // An offline suggestion may still be shown, but it must not be
+      // inserted into the save list after the user has started typing.
+      if (this.data.editorTarget === 'fridge' && this.photoScan) this.photoScan.manual = true
+      return
+    }
+    const { localTiming } = draft.fridgeScan
+    draft.fridgeScan = null
+    this.stopPhotoScan()
+    this.setData({ processingPhoto: false, photoTiming: localTiming || '' })
+  },
+
+  async processFridgeCapture(photo) {
+    const draft = this.captureDraft
+    const scope = this.fridgeScope
+    const scan = draft.fridgeScan = { started: Date.now(), text: this.data.fridgeText.trim() }
+    const current = () => draft === this.captureDraft && draft.fridgeScan === scan && scope === this.fridgeScope
+    this.setData({ processingPhoto: true, photoTiming: '正在识别物品，云端同步抠图，可先手动填写' })
+    const upload = this.cutoutCapture(photo)
+    const local = this.scanLocalPhoto(photo, scan)
+    let result
+    try {
+      const ref = await upload
+      if (!current()) return
+      // Older servers only return a media ID. A combined response, even an empty one, is final.
+      result = draft.analysis || await analyze(ref, 'fridge', scan.text)
+    } catch (_) {
+      // The local scan is already in flight. Never run it a second time.
+    }
+    if (!current()) return
+    const rows = fridgeResults(result, scan.text, Boolean(draft.analysis) || draft.cutout !== false)
+    // A previously confirmed label wins over guesses. Keep a conflicting
+    // cloud match available without silently adding a second item.
+    const cloudRow = rows.fridgeCandidates[0]
+    const weakVisual = result?.engine === 'fallback' || (result?.engine === 'mobileclip' &&
+      !result.ingredients?.some?.(item => item?.confidence >= .74 && item?.confidence < 1))
+    const shortName = result?.engine === 'ocr' && packageNames[cloudRow?.name]
+    const cloudTiming = '云端识别 · ' + photoDuration(scan.started) + '，请核对物品'
+    if (this.photoScan && rows.fridgeCandidates.length === 1 && (weakVisual || shortName || scope?.examples?.length)) {
+      // Show the first result immediately. A delayed subpackage can still
+      // recover a correction, until the user focuses or edits any field.
+      scan.cloudDone = true
+      scan.cloudChoice = cloudRow
+      this.setData({ ...rows, subject: null, processingPhoto: false, photoTiming: cloudTiming })
+      await local
+      if (!current()) return
+    }
+    const localRow = scan.localChoice
+    const moreSpecific = shortName && localRow?.name === shortName
+    const preferLocal = localRow && (scan.confirmed || weakVisual || moreSpecific)
+    const keepLocal = preferLocal && rows.fridgeCandidates.length === 1 && localRow.name !== cloudRow.name
+    if (keepLocal) {
+      rows.fridgeCandidates = [moreSpecific && cloudRow.amount
+        ? { ...localRow, amount: cloudRow.amount, unit: cloudRow.unit }
+        : localRow]
+      rows.fridgeAlternatives = [cloudRow, ...rows.fridgeAlternatives.filter(row => row.name !== localRow.name)]
+    }
+    if (rows.fridgeCandidates.length) {
+      draft.fridgeScan = null
+      this.stopPhotoScan()
+      const single = rows.fridgeCandidates.length === 1 && rows.fridgeCandidates[0]
+      const subject = single?.category === '生活用品' ? { ...single, kind: single.category } : null
+      this.setData({
+        ...rows, subject, localPhoto: Boolean(keepLocal), processingPhoto: false,
+        photoTiming: keepLocal ? scan.localTiming + '，也可点选云端候选' : cloudTiming
+      })
+      return
+    }
+    scan.cloudDone = true
+    if (this.photoScan) this.setData({ photoTiming: '正在本机识别，可先手动填写' })
+    await local
+    if (!current()) return
+    draft.fridgeScan = null
+    this.setData({
+      processingPhoto: false, localPhoto: true, ...(scan.pet ? { subject: scan.pet } : {}),
+      photoTiming: (scan.localTiming || '未识别出可入库物品，可手动填写或重拍') + (draft.failed ? ' · 照片未上传' : '')
+    })
+  },
+
   async processCapture(photo) {
     const draft = this.captureDraft
     const fridge = this.data.editorTarget === 'fridge'
+    if (fridge && !this.data.editingFridgeName) return this.processFridgeCapture(photo)
     const current = () => draft === this.captureDraft && !draft.skipAnalysis
     this.setData({ processingPhoto: true, photoTiming: '正在云端抠图…' })
     try {
-      const ref = await this.cutoutCapture(photo)
+      await this.cutoutCapture(photo)
       if (!current()) return
-      if (!fridge || this.data.editingFridgeName) {
-        return this.setData({ photoTiming: draft.cutout === false ? '照片已上传' : '云端抠图完成' })
-      }
-      if (!draft.analysis) this.setData({ photoTiming: '正在识别物品…' })
-      const rows = draft.analysis ? candidates(draft.analysis.ingredients) : await analyze(ref, 'fridge', this.data.fridgeText.trim())
-      if (!current()) return
-      if (rows.length) {
-        const single = rows.length === 1 && rows[0]
-        const subject = single?.category === '生活用品' ? { ...single, kind: single.category } : null
-        this.setData({ fridgeCandidates: rows, subject, photoTiming: '云端识别完成，请核对物品' })
-        return
-      }
+      return this.setData({ photoTiming: draft.cutout === false ? '照片已上传' : '云端抠图完成' })
     } catch (_) {
       if (!current() || this.data.analyzing) return
       if (this.data.editingFridgeName) return this.setData({ photoTiming: '抠图暂不可用，可重拍或保存时重试' })
@@ -106,8 +213,9 @@ const captureModeControls = {
       if (!ref && backendConfigured && session) ref = await this.cutoutCapture(session.path || session.saved)
       if (!current()) return
       const text = [draft.title, draft.notes].filter(Boolean).join('\n').trim().slice(0, 500)
-      const rows = backendConfigured ? await analyze(ref, 'recipe', text) : []
+      const result = backendConfigured ? await analyze(ref, 'recipe', text) : null
       if (!current()) return
+      const rows = candidates(result?.ingredients || result?.items)
       const food = rows.filter(row => row.category !== '生活用品')
       if (food.length) {
         const known = new Set(draft.ingredients.map(row => row.name.trim()))
@@ -134,21 +242,33 @@ const captureModeControls = {
     this.dismissSubject()
   },
 
+  replaceFridgeCandidate(event) {
+    const { fridgeCandidates, fridgeAlternatives, fridgeBusy } = this.data
+    const index = Number(event.currentTarget.dataset.index)
+    if (fridgeBusy || fridgeCandidates.length !== 1 || !fridgeAlternatives[index]) return
+    this.keepFridgeEdits()
+    const alternatives = fridgeAlternatives.slice()
+    const [choice] = alternatives.splice(index, 1, fridgeCandidates[0])
+    this.setData({ fridgeCandidates: [choice], fridgeAlternatives: alternatives, subject: null, fridgeMessage: '' })
+  },
+
   editFridgeCandidate(event) {
     const { index, field } = event.currentTarget.dataset
     const rows = this.data.fridgeCandidates.slice()
     if (this.data.fridgeBusy || !rows[index] || !['name', 'amount', 'unit'].includes(field)) return
+    this.keepFridgeEdits()
     const value = event.detail.value
     rows[index] = { ...rows[index], [field]: value }
     if (field === 'name') rows[index].category = review.category(value)
-    this.setData({ fridgeCandidates: rows, subject: null, fridgeMessage: '' })
+    this.setData({ fridgeCandidates: rows, fridgeAlternatives: [], subject: null, fridgeMessage: '' })
   },
 
   removeFridgeCandidate(event) {
     if (this.data.fridgeBusy) return
+    this.keepFridgeEdits()
     const index = Number(event.currentTarget.dataset.index)
-    this.setData({ fridgeCandidates: this.data.fridgeCandidates.filter((_, i) => i !== index), subject: null })
+    this.setData({ fridgeCandidates: this.data.fridgeCandidates.filter((_, i) => i !== index), fridgeAlternatives: [], subject: null })
   }
 }
 
-module.exports = { captureModeData, captureModeControls, candidates }
+module.exports = { captureModeData, captureModeControls, candidates, photoDuration }

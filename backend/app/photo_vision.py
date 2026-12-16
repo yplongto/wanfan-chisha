@@ -22,6 +22,9 @@ import numpy as np
 from PIL import Image, ImageDraw, ImageFilter, ImageOps
 
 from app.collector import _parse_ingredient
+from app import fast_grocery
+from app.fast_matte import fast_matte
+from app.photo_matte import closeup_mask, refine_mask, restore_package
 from app.pricing import ingredient_key
 from app.store import infer_fridge_defaults
 
@@ -66,12 +69,15 @@ _OCR_ALIASES = {
     "咖喱块": ("咖喱", "百梦多"),
     "香油": ("芝麻油",),
     "酸奶": ("安慕希", "纯甄", "莫斯利安", "风味发酵乳"),
-    "牛奶": ("优诺", "鲜牛奶", "纯牛奶", "巴氏杀菌乳", "调制乳", "每日鲜语", "光明", "特仑苏", "金典"),
+    "牛奶": ("优诺", "鲜牛奶", "纯牛奶", "牛乳", "鲜牛乳", "巴氏杀菌乳", "巴氏杀菌牛乳", "调制乳", "每日鲜语", "光明", "特仑苏", "金典"),
     "鸡琵琶腿": ("生鲜鸡琵琶腿", "琵琶腿", "鸡小腿", "chicken drumsticks", "drumsticks", "drumsticys"),
     "鸡胸肉": ("生鲜鸡胸肉", "鸡大胸", "鸡小胸", "chicken breast"),
     "鸡腿肉": ("无骨鸡腿肉", "去骨鸡腿肉", "鸡上腿"),
     "红酸汤": ("玉梦红酸汤", "凯里红酸汤", "贵州红酸汤", "酸汤"),
     "豆腐": ("内酯豆腐", "嫩豆腐", "老豆腐", "北豆腐", "南豆腐", "卤水豆腐", "盒装豆腐", "绢豆腐", "千页豆腐"),
+    "小米椒": ("小米辣", "鲜小米椒", "鲜小米辣"),
+    "辣椒面": ("辣椒粉",),
+    "猪肉梅干菜锅盔": ("梅干菜猪肉锅盔",),
     "肉桂面包": ("肉桂卷", "肉桂包", "肉桂吐司"),
     "面包": ("全麦面包", "欧包", "贝果", "可颂", "法棍", "吐司面包", "手撕面包"),
     "魔芋面": ("代餐魔芋面", "魔芋凉面", "魔芋丝"),
@@ -80,7 +86,7 @@ _OCR_ALIASES = {
     "苹果苏打": ("苹果苏打水",),
     "柑橘苏打": ("柑橘苏打水",),
     "苏打水": ("气泡水", "苏打气泡水"),
-    "苹果汁": ("苹果nfc", "nfc苹果汁", "nfc果汁"),
+    "苹果汁": ("苹果nfc", "nfc苹果汁", "nfc果汁", "苹果原汁"),
     "白萝卜": ("白玉萝卜", "青萝卜"),
     "年糕": ("切片年糕", "水磨年糕", "宁波年糕"),
     "豆浆": ("醇豆浆", "豆奶", "豆乳", "豆浆饮料", "豆漿", "soy milk", "soymilk"),
@@ -103,10 +109,10 @@ _OCR_ALIASES = {
 _OCR_ALIAS_NAMES = {alias: name for name, aliases in _OCR_ALIASES.items() for alias in aliases}
 _OCR_EXTRA_PRODUCTS = {
     **dict.fromkeys(("白醋", "菜籽油", "玉米油", "葵花籽油", "香醋", "豆浆", "红酸汤", "牛奶", "苹果苏打", "柑橘苏打", "苏打水", "苹果汁"), "瓶"),
-    **dict.fromkeys(("鸡琵琶腿", "鸡胸肉", "鸡腿肉", "魔芋面", "牛筋丸", "冻饺子", "年糕"), "袋"),
+    **dict.fromkeys(("鸡琵琶腿", "鸡胸肉", "鸡腿肉", "魔芋面", "牛筋丸", "冻饺子", "年糕", "辣椒面", "芹菜碎"), "袋"),
+    **dict.fromkeys(("锅盔", "猪肉梅干菜锅盔", "南瓜馒头", "肉桂面包", "面包"), "个"),
+    "小米椒": "盒",
     "豆腐": "盒",
-    "肉桂面包": "个",
-    "面包": "个",
     "白萝卜": "根",
     "桶装水": "桶",
     "椰子水": "",
@@ -130,13 +136,14 @@ _OCR_METADATA = re.compile(
     r"地址|电话|热线|标准(?:号|代号)?|许可证|贮存|储存|食用方法"
 )
 _OCR_NUTRITION = re.compile(r"^\s*(?:蛋白质|(?:反式|饱和)?脂肪|碳水|能量|每\s*100|nrv\b|(?:钠|钙|维生素\s*[a-z]*)\s*[:\d])")
-_OCR_QUALIFIERS = re.compile(r"原味|香甜|柔滑|特级|精选|风味|发酵|添加|含量|低糖|低脂|无糖|零糖")
-_OCR_NOISE = re.compile(r"正大食品|世界乒联|官方合作(?:伙伴)?")
+_OCR_QUALIFIERS = re.compile(r"原味|香甜|柔滑|特级|精选|风味|发酵|杀菌|添加|含量|低糖|低脂|无糖|零糖")
+_OCR_NOISE = re.compile(r"正大食品|世界乒联|官方合作(?:伙伴)?|安心菜|非转基因(?:大豆)?|生活饮用水")
 _OCR_PRODUCT_NAME = re.compile(
     r"[\u3400-\u9fff]{1,7}[腿翅胸排爪肚肝筋腱腩条片块丝丁馅丸饺包卷饼糕腐干皮竹汤煲粥面粉米线奶酪乳浆汁水茶咖酒醋油酱盐糖精料椒葱蒜姜菜瓜果豆菇菌笋藕薯芋蛋鱼虾蟹贝蛤蚝螺肉肠纸膜袋液膏盒罐杯壶]"
 )
 _OCR_HOUSEHOLD_SUFFIXES = tuple("盒壶杯锅碗盘袋膜纸机秤刀板布刷架桶瓶")
-_OCR_WORD = re.compile(r"[\u3400-\u9fff]+(?:nfc)?|nfc[\u3400-\u9fff]+|[a-z]+(?:[ -]+[a-z]+)*")
+# Keep punctuation and numbers as boundaries when joining fragments across OCR boxes.
+_OCR_WORD = re.compile(r"[\u3400-\u9fff]+(?:nfc)?|nfc[\u3400-\u9fff]+|[a-z]+(?:[ -]+[a-z]+)*|[^\s\u3400-\u9fffa-z]+")
 _OCR_UNITS = {
     "g": "克", "克": "克", "kg": "千克", "千克": "千克",
     "ml": "毫升", "mi": "毫升", "毫升": "毫升", "l": "升", "升": "升",
@@ -145,6 +152,8 @@ _OCR_AMOUNT_PATTERN = r"(\d+(?:\.\d+)?)\s*(千克|毫升|kg|ml|mi|g|克|l|升)(?
 _OCR_AMOUNT = re.compile(rf"(?<![0-9.a-z%-]){_OCR_AMOUNT_PATTERN}")
 _OCR_AMOUNT_LABEL = r"净含量|净重|规格|容量|net\s*wt|净量"
 _OCR_LABELED_AMOUNT = re.compile(rf"(?:{_OCR_AMOUNT_LABEL})[\s:()]*{_OCR_AMOUNT_PATTERN}")
+_OCR_JUICE_DETAIL = re.compile(r"\s*(?:100\s*%\s*|精选|纯)?(苹果|果汁)(?:含量)?(?:\s*[:≥]?\s*100\s*%)?\s*")
+_OCR_APPLE_AMOUNT = re.compile(r"苹果\s*(?:净重|净含量)?\s*:?\s*\d+(?:\.\d+)?\s*(?:千克|克|kg|g|斤|个|颗|袋|盒)")
 _RECIPE_DISH_TITLE = re.compile(r"[炒煎蒸炖焖烩拌][\u3400-\u9fff]+|红烧|清蒸|油炸|干锅|[汤羹煲炖焗]$")
 
 
@@ -278,17 +287,55 @@ def _png_bytes(image: Image.Image) -> bytes:
         return buffer.getvalue()
 
 
+def _encode_fast_cutout(rgb: Image.Image, mask: Image.Image) -> tuple[bytes, bool, Image.Image]:
+    import cv2
+
+    x, y, width, height = cv2.boundingRect(np.asarray(mask))
+    if not width or not height:
+        raise ValueError("Empty mask")
+    # Avoid repeated full PNG encodes. Broad subjects need more pixels of
+    # actual color data than slender objects in the same square.
+    density = cv2.countNonZero(np.asarray(mask)) / max(width, height)**2
+    side = 448 if density > .56 else 512
+    scale = side * .88 / max(width, height)
+    w, h = max(1, round(width * scale)), max(1, round(height * scale))
+    region = (x, y, x + width, y + height)
+    subject = rgb.crop(region)
+    subject.putalpha(mask.crop(region))
+    # Interpolate premultiplied colors to prevent a light halo on dark backgrounds.
+    canvas = Image.new("RGBA", (side, side))
+    canvas.paste(subject.resize((w, h), Image.Resampling.BILINEAR), ((side - w) // 2, (side - h) // 2))
+    if density > .69:
+        # Keep the full alpha channel; reserve the palette path for noise.
+        lut = [round(round(z * 127 / 255) * 255 / 127) for z in range(256)]
+        png = _png_bytes(canvas.point(lut * 3 + list(range(256))))
+    else:
+        png = _png_bytes(canvas)
+    if len(png) <= _MAX_CUTOUT_PNG_BYTES:
+        return png, True, canvas
+    return _compact_cutout(canvas, True)
+
+
 def remove_background_to_png(image_bytes: bytes) -> tuple[bytes, bool]:
     with _MODEL_LOCK:
         png, cutout, _ = _cutout_png(_read_image(image_bytes))
         return png, cutout
 
 
-def _cutout_png(image: Image.Image) -> tuple[bytes, bool, Image.Image]:
+def _cutout_png(image: Image.Image, *, allow_fast: bool = False, familiar: bool = False) -> tuple[bytes, bool, Image.Image]:
     rgb = image if image.mode == "RGB" else image.convert("RGB")
     alpha = image.getchannel("A") if image.mode == "RGBA" else None
     if alpha is None or alpha.getextrema() == (255, 255):
         alpha = None
+        if allow_fast and min(rgb.size) >= 96:
+            try:
+                mask = fast_matte(rgb)
+                if mask is None:
+                    mask = closeup_mask(rgb, familiar=familiar)
+                if mask is not None:
+                    return _encode_fast_cutout(rgb, mask)
+            except Exception as error:
+                _LOG.warning("Fast matte unavailable (%s)", type(error).__name__)
         if (path := _find_model("u2netp.onnx")) is not None:
             try:
                 alpha = _model_mask(rgb, path)
@@ -298,6 +345,12 @@ def _cutout_png(image: Image.Image) -> tuple[bytes, bool, Image.Image]:
             alpha = _border_mask(rgb)
             if not _usable_mask(alpha):
                 alpha = None
+
+        # Only generated masks need cleanup. Never alter user-supplied transparency.
+        if alpha is not None:
+            refined = refine_mask(rgb, restore_package(rgb, alpha))
+            if _usable_mask(refined):
+                alpha = refined
 
     box = alpha.getbbox() if alpha is not None else None
     if alpha is not None:
@@ -315,10 +368,22 @@ def _cutout_png(image: Image.Image) -> tuple[bytes, bool, Image.Image]:
         if len(png) <= _MAX_CUTOUT_PNG_BYTES:
             return png, cutout, canvas
 
+    return _compact_cutout(canvas, cutout)
+
+
+def _compact_cutout(canvas: Image.Image, cutout: bool) -> tuple[bytes, bool, Image.Image]:
+    # Preserve small print and the full alpha channel on textured packages.
+    # Six bits per color channel still yields far more colors than a palette.
+    lut = [round(round(z * 63 / 255) * 255 / 63) for z in range(256)]
+    compact = _png_bytes(canvas.point(lut * 3 + list(range(256))))
+    if len(compact) <= _MAX_CUTOUT_PNG_BYTES:
+        return compact, cutout, canvas
+
     # Keep the truecolor canvas for classification even when the stored PNG needs a palette.
-    indexed = canvas.quantize(colors=255, method=Image.Quantize.FASTOCTREE)
+    palette_source = canvas.resize((448, 448), Image.Resampling.LANCZOS) if canvas.width > 448 else canvas
+    indexed = palette_source.quantize(colors=255, method=Image.Quantize.FASTOCTREE)
     # Reserve palette index 255 for fully transparent pixels so quantization cannot tint them.
-    indexed.paste(255, mask=canvas.getchannel("A").point([255] + [0] * 255))
+    indexed.paste(255, mask=palette_source.getchannel("A").point([255] + [0] * 255))
     palette = indexed.getpalette("RGBA")
     palette.extend([0] * (1024 - len(palette)))
     palette[-4:] = [0, 0, 0, 0]
@@ -332,30 +397,70 @@ def _ingredient_embeddings() -> tuple[list[str], list[str], np.ndarray]:
         return data["names"].tolist(), data["units"].tolist(), data["embeddings"].astype(np.float32)
 
 
+@lru_cache(maxsize=1)
+def _package_reader(factory):
+    return factory(
+        det_use_cuda=False, rec_use_cuda=False, cls_use_cuda=False, use_cls=False,
+        intra_op_num_threads=1, inter_op_num_threads=1, det_limit_side_len=960, det_limit_type="max", max_side_len=960, rec_batch_num=1,
+    )
+
+
+def _read_label(ocr, rgb: Image.Image, *, side: int = 544) -> list[tuple[str, float]]:
+    import cv2
+
+    # Detect text at lower cost, then rectify the selected boxes on the original.
+    # Bound the cost of a dense ingredients table and keep the original reading order.
+    source = cv2.cvtColor(np.asarray(rgb), cv2.COLOR_RGB2BGR)
+    scale = min(1.0, side / max(rgb.size))
+    if min(rgb.size) * scale < 32:
+        return []
+    preview = cv2.resize(source, None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA) if scale < 1 else source
+    boxes, _ = ocr.auto_text_det(preview)
+    if boxes is None or len(boxes) == 0:
+        return []
+    points = np.asarray(boxes, dtype=np.float32) / scale
+    heights = np.linalg.norm(points[:, 3] - points[:, 0], axis=1)
+    widths = np.linalg.norm(points[:, 1] - points[:, 0], axis=1)
+    valid = (heights > 3) & (widths > 3) & (widths <= heights * 22) & (heights <= widths * 22)
+    if not valid.any():
+        return []
+    heights, widths = heights[valid], widths[valid]
+    ranks = np.minimum(heights, widths) * np.clip(widths / heights, 1, 4) ** .2
+    selected = np.sort(np.argsort(-ranks, kind="stable")[:8])
+    crops = ocr.get_crop_img_list(source, points[valid][selected])
+    results, _ = ocr.text_rec(crops)
+    return [(text, float(score)) for text, score, *_ in results]
+
+
 def _ocr_extract_lines(rgb: Image.Image) -> list[tuple[str, float]]:
     if min(rgb.size) < 30:
         return []
     with _MODEL_LOCK:
-        ocr = None
         try:
             import cv2
             from rapidocr_onnxruntime import RapidOCR
 
             cv2.setNumThreads(1)
-            ocr = RapidOCR(
-                det_use_cuda=False, rec_use_cuda=False, cls_use_cuda=False,
-                use_angle_cls=False, use_cls=False,
-                intra_op_num_threads=1, inter_op_num_threads=1,
-                det_limit_side_len=960, det_limit_type="max", max_side_len=960, rec_batch_num=1,
-            )
+            ocr = _package_reader(RapidOCR)
+            if all(hasattr(ocr, name) for name in ("auto_text_det", "get_crop_img_list", "text_rec")):
+                lines = _read_label(ocr, rgb)
+                # If a label contains a brand but no usable name or net
+                # quantity, re-check small print using a larger detector input.
+                if lines and max(rgb.size) > 600:
+                    text = " ".join(word for word, score in lines if score >= .55)
+                    if re.search(r"净含量|净重|规格|称量|优诺|牛乳|锅盔", text) and not _OCR_AMOUNT.search(text.casefold()):
+                        extra = _read_label(ocr, rgb, side=672)
+                        if extra:
+                            extra_words = {word for word, _ in extra}
+                            return extra + [line for line in lines if line[0] not in extra_words]
+                return lines
             results, _ = ocr(rgb)
             return [(text, float(score)) for _, text, score in results or []]
         except Exception as error:
+            _package_reader.cache_clear()
             _LOG.warning("RapidOCR photo analysis failed (%s)", type(error).__name__)
             return []
         finally:
-            del ocr
-            gc.collect()
             if _MALLOC_TRIM is not None:
                 _MALLOC_TRIM(ctypes.c_size_t(0))
 
@@ -369,49 +474,97 @@ def _ocr_catalog() -> tuple[dict[str, str], dict[str, str], list[str]]:
     return units_by_name, names_by_keyword, keywords
 
 
+def _ocr_product_words(words: list[tuple[str, float]], names: dict[str, str]) -> Iterable[tuple[str, float]]:
+    # Join only complete catalog names. A weight or list separator ends the current label.
+    max_length = max(map(len, names))
+    index = 0
+    while index < len(words):
+        word, score = words[index]
+        index += 1
+        if not word[0].isalpha():
+            continue
+        candidate, confidence = word, score
+        for end in range(index, len(words)):
+            part, part_score = words[end]
+            if not part[0].isalpha() or len(candidate) + len(part) > max_length:
+                break
+            candidate += part
+            confidence = min(confidence, part_score)
+            # Two complete products (e.g. 苹果 and 苏打水) can also spell a brand/flavor alias.
+            if candidate in names and not (candidate in _OCR_ALIAS_NAMES and word in names and part in names):
+                word, score, index = candidate, confidence, end + 1
+        yield word, score
+
+
 def _parse_ocr_items(lines: list[tuple[str, float]]) -> list[PhotoIngredient]:
-    confident_lines = [(normalize("NFKC", text).casefold(), score) for text, score in lines if score >= 0.55]
-    if not confident_lines:
+    quantity_lines: list[str] = []
+    words: list[tuple[str, float]] = []
+    after_ingredient_header = False
+    fragments = ((part, score) for text, score in lines for part in text.splitlines() if part.strip())
+    for part, score in fragments:
+        if score < 0.55:
+            words.append(("/", score))
+            continue
+        line = normalize("NFKC", part).casefold().strip()
+        label = _OCR_METADATA.search(line)
+        if after_ingredient_header:
+            after_ingredient_header = False
+            if not label and not re.match(_OCR_AMOUNT_LABEL, line) and not _OCR_AMOUNT.search(line):
+                continue
+        if _OCR_NUTRITION.search(line):
+            words.append(("/", score))
+            continue
+        if label:
+            after_ingredient_header = label[0].startswith("配料") and not line[label.end():].strip(" :")
+            line = line[:label.start()]
+        quantity_lines.append(line)
+        line = _OCR_LABELED_AMOUNT.sub(" / ", line)
+        line = _OCR_NOISE.sub(" ", re.split(_OCR_AMOUNT_LABEL, line, maxsplit=1)[0])
+        line = re.sub(r"\s*nfc\s*", "nfc", line)
+        words.extend((word, score) for word in _OCR_WORD.findall(line))
+        if label:
+            words.append(("/", score))
+
+    if not quantity_lines:
         return []
     units, names, keywords = _ocr_catalog()
     items: dict[str, PhotoIngredient] = {}
-    quantity_lines: list[str] = []
-    for line, score in confident_lines:
-        label = _OCR_METADATA.search(line)
-        if label:
-            line = line[:label.start()]
-        if _OCR_NUTRITION.search(line):
+    for word, score in _ocr_product_words(words, names):
+        household_suffix = word.endswith(_OCR_HOUSEHOLD_SUFFIXES)
+        keyword = word if word in names else next((
+            key for key in keywords if word.endswith(key) and (not household_suffix or names[key] in _HOUSEHOLD_PRODUCTS)
+        ), None)
+        if keyword is None and not household_suffix and not word.endswith(("奶粉", "乳粉")):
+            keyword = next((key for key in keywords if key in word), None)
+        unknown_household = keyword is None and household_suffix and 1 < len(word) <= 36
+        if keyword is not None:
+            name, confidence = names[keyword], round(score, 3)
+        elif score >= 0.65 and (
+            unknown_household or (_OCR_PRODUCT_NAME.fullmatch(word) and not _OCR_QUALIFIERS.search(word))
+        ):
+            name, confidence = word, round(min(0.9, score), 3)
+        else:
             continue
-        quantity_lines.append(line)
-        line = _OCR_NOISE.sub(" ", re.split(_OCR_AMOUNT_LABEL, line, maxsplit=1)[0])
-        line = re.sub(r"\s*nfc\s*", "nfc", line)
-        for word in _OCR_WORD.findall(line):
-            household_suffix = word.endswith(_OCR_HOUSEHOLD_SUFFIXES)
-            keyword = word if word in names else next((
-                key for key in keywords if word.endswith(key) and (not household_suffix or names[key] in _HOUSEHOLD_PRODUCTS)
-            ), None)
-            if keyword is None and not household_suffix:
-                keyword = next((key for key in keywords if key in word), None)
-            unknown_household = keyword is None and household_suffix and 1 < len(word) <= 36
-            if keyword is not None:
-                name, confidence = names[keyword], round(score, 3)
-            elif score >= 0.65 and (
-                unknown_household or (_OCR_PRODUCT_NAME.fullmatch(word) and not _OCR_QUALIFIERS.search(word))
-            ):
-                name, confidence = word, round(min(0.9, score), 3)
-            else:
-                continue
-            if name not in items or items[name]["confidence"] < confidence:
-                item: PhotoIngredient = {"name": name, "amount": None, "unit": units.get(name, ""), "confidence": confidence}
-                if unknown_household:
-                    item["kind"] = "生活用品"
-                items[name] = item
+        if name not in items or items[name]["confidence"] < confidence:
+            item: PhotoIngredient = {"name": name, "amount": None, "unit": units.get(name, ""), "confidence": confidence}
+            if unknown_household:
+                item["kind"] = "生活用品"
+            items[name] = item
+
+    text = "\n".join(quantity_lines)
+    # Juice cartons repeat the fruit and the generic drink name. Keep separately measured fruit.
+    if "苹果汁" in items:
+        measured_apple = _OCR_APPLE_AMOUNT.search(text)
+        for line in quantity_lines:
+            label_text = re.split(_OCR_AMOUNT_LABEL, line, maxsplit=1)[0].replace("苹果汁", "")
+            detail = _OCR_JUICE_DETAIL.fullmatch(_OCR_AMOUNT.sub("", label_text))
+            if detail and not (detail[1] == "苹果" and measured_apple):
+                items.pop(detail[1], None)
 
     if len(items) == 1:
         item = next(iter(items.values()))
         if item["name"] in _CONTAINER_UNITS or item.get("kind") == "生活用品":
             return [item]
-        text = "\n".join(quantity_lines)
         labeled_match = _OCR_LABELED_AMOUNT.search(text)
         match = labeled_match or _OCR_AMOUNT.search(text)
         if match is not None:
@@ -437,13 +590,43 @@ def _vision_inputs(rgb: Image.Image, *, single_subject: bool) -> Iterable[np.nda
         yield np.ascontiguousarray(pixels.transpose(2, 0, 1)[None])
 
 
+@lru_cache(maxsize=1)
+def _grocery_examples() -> tuple[np.ndarray, np.ndarray]:
+    with np.load(_EMBEDDINGS_PATH.with_name("grocery_examples.npz"), allow_pickle=False) as data:
+        return data["names"], data["vectors"].astype(np.float32)
+
+
+def _grocery_match(views: np.ndarray) -> PhotoIngredient | None:
+    # Compare to labeled visual examples in the same image embedding space.
+    # Require both absolute similarity and separation from other food names.
+    try:
+        names, vectors = _grocery_examples()
+    except (OSError, ValueError, KeyError):
+        return None
+    if vectors.shape != (len(names), views.shape[1]) or not len(names):
+        return None
+    mean = views.mean(axis=0)
+    scores = vectors @ (mean / max(float(np.linalg.norm(mean)), 1e-6))
+    best = scores.argmax()
+    score, name = float(scores[best]), str(names[best])
+    margin = score - scores[names != name].max(initial=0)
+    if not (score >= .74 and margin >= .045):
+        return None
+    units, _, _ = _ocr_catalog()
+    unit = units.get(name) or {"老豆腐": "盒", "鲜牛奶": "瓶"}.get(name, "")
+    return {"name": name, "amount": None, "unit": unit, "confidence": round(min(score, .99), 3)}
+
+
 def _mobileclip_ingredients(rgb: Image.Image, path: Path, *, single_subject: bool = False) -> list[PhotoIngredient]:
     names, units, embeddings = _ingredient_embeddings()
     features = np.concatenate(_run_model(path, _vision_inputs(rgb, single_subject=single_subject)), axis=0)
     norms = np.linalg.norm(features, axis=1, keepdims=True)
     if not np.isfinite(norms).all() or (norms == 0).any():
         raise ValueError("Invalid MobileCLIP embeddings")
-    scores = (features / norms) @ embeddings.T
+    normalized = features / norms
+    if single_subject and (match := _grocery_match(normalized)):
+        return [match]
+    scores = normalized @ embeddings.T
     scores -= np.array([_VISUAL_PRIOR_PENALTY.get(name, 0.0) for name in names], dtype=np.float32)
     full, peaks = scores[0], scores[1:].max(axis=0)
     if single_subject:
@@ -602,7 +785,16 @@ def _on_white(image: Image.Image) -> Image.Image:
 
 def _recognize_package(image: Image.Image) -> list[PhotoIngredient]:
     try:
-        return _parse_ocr_items(_ocr_extract_lines(_on_white(image)))
+        lines = _ocr_extract_lines(_on_white(image))
+        items = _parse_ocr_items(lines)
+        if len(items) == 1:
+            item = items[0]
+            label = " ".join(text for text, confidence in lines if confidence >= .65)
+            if item["name"] == "豆腐" and "老豆腐" in label:
+                item["name"] = "老豆腐"
+            if item["name"] == "牛奶" and re.search("鲜牛[奶乳]|巴氏杀菌牛乳", label):
+                item["name"] = "鲜牛奶"
+        return items
     except Exception as error:
         _LOG.warning("Package recognition failed (%s)", type(error).__name__)
         return []
@@ -610,11 +802,27 @@ def _recognize_package(image: Image.Image) -> list[PhotoIngredient]:
 
 def _local_analysis(image: Image.Image, recognized: list[PhotoIngredient], *, mode: str, text: str, single_subject: bool) -> dict:
     typed = _text_ingredients(text, mode=mode) if text else []
+    # OCR sometimes truncates 小米椒 to 小米. A red package by itself
+    # is not enough evidence to change a legible millet label.
+    if single_subject and len(recognized) == 1 and recognized[0]["name"] == "小米":
+        if path := _find_model("mobileclip2_s0_vision.onnx"):
+            try:
+                visual = _mobileclip_ingredients(_on_white(image), path, single_subject=True)
+                if visual and visual[0]["name"] == "小米椒" and visual[0]["confidence"] >= .8:
+                    item = recognized[0]
+                    recognized = [{**item, "name": "小米椒", "unit": item["unit"] if item["amount"] else "袋"}]
+            except Exception as error:
+                _LOG.warning("Package cross-check failed (%s)", type(error).__name__)
     if recognized:
         return {"ingredients": _merge_ingredients([*recognized, *typed], mode=mode), "engine": "ocr"}
     rgb = _on_white(image)
     if (path := _find_model("mobileclip2_s0_vision.onnx")) is not None:
         try:
+            # The detector and reader are no longer needed. Avoid overlapping
+            # their sessions with the largest model on small Linux containers.
+            if _MALLOC_TRIM is not None:
+                _package_reader.cache_clear()
+                _MALLOC_TRIM(ctypes.c_size_t(0))
             predicted = _mobileclip_ingredients(rgb, path, single_subject=single_subject)
             return {"ingredients": _merge_ingredients([*typed, *predicted], mode=mode), "engine": "mobileclip"}
         except Exception as error:
@@ -622,14 +830,66 @@ def _local_analysis(image: Image.Image, recognized: list[PhotoIngredient], *, mo
     return {"ingredients": _merge_ingredients(typed or _color_ingredients(rgb), mode=mode), "engine": "fallback"}
 
 
+def _fast_subject(image: Image.Image) -> fast_grocery.Match | None:
+    try:
+        import cv2
+
+        cv2.setNumThreads(1)
+        return fast_grocery.recognize(image)
+    except Exception as error:
+        _LOG.warning("Grocery encoder unavailable (%s)", type(error).__name__)
+        return None
+
+
+def _may_have_label(image: Image.Image) -> bool:
+    # A different face of the same package may contain a new product name
+    # or amount. Always re-read printed labels from this photo.
+    try:
+        import cv2
+        from rapidocr_onnxruntime import RapidOCR
+
+        reader = _package_reader(RapidOCR)
+        scale = 160 / max(image.size)
+        small = cv2.resize(np.asarray(image), None, fx=scale, fy=scale, interpolation=cv2.INTER_LINEAR)
+        boxes, _ = reader.auto_text_det(cv2.cvtColor(small, cv2.COLOR_RGB2BGR))
+        if boxes is None or not len(boxes):
+            return False
+        if len(boxes) > 1:
+            return True
+        # An isolated tiny logo rarely carries a product name. Known printed
+        # packages bypass this check and always run the full label reader.
+        box = np.asarray(boxes[0], dtype=np.float32)
+        return cv2.contourArea(box) > small.shape[0] * small.shape[1] * .025
+    except Exception:
+        return True
+
+
 def cutout_and_analyze_photo(image_bytes: bytes, *, mode: str, text: str = "") -> tuple[bytes, bool, dict]:
     with _MODEL_LOCK:
         image = _read_image(image_bytes)
-        recognized = _recognize_package(image)
-        png, cutout, canvas = _cutout_png(image)
+        match = _fast_subject(image) if mode == "fridge" else None
+        recognized = _recognize_package(image) if not match or match.check_label or _may_have_label(image) else []
+        if match and len(recognized) <= 1:
+            if not recognized:
+                units = _ocr_catalog()[0]
+                unit = units.get(match.name) or {"老豆腐": "盒", "鲜牛奶": "瓶"}.get(match.name, "")
+                candidate = {"name": match.name, "amount": None, "unit": unit, "confidence": round(match.similarity, 3)}
+                typed = _text_ingredients(text[:2000].strip(), mode=mode) if text.strip() else []
+                png, cutout, _ = _cutout_png(image, allow_fast=True, familiar=True)
+                return png, cutout, {"engine": "grocery", "ingredients": _merge_ingredients([*typed, candidate], mode=mode)}
+            if recognized[0]["name"] == "小米" and match.name == "小米椒":
+                recognized[0]["name"] = match.name
+                if not recognized[0]["amount"]:
+                    recognized[0]["unit"] = "袋"
+        # A sticker may be more salient than the peppers underneath.
+        # Cross-check ambiguous OCR against the whole photo, before masking.
+        original = None
+        if len(recognized) == 1 and recognized[0]["name"] == "小米":
+            original = ImageOps.pad(_on_white(image), (512, 512), color="white")
+        png, cutout, canvas = _cutout_png(image, allow_fast=mode == "fridge", familiar=bool(match))
         del image
         try:
-            analysis = _local_analysis(canvas, recognized, mode=mode, text=text[:2000].strip(), single_subject=True)
+            analysis = _local_analysis(original or canvas, recognized, mode=mode, text=text[:2000].strip(), single_subject=True)
         except Exception as error:
             _LOG.warning("Cutout analysis failed (%s)", type(error).__name__)
             analysis = {}

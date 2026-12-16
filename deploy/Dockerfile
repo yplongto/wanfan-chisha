@@ -5,6 +5,9 @@ LABEL org.opencontainers.image.title="wanfan-chisha-api" \
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
+    OMP_NUM_THREADS=1 \
+    OPENBLAS_NUM_THREADS=1 \
+    MALLOC_ARENA_MAX=2 \
     DB_PATH=/app/data/wanfan_chisha.db \
     VISION_MODEL_DIR=/app/models \
     FORWARDED_ALLOW_IPS=""

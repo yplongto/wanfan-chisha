@@ -296,10 +296,12 @@ async function uploadPhoto(photo, maxSize, deadline, { removeBg = true, current,
     }
     result = await sendChunk(last)
   }
-  const { ref, mime: outMime, data_base64: outData, cutout, engine, ingredients } = result || {}
+  const { ref, mime: outMime, data_base64: outData, cutout, engine, ingredients, single_subject } = result || {}
   if (!isMediaRef(ref) || !isUserMediaRef(ref)) throw new Error('服务未返回有效的照片引用。')
   if (typeof cutout === 'boolean') onCutout?.(cutout)
-  if (engine) onAnalysis?.({ engine, ingredients })
+  if (engine || Array.isArray(ingredients)) {
+    onAnalysis?.({ engine, ingredients, ...(typeof single_subject === 'boolean' ? { single_subject } : {}) })
+  }
   // When only an ID is returned, fetch its cutout instead of caching the source JPEG.
   if ((outData || !removeBg) && !pending.has(ref) && !getCachedPath(ref)) {
     pending.set(ref, cachePhoto(ref, outData || data_base64, outData ? outMime : mime, removeBg)

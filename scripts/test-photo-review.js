@@ -98,3 +98,27 @@ test('fridge category hints distinguish food, condiments and household items', (
   assert.equal(review.describe('苹果').kind, '水果')
   assert.equal(review.describe('未知物品').kind, '待分类')
 })
+
+test('grocery prototypes fit the mobile encoder and corrections are isolated by fridge scope', async t => {
+  const grocery = require('../miniprogram/vision/grocery')
+  const bank = require('../miniprogram/vision/grocery-model')
+  global.wx = { base64ToArrayBuffer: data => Uint8Array.from(Buffer.from(data, 'base64')).buffer }
+  t.after(() => { delete global.wx })
+  const pixels = new Uint8ClampedArray(160 * 160 * 4)
+  for (let i = 0; i < pixels.length; i += 4) pixels.set([i % 179, (i >> 4) % 255, i % 253, 255], i)
+  const size = (await grocery.features(pixels)).length
+  for (const [, data] of bank) assert.equal(Buffer.from(data, 'base64').length, size)
+  const scope = {}
+  let confirm
+  assert.equal(await grocery.recognize(pixels, scope, learn => { confirm = learn }), null)
+  assert.equal(scope.examples, undefined)
+  confirm('香菜')
+  assert.equal((await grocery.recognize(pixels, scope)).name, '香菜')
+  assert.equal(await grocery.recognize(pixels, {}), null)
+  confirm('芹菜碎')
+  assert.equal(scope.examples.length, 1)
+  assert.equal((await grocery.recognize(pixels, scope)).name, '芹菜碎')
+  assert.equal(review.category('鸡琵琶腿'), '肉禽')
+  assert.equal(review.category('辣椒面'), '调味品')
+  assert.equal(review.category('猪肉梅干菜锅盔'), '主食')
+})

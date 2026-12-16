@@ -17,7 +17,7 @@ from app.collab_rooms import upload_collab_media
 
 
 _ASSETS = Path(__file__).resolve().parents[2] / "miniprogram" / "assets" / "dishes"
-_SCRATCH_MODELS = Path.home() / ".gemini/antigravity/brain/c0d9da25-46d6-4588-9668-179f33617b2e/scratch/vision_bench"
+_LOCAL_MODELS = Path(__file__).resolve().parents[1] / "models"
 
 
 @pytest.fixture(autouse=True)
@@ -139,6 +139,8 @@ def chinese_font() -> Path:
     (("黑松露菌菇酱",), "黑松露菌菇酱", None, ""),
     (("柠檬洗洁精", "500ml"), "洗洁精", 500, "毫升"),
     (("正大食品", "生鲜鸡琵琶腿", "净含量：2.6千克"), "鸡琵琶腿", 2.6, "千克"),
+    (("小米椒50g",), "小米椒", 50, "克"),
+    (("猪肉梅干菜", "锅盔 450g"), "猪肉梅干菜锅盔", 450, "克"),
 ])
 def test_real_ocr_recognizes_packaging_without_visual_guesses(
     chinese_font: Path, monkeypatch: pytest.MonkeyPatch, label: tuple[str, ...], name: str, amount: float | None, unit: str,
@@ -172,7 +174,7 @@ def test_ocr_ignores_label_noise_and_prefers_a_labeled_measurement() -> None:
     assert items == [{"name": "花生酱", "amount": 1.2, "unit": "千克", "confidence": 0.96}]
 
 
-@pytest.mark.parametrize("name", ["芥末酱", "照烧汁", "鸭胸", "牛杂煲", "抹茶粉", "洗碗块"])
+@pytest.mark.parametrize("name", ["芥末酱", "照烧汁", "鸭胸", "牛杂煲", "抹茶粉", "牛乳粉", "洗碗块"])
 def test_ocr_keeps_unknown_packaged_product_names(name: str) -> None:
     assert photo_vision._parse_ocr_items([(name, 0.99)]) == [
         {"name": name, "amount": None, "unit": "", "confidence": 0.9},
@@ -184,6 +186,68 @@ def test_ocr_leaves_amount_unknown_for_multiple_products() -> None:
     assert [(item["name"], item["amount"], item["unit"]) for item in items] == [
         ("香醋", None, "瓶"), ("豆瓣酱", None, "瓶"),
     ]
+
+
+@pytest.mark.parametrize(("labels", "name", "amount", "unit"), [
+    (("小米椒50g",), "小米椒", 50, "克"),
+    (("鲜小米辣", "净重50克"), "小米椒", 50, "克"),
+    (("小米", "椒５０ｇ"), "小米椒", 50, "克"),
+    (("猪肉梅干菜", "锅盔 450g"), "猪肉梅干菜锅盔", 450, "克"),
+    (("猪肉 梅干菜\n锅盔450g", "配料表：猪肉、梅干菜、小麦粉"), "猪肉梅干菜锅盔", 450, "克"),
+    (("猪肉梅干菜", "锅盔", "配料表：", "小麦粉、猪肉、梅干菜", "净含量450g"), "猪肉梅干菜锅盔", 450, "克"),
+    (("鲜牛乳", "巴氏杀菌牛乳", "净含量950ml"), "鲜牛奶", 950, "毫升"),
+    (("鲜牛奶", "巴氏杀菌", "牛乳", "250ml"), "鲜牛奶", 250, "毫升"),
+    (("苹果汁", "苹果", "净含量300ml"), "苹果汁", 300, "毫升"),
+    (("苹果汁 苹果 300ml",), "苹果汁", 300, "毫升"),
+    (("苹果", "NFC 苹果汁", "100%果汁", "330mL"), "苹果汁", 330, "毫升"),
+    (("苹果汁", "精选苹果", "果汁含量100%", "330ml"), "苹果汁", 330, "毫升"),
+    (("苹果", "汁 250ml"), "苹果汁", 250, "毫升"),
+    (("老豆腐380g",), "老豆腐", 380, "克"),
+    (("鸡胸", "肉", "净含量500克"), "鸡胸肉", 500, "克"),
+    (("生鲜鸡", "琵琶腿", "2.6千克"), "鸡琵琶腿", 2.6, "千克"),
+    (("南瓜", "馒头", "净重400g"), "南瓜馒头", 400, "克"),
+    (("芹菜 碎", "50g"), "芹菜碎", 50, "克"),
+    (("辣椒面100g",), "辣椒面", 100, "克"),
+    (("醇豆浆", "净含量250ml"), "豆浆", 250, "毫升"),
+    (("凯里红", "酸汤", "500g"), "红酸汤", 500, "克"),
+    (("花生", "酱", "净重340g"), "花生酱", 340, "克"),
+])
+def test_ocr_recognizes_split_package_names_before_assigning_amount(
+    monkeypatch: pytest.MonkeyPatch, labels: tuple[str, ...], name: str, amount: float, unit: str,
+) -> None:
+    monkeypatch.setattr(photo_vision, "_ocr_extract_lines", lambda _: [(line, 0.96) for line in labels])
+    result = photo_vision.analyze_food_photo(image_bytes(Image.new("RGB", (80, 60), "white")))
+    assert result == {"engine": "ocr", "ingredients": [
+        {"name": name, "amount": amount, "unit": unit, "confidence": 0.96, "kind": "食材"},
+    ]}
+
+
+@pytest.mark.parametrize(("labels", "names"), [
+    (("鸡胸肉 鸡琵琶腿", "南瓜馒头、包子"), ["鸡胸肉", "鸡琵琶腿", "南瓜馒头", "包子"]),
+    (("香菜、芹菜碎、大葱", "洋葱 生姜 彩椒"), ["香菜", "芹菜碎", "大葱", "洋葱", "生姜", "彩椒"]),
+    (("小米500g", "小米椒50g", "辣椒面", "辣椒"), ["小米", "小米椒", "辣椒面", "辣椒"]),
+    (("猪肉", "锅盔450g", "老豆腐380g"), ["猪肉", "锅盔", "豆腐"]),
+    (("苹果汁300ml", "苹果2个"), ["苹果汁", "苹果"]),
+    (("苹果汁", "苹果", "苹果2个"), ["苹果汁", "苹果"]),
+    (("苹果汁300ml", "苹果", "500克"), ["苹果汁", "苹果"]),
+    (("苹果", "苏打水", "吐司", "面包"), ["苹果", "苏打水", "吐司", "面包"]),
+    (("苹果、苹果汁", "鲜牛乳", "巴氏杀菌牛乳"), ["苹果", "苹果汁", "牛奶"]),
+    (("南瓜、馒头", "花生酱", "花生"), ["南瓜", "馒头", "花生酱", "花生"]),
+    (("醇豆浆 净含量250ml 红酸汤 净重500g",), ["豆浆", "红酸汤"]),
+])
+def test_ocr_keeps_distinct_products_and_does_not_share_weights(labels: tuple[str, ...], names: list[str]) -> None:
+    items = photo_vision._parse_ocr_items([(label, 0.97) for label in labels])
+    assert [item["name"] for item in items] == names
+    assert all(item["amount"] is None for item in items)
+
+
+def test_ocr_uses_only_adjacent_reliable_fragments_and_keeps_their_lower_score() -> None:
+    assert photo_vision._parse_ocr_items([("猪肉梅干菜", 0.93), ("锅盔450g", 0.85)]) == [
+        {"name": "猪肉梅干菜锅盔", "amount": 450, "unit": "克", "confidence": 0.85},
+    ]
+    for boundary in [("配料表：白糖", 0.99), ("蛋白质 18g", 0.99), ("不清楚", 0.54)]:
+        items = photo_vision._parse_ocr_items([("南瓜", 0.97), boundary, ("馒头", 0.95)])
+        assert [item["name"] for item in items] == ["南瓜", "馒头"]
 
 
 def test_ocr_discards_package_sponsors_before_assigning_net_weight() -> None:
@@ -388,6 +452,9 @@ def test_combined_upload_reads_original_once_and_classifies_in_memory(monkeypatc
     monkeypatch.setattr(photo_vision, "_read_image", decode)
     monkeypatch.setattr(rapidocr_onnxruntime, "RapidOCR", OCR)
     monkeypatch.setattr(photo_vision, "_find_model", Path)
+    # Exercise the full model when the fast segmenters decline a scene.
+    monkeypatch.setattr(photo_vision, "fast_matte", lambda _: None)
+    monkeypatch.setattr(photo_vision, "closeup_mask", lambda *a, **kw: None)
     monkeypatch.setattr(photo_vision, "_model_mask", mask)
     monkeypatch.setattr(photo_vision, "_mobileclip_ingredients", predict)
     saved = upload_collab_media(str(tmp_path / "media.sqlite"), "owner", payload, analyze_mode="fridge")
@@ -445,7 +512,7 @@ def test_fridge_vision_llm_classifies_household_items_and_clears_capacity(monkey
 
 def test_real_u2netp_and_mobileclip_models(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     configured = os.getenv("VISION_MODEL_DIR")
-    folders = [Path(configured), _SCRATCH_MODELS] if configured else [_SCRATCH_MODELS]
+    folders = [Path(configured), _LOCAL_MODELS] if configured else [_LOCAL_MODELS]
     for folder in folders:
         cutout_model = folder / "u2netp.onnx"
         vision_model = folder / "mobileclip2_s0_vision.onnx"
@@ -488,3 +555,41 @@ def test_real_u2netp_and_mobileclip_models(monkeypatch: pytest.MonkeyPatch, tmp_
     assert options.intra_op_num_threads == options.inter_op_num_threads == 1
     assert options.execution_mode == ort.ExecutionMode.ORT_SEQUENTIAL
     assert not options.enable_mem_pattern and not options.enable_cpu_mem_arena
+
+
+def test_example_match_requires_separation_and_rejects_unknown_views(monkeypatch):
+    names, vectors = photo_vision._grocery_examples()
+    assert vectors.shape == (len(names), 512)
+    np.testing.assert_allclose(np.linalg.norm(vectors, axis=1), 1, atol=.001)
+    assert {"鸡胸肉", "生姜", "香菜", "芹菜碎", "南瓜馒头", "辣椒面", "鲜牛奶", "苹果汁"} <= set(names)
+    monkeypatch.setattr(photo_vision, "_grocery_examples", lambda: (np.array(["香菜", "芹菜碎"]), np.eye(3)[:2]))
+    assert photo_vision._grocery_match(np.array([[0., 1., 0.]]))["name"] == "芹菜碎"
+    assert photo_vision._grocery_match(np.array([[0., 0., 1.]])) is None
+    assert photo_vision._grocery_match(np.array([[1., 1., 0.]])) is None
+
+
+@pytest.mark.parametrize(("choice", "confidence", "expected"), [("小米椒", .92, "小米椒"), ("小米椒", .25, "小米"), ("生姜", .92, "小米")])
+def test_truncated_millet_label_needs_strong_visual_support(monkeypatch, choice, confidence, expected):
+    monkeypatch.setattr(photo_vision, "_find_model", Path)
+    monkeypatch.setattr(photo_vision, "_mobileclip_ingredients", lambda *a, **kw: [{"name": choice, "confidence": confidence}])
+    parsed = photo_vision._parse_ocr_items([("小米 50g", .90)])
+    result = photo_vision._local_analysis(Image.new("RGB", (100, 100), "red"), parsed, mode="fridge", text="", single_subject=True)
+    item, = result["ingredients"]
+    assert (item["name"], item["amount"], item["unit"]) == (expected, 50, "克")
+
+
+def test_bounded_ocr_preserves_reading_order_and_original_scale():
+    class Detector:
+        def auto_text_det(self, preview):
+            assert preview.shape == (272, 544, 3)
+            return [np.array([[10, y], [65, y], [65, y + i], [10, y + i]]) for i, y in enumerate(range(0, 200, 20), 5)], 0
+
+        def get_crop_img_list(self, source, boxes):
+            assert source.shape == (480, 960, 3)
+            np.testing.assert_allclose(boxes[:, 0, 1], np.arange(40, 200, 20) * 960 / 544, rtol=1e-6)
+            return list(boxes)
+
+        def text_rec(self, crops):
+            return [("包子", .99)] * len(crops), 0
+
+    assert photo_vision._read_label(Detector(), Image.new("RGB", (960, 480))) == [("包子", .99)] * 8

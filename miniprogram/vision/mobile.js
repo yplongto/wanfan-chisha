@@ -84,17 +84,22 @@ function pointwise(x, y, channels, { weights, biases, scale, zero }, logits, pai
 // so two reads can interleave safely. Keep 8-position batches intact and
 // split wide layers by output channels as well.
 const BLOCK = 262144
-function* predict(rgba) {
+function prepare() {
   const model = require('./weights')
   if (!buffer) buffer = wx.base64ToArrayBuffer(model.bytes)
-  let x = new Int16Array(160 * 160 * 3)
+  return model
+}
+
+function* predict(rgba, compact) {
+  const model = prepare()
+  let size = compact ? 64 : 160, channels = 3
+  let x = new Int16Array(size * size * 3)
   for (let i = 0, j = 0; i < rgba.length; i += 4) {
     const alpha = rgba[i + 3] / 255
     for (let c = 0; c < 3; c++) x[j++] = 127 + Math.round((rgba[i + c] - 255) * alpha)
   }
   const work = [x, null]
   const pairs = new Float64Array(4 * 512)
-  let size = 160, channels = 3
   for (let l = 0; l < model.layers.length; l++) {
     const [offset, zero, bias, out, stride, scale] = model.layers[l]
     const weights = new Uint8Array(buffer, offset)
@@ -126,6 +131,14 @@ function* predict(rgba) {
     size = side
     channels = out
     x = y
+    // Stop after the 4×4 feature map. The classifier head has no labels
+    // for most Chinese groceries, but these texture features are reusable.
+    if (compact && l === 16) {
+      const vector = new Float32Array(out)
+      for (let i = 0; i < y.length; i++) vector[i % out] += y[i]
+      for (let i = 0; i < out; i++) vector[i] /= size * size
+      return vector
+    }
     if (l === 26) {
       x = new Int16Array(out)
       for (let i = 0; i < y.length; i++) x[i % out] += y[i]
@@ -138,8 +151,8 @@ function* predict(rgba) {
   return values.map(v => v / total)
 }
 
-function infer(rgba, cooperative = false) {
-  const graph = predict(rgba)
+function infer(rgba, cooperative = false, compact = false) {
+  const graph = predict(rgba, compact)
   function resume() {
     const start = Date.now()
     do {
@@ -152,4 +165,4 @@ function infer(rgba, cooperative = false) {
   return resume()
 }
 
-module.exports = { infer }
+module.exports = { infer, prepare }

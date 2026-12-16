@@ -241,4 +241,8 @@ test('保留双列插画、手绘引导、底栏图标与 Emoji，按分包目�
   }
   const bytes = size(root)
   assert.ok(bytes < 2 * 1024 * 1024, 'main package: ' + bytes + ' bytes')
+  for (const dir of packages) {
+    const sub = size(join(root, dir))
+    assert.ok(sub < 2 * 1024 * 1024, dir + ' package: ' + sub + ' bytes')
+  }
 })

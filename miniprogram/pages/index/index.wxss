@@ -549,12 +549,13 @@
   background-image: repeating-linear-gradient(0deg, rgba(130,92,57,.07) 0, rgba(130,92,57,.07) 1rpx, transparent 1rpx, transparent 49rpx),
     radial-gradient(ellipse at center, #fffaf2, #f5e9d9);
 }
+.capture-fridge-preview { height: 26vh; max-height: 400rpx; padding: 12rpx 20rpx; }
 .capture-photo-preview {
   display: block;
   width: 100%;
   height: 100%;
-  filter: drop-shadow(8rpx 0 0 white) drop-shadow(-8rpx 0 0 white)
-    drop-shadow(0 8rpx 0 white) drop-shadow(0 -8rpx 0 white) drop-shadow(0 9rpx 8rpx rgba(75,37,16,.17));
+  filter: drop-shadow(4rpx 0 1rpx white) drop-shadow(-4rpx 0 1rpx white)
+    drop-shadow(0 4rpx 1rpx white) drop-shadow(0 -4rpx 1rpx white) drop-shadow(0 8rpx 7rpx rgba(75,37,16,.14));
 }
 .capture-photo-bar { margin: 12rpx 0 20rpx; flex-wrap: wrap; }
 .capture-photo-info { display: block; text-align: center; color: #795e4d; font-size: 24rpx; margin: 12rpx 0; }

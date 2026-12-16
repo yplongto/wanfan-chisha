@@ -5,7 +5,7 @@ const rooms = require('../../utils/room-client')
 const sharePhotos = require('../../utils/share-photos')
 const shared = require('../../utils/shared-stock')
 const mediaSync = require('../../utils/media-sync')
-const { captureModeData, captureModeControls, candidates } = require('../../utils/capture-mode')
+const { captureModeData, captureModeControls, candidates, photoDuration } = require('../../utils/capture-mode')
 const review = require('../../utils/photo-review')
 const { fridgeData, fridgeDraft, fridgeControls, readFridgeText } = require('../../utils/fridge')
 const { plannerData, plannerControls } = require('../../utils/planner-controls')
@@ -16,7 +16,7 @@ const { onboardingData, onboardingControls, surveyFromLocal } = require('../../u
 const { fullstackData, fullstackControls } = require('../../utils/fullstack-controls')
 const { searchRecipes, getIngredientInfo } = require('../../utils/planner-recipes')
 
-const BUILD_LABEL = 'v2.2.6'
+const BUILD_LABEL = 'v2.3.0'
 const DISH_SEARCH_QUICK_TERMS = ['红烧', '番茄', '鸡', '牛肉', '豆腐', '汤']
 
 function searchRecommendRecipes(rawQuery) {
@@ -140,8 +140,8 @@ const legacySampleIds = new Set(['sample-tomato', 'sample-lettuce'])
 const emptyDraft = () => ({ title: '', remark: '', notes: '', ingredients: [] })
 const emptyQuote = () => ({ provider: '', goods: '', fee: '', url: '' })
 
-async function readSubject(path) {
-  try { return await review.subject(path) } catch (_) { return null }
+async function readSubject(path, options) {
+  try { return await review.subject(path, options) } catch (_) { return null }
 }
 
 function toast(title) {
@@ -564,6 +564,7 @@ Page({
   switchTab(event) {
     const tab = event.currentTarget.dataset.tab
     if (tab === this.data.tab) return
+    this.keepFridgeEdits()
     if (tab === 'settings' && ['menu', 'fridge', 'recipes'].includes(this.data.tab)) {
       this.settingsReturnTab = this.data.tab
     }
@@ -861,12 +862,37 @@ Page({
     const mode = event.currentTarget.dataset.mode === 'camera' ? 'camera' : 'text'
     if (mode === this.data.editorMode) return
     this.clearCaptureSelection()
+    this.keepFridgeEdits()
     wx.hideKeyboard && wx.hideKeyboard()
     this.setData({ editorMode: mode, cameraDenied: false, editorMessage: '', fridgeMessage: '' })
+    if (mode === 'camera' && this.data.editorTarget === 'fridge' && !this.data.fridgePhoto && !this.data.editingFridgeName && wx.createOffscreenCanvas) {
+      // Start loading the optional subpackage while the user frames the shot.
+      try {
+        require('../../vision/scene.js', scene => {
+          if (!this.data.editor || this.data.editorMode !== 'camera' || this.data.editorTarget !== 'fridge') return
+          try { scene.warmup?.() } catch (_) {}
+        }, () => {})
+      } catch (_) {}
+    }
   },
 
   switchToCameraMode() {
     this.switchEditorMode({ currentTarget: { dataset: { mode: 'camera' } } })
+  },
+
+  editFridgeText(event) {
+    this.keepFridgeEdits()
+    fridgeControls.editFridgeText.call(this, event)
+  },
+
+  editFridgeRemark(event) {
+    this.keepFridgeEdits()
+    fridgeControls.editFridgeRemark.call(this, event)
+  },
+
+  pickFridgeDate(event) {
+    this.keepFridgeEdits()
+    fridgeControls.pickFridgeDate.call(this, event)
   },
 
   appendFridgePreset(event) {
@@ -877,11 +903,14 @@ Page({
     const parts = current ? current.split(/[、,，\n]+/).map(s => s.trim()).filter(Boolean) : []
     if (parts.includes(food)) return
     const next = current ? `${current}、${food}` : food
+    this.keepFridgeEdits()
     this.setData({ fridgeText: next, fridgeMessage: '' })
   },
 
   async saveFridgeCapture() {
     if (this.captureSelection || this.fridgeCommit || this.data.fridgeBusy || this.data.roomBusy) return
+    this.keepFridgeEdits()
+    this.stopPhotoScan()
     const commit = this.fridgeCommit = {}
     try {
       if (this.data.roomOffline && !await this.reconnectForSave()) return
@@ -893,6 +922,7 @@ Page({
   },
 
   async persistFridgeCapture() {
+    this.keepFridgeEdits()
     const scope = this.fridgeScope
     const draft = this.captureDraft
     const current = () => this.fridgeScope === scope && this.captureDraft === draft
@@ -919,6 +949,10 @@ Page({
     }
     const { fridgePhotoRef, fridgePhoto, fridgeRemark } = this.data
     if (await this.addFridgeItems(merged, fridgePhotoRef || fridgePhoto, fridgeRemark) && current()) {
+      // A successful single-item save is the only unambiguous label for this photo.
+      if (merged.length === 1 && draft?.remember) {
+        try { draft.remember(merged[0].name) } catch (_) {}
+      }
       this.releaseCapture({ keep: true })
       this.closeEditor()
       toast('已放入冰箱')
@@ -1122,30 +1156,56 @@ Page({
     return this.captureDraft ? { photo } : {}
   },
 
-  async scanLocalPhoto(photo) {
+  async scanLocalPhoto(photo, concurrent = null) {
     this.stopPhotoScan()
     const fridge = this.data.editorTarget === 'fridge'
     const scope = this.fridgeScope
-    const started = Date.now()
-    const scan = this.photoScan = {}
+    const draft = this.captureDraft
+    const started = concurrent?.started ?? Date.now()
+    const scan = this.photoScan = { concurrent }
     const stopped = new Promise(resolve => { scan.stop = resolve })
     scan.timer = setTimeout(() => {
       if (this.photoScan !== scan) return
       this.stopPhotoScan()
-      this.setData({ photoTiming: '本机识别超时，可手动填写或重拍' })
+      if (!concurrent) this.setData({ photoTiming: '本机识别超时，可手动填写或重拍' })
     }, 5000)
-    this.setData({ processingPhoto: true, localPhoto: true, photoTiming: '正在本机识别…' })
+    if (!concurrent) this.setData({ processingPhoto: true, localPhoto: true, photoTiming: '正在本机识别…' })
     try {
-      const subject = await Promise.race([readSubject(photo), stopped])
-      if (this.photoScan !== scan || (fridge && this.fridgeScope !== scope)) return
-      if (!subject) return this.setData({ photoTiming: '本机未看清，可手动填写或重拍' })
-      const seconds = ((Date.now() - started) / 1000).toFixed(1)
+      const cancelled = () => this.photoScan !== scan || (fridge && (this.fridgeScope !== scope || this.captureDraft !== draft))
+      const options = fridge ? {
+        fridge: true, scope, cancelled,
+        onFeatures: remember => { if (draft && !cancelled()) draft.remember = remember }
+      } : undefined
+      const prediction = await Promise.race([readSubject(photo, options), stopped])
+      if (cancelled()) return
+      if (concurrent && this.captureDraft?.fridgeScan !== concurrent) return
+      if (typeof prediction?.name !== 'string' || !prediction.name.trim()) {
+        if (!concurrent) this.setData({ photoTiming: '本机未看清，可手动填写或重拍' })
+        return
+      }
+      const confirmed = prediction.source === 'confirmed' && review.describe(prediction.name)
+      const subject = confirmed?.kind === '生活用品' ? { ...prediction, ...confirmed } : prediction
+      const rows = fridge ? candidates([subject]) : []
+      if (concurrent && !rows.length) {
+        if (subject.kind === '宠物') concurrent.pet = subject
+        return
+      }
+      const timing = '本机识别 · ' + photoDuration(started)
+      if (concurrent) {
+        concurrent.localTiming = timing
+        if (subject.source === 'confirmed' || subject.source === 'grocery') {
+          concurrent.localChoice = rows[0]
+          concurrent.confirmed = subject.source === 'confirmed'
+        }
+        if (concurrent.cloudChoice) return
+      }
       const alternatives = fridge && subject.kind === '食物' ? this.localFoodAlternatives(subject.name) : []
       const [food] = !fridge && subject.kind === '食物' ? normalizeIngredients([subject]) : []
       this.setData({
-        photoTiming: '本机识别 · ' + (seconds === '0.0' ? '不到 0.1' : seconds) + ' 秒',
+        processingPhoto: false, localPhoto: true,
+        photoTiming: concurrent && !concurrent.cloudDone ? timing + '，可先编辑 · 云端识别中…' : timing,
         subject: alternatives.length ? { ...subject, alternatives } : subject,
-        ...(fridge && !this.data.editingFridgeName ? { fridgeCandidates: candidates([subject]) } : {}),
+        ...(fridge && !scan.manual && !this.data.editingFridgeName ? { fridgeCandidates: rows } : {}),
         dishPicks: food && !this.data.draft.ingredients.some(row => row.name.trim() === food.name)
           ? [{ ...food, source: '本机识别' }] : []
       })
@@ -1160,7 +1220,7 @@ Page({
     this.photoScan = null
     clearTimeout(scan.timer)
     scan.stop()
-    this.setData({ processingPhoto: false })
+    if (!scan.concurrent && this.data.processingPhoto) this.setData({ processingPhoto: false })
   },
 
   releaseCapture({ keep = false, nextPath = '', keepCandidates = false } = {}) {
@@ -1170,7 +1230,7 @@ Page({
     if (this.captureDraft || this.data.analyzing || this.data.photoTiming || this.data.subject || this.data.dishPicks?.length || this.data.fridgeCandidates?.length) {
       this.setData({
         processingPhoto: false, analyzing: false, localPhoto: false, hasOriginal: false,
-        photoTiming: '', subject: null, dishPicks: [], ...(keepCandidates ? {} : { fridgeCandidates: [] })
+        photoTiming: '', subject: null, dishPicks: [], fridgeAlternatives: [], ...(keepCandidates ? {} : { fridgeCandidates: [] })
       })
     }
     this.clearCaptureSelection()
@@ -1182,6 +1242,7 @@ Page({
   },
 
   async saveCapturePhoto(photo, room = this.data.room) {
+    this.keepFridgeEdits()
     const draft = this.captureDraft
     const fridge = this.data.editorTarget === 'fridge'
     const ref = fridge ? this.data.fridgePhotoRef : this.data.photoRef
@@ -1242,8 +1303,9 @@ Page({
 
   dismissSubject() {
     if (this.data.fridgeBusy || this.data.analyzing || this.data.saving) return
+    this.keepFridgeEdits()
     this.stopPhotoScan()
-    this.setData({ subject: null, dishPicks: [], ...(this.data.subject ? { fridgeCandidates: [] } : {}) })
+    this.setData({ subject: null, dishPicks: [], ...(this.data.subject ? { fridgeCandidates: [], fridgeAlternatives: [] } : {}) })
   },
 
   useSubject() {

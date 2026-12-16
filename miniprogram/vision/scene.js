@@ -1,4 +1,5 @@
 const { infer } = require('./mobile')
+const grocery = require('./grocery')
 const { fruitEvidence } = require('./fruit')
 
 const SIZE = 160
@@ -293,8 +294,9 @@ function crossCheck(first, second) {
   return corroborateCat(first, second)
 }
 
-async function read(path) {
+async function read(path, options) {
   try {
+    if (options?.cancelled?.()) return null
     const canvas = wx.createOffscreenCanvas({ type: '2d', width: SIZE, height: SIZE })
     const image = canvas.createImage()
     await new Promise((resolve, reject) => {
@@ -302,12 +304,18 @@ async function read(path) {
       image.onerror = reject
       image.src = path
     })
+    if (options?.cancelled?.()) return null
     const ctx = canvas.getContext('2d')
     const { width, height } = image
     if (!(width > 0 && height > 0)) return null
     const overview = draw(ctx, image, [0, 0, width, height])
     const outline = alphaBounds(overview.pixels, overview.frame)
     if (outline.area < 30) return null
+    if (options?.fridge) {
+      const match = await grocery.recognize(overview.pixels, options.scope, options.onFeatures).catch(() => null)
+      if (match) return { ...result({ name: match.name, kind: FOOD }, {}), ...match }
+      if (options.cancelled?.()) return null
+    }
     const fruit = fruitEvidence(overview.pixels, SIZE, outline.area)
     if (fruit?.strong) return result({ name: fruit.name, kind: FOOD }, {})
 
@@ -338,6 +346,7 @@ async function read(path) {
       return result(initial, first.looks)
     }
     // A tighter crop on gray checks that the white matte did not drive the label.
+    if (options?.cancelled?.()) return null
     const second = await inspect(draw(ctx, image, secondary), outline.masked)
     let selected = crossCheck(first, second)
     // A broad silhouette can be ambiguous between cats and dogs. Use a
@@ -357,4 +366,4 @@ async function read(path) {
   }
 }
 
-module.exports = { read, describe }
+module.exports = { read, describe, warmup: grocery.warmup }
