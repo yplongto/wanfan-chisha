@@ -151,9 +151,10 @@ function* predict(rgba, compact) {
   return values.map(v => v / total)
 }
 
-function infer(rgba, cooperative = false, compact = false) {
+function infer(rgba, cooperative = false, compact = false, cancelled) {
   const graph = predict(rgba, compact)
   function resume() {
+    if (cancelled?.()) return null
     const start = Date.now()
     do {
       const step = graph.next()

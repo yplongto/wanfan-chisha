@@ -174,3 +174,85 @@ test('the label-suppressed comparison cannot alter the source or classify a blan
   assert.deepEqual(new Set(rows.filter(([, , view]) => view === 'package').map(([name]) => name)),
     new Set(rows.filter(([, , view]) => !view).map(([name]) => name)))
 })
+
+test('a dish preview requires agreement, drops on motion and never invokes grocery inference', async t => {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'] })
+  const quick = require('../miniprogram/vision/quick')
+  const match = { name: '豆腐', source: 'dish', items: ['豆腐'], margin: .055, score: .96 }
+  t.mock.method(quick, 'match', () => match)
+  const forbidden = t.mock.method(grocery, 'recognize')
+  const labels = []
+  const tracker = live.tracking({}, name => labels.push(name), true)
+  await tracker.frame(frame(55))
+  t.mock.timers.tick(150)
+  await tracker.frame(frame(56))
+  assert.equal(tracker.current().match, match)
+  t.mock.timers.tick(150)
+  await tracker.frame(frame(120))
+  assert.deepEqual(labels, ['豆腐', ''])
+  assert.equal(forbidden.mock.callCount(), 0)
+  tracker.stop()
+})
+
+test('packaging corrections are scoped, do not reuse quantity and can be replaced', async t => {
+  global.wx = { base64ToArrayBuffer: data => Uint8Array.from(Buffer.from(data, 'base64')).buffer }
+  t.after(() => { delete global.wx })
+  const quick = require('../miniprogram/vision/quick')
+  const blank = live.overview(frame(210))
+  assert.equal(quick.match(blank), null)
+  assert.equal(quick.match(blank, true), null)
+  for (const dish of [true, false]) {
+    const bank = quick.catalog(dish)
+    assert.ok(bank.length >= (dish ? 300 : 2))
+    for (const row of bank) {
+      assert.equal(row.v.length % 2, 0)
+      for (let i = 0; i < row.v.length; i += 2) assert.ok(row.v[i] < 192)
+    }
+  }
+  const v = new Float32Array(192)
+  for (let i = 0; i < 6; i++) v[i * 32] = 1
+  t.mock.method(quick, 'descriptor', () => ({ aspect: .3, v }))
+  t.mock.method(quick, 'match', () => ({ name: '蚝油', source: 'package', score: .96, margin: .24 }))
+  const scope = {}
+  let learn
+  await grocery.recognize(blank, scope, remember => { learn = remember })
+  assert.equal(scope.packageNames, undefined)
+  learn('生抽')
+  const corrected = await grocery.recognize(blank, scope)
+  assert.equal(corrected.name, '生抽')
+  assert.equal(corrected.source, 'confirmed')
+  assert.equal(corrected.amount, undefined)
+  assert.equal((await grocery.recognize(blank, {})).name, '蚝油')
+  quick.descriptor.mock.mockImplementation(() => ({ aspect: .5, v }))
+  assert.equal((await grocery.recognize(blank, scope)).name, '蚝油')
+})
+
+test('cancelled CPU work does not start a new inference slice', async t => {
+  global.wx = { base64ToArrayBuffer: data => Uint8Array.from(Buffer.from(data, 'base64')).buffer }
+  t.after(() => { delete global.wx })
+  const { infer } = require('../miniprogram/vision/mobile')
+  assert.equal(await infer(new Uint8Array(160 * 160 * 4), true, false, () => true), null)
+})
+
+test('bottle mask rejects flat backgrounds, preserves label interiors and removes a muted shadow', () => {
+  const { outline } = require('../miniprogram/vision/bottle')
+  const w = 120, h = 340
+  const pixels = new Uint8ClampedArray(w * h * 4)
+  for (let i = 0; i < pixels.length; i += 4) pixels.set([228, 228, 228, 255], i)
+  assert.equal(outline(pixels, w, h), null)
+  for (let y = 19; y < h - 18; y++) {
+    const radius = y < 65 ? 19 : 40
+    for (let x = 5; x < 60 + radius; x++) {
+      const color = x < 60 - radius ? [90, 84, 75] : y > 135 && y < 163 && x > 24 && x < 95
+        ? [255, 255, 255] : [20, 102, 40]
+      pixels.set([...color, 255], (y * w + x) * 4)
+    }
+  }
+  const out = outline(pixels, w, h)
+  assert.ok(out)
+  const alpha = (x, y) => out[(y * w + x) * 4 + 3]
+  assert.equal(alpha(60, 150), 255)
+  assert.equal(alpha(60, 25), 255)
+  assert.equal(alpha(11, 250), 0)
+  assert.equal(alpha(101, 25), 0)
+})

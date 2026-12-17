@@ -17,7 +17,7 @@ const { fullstackData, fullstackControls } = require('../../utils/fullstack-cont
 const { searchRecipes, getIngredientInfo } = require('../../utils/planner-recipes')
 const { cameraPreview } = require('../../utils/camera-preview')
 
-const BUILD_LABEL = 'v2.3.1'
+const BUILD_LABEL = 'v2.3.2'
 const DISH_SEARCH_QUICK_TERMS = ['红烧', '番茄', '鸡', '牛肉', '豆腐', '汤']
 
 function searchRecommendRecipes(rawQuery) {
@@ -248,7 +248,7 @@ Page({
   data: {
     ...captureModeData,
     buildLabel: BUILD_LABEL,
-    cameraHint: '',
+    cameraHint: '', shutterPending: false, shutterHint: '',
     deviceOnly: true,
     ...plannerData,
     ...fridgeData,
@@ -1043,6 +1043,7 @@ Page({
   clearCaptureSelection() {
     if (this.captureSelection?.timer != null) clearTimeout(this.captureSelection.timer)
     this.captureSelection = null
+    if (this.data.shutterPending) this.setData({ shutterPending: false, shutterHint: '' })
   },
 
   onCameraError() {
@@ -1054,11 +1055,16 @@ Page({
   captureWithCamera() {
     if (this.data.cameraDenied) return this.choosePhoto(['camera'])
     this.captureImage(({ success, fail }) => wx.createCameraContext().takePhoto({
-      quality: this.data.editorTarget === 'fridge' && this.data.deviceOnly && this.data.backendConfigured &&
-        !this.data.editingFridgeName ? 'normal' : 'high',
+      quality: this.localNamesOnly() ? 'low' : 'high',
       success: ({ tempImagePath }) => success(tempImagePath),
       fail: () => fail('CAMERA_ERROR')
     }), { inlineCamera: true })
+  },
+
+  localNamesOnly() {
+    const d = this.data
+    const editing = d.editorTarget === 'fridge' ? d.editingFridgeName : d.editingDishId
+    return Boolean(d.deviceOnly && !editing && d.backendConfigured)
   },
 
   chooseFromAlbum() {
@@ -1067,7 +1073,7 @@ Page({
 
   choosePhoto(sourceType) {
     this.captureImage(callbacks => this.selectImage({
-      ...callbacks, original: true, sourceType: Array.isArray(sourceType) ? sourceType : ['album', 'camera']
+      ...callbacks, original: !this.localNamesOnly(), sourceType: Array.isArray(sourceType) ? sourceType : ['album', 'camera']
     }))
   },
 
@@ -1075,10 +1081,12 @@ Page({
     const fridge = this.data.editorTarget === 'fridge'
     if (this.data.room && !this.data.room.canEdit) return toast(rooms.READ_ONLY)
     if (!this.data.editor || this.captureSelection || this.data.saving || this.data.analyzing || (fridge && this.data.fridgeBusy)) return
-    const preview = inlineCamera && fridge && this.data.cameraHint && this.frameWatch?.scope === this.fridgeScope
+    const preview = inlineCamera && this.data.cameraHint && this.frameWatch?.scope === this.fridgeScope
       ? this.frameWatch?.tracker?.current() : null
-    const nameOnly = fridge && !this.data.editingFridgeName && this.data.backendConfigured && this.data.deviceOnly
+    const nameOnly = this.localNamesOnly()
     const selection = this.captureSelection = { started: Date.now() }
+    // UI feedback only. Never commit the viewfinder name before checking the still.
+    if (inlineCamera) this.setData({ shutterPending: true, shutterHint: preview?.match.name || '' })
     this.stopCameraPreview()
     // Only time out takePhoto. The user can spend as long as needed in the system picker.
     if (inlineCamera) selection.timer = setTimeout(() => {
@@ -1097,9 +1105,10 @@ Page({
         this.clearCaptureSelection()
         if (!photo) return this.onCameraReady()
         this.releaseCapture({ nextPath: photo })
-        this.captureDraft = { path: photo, preview, nameOnly, started: inlineCamera ? selection.started : Date.now() }
+        const ready = Date.now()
+        this.captureDraft = { path: photo, preview, nameOnly, ready, started: inlineCamera ? selection.started : ready }
         this.setData({
-          localPhoto: nameOnly || !this.data.backendConfigured, hasOriginal: true, photoTiming: '',
+          localPhoto: nameOnly || !this.data.backendConfigured, hasOriginal: true, photoTiming: '', photoBreakdown: '',
           ...(fridge ? { fridgePhoto: photo, fridgePhotoRef: '', fridgeMessage: '' }
             : { photo, photoRef: '', editorMessage: '' })
         })
@@ -1126,7 +1135,7 @@ Page({
       success: result => {
         const photo = result.tempFiles?.[0]
         if (!photo) return fail('')
-        if (!original && photo.size > 6 * 1024 * 1024) {
+        if (!original && !this.localNamesOnly() && photo.size > 6 * 1024 * 1024) {
           mediaSync.removeTempFile(photo.tempFilePath)
           fail('这张照片超过 6 MB，请换一张。')
           return
@@ -1161,12 +1170,46 @@ Page({
     return this.captureDraft ? { photo } : {}
   },
 
-  async scanLocalPhoto(photo, concurrent = null) {
+  suggestedIngredients(subject) {
+    const entries = Array.isArray(subject.items) ? subject.items : [subject]
+    const known = new Set(this.data.draft.ingredients.map(row => row.name.trim()))
+    const source = subject.source === 'dish' ? '相似菜品' : '本机识别'
+    return candidates(entries).filter(row => !known.has(row.name) && row.category !== '生活用品')
+      .map(row => ({ ...row, source }))
+  },
+
+  // setData completion includes rendering the editable suggestions.
+  markFirstResult(draft) {
+    if (!draft || draft !== this.captureDraft || draft.firstShown || draft.ready == null) return
+    draft.firstShown = Date.now()
+    this.showPhotoTimes(draft)
+  },
+
+  showPhotoTimes(draft) {
+    if (!draft || draft !== this.captureDraft || draft.ready == null) return
+    const parts = []
+    if (draft.ready > draft.started) parts.push('拍摄 ' + (draft.ready - draft.started) + ' ms')
+    if (draft.firstShown) parts.push('首个建议 ' + (draft.firstShown - draft.started) + ' ms')
+    if (draft.previewShown) parts.push('抠图显示 ' + (draft.previewShown - draft.started) + ' ms')
+    if (parts.length) this.setData({ photoBreakdown: parts.join(' · ') })
+  },
+
+  onStickerError() {
+    if (this.data.localSticker) this.setData({ localSticker: '' })
+  },
+
+  retryLocalPhoto() {
+    if (this.data.fridgeBusy || this.data.analyzing || this.data.saving || this.photoScan) return
+    const path = this.captureDraft?.path || this.captureDraft?.saved
+    if (path && !this.data.fridgeCandidates.length) return this.scanLocalPhoto(path, null, true)
+  },
+
+  async scanLocalPhoto(photo, concurrent = null, thorough = false) {
     this.stopPhotoScan()
     const fridge = this.data.editorTarget === 'fridge'
     const scope = this.fridgeScope
     const draft = this.captureDraft
-    const started = concurrent?.started ?? draft?.started ?? Date.now()
+    const started = thorough ? Date.now() : concurrent?.started ?? draft?.started ?? Date.now()
     const scan = this.photoScan = { concurrent }
     const stopped = new Promise(resolve => { scan.stop = resolve })
     scan.timer = setTimeout(() => {
@@ -1176,14 +1219,17 @@ Page({
     }, 5000)
     if (!concurrent) this.setData({ processingPhoto: true, localPhoto: true, photoTiming: '正在本机识别…' })
     try {
-      const cancelled = () => this.photoScan !== scan || (fridge && (this.fridgeScope !== scope || this.captureDraft !== draft))
-      const options = fridge ? {
-        fridge: true, scope, cancelled, preview: draft?.preview,
+      const cancelled = () => this.photoScan !== scan || this.captureDraft !== draft || (fridge && this.fridgeScope !== scope)
+      let sticker
+      const options = {
+        fridge, dish: !fridge, scope, cancelled, preview: draft?.preview,
+        onSticker: fridge && draft?.nameOnly ? draw => { sticker = draw } : null,
+        quickOnly: Boolean(this.data.backendConfigured && !thorough),
         onFeatures: remember => { if (draft && !cancelled()) draft.remember = remember }
-      } : undefined
+      }
       const prediction = await Promise.race([readSubject(photo, options), stopped])
       if (cancelled()) return
-      if (concurrent && this.captureDraft?.fridgeScan !== concurrent) return
+      if (concurrent && fridge && this.captureDraft?.fridgeScan !== concurrent) return
       if (typeof prediction?.name !== 'string' || !prediction.name.trim()) {
         if (!concurrent) this.setData({ photoTiming: '本机未看清，可手动填写或重拍' })
         return
@@ -1192,7 +1238,7 @@ Page({
       const subject = confirmed?.kind === '生活用品' ? { ...prediction, ...confirmed }
         : prediction.source === 'stock' ? { ...prediction, tip: '和当前冰箱里的照片相似，请核对名称和数量。' } : prediction
       const rows = fridge ? candidates([subject]) : []
-      if (concurrent && !rows.length) {
+      if (concurrent && fridge && !rows.length) {
         if (subject.kind === '宠物') concurrent.pet = subject
         return
       }
@@ -1200,21 +1246,34 @@ Page({
       const timing = source + ' · ' + photoDuration(started)
       if (concurrent) {
         concurrent.localTiming = timing
-        if (['confirmed', 'stock', 'grocery'].includes(subject.source)) {
+        if (fridge && ['confirmed', 'stock', 'grocery', 'package'].includes(subject.source)) {
           concurrent.localChoice = rows[0]
           concurrent.confirmed = subject.source === 'confirmed'
         }
         if (concurrent.cloudChoice) return
       }
       const alternatives = fridge && subject.kind === '食物' ? this.localFoodAlternatives(subject.name) : []
-      const [food] = !fridge && subject.kind === '食物' ? normalizeIngredients([subject]) : []
+      const dishPicks = !fridge && subject.kind === '食物' ? this.suggestedIngredients(subject) : []
+      if (draft && !fridge && subject.source === 'dish') draft.dishMatch = subject
       this.setData({
         processingPhoto: false, localPhoto: true,
-        photoTiming: concurrent && !concurrent.cloudDone ? timing + '，可先编辑 · 云端识别中…' : timing,
+        photoTiming: concurrent && !concurrent.cloudDone
+          ? timing + (fridge ? '，可先编辑 · 云端识别中…' : '，可先编辑 · 云端抠图中…') : timing,
         subject: alternatives.length ? { ...subject, alternatives } : subject,
         ...(fridge && !scan.manual && !this.data.editingFridgeName ? { fridgeCandidates: rows } : {}),
-        dishPicks: food && !this.data.draft.ingredients.some(row => row.name.trim() === food.name)
-          ? [{ ...food, source: '本机识别' }] : []
+        dishPicks
+      }, () => {
+        this.markFirstResult(draft)
+        if (!sticker || this.captureDraft !== draft) return
+        // Never block the first editable row on PNG encoding. Keep the
+        // original path for preview, and keep this thumbnail out of storage.
+        setTimeout(() => {
+          if (this.captureDraft !== draft || !this.active || this.data.fridgeBusy) return
+          try {
+            const png = sticker()
+            if (png) this.setData({ localSticker: png })
+          } catch (_) { /* unsupported canvas, retain original */ }
+        }, 0)
       })
     } finally {
       if (this.photoScan === scan) this.stopPhotoScan()
@@ -1234,11 +1293,11 @@ Page({
     this.stopCameraPreview()
     this.stopPhotoScan()
     this.photoRemoved = false
-    this.dishAnalysis = null
+    this.stopDishAnalysis()
     if (this.captureDraft || this.data.analyzing || this.data.photoTiming || this.data.subject || this.data.dishPicks?.length || this.data.fridgeCandidates?.length) {
       this.setData({
         processingPhoto: false, analyzing: false, localPhoto: false, hasOriginal: false,
-        photoTiming: '', subject: null, dishPicks: [], fridgeAlternatives: [], ...(keepCandidates ? {} : { fridgeCandidates: [] })
+        photoTiming: '', photoBreakdown: '', localSticker: '', subject: null, dishPicks: [], fridgeAlternatives: [], ...(keepCandidates ? {} : { fridgeCandidates: [] })
       })
     }
     this.clearCaptureSelection()
@@ -1292,20 +1351,24 @@ Page({
   },
 
   editDraft(event) {
+    this.stopDishAnalysis()
     this.setData({ ['draft.' + event.currentTarget.dataset.field]: event.detail.value, editorMessage: '' })
   },
 
   editIngredient(event) {
+    this.stopDishAnalysis()
     const { index, field } = event.currentTarget.dataset
     this.setData({ [`draft.ingredients[${index}].${field}`]: event.detail.value })
   },
 
   addIngredient() {
+    this.stopDishAnalysis()
     if (this.data.draft.ingredients.length >= 40) return toast('每道菜最多记录 40 项食材。')
     this.setData({ 'draft.ingredients': [...this.data.draft.ingredients, { rowId: id(), name: '', amount: '', unit: '' }] })
   },
 
   removeIngredient(event) {
+    this.stopDishAnalysis()
     const index = Number(event.currentTarget.dataset.index)
     this.setData({ 'draft.ingredients': this.data.draft.ingredients.filter((_, i) => i !== index) })
   },
@@ -1314,12 +1377,15 @@ Page({
     if (this.data.fridgeBusy || this.data.analyzing || this.data.saving) return
     this.keepFridgeEdits()
     this.stopPhotoScan()
+    this.stopDishAnalysis()
+    if (this.captureDraft) this.captureDraft.dishMatch = null
     this.setData({ subject: null, dishPicks: [], ...(this.data.subject ? { fridgeCandidates: [], fridgeAlternatives: [] } : {}) })
   },
 
   useSubject() {
     const { subject, draft, editorTarget, saving, analyzing } = this.data
     if (saving || analyzing || editorTarget === 'fridge' || subject?.kind !== '食物' || draft.title.trim()) return
+    this.stopDishAnalysis()
     this.setData({ 'draft.title': subject.name })
   },
 
@@ -1328,6 +1394,7 @@ Page({
     const row = dishPicks?.[event.currentTarget.dataset.index]
     if (!row || saving || analyzing) return
     if (draft.ingredients.length >= 40) return toast('每道菜最多记录 40 项食材。')
+    this.stopDishAnalysis()
     const next = draft.ingredients.slice()
     if (!next.some(x => x.name.trim() === row.name)) next.push({ name: row.name, amount: row.amount ?? '', unit: row.unit, rowId: id() })
     this.setData({ 'draft.ingredients': next, dishPicks: dishPicks.filter(x => x !== row), editorMessage: '' })
@@ -1393,6 +1460,7 @@ Page({
       return next
     }
     const session = this.captureDraft
+    this.stopDishAnalysis()
     this.stopPhotoScan()
     this.setData({ saving: true, editorMessage: '' })
     try {

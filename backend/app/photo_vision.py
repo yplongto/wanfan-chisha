@@ -21,8 +21,8 @@ import httpx
 import numpy as np
 from PIL import Image, ImageDraw, ImageFilter, ImageOps
 
+from app import dish_vision, fast_grocery
 from app.collector import _parse_ingredient
-from app import fast_grocery
 from app.fast_matte import fast_matte
 from app.photo_matte import closeup_mask, refine_mask, restore_package
 from app.pricing import ingredient_key
@@ -57,7 +57,7 @@ _OCR_ALIASES = {
     "老干妈": ("油辣椒", "风味豆豉", "lao gan ma"),
     "生抽": ("味极鲜", "特级生抽", "light soy sauce"),
     "老抽": ("dark soy sauce",),
-    "蚝油": ("oyster sauce",),
+    "蚝油": ("oyster sauce", "上等耗油", "金标耗油", "海天耗油"),
     "沙拉酱": ("丘比", "蛋黄酱", "千岛酱", "mayonnaise"),
     "番茄酱": ("番茄沙司", "ketchup"),
     "豆瓣酱": ("郫县豆瓣", "郫县豆瓣酱"),
@@ -112,6 +112,8 @@ _OCR_EXTRA_PRODUCTS = {
     **dict.fromkeys(("鸡琵琶腿", "鸡胸肉", "鸡腿肉", "魔芋面", "牛筋丸", "冻饺子", "年糕", "辣椒面", "芹菜碎"), "袋"),
     **dict.fromkeys(("锅盔", "猪肉梅干菜锅盔", "南瓜馒头", "肉桂面包", "面包"), "个"),
     "小米椒": "盒",
+    "黄豆酱": "瓶",
+    "蚝油": "瓶",
     "豆腐": "盒",
     "白萝卜": "根",
     "桶装水": "桶",
@@ -552,6 +554,17 @@ def _parse_ocr_items(lines: list[tuple[str, float]]) -> list[PhotoIngredient]:
             items[name] = item
 
     text = "\n".join(quantity_lines)
+    # Packaging copy shares the label with the food. Keep separate items
+    # when their own quantities are present, e.g. a multi-product receipt.
+    if "蚝油" in items or "黄豆酱" in items:
+        for name in list(items):
+            if re.search(re.escape(name) + r"\s*\d", text):
+                continue
+            container = re.fullmatch(r"(?:[挤济]挤瓶|挤压瓶|挤瓶|瓶罐)", name)
+            brand_fragment = "蚝油" in items and re.fullmatch(r"海天.{1,3}汤", name)
+            duplicate = "黄豆酱" in items and name == "黄豆"
+            if container or brand_fragment or duplicate:
+                items.pop(name)
     # Juice cartons repeat the fruit and the generic drink name. Keep separately measured fruit.
     if "苹果汁" in items:
         measured_apple = _OCR_APPLE_AMOUNT.search(text)
@@ -872,6 +885,26 @@ def _fridge_evidence(image: Image.Image) -> tuple[fast_grocery.Match | None, lis
     return match, recognized
 
 
+def _dish_suggestion(image: Image.Image, text: str) -> dict | None:
+    try:
+        rgb = _subject_rgb(image)
+        if rgb is None:
+            return None
+        names = dish_vision.recognize(rgb, sticker=image.mode == "RGBA")
+    except (OSError, ValueError, KeyError, IndexError) as error:
+        _LOG.warning("Dish catalog unavailable (%s)", type(error).__name__)
+        return None
+    if names is None:
+        return None
+    typed = _text_ingredients(text, mode="recipe") if text else []
+    # These are suggested ingredients of a visually similar recipe. Neither
+    # record its amounts nor assign a probability to an individual ingredient.
+    items: list[PhotoIngredient] = [
+        {"name": name, "amount": None, "unit": "", "confidence": 0.0} for name in names
+    ]
+    return {"engine": "dish", "ingredients": _merge_ingredients([*typed, *items], mode="recipe")}
+
+
 def _matched_analysis(match: fast_grocery.Match, text: str) -> dict:
     typed = _text_ingredients(text, mode="fridge") if text else []
     item = _grocery_item(match.name, match.similarity)
@@ -905,7 +938,11 @@ def cutout_and_analyze_photo(image_bytes: bytes, *, mode: str, text: str = "") -
     with _MODEL_LOCK:
         image = _read_image(image_bytes)
         text = text[:2000].strip()
-        match, recognized = _fridge_evidence(image) if mode == "fridge" else (None, _recognize_package(image))
+        dish = _dish_suggestion(image, text) if mode == "recipe" else None
+        if mode == "fridge":
+            match, recognized = _fridge_evidence(image)
+        else:
+            match, recognized = None, [] if dish else _recognize_package(image)
         # A sticker may be more salient than the peppers underneath.
         # Cross-check ambiguous OCR against the whole photo, before masking.
         original = None
@@ -914,10 +951,12 @@ def cutout_and_analyze_photo(image_bytes: bytes, *, mode: str, text: str = "") -
         png, cutout, canvas = _cutout_png(image, allow_fast=mode == "fridge", familiar=bool(match))
         del image
         try:
-            if match and not recognized:
+            if dish:
+                analysis = dish
+            elif match and not recognized:
                 analysis = _matched_analysis(match, text)
             else:
-                analysis = _local_analysis(original or canvas, recognized, mode=mode, text=text, single_subject=True)
+                analysis = _local_analysis(original or canvas, recognized, mode=mode, text=text, single_subject=mode == "fridge")
         except Exception as error:
             _LOG.warning("Cutout analysis failed (%s)", type(error).__name__)
             analysis = {}
@@ -938,6 +977,10 @@ def analyze_food_photo(image_bytes: bytes, *, mode: str = "fridge", text: str = 
         inner_transparent = inner.histogram()[0] / max(1, inner.width * inner.height)
         single_subject = total_transparent >= 0.28 or inner_transparent >= 0.08
     rgb = _on_white(image)
+    if mode == "recipe":
+        with _MODEL_LOCK:
+            if suggestion := _dish_suggestion(image, text):
+                return suggestion
     try:
         if (ingredients := _vision_llm(rgb, mode, text)) is not None:
             return {"ingredients": ingredients, "engine": "vision_llm"}
@@ -950,4 +993,4 @@ def analyze_food_photo(image_bytes: bytes, *, mode: str = "fridge", text: str = 
                 return _matched_analysis(match, text)
         else:
             recognized = _recognize_package(rgb)
-        return _local_analysis(rgb, recognized, mode=mode, text=text, single_subject=single_subject)
+        return _local_analysis(rgb, recognized, mode=mode, text=text, single_subject=single_subject and mode == "fridge")

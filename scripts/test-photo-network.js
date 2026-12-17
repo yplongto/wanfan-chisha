@@ -228,3 +228,15 @@ test('a full fridge keeps 80 cached photos and only evicts the oldest on the nex
   assert.equal(files.size, 80)
   assert.ok(!files.has('cm_m_0000000000000001.png'))
 })
+
+test('a dish cover uses a single smaller request if possible and keeps better detail when both require chunks', async t => {
+  const sizes = { 'wxfile://tmp_640': 100000, 'wxfile://tmp_512': 71000 }
+  const { requests, removed } = camera(t, sizes)
+  await media.preparePhotoForSync(path, true, { dishCover: true })
+  assert.deepEqual(requests.map(r => r.data.data_base64.length), [71000])
+  assert.deepEqual(removed, Object.keys(sizes))
+  requests.length = 0
+  sizes['wxfile://tmp_512'] = 80000
+  await media.preparePhotoForSync(path, true, { dishCover: true })
+  assert.equal(requests.map(r => r.data.data_base64).join(''), jpeg(100000))
+})

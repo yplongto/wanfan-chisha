@@ -593,3 +593,61 @@ def test_bounded_ocr_preserves_reading_order_and_original_scale():
             return [("包子", .99)] * len(crops), 0
 
     assert photo_vision._read_label(Detector(), Image.new("RGB", (960, 480))) == [("包子", .99)] * 8
+
+
+@pytest.mark.parametrize(("lines", "expected", "amount"), [
+    (["挤挤瓶", "海天", "海天上等蚝油"], "蚝油", None),
+    (["济挤瓶", "海天屯毛汤", "海天上等耗油", "原只鲜熬"], "蚝油", None),
+    (["海天", "Yes!黄豆", "鲜香黄豆酱", "净含量：800g"], "黄豆酱", 800),
+])
+def test_sauce_label_has_one_product_not_its_packaging(lines, expected, amount):
+    row, = photo_vision._parse_ocr_items([(line, .97) for line in lines])
+    assert row["name"] == expected and row["amount"] == amount
+    assert row["unit"] == ("克" if amount else "瓶")
+
+
+def test_separate_soybeans_and_an_empty_bottle_are_still_recognizable():
+    rows = photo_vision._parse_ocr_items([("黄豆 500克", .97), ("黄豆酱 800克", .98)])
+    assert [row["name"] for row in rows] == ["黄豆", "黄豆酱"]
+    bottle, = photo_vision._parse_ocr_items([("挤挤瓶", .96)])
+    assert bottle["kind"] == "生活用品"
+
+
+def test_recipe_upload_keeps_multi_ingredient_view(monkeypatch):
+    flags = []
+    monkeypatch.setattr(photo_vision, "_recognize_package", lambda _: [])
+    monkeypatch.setattr(photo_vision, "_cutout_png", lambda image, **_: (b"png", True, image))
+    monkeypatch.setattr(photo_vision, "_local_analysis", lambda *a, **kw: flags.append(kw["single_subject"]) or {})
+    photo_vision.cutout_and_analyze_photo(image_bytes(Image.new("RGB", (100, 120))), mode="recipe")
+    assert flags == [False]
+
+
+def test_dish_prototype_uses_ingredients_without_automatically_copying_quantities(monkeypatch):
+    from app import dish_vision
+
+    rows, bank, patterns = dish_vision._catalog()
+    assert bank.shape == (len(rows), 192) and patterns.shape == (len(rows), 36)
+    assert dish_vision.recognize(Image.new("RGB", (800, 600), "green")) is None
+    monkeypatch.setattr(photo_vision, "_vision_llm", lambda *_: pytest.fail("unnecessary remote request"))
+    monkeypatch.setattr(photo_vision, "_recognize_package", lambda *_: pytest.fail("unnecessary OCR"))
+    monkeypatch.setattr(photo_vision, "_cutout_png", lambda image, **_: (b"png", True, image))
+    sample = (_ASSETS / "hz0004.jpg").read_bytes()
+    result = photo_vision.analyze_food_photo(sample, mode="recipe", text="青椒2个")
+    assert result["engine"] == "dish"
+    rows = result["ingredients"]
+    assert [row["name"] for row in rows] == ["青椒", "五花肉", "大蒜"]
+    assert [row["amount"] for row in rows] == [2, None, None]
+    assert photo_vision.cutout_and_analyze_photo(sample, mode="recipe", text="青椒2个")[2] == result
+
+
+def test_unknown_dish_prototypes_do_not_break_fallback(monkeypatch):
+    def unavailable(*args, **kwargs):
+        raise FileNotFoundError()
+
+    monkeypatch.setattr(photo_vision.dish_vision, "recognize", unavailable)
+    monkeypatch.setattr(photo_vision, "_vision_llm", lambda *_: None)
+    monkeypatch.setattr(photo_vision, "_recognize_package", lambda *_: [])
+    monkeypatch.setattr(photo_vision, "_find_model", lambda _: None)
+    result = photo_vision.analyze_food_photo(image_bytes(Image.new("RGB", (140, 140), "white")), mode="recipe", text="鸡蛋")
+    assert result["engine"] == "fallback"
+    assert result["ingredients"][0]["name"] == "鸡蛋"

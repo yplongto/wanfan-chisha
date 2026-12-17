@@ -2,41 +2,52 @@ const { describe } = require('./photo-review')
 
 function wantsPreview(page) {
   const d = page.data
-  return page.active && d.editor && d.editorTarget === 'fridge' && d.editorMode === 'camera' &&
-    !d.fridgePhoto && !d.fridgePhotoRef && !d.editingFridgeName && !d.cameraDenied &&
+  const empty = d.editorTarget === 'fridge' ? !d.fridgePhoto && !d.fridgePhotoRef && !d.editingFridgeName
+    : !d.photo && !d.photoRef && !d.editingDishId
+  return page.active && d.editor && empty && d.editorMode === 'camera' && !d.cameraDenied &&
     !page.captureSelection && !d.fridgeBusy && !d.saving && (!d.room || d.room.canEdit)
 }
 
 const cameraPreview = {
   changePhotoMode(event) {
-    if (this.captureSelection || this.data.fridgePhoto || this.data.fridgePhotoRef ||
-        this.data.fridgeBusy || this.data.saving || this.data.editingFridgeName) return
+    const d = this.data
+    const existing = d.editorTarget === 'fridge' ? d.fridgePhoto || d.fridgePhotoRef || d.editingFridgeName
+      : d.photo || d.photoRef || d.editingDishId
+    if (this.captureSelection || existing || d.fridgeBusy || d.saving || d.analyzing) return
     this.setData({ deviceOnly: event.currentTarget.dataset.method !== 'cloud' })
   },
 
   onCameraReady() {
     if (this.frameWatch || !wantsPreview(this) || !wx.createCameraContext) return
     const scope = this.fridgeScope
-    const watch = this.frameWatch = { scope }
-    const active = () => this.frameWatch === watch && scope === this.fridgeScope && wantsPreview(this)
+    const target = this.data.editorTarget
+    const dish = target !== 'fridge'
+    const watch = this.frameWatch = { scope, target }
+    const active = () => this.frameWatch === watch && scope === this.fridgeScope && this.data.editorTarget === target && wantsPreview(this)
     const fail = () => { if (this.frameWatch === watch) this.stopCameraPreview() }
     try {
       require('../vision/scene.js', scene => {
         if (!active()) return fail()
         try {
           const camera = wx.createCameraContext()
-          scene.warmup()
           if (!camera?.onCameraFrame || !scene.tracking) return fail()
           watch.tracker = scene.tracking(scope, name => {
             if (!active()) return
             const label = name && describe(name).kind !== '生活用品' ? name : ''
             if (this.data.cameraHint !== label) this.setData({ cameraHint: label })
-          })
+          }, dish)
           watch.listener = camera.onCameraFrame(frame => {
             if (active()) watch.tracker.frame(frame)
           })
           watch.listener.start({ fail })
-          try { scene.indexStock?.(scope, this.data.fridgeItems, active)?.catch(() => {}) } catch (_) {}
+          if (!dish && this.data.fridgeItems?.length) {
+            // Do not decode cached photos until the camera has had a chance
+            // to produce a usable preview. Never compete with the shutter.
+            watch.timer = setTimeout(() => {
+              if (!active()) return
+              try { scene.indexStock?.(scope, this.data.fridgeItems, active)?.catch(() => {}) } catch (_) {}
+            }, 550)
+          }
         } catch (_) { fail() }
       }, fail)
     } catch (_) { fail() }
@@ -45,6 +56,7 @@ const cameraPreview = {
   stopCameraPreview() {
     const watch = this.frameWatch
     this.frameWatch = null
+    if (watch?.timer != null) clearTimeout(watch.timer)
     watch?.tracker?.stop()
     try { watch?.listener?.stop() } catch (_) {}
     if (this.data.cameraHint) this.setData({ cameraHint: '' })
@@ -52,11 +64,20 @@ const cameraPreview = {
 
   // Explicit name-only capture: no takePhoto, media upload or cloud inference.
   takeNameOnly() {
-    const name = this.frameWatch?.tracker?.current()?.match.name
-    if (!wantsPreview(this) || !name || name !== this.data.cameraHint || this.frameWatch.scope !== this.fridgeScope) return
+    const preview = this.frameWatch?.tracker?.current()
+    const name = preview?.match.name
+    if (!wantsPreview(this) || !name || name !== this.data.cameraHint || this.frameWatch.scope !== this.fridgeScope ||
+        this.frameWatch.target !== this.data.editorTarget) return
     this.stopCameraPreview()
     this.switchEditorMode({ currentTarget: { dataset: { mode: 'text' } } })
-    this.appendFridgePreset({ currentTarget: { dataset: { food: name } } })
+    if (this.data.editorTarget === 'fridge') {
+      this.appendFridgePreset({ currentTarget: { dataset: { food: name } } })
+    } else if (preview.match.source === 'dish') {
+      this.setData({
+        ...(!this.data.draft.title.trim() ? { 'draft.title': name } : {}),
+        dishPicks: this.suggestedIngredients(preview.match)
+      })
+    }
   }
 }
 

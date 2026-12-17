@@ -577,6 +577,7 @@
     drop-shadow(0 4rpx 1rpx white) drop-shadow(0 -4rpx 1rpx white) drop-shadow(0 8rpx 7rpx rgba(75,37,16,.14));
 }
 .capture-photo-bar { margin: 12rpx 0 20rpx; flex-wrap: wrap; }
+.capture-photo-metrics { display: block; text-align: center; font-size: 22rpx; color: #736358; margin: 8rpx 0; }
 .capture-photo-info { display: block; text-align: center; color: #795e4d; font-size: 24rpx; margin: 12rpx 0; }
 .capture-photo-chip { min-height: 76rpx; padding: 0 30rpx; border-radius: 999rpx; background: var(--espresso); color: #fff; font-size: 26rpx; font-weight: 600; display: flex; align-items: center; justify-content: center; }
 .capture-photo-chip-muted { background: #fffaf3; border: 1rpx solid #e5d6c4; color: var(--espresso); }

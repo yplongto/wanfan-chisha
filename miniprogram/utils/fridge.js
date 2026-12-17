@@ -262,8 +262,11 @@ const fridgeControls = {
     const rows = inventoryDisplay(Array.isArray(items) ? items : [], today)
     // Discard obsolete names after local edits and shared inventory refreshes,
     // even when the next image comes from an album with no camera preview.
-    if (scope?.stock || scope?.examples) {
+    if (scope?.stock || scope?.examples || scope?.packageNames) {
       const names = new Set(rows.map(row => row.name))
+      scope.packageNames?.forEach(({ name }, key) => {
+        if (!names.has(name)) scope.packageNames.delete(key)
+      })
       if (scope.examples) scope.examples = scope.examples.filter(row => names.has(row.name))
       if (scope.stock) scope.stock = scope.stock.filter(row => names.has(row.name))
     }

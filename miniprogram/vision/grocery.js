@@ -1,8 +1,9 @@
 // Small example-based classifier for groceries not covered by ImageNet.
 // Both training and inference use the same letterboxed 160px camera overview.
 const { infer, prepare } = require('./mobile')
+const quick = require('./quick')
 
-async function features(pixels) {
+async function features(pixels, cancelled) {
   const input = new Uint8ClampedArray(64 * 64 * 4)
   const colors = new Float32Array(3 * 28)
   for (let y = 0, i = 0; y < 64; y++) {
@@ -22,7 +23,8 @@ async function features(pixels) {
       }
     }
   }
-  const embedding = await infer(input, true, true)
+  const embedding = await infer(input, true, true, cancelled)
+  if (!embedding) return null
   return [...embedding, ...colors.map(x => Math.sqrt(x))]
 }
 
@@ -123,18 +125,36 @@ async function indexStock(scope, items, active, loadPixels) {
       const pixels = await loadPixels(path)
       if (!active() || stock !== scope.stock) return
       if (!pixels) continue
-      const v = vector(await features(pixels))
-      if (active() && stock === scope.stock) stock.push({ path, name, v })
+      const raw = await features(pixels, () => !active() || stock !== scope.stock)
+      if (raw && active() && stock === scope.stock) stock.push({ path, name, v: vector(raw) })
     } catch (_) { /* A missing cached photo is not a reason to interrupt shooting. */ }
   }
 }
 
 // Confirmed corrections live only in the active fridge scope. Never retain
 // photos, quantities or a previous member's labels after switching menus.
-async function recognize(pixels, scope, onFeatures) {
-  if (typeof wx.base64ToArrayBuffer !== 'function') return null
+async function recognize(pixels, scope, onFeatures, cancelled) {
+  if (typeof wx.base64ToArrayBuffer !== 'function' || cancelled?.()) return null
+  const pack = quick.match(pixels)
+  if (pack) {
+    // A correction describes this picture, not every product in the
+    // matched class. Compare unquantized regions before reusing it.
+    const key = pack.name
+    const descriptor = quick.descriptor(pixels, false)
+    const last = scope?.packageNames?.get(key)
+    const learned = last && quick.samePackage(descriptor, last.descriptor) ? last.name : ''
+    if (scope && onFeatures) onFeatures(name => {
+      if (!scope.packageNames) scope.packageNames = new Map()
+      if (name === key) scope.packageNames.delete(key)
+      else if (descriptor) scope.packageNames.set(key, { name, descriptor })
+    })
+    const name = learned || key
+    return { ...pack, name, unit: name === key ? '瓶' : '', source: learned && learned !== key ? 'confirmed' : 'package' }
+  }
   warmup()
-  const v = vector(await features(pixels))
+  const raw = await features(pixels, cancelled)
+  if (!raw || cancelled?.()) return null
+  const v = vector(raw)
   if (onFeatures && scope) {
     onFeatures(name => {
       const keep = (scope.examples || []).filter(e => similarity(v, e.v) < .96)
@@ -156,7 +176,9 @@ async function recognize(pixels, scope, onFeatures) {
   const colors = nearest(v, bank, colorSimilarity)
   if (colors.score < .80 || colors.margin < .03) return null
   if (!bank.some(row => row.name === colors.name && similarity(v, row.v) >= match.score - .04)) return null
-  const partial = nearest(vector(await features(packageView(pixels))), packages)
+  const ends = await features(packageView(pixels), cancelled)
+  if (!ends || cancelled?.()) return null
+  const partial = nearest(vector(ends), packages)
   if (partial.name !== colors.name || partial.score < .80 || partial.margin < .14) return null
   return { ...partial, source: 'grocery', packageMatch: true }
 }

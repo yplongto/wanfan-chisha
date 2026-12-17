@@ -1,6 +1,7 @@
 const { infer } = require('./mobile')
 const grocery = require('./grocery')
 const live = require('./live')
+const quick = require('./quick')
 const { fruitEvidence } = require('./fruit')
 
 const SIZE = 160
@@ -229,7 +230,7 @@ function draw(ctx, image, [x, y, w, h]) {
   return { pixels, frame }
 }
 
-async function inspect(view, grayBackground = false) {
+async function inspect(view, grayBackground = false, cancelled) {
   const outline = alphaBounds(view.pixels, view.frame)
   if (outline.area < 30) return null
   let input = view.pixels
@@ -241,7 +242,8 @@ async function inspect(view, grayBackground = false) {
       input[i + 3] = 255
     }
   }
-  return classify(await infer(input, true), appearance(view.pixels, outline))
+  const scores = await infer(input, true, false, cancelled)
+  return scores ? classify(scores, appearance(view.pixels, outline)) : null
 }
 
 function square(x, y, side) {
@@ -330,10 +332,21 @@ async function read(path, options) {
     const overview = draw(ctx, image, [0, 0, width, height])
     const outline = alphaBounds(overview.pixels, overview.frame)
     if (outline.area < 30) return null
+    if (options?.dish) {
+      const dish = live.reuse(options.preview, overview.pixels) || quick.match(overview.pixels, true)
+      if (dish?.source === 'dish') return { ...dish, kind: FOOD, tip: '根据相似菜品推荐，请核对菜名和主料。' }
+      if (options.quickOnly) return null
+    }
     if (options?.fridge) {
       const match = live.reuse(options.preview, overview.pixels, options.onFeatures) ||
-        await grocery.recognize(overview.pixels, options.scope, options.onFeatures).catch(() => null)
-      if (match) return { ...result({ name: match.name, kind: FOOD }, {}), ...match }
+        await grocery.recognize(overview.pixels, options.scope, options.onFeatures, options.cancelled).catch(() => null)
+      if (match) {
+        if (match.source === 'package' && options.onSticker) {
+          const box = quick.region(overview.pixels)
+          if (box && box[3] >= box[2] * 2.5) options.onSticker(() => require('./bottle').preview(image, box))
+        }
+        return { ...result({ name: match.name, kind: FOOD }, {}), ...match }
+      }
       if (options.cancelled?.()) return null
     }
     const fruit = fruitEvidence(overview.pixels, SIZE, outline.area)
@@ -357,7 +370,9 @@ async function read(path, options) {
       primary = draw(ctx, image, square(width / 2, height / 2, short * .94))
       secondary = square(width / 2, height / 2, short * .80)
     }
-    const first = await inspect(primary)
+    if (options?.quickOnly) return null
+    const first = await inspect(primary, false, options?.cancelled)
+    if (options?.cancelled?.()) return null
     const confirmed = confirmFruit(fruit, first)
     if (confirmed) return confirmed
     const initial = first && first.winner
@@ -367,7 +382,8 @@ async function read(path, options) {
     }
     // A tighter crop on gray checks that the white matte did not drive the label.
     if (options?.cancelled?.()) return null
-    const second = await inspect(draw(ctx, image, secondary), outline.masked)
+    const second = await inspect(draw(ctx, image, secondary), outline.masked, options?.cancelled)
+    if (options?.cancelled?.()) return null
     let selected = crossCheck(first, second)
     // A broad silhouette can be ambiguous between cats and dogs. Use a
     // detail view only if one of the other views already supports a cat.
@@ -377,9 +393,11 @@ async function read(path, options) {
       const [sx, sy, sw] = secondary
       const box = outline.masked ? square(sx + sw / 2, sy + sw / 2, sw * .93)
         : square(width / 2, height / 2, long * .96)
-      const close = await inspect(draw(ctx, image, box), true)
+      const close = await inspect(draw(ctx, image, box), true, options?.cancelled)
+      if (options?.cancelled?.()) return null
       if (close?.winner?.ids === cats && close.winner.sum >= .26) selected = close
     }
+    if (options?.fridge && selected?.winner?.name === '瓶罐') return null
     return selected ? result(selected.winner, selected.looks) : null
   } catch (_) {
     return null

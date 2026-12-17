@@ -1,6 +1,7 @@
 // A preview is advisory. A completed photograph must still match it before
 // the label can enter the editable candidate list. Never retain camera frames.
 const grocery = require('./grocery')
+const quick = require('./quick')
 const SIZE = 160
 const STALE_MS = 420
 
@@ -62,7 +63,7 @@ function same(a, b) {
   return sum < a.length * 9
 }
 
-function tracking(scope, update) {
+function tracking(scope, update, dish = false) {
   let previous, stable, busy = false, stopped = false, next = 0, epoch = 0, expiry
   function reset() {
     clearTimeout(expiry)
@@ -78,7 +79,9 @@ function tracking(scope, update) {
   }
   async function inspect(frame) {
     const now = Date.now()
-    if (stopped || now < next) return
+    if (stopped || (now < next && !stable)) return
+    // Stop offering a previous label as soon as the subject moves, even
+    // during the inference throttle. Stable frames only need a signature.
     next = now + 120
     const pixels = overview(frame)
     if (!pixels) return reset()
@@ -93,14 +96,17 @@ function tracking(scope, update) {
     let remember
     busy = true
     try {
-      const match = await grocery.recognize(pixels, scope, fn => { remember = fn })
+      const cancelled = () => stopped || ticket !== epoch
+      const match = dish ? quick.match(pixels, true)
+        : await grocery.recognize(pixels, scope, fn => { remember = fn }, cancelled)
       if (stopped || ticket !== epoch) return
-      if (!match?.name || !(match.score >= .74 && match.margin >= .09) || Date.now() - now > 180) {
+      const confident = match?.source === 'dish' || (match?.score >= .74 && match?.margin >= .09)
+      if (!match?.name || !confident || Date.now() - now > 180) {
         next = now + 320
         return reset()
       }
       if (previous?.name === match.name && previous.source === match.source) {
-        stable = { match, sample, remember }
+        stable = { match, sample, remember, started: previous.at }
         touch(now)
         update(match.name)
       }

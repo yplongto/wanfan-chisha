@@ -239,7 +239,7 @@ function compressPhoto(src, options, ms) {
   })
 }
 
-async function uploadPhoto(photo, maxSize, deadline, { removeBg = true, current, onCutout, analyzeMode, analyzeText = '', onAnalysis }) {
+async function uploadPhoto(photo, maxSize, deadline, { removeBg = true, current, onCutout, analyzeMode, analyzeText = '', onAnalysis, dishCover }) {
   const uploadMedia = payload => {
     if (current && !current()) throw new Error('已取消上传')
     const left = deadline - Date.now()
@@ -255,8 +255,11 @@ async function uploadPhoto(photo, maxSize, deadline, { removeBg = true, current,
   }
   const read = path => wx.getFileSystemManager().readFileSync(path, 'base64')
   let useWidth = true
-  const sizes = [[800, 76], [640, 68], [512, 60]]
+  // Dish covers have no packaging text to preserve. Aim for a single
+  // request, retaining the first (higher quality) JPEG if both need chunks.
+  const sizes = dishCover ? [[640, 72], [512, 68]] : [[800, 76], [640, 68], [512, 60]]
   if (wx.compressImage && !data_base64) for (const [compressedWidth, quality] of sizes) {
+    if (current && !current()) throw new Error('已取消上传')
     const compress = size => compressPhoto(photo, { quality, ...size }, 1000)
     try {
       const { tempFilePath } = await (useWidth ? compress({ compressedWidth }).catch(() => {
@@ -264,7 +267,9 @@ async function uploadPhoto(photo, maxSize, deadline, { removeBg = true, current,
         return compress()
       }) : compress())
       try {
-        if (keepSmaller(read(tempFilePath)) && (removeBg || data_base64.length <= singleLimit)) break
+        const data = read(tempFilePath)
+        if (dishCover && data_base64 && data.length > singleLimit && byteSize(data_base64) <= target) break
+        if (keepSmaller(data) && (data_base64.length <= singleLimit || (removeBg && !dishCover))) break
       } finally {
         if (tempFilePath !== photo) removeTempFile(tempFilePath)
       }

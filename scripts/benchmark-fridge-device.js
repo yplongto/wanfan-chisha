@@ -7,6 +7,7 @@ const review = require('../miniprogram/utils/photo-review')
 const scene = require('../miniprogram/vision/scene')
 const live = require('../miniprogram/vision/live')
 
+const target = process.argv[4] || 'fridge'
 let page
 global.Page = definition => { page = definition }
 global.wx = {
@@ -32,7 +33,7 @@ async function preview(pageInstance, file) {
   const ctx = createCanvas(width, height).getContext('2d')
   ctx.drawImage(image, 0, 0, width, height)
   const frame = { data: ctx.getImageData(0, 0, width, height).data.buffer, width, height }
-  const tracker = live.tracking(pageInstance.fridgeScope, name => pageInstance.setData({ cameraHint: name }))
+  const tracker = live.tracking(pageInstance.fridgeScope, name => pageInstance.setData({ cameraHint: name }), target === 'recipes')
   pageInstance.frameWatch = { tracker, scope: pageInstance.fridgeScope }
   await tracker.frame(frame)
   await new Promise(resolve => setTimeout(resolve, 128))
@@ -43,7 +44,7 @@ async function measure(folder, expected, file, withPreview) {
   const path = join(folder, expected, file)
   const instance = {
     ...page, fridgeScope: {},
-    data: { ...structuredClone(page.data), editor: true, editorMode: 'camera', editorTarget: 'fridge', backendConfigured: true },
+    data: { ...structuredClone(page.data), editor: true, editorMode: 'camera', editorTarget: target, backendConfigured: true },
     setData(values) { Object.assign(this.data, values) },
     processCapture() { throw Error('Unexpected cloud upload') }
   }
@@ -52,8 +53,9 @@ async function measure(folder, expected, file, withPreview) {
   const start = performance.now()
   await instance.captureImage(({ success }) => success(path), { inlineCamera: withPreview })
   const ms = +(performance.now() - start).toFixed(3)
-  const first = instance.data.fridgeCandidates[0]?.name || ''
-  return { expected, file, first, hint, hit: first === expected, ms }
+  const first = target === 'fridge' ? instance.data.fridgeCandidates[0]?.name : instance.data.subject?.name
+  const ingredients = instance.data.dishPicks.map(row => row.name)
+  return { expected, file, first: first || '', hint, ingredients, hit: first === expected, ms }
 }
 
 function summary(rows) {
@@ -73,8 +75,8 @@ function summary(rows) {
 async function run() {
   const folder = resolve(process.argv[2] || '.')
   const rounds = Number(process.argv[3] || 1)
-  if (!process.argv[2] || !Number.isSafeInteger(rounds) || rounds < 1) {
-    throw Error('Usage: node scripts/benchmark-fridge-device.js <folder> [rounds]')
+  if (!process.argv[2] || !Number.isSafeInteger(rounds) || rounds < 1 || !['fridge', 'recipes'].includes(target)) {
+    throw Error('Usage: node scripts/benchmark-fridge-device.js <folder> [rounds] [fridge|recipes]')
   }
   const files = readdirSync(folder, { withFileTypes: true }).filter(entry => entry.isDirectory()).flatMap(({ name }) =>
     readdirSync(join(folder, name), { withFileTypes: true })
@@ -82,7 +84,7 @@ async function run() {
       .map(file => [name, file.name]))
   if (!files.length) throw Error('Missing pictures in <folder>/<expected name>')
   const report = {}
-  scene.warmup()
+  if (target === 'fridge') scene.warmup()
   for (const mode of ['file', 'preview']) {
     const rows = []
     for (let round = 1; round <= rounds; round++) {
