@@ -15,8 +15,9 @@ const { menuShareData, menuShareControls } = require('../../utils/menu-poster')
 const { onboardingData, onboardingControls, surveyFromLocal } = require('../../utils/onboarding')
 const { fullstackData, fullstackControls } = require('../../utils/fullstack-controls')
 const { searchRecipes, getIngredientInfo } = require('../../utils/planner-recipes')
+const { cameraPreview } = require('../../utils/camera-preview')
 
-const BUILD_LABEL = 'v2.3.0'
+const BUILD_LABEL = 'v2.3.1'
 const DISH_SEARCH_QUICK_TERMS = ['红烧', '番茄', '鸡', '牛肉', '豆腐', '汤']
 
 function searchRecommendRecipes(rawQuery) {
@@ -236,6 +237,7 @@ function displayDish(dish, index) {
 
 Page({
   ...captureModeControls,
+  ...cameraPreview,
   ...plannerControls,
   ...fridgeControls,
   ...shoppingControls,
@@ -246,6 +248,8 @@ Page({
   data: {
     ...captureModeData,
     buildLabel: BUILD_LABEL,
+    cameraHint: '',
+    deviceOnly: true,
     ...plannerData,
     ...fridgeData,
     ...shoppingControlsData,
@@ -391,7 +395,7 @@ Page({
   onShow() {
     this.active = true
     this.startPolling()
-    if (this.data.editor) return
+    if (this.data.editor) return this.onCameraReady()
     this.refreshCalendar()
     if (this.data.room || this.data.pendingRoomCode) this.retryRoom()
     this.refreshFridge()
@@ -399,6 +403,7 @@ Page({
 
   onHide() {
     this.active = false
+    this.stopCameraPreview()
     this.cancelDishSwipe()
     this.stopPolling()
   },
@@ -861,19 +866,11 @@ Page({
     if (this.data.analyzing || this.data.saving || this.data.fridgeBusy) return
     const mode = event.currentTarget.dataset.mode === 'camera' ? 'camera' : 'text'
     if (mode === this.data.editorMode) return
+    this.stopCameraPreview()
     this.clearCaptureSelection()
     this.keepFridgeEdits()
     wx.hideKeyboard && wx.hideKeyboard()
     this.setData({ editorMode: mode, cameraDenied: false, editorMessage: '', fridgeMessage: '' })
-    if (mode === 'camera' && this.data.editorTarget === 'fridge' && !this.data.fridgePhoto && !this.data.editingFridgeName && wx.createOffscreenCanvas) {
-      // Start loading the optional subpackage while the user frames the shot.
-      try {
-        require('../../vision/scene.js', scene => {
-          if (!this.data.editor || this.data.editorMode !== 'camera' || this.data.editorTarget !== 'fridge') return
-          try { scene.warmup?.() } catch (_) {}
-        }, () => {})
-      } catch (_) {}
-    }
   },
 
   switchToCameraMode() {
@@ -948,7 +945,8 @@ Page({
       })
     }
     const { fridgePhotoRef, fridgePhoto, fridgeRemark } = this.data
-    if (await this.addFridgeItems(merged, fridgePhotoRef || fridgePhoto, fridgeRemark) && current()) {
+    const attachment = draft?.nameOnly ? '' : fridgePhotoRef || fridgePhoto
+    if (await this.addFridgeItems(merged, attachment, fridgeRemark) && current()) {
       // A successful single-item save is the only unambiguous label for this photo.
       if (merged.length === 1 && draft?.remember) {
         try { draft.remember(merged[0].name) } catch (_) {}
@@ -1048,6 +1046,7 @@ Page({
   },
 
   onCameraError() {
+    this.stopCameraPreview()
     this.clearCaptureSelection()
     this.setData({ cameraDenied: true })
   },
@@ -1055,7 +1054,8 @@ Page({
   captureWithCamera() {
     if (this.data.cameraDenied) return this.choosePhoto(['camera'])
     this.captureImage(({ success, fail }) => wx.createCameraContext().takePhoto({
-      quality: 'high',
+      quality: this.data.editorTarget === 'fridge' && this.data.deviceOnly && this.data.backendConfigured &&
+        !this.data.editingFridgeName ? 'normal' : 'high',
       success: ({ tempImagePath }) => success(tempImagePath),
       fail: () => fail('CAMERA_ERROR')
     }), { inlineCamera: true })
@@ -1075,7 +1075,11 @@ Page({
     const fridge = this.data.editorTarget === 'fridge'
     if (this.data.room && !this.data.room.canEdit) return toast(rooms.READ_ONLY)
     if (!this.data.editor || this.captureSelection || this.data.saving || this.data.analyzing || (fridge && this.data.fridgeBusy)) return
-    const selection = this.captureSelection = {}
+    const preview = inlineCamera && fridge && this.data.cameraHint && this.frameWatch?.scope === this.fridgeScope
+      ? this.frameWatch?.tracker?.current() : null
+    const nameOnly = fridge && !this.data.editingFridgeName && this.data.backendConfigured && this.data.deviceOnly
+    const selection = this.captureSelection = { started: Date.now() }
+    this.stopCameraPreview()
     // Only time out takePhoto. The user can spend as long as needed in the system picker.
     if (inlineCamera) selection.timer = setTimeout(() => {
       if (this.captureSelection !== selection) return
@@ -1091,15 +1095,15 @@ Page({
           return
         }
         this.clearCaptureSelection()
-        if (!photo) return
+        if (!photo) return this.onCameraReady()
         this.releaseCapture({ nextPath: photo })
-        this.captureDraft = { path: photo }
+        this.captureDraft = { path: photo, preview, nameOnly, started: inlineCamera ? selection.started : Date.now() }
         this.setData({
-          localPhoto: !this.data.backendConfigured, hasOriginal: true, photoTiming: '',
+          localPhoto: nameOnly || !this.data.backendConfigured, hasOriginal: true, photoTiming: '',
           ...(fridge ? { fridgePhoto: photo, fridgePhotoRef: '', fridgeMessage: '' }
             : { photo, photoRef: '', editorMessage: '' })
         })
-        if (this.data.backendConfigured) return this.processCapture(photo)
+        if (this.data.backendConfigured && !nameOnly) return this.processCapture(photo)
         if (!this.data.editingFridgeName) return this.scanLocalPhoto(photo)
       },
       fail: error => {
@@ -1107,6 +1111,7 @@ Page({
         if (error === 'CAMERA_ERROR') return this.onCameraError()
         this.clearCaptureSelection()
         if (error) this.setData({ [message]: error })
+        this.onCameraReady()
       }
     }
     try { return select(callbacks) } catch (_) { callbacks.fail('无法打开相机或相册，请检查微信权限。') }
@@ -1161,7 +1166,7 @@ Page({
     const fridge = this.data.editorTarget === 'fridge'
     const scope = this.fridgeScope
     const draft = this.captureDraft
-    const started = concurrent?.started ?? Date.now()
+    const started = concurrent?.started ?? draft?.started ?? Date.now()
     const scan = this.photoScan = { concurrent }
     const stopped = new Promise(resolve => { scan.stop = resolve })
     scan.timer = setTimeout(() => {
@@ -1173,7 +1178,7 @@ Page({
     try {
       const cancelled = () => this.photoScan !== scan || (fridge && (this.fridgeScope !== scope || this.captureDraft !== draft))
       const options = fridge ? {
-        fridge: true, scope, cancelled,
+        fridge: true, scope, cancelled, preview: draft?.preview,
         onFeatures: remember => { if (draft && !cancelled()) draft.remember = remember }
       } : undefined
       const prediction = await Promise.race([readSubject(photo, options), stopped])
@@ -1184,16 +1189,18 @@ Page({
         return
       }
       const confirmed = prediction.source === 'confirmed' && review.describe(prediction.name)
-      const subject = confirmed?.kind === '生活用品' ? { ...prediction, ...confirmed } : prediction
+      const subject = confirmed?.kind === '生活用品' ? { ...prediction, ...confirmed }
+        : prediction.source === 'stock' ? { ...prediction, tip: '和当前冰箱里的照片相似，请核对名称和数量。' } : prediction
       const rows = fridge ? candidates([subject]) : []
       if (concurrent && !rows.length) {
         if (subject.kind === '宠物') concurrent.pet = subject
         return
       }
-      const timing = '本机识别 · ' + photoDuration(started)
+      const source = subject.source === 'stock' ? '相似库存' : subject.source === 'confirmed' ? '上次确认' : '本机识别'
+      const timing = source + ' · ' + photoDuration(started)
       if (concurrent) {
         concurrent.localTiming = timing
-        if (subject.source === 'confirmed' || subject.source === 'grocery') {
+        if (['confirmed', 'stock', 'grocery'].includes(subject.source)) {
           concurrent.localChoice = rows[0]
           concurrent.confirmed = subject.source === 'confirmed'
         }
@@ -1224,6 +1231,7 @@ Page({
   },
 
   releaseCapture({ keep = false, nextPath = '', keepCandidates = false } = {}) {
+    this.stopCameraPreview()
     this.stopPhotoScan()
     this.photoRemoved = false
     this.dishAnalysis = null
@@ -1246,6 +1254,7 @@ Page({
     const draft = this.captureDraft
     const fridge = this.data.editorTarget === 'fridge'
     const ref = fridge ? this.data.fridgePhotoRef : this.data.photoRef
+    if (draft?.nameOnly) return ''
     if (ref || mediaSync.isMediaRef(photo)) return ref || photo
     const remoteEnabled = this.data.backendConfigured
     const cloudRecord = (fridge ? this.usesCloudFridge() : room && this.data.editorTarget !== 'planner') && rooms.isRemoteEnabled()

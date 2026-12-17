@@ -552,11 +552,24 @@
     </view>
 
     <view wx:if="{{editorMode === 'camera' && !(editorTarget === 'fridge' ? fridgePhoto || fridgePhotoRef : photo || photoRef)}}" class="capture-camera-stage">
-      <camera wx:if="{{!cameraDenied}}" device-position="back" flash="off" resolution="high" binderror="onCameraError" class="capture-live-camera">
+      <camera wx:if="{{!cameraDenied}}" device-position="back" flash="off" resolution="high" frame-size="small" bindinitdone="onCameraReady" bindstop="stopCameraPreview" binderror="onCameraError" class="capture-live-camera">
         <cover-view class="capture-reticle"></cover-view>
       </camera>
       <text wx:else class="capture-camera-hint">实时预览暂不可用，可以用系统相机或相册</text>
-      <view class="capture-photo-mode">{{backendConfigured ? '拍照或选图后自动上传并抠图' : '本机识别'}}</view>
+      <view wx:if="{{editorTarget === 'fridge' && !editingFridgeName && !cameraDenied}}" class="quick-name-slot">
+        <button wx:if="{{cameraHint}}" class="quick-name" bindtap="takeNameOnly" aria-label="{{'只填入' + cameraHint + '，不拍照也不上传图片'}}">
+          <text>像是 {{cameraHint}}</text><text class="quick-use">只填名称 ›</text>
+        </button>
+        <text wx:else class="capture-camera-hint">对准一种食材，尽量让包装正面朝向镜头</text>
+      </view>
+      <block wx:if="{{backendConfigured && editorTarget === 'fridge' && !editingFridgeName}}">
+        <view class="photo-method" role="tablist" aria-label="照片处理方式">
+          <button class="photo-method-option {{deviceOnly ? 'chosen' : ''}}" role="tab" aria-selected="{{deviceOnly}}" data-method="device" bindtap="changePhotoMode">本机识别</button>
+          <button class="photo-method-option {{!deviceOnly ? 'chosen' : ''}}" role="tab" aria-selected="{{!deviceOnly}}" data-method="cloud" bindtap="changePhotoMode">云端抠图</button>
+        </view>
+        <view class="capture-photo-mode">{{deviceOnly ? '照片仅供核对，入库只保存文字' : '拍照或选图后自动上传并抠图'}}</view>
+      </block>
+      <view wx:else class="capture-photo-mode">{{backendConfigured ? '拍照或选图后自动上传并抠图' : '本机识别'}}</view>
       <view class="capture-camera-actions">
         <button class="capture-photo-chip capture-shutter" bindtap="captureWithCamera" disabled="{{fridgeBusy || saving || analyzing}}">{{cameraDenied ? '系统相机' : '拍照'}}</button>
         <button class="capture-photo-chip capture-photo-chip-muted" bindtap="chooseFromAlbum" disabled="{{fridgeBusy || saving || analyzing}}">从相册选</button>
@@ -571,8 +584,9 @@
               <image wx:if="{{editorTarget === 'fridge' ? fridgePhoto : photo}}" class="capture-photo-preview" mode="aspectFit" src="{{editorTarget === 'fridge' ? fridgePhoto : photo}}" />
               <text wx:else class="capture-camera-hint">{{processingPhoto ? '正在加载照片…' : '照片暂无法预览'}}</text>
             </view>
-            <text wx:if="{{editorTarget === 'fridge' && fridgeBusy && hasOriginal && !fridgePhotoRef}}" class="capture-photo-info" aria-role="status">正在保存照片…</text>
+            <text wx:if="{{editorTarget === 'fridge' && fridgeBusy && hasOriginal && !fridgePhotoRef && !(deviceOnly && backendConfigured && !editingFridgeName)}}" class="capture-photo-info" aria-role="status">正在保存照片…</text>
             <text wx:elif="{{photoTiming}}" class="capture-photo-info" aria-role="status">{{photoTiming}}</text>
+            <text wx:if="{{deviceOnly && backendConfigured && editorTarget === 'fridge' && !editingFridgeName}}" class="capture-photo-info">仅本机识别，保存时只记录文字</text>
             <view class="capture-photo-bar">
               <button class="capture-photo-chip" bindtap="retakePhoto" disabled="{{fridgeBusy || saving || analyzing}}">重拍</button>
               <button wx:if="{{hasOriginal}}" class="capture-photo-chip capture-photo-chip-muted" bindtap="showOriginal">看原图</button>
@@ -637,7 +651,7 @@
             <view wx:if="{{editorMode === 'text' && (fridgePhoto || fridgePhotoRef)}}" class="capture-attached-photo">
               <image wx:if="{{fridgePhoto}}" class="capture-thumb" mode="aspectFit" src="{{fridgePhoto}}" />
               <view class="capture-thumb-copy">
-                <text class="capture-thumb-title">已附食材照片</text>
+                <text class="capture-thumb-title">{{deviceOnly && backendConfigured && !editingFridgeName ? '仅供核对，入库只存文字' : '已附食材照片'}}</text>
               </view>
               <button class="text-button capture-thumb-action" bindtap="chooseFridgePhoto" disabled="{{fridgeBusy}}">换图</button>
               <button class="text-button capture-thumb-action" bindtap="clearFridgePhoto" disabled="{{fridgeBusy}}">移除</button>

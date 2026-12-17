@@ -49,7 +49,8 @@ function setup(t, target = 'fridge', backendConfigured = false) {
   }
   const p = {
     ...page, editorRoomCode: '', fridgeScope: {}, local: { dishes: [], dayMenus: {} },
-    data: { ...structuredClone(page.data), editor: true, editorMode: 'camera', editorTarget: target, backendConfigured,
+    // Existing upload and retry scenarios exercise the explicit cloud option.
+    data: { ...structuredClone(page.data), deviceOnly: false, editor: true, editorMode: 'camera', editorTarget: target, backendConfigured,
       todayKey: date, menuDate: date, fridgeStoredDate: date },
     setData(patch) {
       for (const [key, value] of Object.entries(patch)) {
@@ -1104,7 +1105,7 @@ for (const target of ['fridge', 'recipes']) {
   })
 }
 
-for (const source of ['confirmed', 'grocery']) {
+for (const source of ['confirmed', 'grocery', 'stock']) {
   test(source + ' single food stays selected when cloud visual guesses disagree', async t => {
     const { p, capture, subject, prepare } = setup(t, 'fridge', true)
     const upload = combinedUpload(prepare)
@@ -1194,4 +1195,59 @@ test('legacy apple juice ingredient text is not a second product unless measured
     await done
     assert.deepEqual(p.data.fridgeCandidates.map(row => row.name), amount ? ['苹果汁', '苹果'] : ['苹果汁'])
   }
+})
+
+test('local-only shared fridge scan never uploads an image, even after a failed save', async t => {
+  const { p, capture, room, prepare, analyze, save, removed } = setup(t, 'fridge', true)
+  p.data.room = { code: 'ABCDEFGH', canEdit: true }
+  assert.equal(page.data.deviceOnly, true)
+  p.changePhotoMode(event({ method: 'device' }))
+  await capture()
+  assert.equal(p.data.fridgeCandidates[0].name, '苹果')
+  assert.equal(room.mock.callCount(), 0)
+  p.changePhotoMode(event({ method: 'cloud' }))
+  assert.equal(p.data.deviceOnly, true)
+  room.mock.mockImplementationOnce(async () => ({ result: { error: '保存失败' } }))
+  await p.saveFridgeCapture()
+  assert.equal(p.data.editor, true)
+  await p.saveFridgeCapture()
+  assert.equal(p.data.editor, false)
+  assert.equal(room.mock.callCount(), 2)
+  for (const call of room.mock.calls) {
+    const body = call.arguments[0].data
+    assert.equal(body.added[0].name, '苹果')
+    assert.doesNotMatch(JSON.stringify(body), /wxfile|tmp_first|photo|data_base64/)
+  }
+  for (const fn of [prepare, analyze, save]) assert.equal(fn.mock.callCount(), 0)
+  assert.deepEqual(removed, [image])
+})
+
+test('a shutter freezes the current preview before releasing its listener and includes camera latency', async t => {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'] })
+  const { p, subject, prepare } = setup(t, 'fridge', true)
+  const preview = { match: { name: '苹果' } }
+  const stop = t.mock.fn()
+  p.frameWatch = { tracker: { current: () => preview, stop }, scope: p.fridgeScope }
+  p.data.cameraHint = '苹果'
+  p.changePhotoMode(event({ method: 'device' }))
+  let shutter
+  wx.createCameraContext = () => ({ takePhoto(options) { shutter = options } })
+  p.captureWithCamera()
+  assert.equal(stop.mock.callCount(), 1)
+  t.mock.timers.tick(58)
+  await shutter.success({ tempImagePath: image })
+  assert.equal(subject.mock.calls[0].arguments[1].preview, preview)
+  assert.match(p.data.photoTiming, /58 毫秒/)
+  assert.equal(prepare.mock.callCount(), 0)
+  p.retakePhoto()
+  await p.captureImage(({ success }) => success('wxfile://tmp_next.jpg'))
+  assert.ok(!subject.mock.calls[1].arguments[1].preview)
+})
+
+test('removing or renaming an inventory entry clears obsolete remembered names', t => {
+  const { p } = setup(t)
+  p.fridgeScope = { stock: [{ name: '面包' }], examples: [{ name: '面包' }, { name: '香菜' }] }
+  p.fridgeDateData(date, [{ name: '香菜' }, { name: '吐司' }])
+  assert.deepEqual(p.fridgeScope.stock, [])
+  assert.deepEqual(p.fridgeScope.examples, [{ name: '香菜' }])
 })

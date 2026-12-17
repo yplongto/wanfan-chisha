@@ -87,3 +87,57 @@ def test_closeup_bottle_preserves_handle_opening_and_white_rectangular_label():
     assert mask is not None
     assert mask.getpixel((40, 150)) == 0 and mask.getpixel((55, 270)) == 255
     assert closeup_mask(Image.new("RGB", (20, 20))) is None
+
+
+def sticker():
+    image = Image.new("RGBA", (180, 200), (180, 0, 0, 0))
+    draw = ImageDraw.Draw(image)
+    draw.rectangle((30, 20, 149, 179), fill="#335522")
+    draw.rectangle((70, 40, 110, 65), fill=(99, 33, 11, 0))
+    raw = BytesIO()
+    image.save(raw, format="PNG")
+    return raw.getvalue()
+
+
+def test_sticker_match_crops_around_alpha_and_discards_hidden_rgb(monkeypatch):
+    def recognize(image):
+        assert image.mode == "RGB" and image.size == (120, 160)
+        assert image.getpixel((60, 30)) == (255, 255, 255)
+        assert image.getpixel((80, 100)) == (51, 85, 34)
+        return fast_grocery.Match("香菜", .99, False)
+
+    monkeypatch.setattr(photo_vision, "_vision_llm", lambda *_: None)
+    monkeypatch.setattr(fast_grocery, "recognize", recognize)
+    monkeypatch.setattr(photo_vision, "_may_have_label", lambda _: pytest.fail("unexpected text detector"))
+    monkeypatch.setattr(photo_vision, "_ocr_extract_lines", lambda _: pytest.fail("unexpected text reader"))
+    assert photo_vision._fast_subject(Image.new("RGBA", (120, 160))) is None
+    result = photo_vision.analyze_food_photo(sticker())
+    assert result["engine"] == "grocery"
+    item, = result["ingredients"]
+    assert item["name"] == "香菜" and item["amount"] is None
+    result = photo_vision.analyze_food_photo(sticker(), text="鸡蛋3个")
+    assert [row["name"] for row in result["ingredients"]] == ["鸡蛋", "香菜"]
+
+
+@pytest.mark.parametrize(("sample", "check", "score"), [(photo, False, .99), (sticker, True, .99), (sticker, False, .91)])
+def test_fresh_printed_evidence_overrides_a_similar_shape(monkeypatch, sample, check, score):
+    monkeypatch.setattr(photo_vision, "_vision_llm", lambda *_: None)
+    monkeypatch.setattr(fast_grocery, "recognize", lambda _: fast_grocery.Match("蜂蜜", score, check))
+    monkeypatch.setattr(photo_vision, "_may_have_label", lambda image: image.mode == "RGB")
+    monkeypatch.setattr(photo_vision, "_ocr_extract_lines", lambda _: [("苹果汁", .99), ("净含量1L", .99)])
+    result = (photo_vision.analyze_food_photo(sample()) if sample is sticker
+              else photo_vision.cutout_and_analyze_photo(sample(), mode="fridge")[2])
+    assert result["engine"] == "ocr"
+    item, = result["ingredients"]
+    assert item["name"] == "苹果汁" and item["amount"] == 1
+
+
+@pytest.mark.parametrize("scores", [(.20, .12), (.231, .223)])
+def test_single_subject_does_not_prefill_a_weak_or_ambiguous_guess(monkeypatch, scores):
+    monkeypatch.setattr(photo_vision, "_ingredient_embeddings", lambda: (
+        ["鸡胸肉", "面包"], ["块", "个"], np.eye(3, dtype=np.float32)[:2],
+    ))
+    feature = np.array([[*scores, (1 - sum(x*x for x in scores))**.5]], dtype=np.float32)
+    monkeypatch.setattr(photo_vision, "_run_model", lambda path, inputs: [feature, feature])
+    image = Image.new("RGB", (140, 160))
+    assert photo_vision._mobileclip_ingredients(image, None, single_subject=True) == []

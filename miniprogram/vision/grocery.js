@@ -26,8 +26,15 @@ async function features(pixels) {
   return [...embedding, ...colors.map(x => Math.sqrt(x))]
 }
 
+// Suppress the middle of a package. Its label can change completely when
+// the same container is turned over. Never use this view on its own.
+function packageView(pixels) {
+  const copy = new Uint8ClampedArray(pixels)
+  copy.fill(0, 56 * 160 * 4, 140 * 160 * 4)
+  return copy
+}
 
-let bank
+let bank, packages
 const center = new Float32Array(256)
 
 function normalize(values, start, end, weight) {
@@ -49,14 +56,17 @@ function vector(raw) {
 function warmup() {
   if (bank) return
   prepare()
-  const entries = require('./grocery-model').map(([name, data]) => {
+  const entries = [], partial = []
+  for (const [name, data, view] of require('./grocery-model')) {
     const bytes = new Uint8Array(wx.base64ToArrayBuffer(data))
-    return { name, values: Float32Array.from(bytes, x => x / 4) }
-  })
+    const list = view === 'package' ? partial : entries
+    list.push({ name, values: Float32Array.from(bytes, x => x / 4) })
+  }
   center.fill(0)
   for (const { values } of entries) {
     for (let i = 0; i < 256; i++) center[i] += values[i] / entries.length
   }
+  packages = partial.map(({ name, values }) => ({ name, v: vector(values) }))
   bank = entries.map(({ name, values }) => ({ name, v: vector(values) }))
 }
 
@@ -66,10 +76,16 @@ function similarity(a, b) {
   return dot / 1.64
 }
 
-function nearest(v, entries) {
+function colorSimilarity(a, b) {
+  let dot = 0
+  for (let i = 256; i < a.length; i++) dot += a[i] * b[i]
+  return dot / (.8 * .8)
+}
+
+function nearest(v, entries, compare = similarity) {
   let best = 0, runnerUp = 0, name = ''
   for (const entry of entries) {
-    const score = similarity(v, entry.v)
+    const score = compare(v, entry.v)
     if (score > best) {
       if (entry.name !== name) runnerUp = best
       best = score
@@ -77,6 +93,40 @@ function nearest(v, entries) {
     } else if (entry.name !== name) runnerUp = Math.max(runnerUp, score)
   }
   return { name, score: best, margin: best - runnerUp }
+}
+
+// Only use photos already hydrated on this device. A photo attached to
+// multiple ingredients has no reliable single name, so skip it altogether.
+function stockPhotos(items) {
+  const photos = new Map()
+  for (const { name, photo, photoRef, category } of items || []) {
+    if (typeof photo !== 'string' || typeof name !== 'string' || !name.trim() || !/^(?:wxfile:\/\/|file:\/\/\/|https?:\/\/(?:usr|store)\/|\/(?!\/))/.test(photo)) continue
+    if (photo.startsWith('/assets/') || photoRef && !/^collab-media:\/\/m_/.test(photoRef)) continue
+    if (category === '生活用品' || photos.has(photo) && photos.get(photo) !== name) photos.set(photo, '')
+    else photos.set(photo, name)
+  }
+  return photos
+}
+
+async function indexStock(scope, items, active, loadPixels) {
+  if (!scope || !active()) return
+  const photos = stockPhotos(items)
+  if (photos.size) warmup()
+  const stock = scope.stock = (scope.stock || []).filter(row => photos.get(row.path) === row.name)
+  const ready = new Set(stock.map(row => row.path))
+  for (const [path, name] of photos) {
+    if (!name || ready.has(path)) continue
+    // Yield between photos so input and frame classification take priority.
+    await new Promise(resolve => setTimeout(resolve, 50))
+    if (!active() || stock !== scope.stock || stock.length >= 80) return
+    try {
+      const pixels = await loadPixels(path)
+      if (!active() || stock !== scope.stock) return
+      if (!pixels) continue
+      const v = vector(await features(pixels))
+      if (active() && stock === scope.stock) stock.push({ path, name, v })
+    } catch (_) { /* A missing cached photo is not a reason to interrupt shooting. */ }
+  }
 }
 
 // Confirmed corrections live only in the active fridge scope. Never retain
@@ -93,9 +143,22 @@ async function recognize(pixels, scope, onFeatures) {
   }
   const known = nearest(v, scope?.examples || [])
   if (known.score > .84 && known.margin > .08) return { ...known, source: 'confirmed' }
+  const stocked = nearest(v, scope?.stock || [])
   const match = nearest(v, bank)
-  if (match.score < .70 || match.margin < .07) return null
-  return { ...match, source: 'grocery' }
+  if (stocked.score > .85 && stocked.margin > .08 &&
+      (stocked.name === match.name || stocked.score > match.score + .07)) {
+    return { ...stocked, source: 'stock' }
+  }
+  if (match.score >= .74 && match.margin >= .09) return { ...match, source: 'grocery' }
+  // A label can change the texture ranking. Verify the unoccluded ends
+  // against the whole image's color distribution, only within a near tie.
+  if (match.score < .50) return null
+  const colors = nearest(v, bank, colorSimilarity)
+  if (colors.score < .80 || colors.margin < .03) return null
+  if (!bank.some(row => row.name === colors.name && similarity(v, row.v) >= match.score - .04)) return null
+  const partial = nearest(vector(await features(packageView(pixels))), packages)
+  if (partial.name !== colors.name || partial.score < .80 || partial.margin < .14) return null
+  return { ...partial, source: 'grocery', packageMatch: true }
 }
 
-module.exports = { features, recognize, warmup }
+module.exports = { features, packageView, recognize, warmup, indexStock }

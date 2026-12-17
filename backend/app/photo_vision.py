@@ -612,9 +612,7 @@ def _grocery_match(views: np.ndarray) -> PhotoIngredient | None:
     margin = score - scores[names != name].max(initial=0)
     if not (score >= .74 and margin >= .045):
         return None
-    units, _, _ = _ocr_catalog()
-    unit = units.get(name) or {"老豆腐": "盒", "鲜牛奶": "瓶"}.get(name, "")
-    return {"name": name, "amount": None, "unit": unit, "confidence": round(min(score, .99), 3)}
+    return _grocery_item(name, score)
 
 
 def _mobileclip_ingredients(rgb: Image.Image, path: Path, *, single_subject: bool = False) -> list[PhotoIngredient]:
@@ -633,7 +631,10 @@ def _mobileclip_ingredients(rgb: Image.Image, path: Path, *, single_subject: boo
         best_scores = np.maximum(full, peaks)
         first, second = np.argsort(-best_scores, kind="stable")[:2]
         candidates = {}
-        if best_scores[first] >= 0.17:
+        # A single unfamiliar subject can produce many close, weak guesses
+        # (e.g. a bread bag and raw poultry). Do not prefill that guess.
+        gap = best_scores[first] - best_scores[second]
+        if best_scores[first] >= 0.21 and (best_scores[first] >= 0.24 or gap >= 0.015):
             candidates[first] = float(best_scores[first])
             if best_scores[second] >= 0.21 and best_scores[first] - best_scores[second] <= 0.025:
                 candidates[second] = float(best_scores[second])
@@ -830,15 +831,51 @@ def _local_analysis(image: Image.Image, recognized: list[PhotoIngredient], *, mo
     return {"ingredients": _merge_ingredients(typed or _color_ingredients(rgb), mode=mode), "engine": "fallback"}
 
 
+def _subject_rgb(image: Image.Image) -> Image.Image | None:
+    if image.mode != "RGBA":
+        return image
+    box = image.getchannel("A").point([0] * 96 + [255] * 160).getbbox()
+    return _on_white(image.crop(box)) if box else None
+
+
 def _fast_subject(image: Image.Image) -> fast_grocery.Match | None:
+    """Match a full photo or the actual subject inside a transparent sticker."""
     try:
         import cv2
 
         cv2.setNumThreads(1)
-        return fast_grocery.recognize(image)
+        rgb = _subject_rgb(image)
+        return fast_grocery.recognize(rgb) if rgb is not None else None
     except Exception as error:
         _LOG.warning("Grocery encoder unavailable (%s)", type(error).__name__)
         return None
+
+
+def _grocery_item(name: str, similarity: float) -> PhotoIngredient:
+    units, _, _ = _ocr_catalog()
+    unit = units.get(name) or {"老豆腐": "盒", "鲜牛奶": "瓶"}.get(name, "")
+    return {"name": name, "amount": None, "unit": unit, "confidence": round(min(similarity, .99), 3)}
+
+
+def _fridge_evidence(image: Image.Image) -> tuple[fast_grocery.Match | None, list[PhotoIngredient]]:
+    match = _fast_subject(image)
+    # A close visual match to an unprinted item needs no text model.
+    # Never infer a package's quantity from a previous photograph.
+    if match and not match.check_label:
+        same_sticker = image.mode == "RGBA" and match.similarity >= .98
+        if same_sticker or not _may_have_label(_on_white(image)):
+            return match, []
+    recognized = _recognize_package(image)
+    if match and match.name == "小米椒" and len(recognized) == 1 and recognized[0]["name"] == "小米":
+        item = recognized[0]
+        recognized = [{**item, "name": match.name, "unit": item["unit"] if item["amount"] else "袋"}]
+    return match, recognized
+
+
+def _matched_analysis(match: fast_grocery.Match, text: str) -> dict:
+    typed = _text_ingredients(text, mode="fridge") if text else []
+    item = _grocery_item(match.name, match.similarity)
+    return {"engine": "grocery", "ingredients": _merge_ingredients([*typed, item], mode="fridge")}
 
 
 def _may_have_label(image: Image.Image) -> bool:
@@ -867,20 +904,8 @@ def _may_have_label(image: Image.Image) -> bool:
 def cutout_and_analyze_photo(image_bytes: bytes, *, mode: str, text: str = "") -> tuple[bytes, bool, dict]:
     with _MODEL_LOCK:
         image = _read_image(image_bytes)
-        match = _fast_subject(image) if mode == "fridge" else None
-        recognized = _recognize_package(image) if not match or match.check_label or _may_have_label(image) else []
-        if match and len(recognized) <= 1:
-            if not recognized:
-                units = _ocr_catalog()[0]
-                unit = units.get(match.name) or {"老豆腐": "盒", "鲜牛奶": "瓶"}.get(match.name, "")
-                candidate = {"name": match.name, "amount": None, "unit": unit, "confidence": round(match.similarity, 3)}
-                typed = _text_ingredients(text[:2000].strip(), mode=mode) if text.strip() else []
-                png, cutout, _ = _cutout_png(image, allow_fast=True, familiar=True)
-                return png, cutout, {"engine": "grocery", "ingredients": _merge_ingredients([*typed, candidate], mode=mode)}
-            if recognized[0]["name"] == "小米" and match.name == "小米椒":
-                recognized[0]["name"] = match.name
-                if not recognized[0]["amount"]:
-                    recognized[0]["unit"] = "袋"
+        text = text[:2000].strip()
+        match, recognized = _fridge_evidence(image) if mode == "fridge" else (None, _recognize_package(image))
         # A sticker may be more salient than the peppers underneath.
         # Cross-check ambiguous OCR against the whole photo, before masking.
         original = None
@@ -889,7 +914,10 @@ def cutout_and_analyze_photo(image_bytes: bytes, *, mode: str, text: str = "") -
         png, cutout, canvas = _cutout_png(image, allow_fast=mode == "fridge", familiar=bool(match))
         del image
         try:
-            analysis = _local_analysis(original or canvas, recognized, mode=mode, text=text[:2000].strip(), single_subject=True)
+            if match and not recognized:
+                analysis = _matched_analysis(match, text)
+            else:
+                analysis = _local_analysis(original or canvas, recognized, mode=mode, text=text, single_subject=True)
         except Exception as error:
             _LOG.warning("Cutout analysis failed (%s)", type(error).__name__)
             analysis = {}
@@ -916,4 +944,10 @@ def analyze_food_photo(image_bytes: bytes, *, mode: str = "fridge", text: str = 
     except Exception as error:
         _LOG.warning("Vision LLM photo analysis failed (%s)", type(error).__name__)
     with _MODEL_LOCK:
-        return _local_analysis(rgb, _recognize_package(rgb), mode=mode, text=text, single_subject=single_subject)
+        if mode == "fridge" and single_subject:
+            match, recognized = _fridge_evidence(image)
+            if match and not recognized:
+                return _matched_analysis(match, text)
+        else:
+            recognized = _recognize_package(rgb)
+        return _local_analysis(rgb, recognized, mode=mode, text=text, single_subject=single_subject)

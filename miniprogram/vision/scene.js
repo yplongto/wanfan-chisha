@@ -1,5 +1,6 @@
 const { infer } = require('./mobile')
 const grocery = require('./grocery')
+const live = require('./live')
 const { fruitEvidence } = require('./fruit')
 
 const SIZE = 160
@@ -294,6 +295,24 @@ function crossCheck(first, second) {
   return corroborateCat(first, second)
 }
 
+function indexStock(scope, items, active) {
+  if (!scope || !active()) return
+  let canvas
+  return grocery.indexStock(scope, items, active, async path => {
+    if (!wx.createOffscreenCanvas) return null
+    if (!canvas) canvas = wx.createOffscreenCanvas({ type: '2d', width: SIZE, height: SIZE })
+    const image = canvas.createImage()
+    await new Promise((resolve, reject) => {
+      const timer = setTimeout(reject, 700)
+      image.onload = () => { clearTimeout(timer); resolve() }
+      image.onerror = () => { clearTimeout(timer); reject() }
+      image.src = path
+    })
+    if (!active() || Math.min(image.width, image.height) < 64) return null
+    return draw(canvas.getContext('2d'), image, [0, 0, image.width, image.height]).pixels
+  })
+}
+
 async function read(path, options) {
   try {
     if (options?.cancelled?.()) return null
@@ -312,7 +331,8 @@ async function read(path, options) {
     const outline = alphaBounds(overview.pixels, overview.frame)
     if (outline.area < 30) return null
     if (options?.fridge) {
-      const match = await grocery.recognize(overview.pixels, options.scope, options.onFeatures).catch(() => null)
+      const match = live.reuse(options.preview, overview.pixels, options.onFeatures) ||
+        await grocery.recognize(overview.pixels, options.scope, options.onFeatures).catch(() => null)
       if (match) return { ...result({ name: match.name, kind: FOOD }, {}), ...match }
       if (options.cancelled?.()) return null
     }
@@ -366,4 +386,4 @@ async function read(path, options) {
   }
 }
 
-module.exports = { read, describe, warmup: grocery.warmup }
+module.exports = { read, describe, indexStock, warmup: grocery.warmup, tracking: live.tracking }

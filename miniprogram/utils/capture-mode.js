@@ -117,7 +117,7 @@ const captureModeControls = {
   async processFridgeCapture(photo) {
     const draft = this.captureDraft
     const scope = this.fridgeScope
-    const scan = draft.fridgeScan = { started: Date.now(), text: this.data.fridgeText.trim() }
+    const scan = draft.fridgeScan = { started: draft.started ?? Date.now(), text: this.data.fridgeText.trim() }
     const current = () => draft === this.captureDraft && draft.fridgeScan === scan && scope === this.fridgeScope
     this.setData({ processingPhoto: true, photoTiming: '正在识别物品，云端同步抠图，可先手动填写' })
     const upload = this.cutoutCapture(photo)
