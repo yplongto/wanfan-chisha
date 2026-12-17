@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import gzip
+import hashlib
 import io
 import logging
 import os
@@ -13,7 +14,7 @@ import threading
 import time
 from collections.abc import Iterator
 from contextlib import closing, contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -204,10 +205,35 @@ def _snapshot(db_path: Path) -> bytes:
         return gzip.compress(temp_path.read_bytes(), compresslevel=6)
 
 
+def _preserve_before_upgrade(config: _Config, release: str, snapshot: bytes) -> None:
+    # A new object in the same private storage area. Never write to the
+    # working snapshot during startup or replace an earlier recovery copy.
+    key = hashlib.sha256(f"{config.cloud_path}:{release}".encode()).hexdigest()
+    copy = replace(config, cloud_path=f"collab-state/backups/{key}.db.gz")
+    if copy.cloud_path == config.cloud_path:
+        raise _SyncError("invalid recovery path")
+    previous = _download(copy)
+    if previous is None:
+        _upload(copy, snapshot)
+        if _download(copy) != snapshot:
+            raise _SyncError("snapshot copy verification failed")
+    elif previous != snapshot:
+        # The service can restart after legitimate writes. Validate the
+        # original recovery copy separately and continue with the latest.
+        with tempfile.TemporaryDirectory() as folder:
+            db_path = Path(folder) / "verify.db"
+            if not _restore_snapshot(db_path, previous) or not _has_local_data(db_path):
+                raise _SyncError("existing recovery copy is empty")
+
+
 class _DatabaseSync:
     def __init__(self, config: _Config) -> None:
         self.config = config
         self._condition = threading.Condition()
+        self._upgrade = os.getenv("CLOUDRUN_SNAPSHOT_GUARD", "").strip()
+        self._first_request_lock = threading.Lock()
+        self._restored_hash: bytes | None = None
+        self._copy_verified = False
         self._pending_path: Path | None = None
         self._due_at: float | None = None
         self._retry_count = 0
@@ -226,15 +252,31 @@ class _DatabaseSync:
 
     def restore(self, db_path: str | Path) -> bool:
         if not self.config.enabled:
+            if self._upgrade:
+                raise _SyncError("upgrade requires cloud snapshot storage")
             return False
         path = Path(db_path).absolute()
         with self._condition:
             # Classify the startup database once. Writes made after a failed restore cannot authorize an upload.
             if self._restore_path is not None:
+                if self._upgrade and (not self._copy_verified or path != self._restore_path):
+                    raise _SyncError("upgrade could not restore a verified snapshot")
                 return False
             self._restore_path = path
         try:
-            if _has_local_data(path):
+            if self._upgrade:
+                # This option is only for replacing a running, single-writer
+                # service with ephemeral disk. Never initialize an empty DB.
+                if _has_local_data(path):
+                    raise _SyncError("unexpected database on upgrade disk")
+                compressed = _download(self.config)
+                if not compressed or not _restore_snapshot(path, compressed) or not _has_local_data(path):
+                    raise _SyncError("required nonempty snapshot missing")
+                _preserve_before_upgrade(self.config, self._upgrade, compressed)
+                self._copy_verified = True
+                self._restored_hash = hashlib.sha256(compressed).digest()
+                state = "restored"
+            elif _has_local_data(path):
                 state = "local_data"
             else:
                 compressed = _download(self.config)
@@ -246,11 +288,37 @@ class _DatabaseSync:
             with self._condition:
                 self._restore_state = "blocked"
                 self._record_error("restore", error)
+            if self._upgrade:
+                raise _SyncError("upgrade snapshot verification failed") from None
             return False
         with self._condition:
             self._restore_state = state
             self._last_error = None
         return state == "restored"
+
+    def check_handover(self) -> bool:
+        # New instances may be staged without traffic while the old service
+        # is still accepting writes. Refuse a stale handover before any use.
+        if not self._upgrade:
+            return True
+        with self._first_request_lock:
+            if not self._copy_verified or self._restore_state != "restored":
+                return False
+            if self._restored_hash is None:
+                return True
+            try:
+                current = _download(self.config)
+            except Exception as error:
+                self._record_error("handover", error)
+                return False
+            with self._condition:
+                if not current or hashlib.sha256(current).digest() != self._restored_hash:
+                    self._restore_state = "blocked"
+                    self._last_error = "cloud snapshot changed during handover"
+                    return False
+                self._restored_hash = None
+                self._last_error = None
+            return True
 
     def _start_worker(self) -> None:
         if self._running:
@@ -333,6 +401,8 @@ class _DatabaseSync:
                 "cloud_path": self.config.cloud_path,
                 "restored": self._restore_state == "restored",
                 "restore_state": self._restore_state,
+                **({"backup_verified": self._copy_verified,
+                    "handover_checked": self._copy_verified and self._restored_hash is None} if self._upgrade else {}),
                 "sync_count": self._sync_count,
                 "pending": self._running or self._pending_path is not None,
                 "last_sync_at": self._last_sync_at,
@@ -353,6 +423,18 @@ def schedule_sync(db_path: str | Path) -> None:
 
 def flush_sync(timeout: float = 12.0) -> bool:
     return _sync.flush(timeout)
+
+
+def guarded_upgrade() -> bool:
+    return bool(_sync._upgrade)
+
+
+def needs_handover() -> bool:
+    return guarded_upgrade() and (_sync._restored_hash is not None or _sync._restore_state != "restored")
+
+
+def check_handover() -> bool:
+    return _sync.check_handover()
 
 
 def get_sync_status() -> dict[str, bool | int | str | None]:

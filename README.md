@@ -142,6 +142,10 @@ curl -fsS http://127.0.0.1:8080/health
 
 微信云托管以仓库根目录为构建上下文，使用 `deploy/Dockerfile`，服务名 `wanfan-chisha-api`，容器端口 `8000`，探针 `/health`。模板使用单实例和单个 Uvicorn worker。SQLite 和 WAL 位于 `/app/data`，更换实例前做一致性备份，持久盘须支持本地文件锁并允许 UID `10001` 写入。当前 Docker 镜像打包后端及 H5。若需容器提供菜品图库 API，将 `miniprogram/assets/dishes` 以只读卷挂载到 `/miniprogram/assets/dishes`。 [Dockerfile](./deploy/Dockerfile) · [微信云托管模板](./deploy/cloudrun.json)
 
+**已有微信云托管单实例的升级**　仅限实例本地磁盘为空、已启用对象存储同步且有有效业务快照的环境。执行 `python3 scripts/package-cloudrun-upgrade.py /tmp/upgrade.zip` 从已提交代码打包。升级包在镜像中设置 `CLOUDRUN_SNAPSHOT_GUARD`，校验快照并在同一存储的 `collab-state/backups/` 下按发布提交保留一份副本。副本占用存储、请求次数和下载流量，发布前核对免费额度。新环境初始化或挂载已有数据库的实例继续使用普通镜像。
+
+切换前确认旧实例没有待同步写入，避免新旧实例同时写库。新版先保持零流量，只检查 `/health` 的 `restored` 与 `backup_verified`。一次切换至新实例后，首个业务请求再次比对快照，检查 `handover_checked` 和业务数据。快照变化会阻止该实例继续服务。保护校验不能替代多实例写锁。发生异常时先核对两边的同步状态，避免让持有旧数据的实例直接接管新写入。
+
 生产后端设置 `WANFAN_REQUIRE_AUTH=true`，由可信网关校验微信身份并注入 OpenID。原生端的 `apiBaseUrl` 指向网关的 HTTPS 地址，私有数据请求需要经网关认证。uni-app 正式版可启用 `VITE_USE_WX_CLOUDRUN` 并指定环境与服务，或使用正式 HTTPS `VITE_API_BASE_URL` 配合可信网关。提审前用两个账号验证数据隔离，确认缺少可信身份的私有请求返回 HTTP 401。 [正式版构建与鉴权验收](./docs/WECHAT_DEVTOOLS_TEST_GUIDE.md#正式上线与微信提审)
 
 ## 自动化测试与体检

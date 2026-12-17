@@ -1,0 +1,42 @@
+"""Build a production upgrade archive from the current commit, never from local data."""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import io
+import subprocess
+from pathlib import Path
+from zipfile import ZipFile
+
+ROOT = Path(__file__).resolve().parents[1]
+DOCKERFILE = "deploy/Dockerfile"
+
+
+def package(destination: Path) -> None:
+    source = subprocess.check_output([
+        "git", "archive", "--format=zip", "HEAD", "backend/app", "backend/scripts", "backend/pyproject.toml", DOCKERFILE,
+    ], cwd=ROOT)
+    with ZipFile(io.BytesIO(source)) as src:
+        if b"CLOUDRUN_SNAPSHOT_GUARD" not in src.read("backend/app/db_sync.py"):
+            raise ValueError("Commit does not support guarded upgrades")
+        dockerfile = src.read(DOCKERFILE)
+        if dockerfile.count(b"\nUSER 10001:10001") != 1:
+            raise ValueError("Review the changed container entry point")
+        marker = b"ENV CLOUDRUN_SNAPSHOT_GUARD=" + src.comment
+        dockerfile = dockerfile.replace(b"\nUSER 10001:10001", b"\n" + marker + b"\nUSER 10001:10001")
+        with ZipFile(destination, "x") as output:
+            output.comment = src.comment
+            for info in src.infolist():
+                data = dockerfile if info.filename == DOCKERFILE else src.read(info)
+                output.writestr(info, data)
+        backup_key = hashlib.sha256(b"collab-state/wanfan_chisha.db.gz:" + src.comment).hexdigest()
+        print("Commit:", src.comment.decode())
+        print("Snapshot copy for default storage path: collab-state/backups/" + backup_key + ".db.gz")
+        print("Archive SHA-256:", hashlib.sha256(destination.read_bytes()).hexdigest())
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("destination", type=Path)
+    package(parser.parse_args().destination)

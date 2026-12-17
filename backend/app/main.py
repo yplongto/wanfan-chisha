@@ -28,7 +28,7 @@ from starlette.concurrency import run_in_threadpool
 
 from app.collab_rooms import decode_collab_image, get_collab_media, handle_collab_action, upload_collab_media
 from app.collector import CHINA_CITIES, resolve_location_context, search_location_pois, search_nearby_markets, sync_live_market_prices, sync_open_recipe_sources
-from app.db_sync import flush_sync, get_sync_status, restore_if_needed
+from app.db_sync import check_handover, flush_sync, get_sync_status, guarded_upgrade, needs_handover, restore_if_needed
 from app.engine import (
     SCENE_PRESETS,
     LocatedSwapDishRequest as EngineLocatedSwapDishRequest,
@@ -178,7 +178,11 @@ _IDENTITY_REQUIRED_PATHS = (
 
 @asynccontextmanager
 async def _lifespan(application: FastAPI) -> AsyncIterator[None]:
-    if get_sync_status()["enabled"]:
+    if guarded_upgrade():
+        # Let startup fail before readiness if the current database or the
+        # independent recovery copy cannot be verified.
+        await run_in_threadpool(_load_store, application)
+    elif get_sync_status()["enabled"]:
         try:
             await run_in_threadpool(_load_store, application)
         except (OSError, sqlite3.Error) as error:
@@ -281,6 +285,8 @@ async def observability_and_identity_middleware(request: Request, call_next):
             path == prefix or path.startswith(prefix + "/") for prefix in _IDENTITY_REQUIRED_PATHS
         ):
             response = JSONResponse(status_code=401, content={"detail": "请先登录"})
+        elif path.startswith("/api/") and needs_handover() and not await run_in_threadpool(check_handover):
+            response = JSONResponse(status_code=503, content={"detail": "云端快照尚未核对，暂时无法读写。"})
         else:
             response = await call_next(request)
     except Exception:
@@ -358,6 +364,9 @@ def serve_root():
 
 @app.get("/health", tags=["System"])
 def health_check(request: Request) -> dict[str, Any]:
+    status = get_sync_status()
+    if guarded_upgrade() and not (status["restored"] and status["backup_verified"]):
+        raise HTTPException(status_code=503, detail="云端存储校验未通过。")
     try:
         _get_store(request).check_readable()
     except (OSError, sqlite3.Error) as exc:
@@ -367,7 +376,7 @@ def health_check(request: Request) -> dict[str, Any]:
         "service": "wanfan-chisha-backend",
         "version": "1.1.0",
         "openid": getattr(request.state, "openid", "dev_local_openid"),
-        "storage_sync": get_sync_status(),
+        "storage_sync": status,
     }
 
 

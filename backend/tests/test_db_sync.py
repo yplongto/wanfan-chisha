@@ -596,3 +596,68 @@ def test_partial_account_deletion_queues_committed_batches(tmp_path: Path, monke
     result = collab_rooms.handle_collab_action(db_path, "owner", {"action": "deleteAccount"})
     assert result["code"] == "DELETE_PENDING"
     assert committed == [(40,)]
+
+
+@pytest.fixture
+def upgrade(tmp_path, monkeypatch):
+    monkeypatch.setenv("CLOUDRUN_SNAPSHOT_GUARD", "upgrade-test")
+    monkeypatch.setenv("DB_PATH", str(tmp_path / "working.db"))
+    monkeypatch.setitem(main.app.state._state, "store", None)
+    cfg = db_sync._Config(ENV, True, PATH, OPENAPI)
+    monkeypatch.setattr(db_sync, "_sync", db_sync._DatabaseSync(cfg))
+    files = {PATH: snapshot_with_row(tmp_path / "test-source.db")}
+    monkeypatch.setattr(db_sync, "_download", lambda c: files.get(c.cloud_path))
+    monkeypatch.setattr(db_sync, "_upload", lambda c, data: files.update({c.cloud_path: data}))
+    yield files
+    if main.app.state.store is not None:
+        main.app.state.store.close()
+
+
+def test_upgrade_copies_once_then_rechecks_before_first_request(upgrade, tmp_path):
+    original = upgrade[PATH]
+    with TestClient(main.app, headers={"X-Wx-Openid": "owner"}) as client:
+        status = client.get("/health").json()["storage_sync"]
+        assert status["backup_verified"] and status["restored"] and not status["handover_checked"]
+        key, = set(upgrade) - {PATH}
+        assert upgrade[key] == original and not status["pending"]
+        assert client.get("/api/v1/preferences").status_code == 200
+        assert client.get("/health").json()["storage_sync"]["handover_checked"]
+        assert client.put("/api/v1/preferences", json={"default_servings": 5}).status_code == 200
+    assert upgrade[PATH] != original and upgrade[key] == original
+    again = db_sync._DatabaseSync(db_sync._sync.config)
+    assert again.restore(tmp_path / "restart.db")
+    assert len(upgrade) == 2 and upgrade[key] == original
+
+
+@pytest.mark.parametrize("failure", ["unset", "missing", "invalid", "copy", "nonempty_disk"])
+def test_upgrade_fails_closed_without_replacing_primary(upgrade, tmp_path, monkeypatch, failure):
+    if failure == "unset":
+        monkeypatch.setattr(db_sync, "_sync", db_sync._DatabaseSync(db_sync._Config(None, False, PATH, OPENAPI)))
+    if failure == "missing":
+        upgrade.clear()
+    if failure == "invalid":
+        upgrade[PATH] = b"bad"
+    if failure == "copy":
+        monkeypatch.setattr(db_sync, "_upload", lambda c, data: None)
+    if failure == "nonempty_disk":
+        snapshot_with_row(tmp_path / "working.db")
+    original = dict(upgrade)
+    with pytest.raises(db_sync._SyncError):
+        with TestClient(main.app):
+            pytest.fail("unsafe startup")
+    db_sync.schedule_sync(tmp_path / "working.db")
+    assert db_sync.flush_sync() and upgrade == original
+
+
+def test_upgrade_blocks_stale_write_and_retry_after_timeout(upgrade, tmp_path, monkeypatch):
+    with TestClient(main.app, headers={"X-Wx-Openid": "owner"}) as client:
+        with monkeypatch.context() as patch:
+            def offline(c):
+                raise TimeoutError
+            patch.setattr(db_sync, "_download", offline)
+            assert client.put("/api/v1/preferences", json={"default_servings": 4}).status_code == 503
+        upgrade[PATH] = b"updated by the previous version"
+        assert client.put("/api/v1/preferences", json={"default_servings": 4}).status_code == 503
+        assert client.get("/health").status_code == 503
+        assert not db_sync.get_sync_status()["pending"]
+    assert upgrade[PATH] == b"updated by the previous version"
