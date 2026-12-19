@@ -157,7 +157,7 @@ from app.schemas import (
     TopCookedDish,
     UserPreferences,
 )
-from app.photo_vision import analyze_food_photo
+from app.photo_vision import analyze_food_photo, preview_recipe
 from app.store import (
     CustomRecipePermissionError, FridgeItemValidationError, MenuConflictError, MenuError, MenuNotFoundError,
     MenuPermissionError, MenuSnapshot, MenuValidationError, Store,
@@ -1271,6 +1271,20 @@ def collab_media_get(request: Request, media_id: str) -> dict:
     return media
 
 
+@app.post("/api/v1/collab/analyze-photo/recipe-preview", tags=["Collaborative Menus"])
+async def collab_recipe_preview(request: Request) -> dict:
+    """仅识别用户主动提交的缩略图，不写入菜单、照片库或外部服务。"""
+    payload = await _read_collab_photo_payload(request)
+    encoded = payload.get("data_base64") if isinstance(payload, dict) else None
+    if not isinstance(encoded, str) or len(encoded) > 76000:
+        raise HTTPException(status_code=422, detail="请提供压缩的菜品缩略图。")
+    try:
+        data = decode_collab_image(payload.get("mime"), encoded)
+        return await run_in_threadpool(preview_recipe, data)
+    except ValueError as error:
+        raise HTTPException(status_code=422, detail=str(error)) from error
+
+
 @app.post("/api/v1/collab/analyze-photo", tags=["Collaborative Menus"])
 async def collab_analyze_photo(request: Request) -> dict:
     payload = await _read_collab_photo_payload(request)
@@ -1288,7 +1302,9 @@ async def collab_analyze_photo(request: Request) -> dict:
             raise HTTPException(status_code=404, detail="找不到这张图片。")
     try:
         data = decode_collab_image(source.get("mime"), source.get("data_base64"))
-        return await run_in_threadpool(analyze_food_photo, data, mode=mode, text=note)
+        # Collaboration photos stay in this service even if an unrelated
+        # feature has configured a general-purpose external provider.
+        return await run_in_threadpool(analyze_food_photo, data, mode=mode, text=note, allow_external=False)
     except ValueError as error:
         raise HTTPException(status_code=422, detail=str(error)) from error
 

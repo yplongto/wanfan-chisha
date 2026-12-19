@@ -166,7 +166,7 @@ function match(pixels, dish = false) {
   if (dish) {
     if (hit.score < .94) return null
     const exact = hit.score >= .989 && hit.alignment >= .97 && hit.margin > .006
-    if (!exact && hit.margin < .03) return null
+    if (!exact && (hit.margin < .03 || hit.alignment < .88)) return null
     // Similar dishes share ingredients. Check a tighter view before suggesting a title.
     if (!exact && hit.margin < .07) {
       const crop = descriptor(pixels, true, .75)

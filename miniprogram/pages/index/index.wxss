@@ -619,6 +619,7 @@
 .subject-name { max-width: 100%; overflow-wrap: break-word; font: 700 44rpx/1.2 var(--display-font); }
 .subject-kind,.scan-pick { font-size: 24rpx; padding: 6rpx 16rpx; border-radius: 40rpx; color: var(--green); background: var(--sage); }
 .subject-tip { margin-top: 12rpx; color: #725846; font-size: 27rpx; line-height: 1.6; }
+.subject-uncertain { color: #995020; font-weight: 600; }
 .subject-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 6rpx 20rpx; margin-top: 14rpx; }
 .subject-actions .scan-small { padding: 14rpx 0; text-decoration: underline; }
 .scan-pick { padding: 15rpx 18rpx; }

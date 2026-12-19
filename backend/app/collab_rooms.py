@@ -959,6 +959,8 @@ def _completed_media_upload(db: sqlite3.Connection, upload: tuple[str, str], mod
         analysis = json.loads(row[5])
         if analysis["mode"] == mode:
             result.update(engine=analysis["engine"], ingredients=analysis["ingredients"])
+            if "subject" in analysis:
+                result["subject"] = analysis["subject"]
     return result
 
 

@@ -10,7 +10,8 @@ import os
 import re
 import sys
 import threading
-from collections.abc import Iterable
+import zlib
+from collections.abc import Callable, Iterable
 from functools import lru_cache
 from io import BytesIO
 from pathlib import Path
@@ -21,7 +22,7 @@ import httpx
 import numpy as np
 from PIL import Image, ImageDraw, ImageFilter, ImageOps
 
-from app import dish_vision, fast_grocery
+from app import dish_vision, fast_grocery, recipe_subject
 from app.collector import _parse_ingredient
 from app.fast_matte import fast_matte
 from app.photo_matte import closeup_mask, refine_mask, restore_package
@@ -34,6 +35,8 @@ _LOG = logging.getLogger(__name__)
 _MODEL_LOCK = threading.RLock()
 _U2NET_SESSION = None
 _U2NET_PATH: Path | None = None
+_MOBILECLIP_SESSION = None
+_MOBILECLIP_PATH: Path | None = None
 # The slim Linux image uses glibc. Return free inference buffers between models on small workers.
 _MALLOC_TRIM = getattr(ctypes.CDLL(None), "malloc_trim", None) if sys.platform == "linux" else None
 _EMBEDDINGS_PATH = Path(__file__).resolve().parent / "data" / "ingredient_embeddings.npz"
@@ -179,7 +182,12 @@ def _session_options():
     import onnxruntime as ort
 
     options = ort.SessionOptions()
-    options.intra_op_num_threads = 1
+    # Keep small Linux workers single-threaded by default. Only parallelize
+    # within one operator, and let idle threads sleep between photos.
+    threads = os.getenv("VISION_CPU_THREADS", "3" if sys.platform == "darwin" else "1")
+    options.intra_op_num_threads = min(int(threads), os.cpu_count() or 1) if threads in {"1", "2", "3", "4"} else 1
+    if options.intra_op_num_threads > 1:
+        options.add_session_config_entry("session.intra_op.allow_spinning", "0")
     options.inter_op_num_threads = 1
     options.execution_mode = ort.ExecutionMode.ORT_SEQUENTIAL
     options.enable_mem_pattern = False
@@ -187,27 +195,54 @@ def _session_options():
     return options
 
 
-def _run_model(path: Path, inputs: Iterable[np.ndarray]) -> list[np.ndarray]:
-    global _U2NET_PATH, _U2NET_SESSION
+def _run_model(path: Path, inputs: Iterable[np.ndarray], *,
+               enough: Callable[[np.ndarray], bool] | None = None) -> list[np.ndarray]:
+    global _U2NET_PATH, _U2NET_SESSION, _MOBILECLIP_PATH, _MOBILECLIP_SESSION
     import onnxruntime as ort
 
     with _MODEL_LOCK:
-        cache = path.name == "u2netp.onnx"
-        if cache and path != _U2NET_PATH:
+        u2net = path.name in ("u2netp.onnx", "u2netp_recipe_256.onnx")
+        optimized = path.name == "mobileclip2_s0_dishes_optimized.onnx"
+        detailed = optimized or path.name == "mobileclip2_s0_dishes.onnx"
+        mobileclip = detailed or path.name == "mobileclip2_s0_vision.onnx"
+        # A resident MobileCLIP session can overlap OCR and U2Net. Opt in
+        # only on workers with sufficient memory. Never retain photo tensors.
+        keep_clip = mobileclip and os.getenv("VISION_CACHE_MOBILECLIP") == "1"
+        if u2net and path != _U2NET_PATH:
             _U2NET_SESSION = _U2NET_PATH = None
-        session = _U2NET_SESSION if cache else None
+        if mobileclip and (not keep_clip or path != _MOBILECLIP_PATH):
+            _MOBILECLIP_SESSION = _MOBILECLIP_PATH = None
+        session = _U2NET_SESSION if u2net else None
+        if keep_clip:
+            session = _MOBILECLIP_SESSION
         if session is None:
-            session = ort.InferenceSession(str(path), sess_options=_session_options(), providers=["CPUExecutionProvider"])
-            if cache:
+            options = _session_options()
+            if optimized:
+                options.graph_optimization_level = ort.GraphOptimizationLevel.ORT_DISABLE_ALL
+            session = ort.InferenceSession(str(path), sess_options=options, providers=["CPUExecutionProvider"])
+            if u2net:
                 _U2NET_SESSION, _U2NET_PATH = session, path
         try:
             input_name = session.get_inputs()[0].name
-            output_name = session.get_outputs()[0].name
-            return [session.run([output_name], {input_name: value})[0] for value in inputs]
+            output_name = "dish_features" if detailed else session.get_outputs()[0].name
+            outputs = []
+            for value in inputs:
+                outputs.append(session.run([output_name], {input_name: value})[0])
+                if enough is not None and len(outputs) == 1 and enough(outputs[0]):
+                    break
+            if keep_clip:
+                _MOBILECLIP_SESSION, _MOBILECLIP_PATH = session, path
+            return outputs
+        except Exception:
+            if keep_clip:
+                _MOBILECLIP_SESSION = _MOBILECLIP_PATH = None
+            raise
         finally:
-            if not cache:
+            if not (u2net or keep_clip):
                 del session
-                gc.collect()
+                # The recipe graph is released by reference counting. Collect
+                # young cycles here and leave full-heap scans to Python.
+                gc.collect(0 if detailed else 2)
             if _MALLOC_TRIM is not None:
                 _MALLOC_TRIM(ctypes.c_size_t(0))
 
@@ -229,7 +264,8 @@ def _read_image(image_bytes: bytes) -> Image.Image:
 
 
 def _model_mask(rgb: Image.Image, path: Path) -> Image.Image | None:
-    pixels = np.asarray(rgb.resize((320, 320), Image.Resampling.BILINEAR), dtype=np.float32)
+    side = 256 if path.name == "u2netp_recipe_256.onnx" else 320
+    pixels = np.asarray(rgb.resize((side, side), Image.Resampling.BILINEAR), dtype=np.float32)
     pixels /= 255.0
     pixels -= np.array([0.485, 0.456, 0.406], dtype=np.float32)
     pixels /= np.array([0.229, 0.224, 0.225], dtype=np.float32)
@@ -278,14 +314,13 @@ def _cutout_canvas(image: Image.Image, size: int) -> Image.Image:
     width, height = (max(1, round(length * scale)) for length in image.size)
     canvas = Image.new("RGBA", (size, size))
     canvas.paste(image.resize((width, height), Image.Resampling.LANCZOS), ((size - width) // 2, (size - height) // 2))
-    pixels = np.array(canvas)
-    pixels[pixels[..., 3] == 0] = 0
-    return Image.fromarray(pixels)
+    canvas.paste((0, 0, 0, 0), mask=canvas.getchannel("A").point([255] + [0] * 255))
+    return canvas
 
 
-def _png_bytes(image: Image.Image) -> bytes:
+def _png_bytes(image: Image.Image, *, strategy: int = -1) -> bytes:
     with BytesIO() as buffer:
-        image.save(buffer, format="PNG", compress_level=3)
+        image.save(buffer, format="PNG", compress_level=3, compress_type=strategy)
         return buffer.getvalue()
 
 
@@ -310,9 +345,14 @@ def _encode_fast_cutout(rgb: Image.Image, mask: Image.Image) -> tuple[bytes, boo
     if density > .69:
         # Keep the full alpha channel; reserve the palette path for noise.
         lut = [round(round(z * 127 / 255) * 255 / 127) for z in range(256)]
-        png = _png_bytes(canvas.point(lut * 3 + list(range(256))))
+        encoded = canvas.point(lut * 3 + list(range(256)))
     else:
-        png = _png_bytes(canvas)
+        encoded = canvas
+    # Transparent runs and repeated colors compress cheaply. Retry the
+    # original lossless encoder before considering any reduction in quality.
+    png = _png_bytes(encoded, strategy=zlib.Z_RLE)
+    if len(png) > _MAX_CUTOUT_PNG_BYTES:
+        png = _png_bytes(encoded)
     if len(png) <= _MAX_CUTOUT_PNG_BYTES:
         return png, True, canvas
     return _compact_cutout(canvas, True)
@@ -324,7 +364,28 @@ def remove_background_to_png(image_bytes: bytes) -> tuple[bytes, bool]:
         return png, cutout
 
 
-def _cutout_png(image: Image.Image, *, allow_fast: bool = False, familiar: bool = False) -> tuple[bytes, bool, Image.Image]:
+def _recipe_mask(rgb: Image.Image, base: Path) -> Image.Image | None:
+    smaller = base.with_name("u2netp_recipe_256.onnx")
+    if not smaller.is_file():
+        return None
+    try:
+        alpha = _model_mask(rgb, smaller)
+        if alpha is not None:
+            # A plated dish should have a substantial interior. Retry the
+            # full graph on clipped, tiny, off-center or diffuse masks.
+            pixels = np.asarray(alpha)
+            height, width = pixels.shape
+            core = pixels[height // 3:2 * height // 3, width // 3:2 * width // 3]
+            if (.12 <= np.mean(pixels > 128) <= .90 and np.mean(core > 192) >= .65
+                    and np.mean((pixels > 32) & (pixels < 224)) < .14):
+                return alpha
+    except Exception as error:
+        _LOG.warning("Recipe matte unavailable (%s)", type(error).__name__)
+    return None
+
+
+def _cutout_png(image: Image.Image, *, allow_fast: bool = False, familiar: bool = False,
+                plated: bool = False) -> tuple[bytes, bool, Image.Image]:
     rgb = image if image.mode == "RGB" else image.convert("RGB")
     alpha = image.getchannel("A") if image.mode == "RGBA" else None
     if alpha is None or alpha.getextrema() == (255, 255):
@@ -340,7 +401,10 @@ def _cutout_png(image: Image.Image, *, allow_fast: bool = False, familiar: bool 
                 _LOG.warning("Fast matte unavailable (%s)", type(error).__name__)
         if (path := _find_model("u2netp.onnx")) is not None:
             try:
-                alpha = _model_mask(rgb, path)
+                if plated:
+                    alpha = _recipe_mask(rgb, path)
+                if alpha is None:
+                    alpha = _model_mask(rgb, path)
             except Exception as error:
                 _LOG.warning("U2Net photo processing failed (%s)", type(error).__name__)
         if alpha is None or not _usable_mask(alpha):
@@ -469,7 +533,10 @@ def _ocr_extract_lines(rgb: Image.Image) -> list[tuple[str, float]]:
 
 @lru_cache(maxsize=1)
 def _ocr_catalog() -> tuple[dict[str, str], dict[str, str], list[str]]:
-    names, units, _ = _ingredient_embeddings()
+    try:
+        names, units, _ = _ingredient_embeddings()
+    except (OSError, ValueError, KeyError):
+        names, units = [], []
     units_by_name = {**dict(zip(names, units)), **_CONTAINER_UNITS, **_OCR_EXTRA_PRODUCTS}
     names_by_keyword = {**{name: name for name in units_by_name}, **_OCR_ALIAS_NAMES}
     keywords = sorted((key for key in names_by_keyword if len(key) >= 2), key=len, reverse=True)
@@ -629,16 +696,56 @@ def _grocery_match(views: np.ndarray) -> PhotoIngredient | None:
 
 
 def _mobileclip_ingredients(rgb: Image.Image, path: Path, *, single_subject: bool = False) -> list[PhotoIngredient]:
-    names, units, embeddings = _ingredient_embeddings()
-    features = np.concatenate(_run_model(path, _vision_inputs(rgb, single_subject=single_subject)), axis=0)
-    norms = np.linalg.norm(features, axis=1, keepdims=True)
-    if not np.isfinite(norms).all() or (norms == 0).any():
-        raise ValueError("Invalid MobileCLIP embeddings")
-    normalized = features / norms
+    normalized = _visual_features(rgb, path, single_subject=single_subject)
+    return _rank_ingredients(normalized, single_subject=single_subject)
+
+
+def _visual_features(rgb: Image.Image, path: Path, *, single_subject: bool, recipe: bool = False,
+                     preview: bool = False) -> np.ndarray:
+    def encode(source: Path, *, extended: bool = False) -> np.ndarray:
+        inputs = _vision_inputs(rgb, single_subject=single_subject)
+        if recipe:
+            enough = (lambda x: recipe_subject.clear_dish(x, preview=True)) if preview else recipe_subject.clear_dish
+            outputs = _run_model(source, inputs, enough=enough)
+        else:
+            outputs = _run_model(source, inputs)
+        features = np.concatenate(outputs, axis=0)
+        if features.ndim != 2 or (extended and features.shape[1] != 3072) or not np.isfinite(features).all():
+            raise ValueError("Invalid MobileCLIP features")
+        embedding = features[:, :512] if extended else features
+        norms = np.linalg.norm(embedding, axis=1, keepdims=True)
+        if not np.isfinite(norms).all() or (norms == 0).any():
+            raise ValueError("Invalid MobileCLIP embeddings")
+        embedding /= norms
+        return features
+
+    if not recipe:
+        return encode(path)
+    for filename in ("mobileclip2_s0_dishes_optimized.onnx", "mobileclip2_s0_dishes.onnx"):
+        detailed = path.with_name(filename)
+        if not detailed.is_file():
+            continue
+        try:
+            return encode(detailed, extended=True)
+        except Exception as error:
+            # A failed run may have consumed either crop. Recreate the
+            # generator so the original encoder sees the whole photo first.
+            _LOG.warning("Extended encoder unavailable (%s)", type(error).__name__)
+    return encode(path)
+
+
+def _pantry_scores(normalized: np.ndarray) -> np.ndarray:
+    names, _, embeddings = _ingredient_embeddings()
+    scores = np.einsum("ij,kj->ik", normalized, embeddings)
+    scores -= np.array([_VISUAL_PRIOR_PENALTY.get(name, 0.0) for name in names], dtype=np.float32)
+    return scores
+
+
+def _rank_ingredients(normalized: np.ndarray, *, single_subject: bool) -> list[PhotoIngredient]:
+    names, units, _ = _ingredient_embeddings()
     if single_subject and (match := _grocery_match(normalized)):
         return [match]
-    scores = normalized @ embeddings.T
-    scores -= np.array([_VISUAL_PRIOR_PENALTY.get(name, 0.0) for name in names], dtype=np.float32)
+    scores = _pantry_scores(normalized)
     full, peaks = scores[0], scores[1:].max(axis=0)
     if single_subject:
         best_scores = np.maximum(full, peaks)
@@ -830,6 +937,8 @@ def _local_analysis(image: Image.Image, recognized: list[PhotoIngredient], *, mo
     if recognized:
         return {"ingredients": _merge_ingredients([*recognized, *typed], mode=mode), "engine": "ocr"}
     rgb = _on_white(image)
+    if mode == "recipe" and not _has_detail(rgb):
+        return {"engine": "fallback", "ingredients": typed}
     if (path := _find_model("mobileclip2_s0_vision.onnx")) is not None:
         try:
             # The detector and reader are no longer needed. Avoid overlapping
@@ -890,19 +999,21 @@ def _dish_suggestion(image: Image.Image, text: str) -> dict | None:
         rgb = _subject_rgb(image)
         if rgb is None:
             return None
-        names = dish_vision.recognize(rgb, sticker=image.mode == "RGBA")
+        match = dish_vision.recognize(rgb, sticker=image.mode == "RGBA")
     except (OSError, ValueError, KeyError, IndexError) as error:
         _LOG.warning("Dish catalog unavailable (%s)", type(error).__name__)
         return None
-    if names is None:
+    if match is None:
         return None
+    title, names = match
     typed = _text_ingredients(text, mode="recipe") if text else []
     # These are suggested ingredients of a visually similar recipe. Neither
     # record its amounts nor assign a probability to an individual ingredient.
     items: list[PhotoIngredient] = [
         {"name": name, "amount": None, "unit": "", "confidence": 0.0} for name in names
     ]
-    return {"engine": "dish", "ingredients": _merge_ingredients([*typed, *items], mode="recipe")}
+    return {"engine": "dish", "ingredients": _merge_ingredients([*typed, *items], mode="recipe"),
+            "subject": {"name": title, "source": "dish", "kind": "食物", "items": names}}
 
 
 def _matched_analysis(match: fast_grocery.Match, text: str) -> dict:
@@ -934,36 +1045,108 @@ def _may_have_label(image: Image.Image) -> bool:
         return True
 
 
+def _has_detail(rgb: Image.Image) -> bool:
+    gray = np.asarray(rgb.resize((48, 48)).convert("L"), dtype=np.int16)
+    return np.count_nonzero(np.abs(np.diff(gray)) > 8) >= 12
+
+
+def _recipe_analysis(image: Image.Image, text: str, *, preview: bool = False) -> dict:
+    """Only use local models here. This path also runs during a cover upload."""
+    typed = _text_ingredients(text, mode="recipe") if text else []
+    rgb = _subject_rgb(image)
+    if rgb is None:
+        return {"engine": "fallback", "ingredients": typed}
+    match = _fast_subject(image)
+    path = _find_model("mobileclip2_s0_vision.onnx")
+    views = None
+    block_guesses = False
+    if not match and path and min(rgb.size) >= 64 and _has_detail(rgb):
+        try:
+            if _MALLOC_TRIM is not None:
+                _package_reader.cache_clear()
+                _MALLOC_TRIM(ctypes.c_size_t(0))
+            views = _visual_features(rgb, path, single_subject=True, recipe=True, preview=preview)
+            pantry = _pantry_scores(views[:, :512])
+            names, units, _ = _ingredient_embeddings()
+            subject, block_guesses = recipe_subject.evaluate(views, pantry, names, _HOUSEHOLD_PRODUCTS, preview=preview)
+            if subject:
+                suggested = []
+                for name in subject.get("items", []):
+                    index = names.index(name) if name in names else None
+                    suggested.append({"name": name, "amount": None, "unit": units[index] if index is not None else "",
+                                      "confidence": round(float(pantry[:, index].max()), 3) if index is not None else 0.0})
+                return {"engine": "mobileclip", "subject": subject,
+                        "ingredients": _merge_ingredients([*typed, *suggested], mode="recipe")}
+        except Exception as error:
+            block_guesses = True
+            _LOG.warning("Recipe subject unavailable (%s)", type(error).__name__)
+    # Only run the full OCR reader for a package or an unresolved subject.
+    recognized = _recognize_package(image)
+    if recognized or match:
+        items = recognized or [_grocery_item(match.name, match.similarity)]
+        result = {"engine": "ocr" if recognized else "grocery",
+                  "ingredients": _merge_ingredients([*items, *typed], mode="recipe")}
+        if len(items) == 1:
+            name = items[0]["name"]
+            kind = _photo_ingredient_kind(name, items[0].get("kind"))
+            result["subject"] = {"name": name, "source": "package", "kind": "食物" if kind == "食材" else kind}
+        return result
+    if block_guesses:
+        return {"engine": "fallback", "ingredients": typed}
+    if views is not None:
+        if len(views) < 2:
+            return {"engine": "mobileclip", "ingredients": typed}
+        # Preserve strong ingredient evidence without promoting an ingredient
+        # list to a dish title. Never infer food from an arbitrary background.
+        ingredients = [row for row in _rank_ingredients(views[:, :512], single_subject=False)
+                       if row["confidence"] >= .255 and row["name"] not in _HOUSEHOLD_PRODUCTS]
+        return {"engine": "mobileclip", "ingredients": _merge_ingredients([*typed, *ingredients], mode="recipe")}
+    return _local_analysis(image, [], mode="recipe", text=text, single_subject=False)
+
+
+def preview_recipe(image_bytes: bytes) -> dict:
+    """Read a single small preview in memory. No cover, storage or remote provider."""
+    with _MODEL_LOCK:
+        image = _read_image(image_bytes)
+        return _dish_suggestion(image, "") or _recipe_analysis(image, "", preview=True)
+
+
 def cutout_and_analyze_photo(image_bytes: bytes, *, mode: str, text: str = "") -> tuple[bytes, bool, dict]:
     with _MODEL_LOCK:
         image = _read_image(image_bytes)
         text = text[:2000].strip()
-        dish = _dish_suggestion(image, text) if mode == "recipe" else None
-        if mode == "fridge":
-            match, recognized = _fridge_evidence(image)
-        else:
-            match, recognized = None, [] if dish else _recognize_package(image)
+        if mode == "recipe":
+            # _cutout_png can mutate the RGB image. Rank the original first.
+            try:
+                analysis = _dish_suggestion(image, text) or _recipe_analysis(image, text)
+            except Exception as error:
+                _LOG.warning("Recipe analysis failed (%s)", type(error).__name__)
+                analysis = {}
+            subject = analysis.get("subject") or {}
+            plated = subject.get("kind") == "食物" and subject.get("source") in ("dish", "semantic")
+            png, cutout, _ = _cutout_png(image, allow_fast=True, familiar=analysis.get("engine") == "grocery",
+                                          plated=plated)
+            return png, cutout, analysis
+        match, recognized = _fridge_evidence(image)
         # A sticker may be more salient than the peppers underneath.
         # Cross-check ambiguous OCR against the whole photo, before masking.
         original = None
         if len(recognized) == 1 and recognized[0]["name"] == "小米":
             original = ImageOps.pad(_on_white(image), (512, 512), color="white")
-        png, cutout, canvas = _cutout_png(image, allow_fast=mode == "fridge", familiar=bool(match))
+        png, cutout, canvas = _cutout_png(image, allow_fast=True, familiar=bool(match))
         del image
         try:
-            if dish:
-                analysis = dish
-            elif match and not recognized:
+            if match and not recognized:
                 analysis = _matched_analysis(match, text)
             else:
-                analysis = _local_analysis(original or canvas, recognized, mode=mode, text=text, single_subject=mode == "fridge")
+                analysis = _local_analysis(original or canvas, recognized, mode=mode, text=text, single_subject=True)
         except Exception as error:
             _LOG.warning("Cutout analysis failed (%s)", type(error).__name__)
             analysis = {}
         return png, cutout, analysis
 
 
-def analyze_food_photo(image_bytes: bytes, *, mode: str = "fridge", text: str = "") -> dict:
+def analyze_food_photo(image_bytes: bytes, *, mode: str = "fridge", text: str = "", allow_external: bool = True) -> dict:
     if mode not in _MODES:
         raise ValueError("识图模式必须为 fridge 或 recipe。")
     text = text[:2000].strip()
@@ -982,12 +1165,14 @@ def analyze_food_photo(image_bytes: bytes, *, mode: str = "fridge", text: str = 
             if suggestion := _dish_suggestion(image, text):
                 return suggestion
     try:
-        if (ingredients := _vision_llm(rgb, mode, text)) is not None:
+        if allow_external and (ingredients := _vision_llm(rgb, mode, text)) is not None:
             return {"ingredients": ingredients, "engine": "vision_llm"}
     except Exception as error:
         _LOG.warning("Vision LLM photo analysis failed (%s)", type(error).__name__)
     with _MODEL_LOCK:
-        if mode == "fridge" and single_subject:
+        if mode == "recipe":
+            return _recipe_analysis(image, text)
+        if single_subject:
             match, recognized = _fridge_evidence(image)
             if match and not recognized:
                 return _matched_analysis(match, text)

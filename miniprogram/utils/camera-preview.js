@@ -14,7 +14,8 @@ const cameraPreview = {
     const existing = d.editorTarget === 'fridge' ? d.fridgePhoto || d.fridgePhotoRef || d.editingFridgeName
       : d.photo || d.photoRef || d.editingDishId
     if (this.captureSelection || existing || d.fridgeBusy || d.saving || d.analyzing) return
-    this.setData({ deviceOnly: event.currentTarget.dataset.method !== 'cloud' })
+    const method = event.currentTarget.dataset.method
+    this.setData({ deviceOnly: method !== 'cloud', previewOnce: method === 'preview' && d.editorTarget !== 'fridge' })
   },
 
   onCameraReady() {
@@ -72,7 +73,7 @@ const cameraPreview = {
     this.switchEditorMode({ currentTarget: { dataset: { mode: 'text' } } })
     if (this.data.editorTarget === 'fridge') {
       this.appendFridgePreset({ currentTarget: { dataset: { food: name } } })
-    } else if (preview.match.source === 'dish') {
+    } else if (preview.match.source === 'dish' || preview.match.stable) {
       this.setData({
         ...(!this.data.draft.title.trim() ? { 'draft.title': name } : {}),
         dishPicks: this.suggestedIngredients(preview.match)

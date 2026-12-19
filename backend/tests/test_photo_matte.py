@@ -156,3 +156,48 @@ def test_restore_package_keeps_peppers_around_a_white_price_label():
     assert restored.getpixel((120, 112)) == 255
     assert restored.getpixel((305, 209)) == 0
     assert restore_package(Image.new("RGB", rgb.size, "red"), label).tobytes() == label.tobytes()
+
+
+@pytest.mark.parametrize("mask_kind", ["plate", "off_center", "diffuse", "tiny", "oversized", "missing", "error"])
+def test_recipe_mask_only_accepts_a_clear_centered_subject(monkeypatch, tmp_path, mask_kind):
+    base = tmp_path / "u2netp.onnx"
+    small = tmp_path / "u2netp_recipe_256.onnx"
+    if mask_kind != "missing":
+        small.touch()
+    calls = []
+
+    def mask(rgb, path):
+        calls.append(path)
+        if path == small and mask_kind == "error":
+            raise RuntimeError("unavailable")
+        alpha = Image.new("L", rgb.size)
+        box = {"off_center": (0, 0, 90, 220), "tiny": (112, 112, 134, 134),
+               "oversized": (0, 0, 255, 255)}.get(mask_kind, (36, 36, 219, 219))
+        if path == base:
+            box = (36, 36, 219, 219)
+        ImageDraw.Draw(alpha).rectangle(box, fill=180 if path == small and mask_kind == "diffuse" else 255)
+        return alpha
+
+    monkeypatch.setattr(photo_vision, "_find_model", lambda _: base)
+    monkeypatch.setattr(photo_vision, "_model_mask", mask)
+    photo = Image.new("RGB", (256, 256), "red")
+    png, cut, _ = photo_vision._cutout_png(photo, plated=True)
+    assert calls == ([small] if mask_kind == "plate" else [base] if mask_kind == "missing" else [small, base])
+    assert cut and len(png) <= 220 * 1024
+    calls.clear()
+    photo_vision._cutout_png(Image.new("RGB", (256, 256), "red"))
+    assert calls == [base]
+
+
+def test_recipe_mask_uses_256_input_and_restores_source_dimensions(monkeypatch):
+    def model(path, inputs):
+        assert inputs[0].shape == (1, 3, 256, 256)
+        out = np.zeros((1, 1, 256, 256), dtype=np.float32)
+        out[0, 0, 48:208, 48:208] = 1
+        return [out]
+
+    monkeypatch.setattr(photo_vision, "_run_model", model)
+    image = Image.new("RGB", (413, 257))
+    result = photo_vision._model_mask(image, Path("u2netp_recipe_256.onnx"))
+    assert result.size == image.size
+    assert result.getpixel((205, 130)) > 241 and result.getpixel((0, 0)) == 0

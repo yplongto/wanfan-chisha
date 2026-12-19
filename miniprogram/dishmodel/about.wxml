@@ -1,0 +1,6 @@
+<view style="padding:40rpx;line-height:1.8">
+  <view>本机识菜</view>
+  <view>本机识别只分析设备上的照片。菜名是外观相似的候选，点选后可以修改。汤底、调味、过敏原和用量需要自行核对。</view>
+  <view>拍摄时尽量只拍一道菜，保留盘子边缘，避开反光和遮挡。</view>
+  <navigator url="/vision/about" style="margin-top:32rpx;color:#256446">查看照片处理方式和模型说明 ›</navigator>
+</view>

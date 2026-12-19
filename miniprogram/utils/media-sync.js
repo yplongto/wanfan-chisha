@@ -204,7 +204,7 @@ async function cachePhoto(ref, data, mime, cutout = false) {
   return path
 }
 
-async function encodeJpeg(src, keepSmaller) {
+async function encodeJpeg(src, keepSmaller, sizes = [[800, 0.78], [640, 0.68]]) {
   const canvas = wx.createOffscreenCanvas({ type: '2d' })
   const image = canvas.createImage()
   await new Promise((resolve, reject) => {
@@ -213,7 +213,7 @@ async function encodeJpeg(src, keepSmaller) {
     image.onerror = error => { clearTimeout(timer); reject(error) }
     image.src = src
   })
-  for (const [width, quality] of [[800, 0.78], [640, 0.68]]) {
+  for (const [width, quality] of sizes) {
     const scale = Math.min(1, width / Math.max(image.width, image.height))
     canvas.width = Math.max(1, Math.round(image.width * scale))
     canvas.height = Math.max(1, Math.round(image.height * scale))
@@ -222,6 +222,19 @@ async function encodeJpeg(src, keepSmaller) {
       if (keepSmaller(canvas.toDataURL('image/jpeg', quality).split(',')[1])) break
     } catch (_) {}
   }
+}
+
+// Only the user-initiated preview may use this path. Never fall back to
+// uploading the original or to the persistent cover endpoint.
+async function previewRecipe(path, current) {
+  let thumbnail
+  await encodeJpeg(path, data => {
+    if (data && data.length <= singleLimit && detectMime(data) === 'image/jpeg') thumbnail = data
+    return !!thumbnail
+  }, [[384, .76], [320, .65]])
+  if (!current()) return
+  if (!thumbnail) throw Error('无法生成缩略图')
+  return api.previewRecipe({ mime: 'image/jpeg', data_base64: thumbnail })
 }
 
 // Late platform callbacks must not delay a save or leave a compressed copy.
@@ -301,11 +314,12 @@ async function uploadPhoto(photo, maxSize, deadline, { removeBg = true, current,
     }
     result = await sendChunk(last)
   }
-  const { ref, mime: outMime, data_base64: outData, cutout, engine, ingredients, single_subject } = result || {}
+  const { ref, mime: outMime, data_base64: outData, cutout, engine, ingredients, single_subject, subject } = result || {}
   if (!isMediaRef(ref) || !isUserMediaRef(ref)) throw new Error('服务未返回有效的照片引用。')
   if (typeof cutout === 'boolean') onCutout?.(cutout)
-  if (engine || Array.isArray(ingredients)) {
-    onAnalysis?.({ engine, ingredients, ...(typeof single_subject === 'boolean' ? { single_subject } : {}) })
+  if (engine || Array.isArray(ingredients) || (analyzeMode === 'recipe' && subject)) {
+    onAnalysis?.({ engine, ingredients, ...(typeof single_subject === 'boolean' ? { single_subject } : {}),
+      ...(analyzeMode === 'recipe' && subject ? { subject } : {}) })
   }
   // When only an ID is returned, fetch its cutout instead of caching the source JPEG.
   if ((outData || !removeBg) && !pending.has(ref) && !getCachedPath(ref)) {
@@ -384,4 +398,4 @@ function hydratePhotoItems(items, onResolved) {
   return result
 }
 
-module.exports = { isMediaRef, isDefaultIconRef, isUserMediaRef, matchIngredientMediaRef, getCachedPath, preparePhotoForSync, savePhoto, resolveMediaRef, hydratePhotoItems, removeTempFile, evictMediaCache, pruneMediaCache }
+module.exports = { previewRecipe, isMediaRef, isDefaultIconRef, isUserMediaRef, matchIngredientMediaRef, getCachedPath, preparePhotoForSync, savePhoto, resolveMediaRef, hydratePhotoItems, removeTempFile, evictMediaCache, pruneMediaCache }

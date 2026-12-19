@@ -4,6 +4,7 @@ import base64
 import os
 import sys
 import weakref
+import zlib
 from io import BytesIO
 from pathlib import Path
 
@@ -24,8 +25,12 @@ _LOCAL_MODELS = Path(__file__).resolve().parents[1] / "models"
 def disable_external_vision(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("VISION_API_KEY", raising=False)
     monkeypatch.delenv("LLM_API_KEY", raising=False)
+    monkeypatch.delenv("VISION_CACHE_MOBILECLIP", raising=False)
+    monkeypatch.delenv("VISION_CPU_THREADS", raising=False)
     monkeypatch.setattr(photo_vision, "_U2NET_SESSION", None)
     monkeypatch.setattr(photo_vision, "_U2NET_PATH", None)
+    monkeypatch.setattr(photo_vision, "_MOBILECLIP_SESSION", None)
+    monkeypatch.setattr(photo_vision, "_MOBILECLIP_PATH", None)
 
 
 def image_bytes(image: Image.Image, format: str = "PNG", **kwargs) -> bytes:
@@ -116,6 +121,28 @@ def test_cutout_prefers_truecolor_and_bounds_png_size(subject_height: int, side:
         assert result[side // 2, side // 2, 3] == 255
         if mode == "RGBA":
             assert len(np.unique(result[side // 2], axis=0)) > 256
+
+
+@pytest.mark.parametrize("retry", [False, True])
+def test_fast_png_keeps_original_pixels_and_retries_before_compacting(monkeypatch, retry):
+    image = photo_vision._read_image((_ASSETS / "hz0004.jpg").read_bytes())
+    mask = photo_vision.fast_matte(image)
+    assert mask is not None
+    encode = photo_vision._png_bytes
+    attempts = []
+
+    def record(canvas, **kwargs):
+        attempts.append((kwargs.get("strategy"), canvas))
+        if retry and len(attempts) == 1:
+            return bytes(photo_vision._MAX_CUTOUT_PNG_BYTES + 1)
+        return encode(canvas, **kwargs)
+
+    monkeypatch.setattr(photo_vision, "_png_bytes", record)
+    png, applied, _ = photo_vision._encode_fast_cutout(image, mask)
+    assert applied and len(png) <= photo_vision._MAX_CUTOUT_PNG_BYTES
+    assert [strategy for strategy, _ in attempts] == ([zlib.Z_RLE, None] if retry else [zlib.Z_RLE])
+    with Image.open(BytesIO(png)) as result:
+        assert result.mode == "RGBA" and result.tobytes() == attempts[0][1].tobytes()
 
 
 @pytest.fixture(scope="module")
@@ -387,7 +414,8 @@ def test_mobileclip_prior_only_affects_visual_ranking(monkeypatch: pytest.Monkey
     assert items[0]["name"] == target and items[0]["confidence"] == 0.230
 
 
-def test_only_u2net_session_is_cached_and_reloads_on_path_change(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.fixture
+def model_sessions(monkeypatch):
     import onnxruntime as ort
 
     sessions = []
@@ -404,9 +432,18 @@ def test_only_u2net_session_is_cached_and_reloads_on_path_change(monkeypatch: py
         get_outputs = get_inputs
 
         def run(self, outputs, inputs):
+            if self.fail:
+                raise RuntimeError("inference failed")
             return [inputs["tensor"]]
 
+        fail = False
+
     monkeypatch.setattr(ort, "InferenceSession", Session)
+    return sessions
+
+
+def test_only_u2net_session_is_cached_by_default_and_reloads_on_path_change(model_sessions) -> None:
+    sessions = model_sessions
     first, second = Path("a/u2netp.onnx"), Path("b/u2netp.onnx")
     inputs = [np.ones(1)]
     for path in (first, first, Path("mobileclip2_s0_vision.onnx")):
@@ -415,6 +452,45 @@ def test_only_u2net_session_is_cached_and_reloads_on_path_change(monkeypatch: py
     photo_vision._run_model(second, inputs)
     assert len(sessions) == 3 and sessions[0]() is None and sessions[2]() is photo_vision._U2NET_SESSION
     assert photo_vision._U2NET_PATH == second
+
+
+def test_mobileclip_reuse_is_opt_in_and_releases_inputs_and_failed_sessions(monkeypatch, model_sessions):
+    monkeypatch.setenv("VISION_CACHE_MOBILECLIP", "1")
+    first, second = Path("a/mobileclip2_s0_vision.onnx"), Path("b/mobileclip2_s0_vision.onnx")
+    image = photo_vision._read_image((_ASSETS / "classic_tomato_tofu_soup.jpg").read_bytes())
+    views = list(photo_vision._vision_inputs(image, single_subject=True))
+    full = weakref.ref(views[0])
+    assert photo_vision._run_model(first, views[:1])[0] is views[0]
+    assert photo_vision._run_model(first, views[1:])[0] is views[1]
+    del views
+    assert full() is None and len(model_sessions) == 1
+    photo_vision._run_model(second, [np.ones(1)])
+    assert model_sessions[0]() is None and len(model_sessions) == 2
+    model_sessions[1]().fail = True
+    with pytest.raises(RuntimeError, match="inference failed"):
+        photo_vision._run_model(second, [np.ones(1)])
+    assert photo_vision._MOBILECLIP_SESSION is None
+    photo_vision._run_model(second, [np.ones(1)])
+    monkeypatch.setenv("VISION_CACHE_MOBILECLIP", "0")
+    photo_vision._run_model(second, [np.ones(1)])
+    assert len(model_sessions) == 4 and model_sessions[2]() is model_sessions[3]() is None
+
+
+def test_vision_cpu_threads_preserve_linux_limits_and_bound_overrides(monkeypatch):
+    import onnxruntime as ort
+
+    monkeypatch.setattr(sys, "platform", "linux")
+    monkeypatch.setattr(os, "cpu_count", lambda: 2)
+    options = photo_vision._session_options()
+    assert options.intra_op_num_threads == options.inter_op_num_threads == 1
+    assert options.execution_mode == ort.ExecutionMode.ORT_SEQUENTIAL
+    assert not options.enable_mem_pattern and not options.enable_cpu_mem_arena
+    monkeypatch.setenv("VISION_CPU_THREADS", "4")
+    options = photo_vision._session_options()
+    assert options.intra_op_num_threads == 2 and options.inter_op_num_threads == 1
+    assert options.get_session_config_entry("session.intra_op.allow_spinning") == "0"
+    monkeypatch.setenv("VISION_CPU_THREADS", "999")
+    assert photo_vision._session_options().intra_op_num_threads == 1
 
 
 @pytest.mark.parametrize("package", [True, False])
@@ -552,7 +628,8 @@ def test_real_u2netp_and_mobileclip_models(monkeypatch: pytest.MonkeyPatch, tmp_
     assert "番茄豆腐汤" not in {item["name"] for item in titled["ingredients"]}
     assert photo_vision._U2NET_SESSION is session
     options = photo_vision._session_options()
-    assert options.intra_op_num_threads == options.inter_op_num_threads == 1
+    assert options.intra_op_num_threads == (min(3, os.cpu_count() or 1) if sys.platform == "darwin" else 1)
+    assert options.inter_op_num_threads == 1
     assert options.execution_mode == ort.ExecutionMode.ORT_SEQUENTIAL
     assert not options.enable_mem_pattern and not options.enable_cpu_mem_arena
 
@@ -651,3 +728,406 @@ def test_unknown_dish_prototypes_do_not_break_fallback(monkeypatch):
     result = photo_vision.analyze_food_photo(image_bytes(Image.new("RGB", (140, 140), "white")), mode="recipe", text="鸡蛋")
     assert result["engine"] == "fallback"
     assert result["ingredients"][0]["name"] == "鸡蛋"
+
+
+def test_semantic_subjects_keep_uncertain_choices_separate_and_json_safe(monkeypatch):
+    import json
+    from app import recipe_subject
+
+    names = ["番茄炒蛋", "番茄蛋汤", "猫", "键盘", "背景"]
+    groups = ["菜品", "菜品", "宠物", "生活用品", "忽略"]
+    items = ["番茄 鸡蛋", "番茄 鸡蛋", "", "", ""]
+    monkeypatch.setattr(recipe_subject, "_labels", lambda: (names, groups, items, np.eye(5, dtype=np.float32)))
+
+    def classify(values):
+        views = np.array([values, values], dtype=np.float32)
+        return recipe_subject.classify(views, np.zeros((2, 2)), ["生菜", "食盐"], set())
+
+    assert classify([.28, .18, .10, .15, .10])["items"] == ["番茄", "鸡蛋"]
+    close = classify([.26, .25, .10, .15, .10])
+    assert json.loads(json.dumps(close)) == {
+        "name": "番茄炒蛋", "kind": "食物", "source": "semantic", "tentative": True,
+        "alternatives": ["番茄蛋汤"], "items": [],
+    }
+    assert classify([.11, .11, .32, .10, .09])["kind"] == "宠物"
+    assert classify([.11, .11, .10, .32, .09])["kind"] == "生活用品"
+    assert classify([.11, .11, .10, .12, .16]) is None
+    assert classify([.19, .10, .10, .10, .10]) is None
+    close_views = np.array([[.26, .25, .12, .14, .10], [.25, .26, .10, .16, .13]])
+    tied = recipe_subject.classify(close_views, np.zeros((2, 2)), ["盐", "糖"], set())
+    assert tied["tentative"] and set([tied["name"], *tied["alternatives"]]) == set(names[:2])
+    pantry = np.array([[.30, .295], [.295, .30]])
+    assert recipe_subject.classify(close_views, pantry, ["盐", "糖"], set())["name"] in names[:2]
+    matched = recipe_subject.classify(close_views * .7, pantry, ["酱油", "老抽"], set())
+    assert matched["tentative"] and matched["alternatives"] == ["老抽"]
+
+
+def test_recipe_uses_original_for_semantics_and_never_sends_upload_to_an_external_provider(monkeypatch):
+    import json
+    from app import recipe_subject
+
+    labels, _, _, vectors = recipe_subject._labels()
+    assert vectors.shape == (len(set(labels)), 512)
+    assert np.allclose(np.linalg.norm(vectors, axis=1), 1, atol=.001)
+    calls = []
+    image = Image.new("RGB", (300, 200), "white")
+    ImageDraw.Draw(image).ellipse((60, 40, 240, 160), fill="blue")
+
+    def features(rgb, path, *, single_subject, recipe, preview=False):
+        assert recipe and not preview
+        calls.append((rgb.size, rgb.getpixel((150, 100)), single_subject))
+        return np.stack([vectors[labels.index("猫")]] * 2)
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("confident animal recognition should not invoke OCR or external models")
+
+    monkeypatch.setattr(photo_vision, "_visual_features", features)
+    monkeypatch.setattr(photo_vision, "_fast_subject", lambda _: None)
+    monkeypatch.setattr(photo_vision, "_find_model", lambda _: Path("model"))
+    monkeypatch.setattr(photo_vision, "_recognize_package", unexpected)
+    monkeypatch.setattr(photo_vision, "_vision_llm", unexpected)
+    monkeypatch.setattr(photo_vision, "_cutout_png", lambda *_a, **_k: (b"png", True, Image.new("RGBA", (100, 100))))
+    png, _, result = photo_vision.cutout_and_analyze_photo(image_bytes(image), mode="recipe")
+    assert png == b"png" and calls == [((300, 200), (0, 0, 255), True)]
+    assert json.loads(json.dumps(result))["subject"]["name"] == "猫"
+    assert result["ingredients"] == []
+
+
+def test_recipe_cutout_survives_failed_recognition_and_keeps_known_dish_title(monkeypatch):
+    monkeypatch.setattr(photo_vision, "_cutout_png", lambda im, **kw: (b"png", True, im))
+    monkeypatch.setattr(photo_vision, "_recipe_analysis", lambda *_: (_ for _ in ()).throw(RuntimeError()))
+    sample = (_ASSETS / "hz0004.jpg").read_bytes()
+    _, _, result = photo_vision.cutout_and_analyze_photo(sample, mode="recipe")
+    assert result["subject"]["name"] == "农家小炒肉"
+    assert result["subject"]["items"] == ["五花肉", "青椒", "大蒜"]
+    assert photo_vision.cutout_and_analyze_photo(image_bytes(Image.new("RGB", (240, 240))), mode="recipe") == (b"png", True, {})
+
+
+def test_dish_head_respects_non_food_and_out_of_distribution(monkeypatch):
+    from app import recipe_subject
+
+    labels, center, weights, bias = recipe_subject._dish_head()
+    assert len(set(labels)) == len(labels) >= 100
+    assert "麻婆豆腐" in labels and "红烧肉" in labels
+    assert center.shape == (512,) and weights.shape == (len(labels), 512)
+    assert all(np.isfinite(x).all() for x in (center, weights, bias))
+    near = np.eye(1, 512, dtype=np.float32).repeat(2, axis=0)
+    center = near[0] * .5
+    names = ["麻婆豆腐", "红烧肉", "烤鱼"]
+    score = np.array([.59, -.42, -.88], dtype=np.float32)
+    monkeypatch.setattr(recipe_subject, "_dish_head", lambda: (names, center, np.zeros((3, 512)), score))
+    pet = {"name": "猫", "kind": "宠物"}
+    assert recipe_subject._trained(near, pet) is pet
+    assert recipe_subject._trained(-near, None) is None
+    result = recipe_subject._trained(near, None)
+    assert result["name"] == names[0] and result["tentative"] is False
+    score[:] = [-.12, -.14, -.19]
+    result = recipe_subject._trained(near, None)
+    assert result["tentative"] and result["items"] == []
+    assert result["alternatives"] == names[1:]
+
+
+def test_missing_dish_weights_preserve_the_original_text_match(monkeypatch):
+    from app import recipe_subject
+
+    def missing():
+        raise FileNotFoundError()
+
+    monkeypatch.setattr(recipe_subject, "_dish_head", missing)
+    names, _, _, vectors = recipe_subject._labels()
+    x = np.stack([vectors[names.index("番茄炒蛋")]] * 2)
+    result = recipe_subject.classify(x, np.zeros((2, 2)), ["盐", "鸡蛋"], set())
+    assert result["name"] == "番茄炒蛋"
+
+
+def test_recipe_second_view_is_lazy_and_only_skipped_with_evidence(monkeypatch, model_sessions):
+    from app import recipe_subject
+
+    seen = []
+
+    def views():
+        seen.append("full")
+        yield np.ones((1, 512), dtype=np.float32)
+        seen.append("center")
+        yield np.ones((1, 512), dtype=np.float32)
+
+    path = Path("mobileclip2_s0_vision.onnx")
+    assert len(photo_vision._run_model(path, views(), enough=lambda _: True)) == 1
+    assert seen == ["full"]
+    assert len(photo_vision._run_model(path, views(), enough=lambda _: False)) == 2
+    assert seen == ["full", "full", "center"]
+    vector = np.eye(1, 512, dtype=np.float32)
+    center = vector[0] * .6
+    labels = ["面包", "蒸蛋", "红烧肉"]
+    scores = np.array([.9, -.4, -.5])
+    monkeypatch.setattr(recipe_subject, "_dish_head", lambda: (labels, center, np.zeros((3, 512)), scores))
+    monkeypatch.setattr(recipe_subject, "_labels", lambda: (labels, ["菜品"] * 3, [], np.eye(3, 512)))
+    assert recipe_subject.clear_dish(vector)
+    assert not recipe_subject.clear_dish(-vector)
+    scores[1] = .85
+    assert not recipe_subject.clear_dish(vector)
+
+
+def test_excluded_scene_blocks_dish_fallback_but_keeps_ocr(monkeypatch):
+    from app import recipe_subject
+
+    features = np.eye(2, 512, dtype=np.float32)
+    monkeypatch.setattr(recipe_subject, "_labels", lambda: (["包装", "面包"], ["忽略", "菜品"], ["", ""], features))
+    monkeypatch.setattr(recipe_subject, "_trained", lambda *_: pytest.fail("excluded scene reached food head"))
+    monkeypatch.setattr(photo_vision, "_fast_subject", lambda _: None)
+    monkeypatch.setattr(photo_vision, "_find_model", lambda _: Path("model"))
+    monkeypatch.setattr(photo_vision, "_visual_features", lambda *a, **kw: features[:1].repeat(2, axis=0))
+    monkeypatch.setattr(photo_vision, "_rank_ingredients", lambda *a, **kw: pytest.fail("spurious ingredients"))
+    monkeypatch.setattr(photo_vision, "_recognize_package", lambda _: [])
+    im = Image.new("RGB", (120, 140), "white")
+    ImageDraw.Draw(im).rectangle((20, 10, 95, 135), fill="blue")
+    assert photo_vision._recipe_analysis(im, "") == {"engine": "fallback", "ingredients": []}
+    monkeypatch.setattr(photo_vision, "_recognize_package", lambda _: [{"name": "酸奶", "confidence": 1.0}])
+    assert photo_vision._recipe_analysis(im, "")["subject"]["name"] == "酸奶"
+
+
+def test_missing_ingredient_vectors_do_not_break_recipe_preview(monkeypatch):
+    def missing():
+        raise FileNotFoundError()
+
+    monkeypatch.setattr(photo_vision, "_ingredient_embeddings", missing)
+    monkeypatch.setattr(photo_vision, "_fast_subject", lambda _: None)
+    monkeypatch.setattr(photo_vision, "_find_model", lambda _: Path("model"))
+    monkeypatch.setattr(photo_vision, "_recognize_package", lambda _: [])
+    monkeypatch.setattr(photo_vision, "_visual_features", lambda *a, **kw: np.ones((2, 512), np.float32))
+    image = Image.new("RGB", (300, 200), "white")
+    ImageDraw.Draw(image).ellipse((80, 30, 210, 170), fill="red")
+    assert photo_vision.preview_recipe(image_bytes(image)) == {"engine": "fallback", "ingredients": []}
+
+
+def test_trained_dish_components_share_label_order_and_need_no_extra_encoder(monkeypatch):
+    from app import recipe_subject
+
+    head = recipe_subject._dish_head()
+    context = recipe_subject._context_head()
+    assert context and context[0] == head[0]
+    _, mean, hidden, shift, output, intercept = context
+    assert hidden.shape == (512, 512) and output.shape == (len(head[0]), 512)
+    assert all(np.isfinite(x).all() for x in (mean, hidden, shift, output, intercept))
+    views = np.eye(2, 512, dtype=np.float32)
+    scores = recipe_subject._dish_scores(views, head)
+    assert scores.shape == (2, len(head[0])) and np.isfinite(scores).all()
+    monkeypatch.setattr(recipe_subject, "_context_head", lambda: None)
+    pooled = recipe_subject._dish_scores(views, head)
+    assert not np.allclose(scores, pooled)
+    monkeypatch.setattr(recipe_subject, "_context_head", lambda: (context[0][::-1], *context[1:]))
+    assert np.allclose(recipe_subject._dish_scores(views, head), pooled)
+
+
+def test_strong_semantic_conflict_always_requests_a_second_view(monkeypatch):
+    from app import recipe_subject
+
+    labels = ["蒸蛋", "豆腐脑", "蛋挞"]
+    vector = np.eye(1, 512, dtype=np.float32)
+    monkeypatch.setattr(recipe_subject, "_dish_head",
+                        lambda: (labels, vector[0] * .5, np.zeros((3, 512)), np.array([-.7, 1., -.5])))
+    monkeypatch.setattr(recipe_subject, "_labels", lambda: (labels, ["菜品"] * 3, [], np.eye(3, 512)))
+    assert not recipe_subject.clear_dish(vector)
+
+
+def test_extended_recipe_features_preserve_embedding_and_fall_back_if_weights_missing(monkeypatch):
+    from app import dish_detail, recipe_subject
+
+    head = recipe_subject._dish_head()
+    labels = head[0]
+    features = np.random.default_rng(18).normal(size=(2, 3072)).astype(np.float32)
+    original = features.copy()
+    extra = dish_detail.scores(features, labels)
+    assert extra.shape == (2, len(labels)) and np.isfinite(extra).all()
+    assert dish_detail.scores(features, labels[::-1]) is None
+    assert dish_detail.scores(features[:, :512], labels) is None
+    assert not np.allclose(recipe_subject._dish_scores(features, head),
+                           recipe_subject._dish_scores(features[:, :512], head))
+    recipe_subject.clear_dish(features[:1])
+    np.testing.assert_array_equal(features, original)
+    monkeypatch.setattr(dish_detail, "_model", lambda: None)
+    np.testing.assert_allclose(recipe_subject._dish_scores(features, head),
+                               recipe_subject._dish_scores(features[:, :512], head))
+
+
+@pytest.mark.parametrize("fault", ["missing", "runtime", "width", "nan", "zero", "ok"])
+def test_optional_recipe_graph_is_isolated_and_restarts_whole_photo_on_failure(tmp_path, monkeypatch, fault):
+    path = tmp_path / "mobileclip2_s0_vision.onnx"
+    extra = path.with_name("mobileclip2_s0_dishes.onnx")
+    if fault != "missing":
+        extra.touch()
+    calls = []
+
+    def run(graph, inputs, *, enough=None):
+        calls.append(graph)
+        assert len(list(inputs)) == 2
+        if graph == path:
+            return [np.ones((1, 512), np.float32)]
+        assert enough is not None
+        if fault == "runtime":
+            raise RuntimeError("unsupported output")
+        values = np.full((1, 3071 if fault == "width" else 3072), 2., np.float32)
+        if fault == "nan":
+            values[0, -1] = np.nan
+        if fault == "zero":
+            values[0, :512] = 0
+        return [values]
+
+    monkeypatch.setattr(photo_vision, "_run_model", run)
+    photo = Image.new("RGB", (160, 140))
+    features = photo_vision._visual_features(photo, path, single_subject=True, recipe=True)
+    assert calls == ([path] if fault == "missing" else [extra] if fault == "ok" else [extra, path])
+    assert features.shape == (1, 3072 if fault == "ok" else 512)
+    assert np.isclose(np.linalg.norm(features[:, :512]), 1)
+    if fault == "ok":
+        assert (features[:, 512:] == 2).all()
+    calls.clear()
+    assert photo_vision._visual_features(photo, path, single_subject=True).shape == (1, 512)
+    assert calls == [path]
+
+
+def test_recipe_graph_prefers_prebuilt_model_and_can_restart_both_views(monkeypatch, tmp_path):
+    ordinary = tmp_path / "mobileclip2_s0_vision.onnx"
+    extended = tmp_path / "mobileclip2_s0_dishes.onnx"
+    optimized = tmp_path / "mobileclip2_s0_dishes_optimized.onnx"
+    for path in (ordinary, extended, optimized):
+        path.touch()
+    calls = []
+
+    def run(path, inputs, *, enough=None):
+        calls.append(path)
+        assert len(list(inputs)) == 2 and enough is not None
+        if path == optimized:
+            raise RuntimeError("incompatible optimized model")
+        return [np.ones((1, 3072), dtype=np.float32)] * 2
+
+    monkeypatch.setattr(photo_vision, "_run_model", run)
+    features = photo_vision._visual_features(Image.new("RGB", (160, 200)), ordinary,
+                                              single_subject=True, recipe=True)
+    assert calls == [optimized, extended]
+    assert features.shape == (2, 3072)
+    np.testing.assert_allclose(np.linalg.norm(features[:, :512], axis=1), 1, atol=1e-6)
+
+
+def test_replay_examples_do_not_inflate_the_new_class_prior():
+    import runpy
+
+    combine = runpy.run_path(str(_ASSETS.parents[2] / "scripts/build-dish-detail.py"))["combine"]
+    common = {"names": np.array(["面包", "蒸蛋"]), "center": np.zeros(2),
+              "1.weight": np.eye(2), "1.bias": np.zeros(2), "2.weight": np.ones(2), "2.bias": np.zeros(2),
+              "2.running_mean": np.zeros(2), "2.running_var": np.ones(2), "5.weight": np.eye(2)}
+    old = dict(common, **{"5.bias": np.zeros(2)})
+    new = dict(common, **{"5.bias": np.ones(2)})
+    train = [["a", "面包"], ["b", "蒸蛋"]]
+    extra = [["c", "蒸蛋"]]
+    replayed = combine(old, new, train, [*train, *extra])
+    fresh = combine(old, new, train, extra)
+    for key in replayed:
+        np.testing.assert_array_equal(replayed[key], fresh[key])
+    assert replayed["5.weight"].shape == (2, 4)
+    assert 0 < replayed["5.bias"][0] < replayed["5.bias"][1] < 1
+    with pytest.raises(ValueError, match="label changed"):
+        combine(old, new, train, [["a", "蒸蛋"]])
+    with pytest.raises(ValueError, match="duplicate paths"):
+        combine(old, new, train, extra * 2)
+
+
+def test_agreeing_dish_heads_cannot_skip_a_strong_conflicting_semantic_vote(monkeypatch):
+    from app import recipe_subject as subject
+
+    labels = ["番茄蛋花汤", "番茄炒蛋", "凉面"]
+    views = np.eye(1, 512, dtype=np.float32)
+    monkeypatch.setattr(subject, "_dish_head", lambda: (labels, views[0], None, None))
+    monkeypatch.setattr(subject, "_combine", lambda x, _, **kw: (np.tile([-.3, .8, -.9], (len(x), 1)), True))
+    monkeypatch.setattr(subject, "_labels", lambda: (labels, ["菜品"] * 3, ["鸡蛋", "鸡蛋", "面条"], np.eye(3, 512)))
+    assert not subject.clear_dish(views)
+    fallback = {"name": labels[0], "kind": "食物", "items": ["鸡蛋"], "tentative": False}
+    alternative = subject._trained(views.repeat(2, axis=0), fallback)
+    assert alternative["tentative"] and alternative["items"] == []
+    assert labels[0] in alternative["alternatives"]
+
+
+def test_two_dish_views_can_refine_a_broad_name_but_must_leave_it_as_an_alternative(monkeypatch):
+    from app import recipe_subject as subject
+
+    labels = ["炸酱面", "炒面", "意面"]
+    views = np.eye(1, 512, dtype=np.float32)
+    monkeypatch.setattr(subject, "_dish_head", lambda: (labels, views[0], None, None))
+    monkeypatch.setattr(subject, "_combine", lambda x, _, **kw: (np.tile([.18, -.27, -.9], (len(x), 1)), True))
+    words = ["凉面", *labels]
+    vectors = np.zeros((4, 512))
+    vectors[:, 0] = [.285, .27, .23, .22]
+    monkeypatch.setattr(subject, "_labels", lambda: (words, ["菜品"] * 4, [""] * 4, vectors))
+    broad = {"name": "凉面", "kind": "食物", "tentative": False}
+    assert subject._trained(views, broad) is broad
+    two = views.repeat(2, axis=0)
+    result = subject._trained(two, broad)
+    assert result["name"] == "炸酱面" and "凉面" in result["alternatives"]
+    assert result["tentative"] and not result["items"]
+    vectors[0, 0] = .34
+    assert subject._trained(two, broad) is broad
+
+
+def test_conflicting_uncovered_recipe_does_not_supply_unverified_noodles(monkeypatch):
+    from app import recipe_subject as subject
+
+    labels = ["番茄牛腩", "夫妻肺片", "口水鸡"]
+    views = np.eye(1, 512, dtype=np.float32).repeat(2, axis=0)
+    monkeypatch.setattr(subject, "_dish_head", lambda: (labels, views[0], None, None))
+    monkeypatch.setattr(subject, "_combine", lambda x, _, **kw: (np.tile([-.26, -.65, -.9], (len(x), 1)), True))
+    fallback = {"name": "番茄牛肉面", "kind": "食物", "items": ["牛肉", "面条"], "tentative": False}
+    result = subject._trained(views, fallback)
+    assert result["name"] == fallback["name"] and result["tentative"]
+    assert result["items"] == [] and result["alternatives"] == ["番茄牛腩"]
+    assert fallback["items"] == ["牛肉", "面条"] and not fallback["tentative"]
+
+
+def test_thumbnail_and_full_cover_have_separate_dish_calibration(monkeypatch):
+    from app import dish_detail, recipe_subject
+
+    names = recipe_subject._dish_head()[0]
+    full = dish_detail._centers()
+    small = dish_detail._centers(True)
+    assert full[0] == small[0] == names
+    assert not np.array_equal(full[1], small[1])
+    views = np.zeros((2, 3072), dtype=np.float32)
+    views[:, :512] = full[1][:2]
+    before = dish_detail.similarities(views, names)
+    thumb = dish_detail.similarities(views, names, preview=True)
+    np.testing.assert_array_equal(before[1], full[2])
+    np.testing.assert_array_equal(thumb[1], small[2])
+    assert dish_detail.similarities(views, names[::-1], preview=True) is None
+    monkeypatch.setattr(dish_detail, "_centers", lambda preview=False: None if preview else full)
+    recovered = dish_detail.similarities(views, names, preview=True)
+    np.testing.assert_allclose(recovered[0], before[0])
+    assert dish_detail.similarities(views[:, :512], names, preview=True) is None
+
+
+def test_preview_calibration_never_leaks_to_cover_or_fridge(monkeypatch):
+    from app import recipe_subject
+
+    calls = []
+    image = Image.new("RGB", (160, 120), "white")
+    ImageDraw.Draw(image).ellipse((20, 10, 130, 95), fill="blue")
+    photo = image_bytes(image)
+    monkeypatch.setattr(photo_vision, "_find_model", lambda _: Path("test.onnx"))
+    monkeypatch.setattr(photo_vision, "_dish_suggestion", lambda *_: None)
+    monkeypatch.setattr(photo_vision, "_fast_subject", lambda _: None)
+    monkeypatch.setattr(photo_vision, "_cutout_png", lambda *a, **kw: (b"png", True, image))
+    monkeypatch.setattr(recipe_subject, "clear_dish",
+                        lambda features, preview=False: calls.append(("crop", preview)) or True)
+
+    def run(path, inputs, *, enough):
+        views = np.ones((1, 512), dtype=np.float32)
+        assert enough(views)
+        return [views]
+
+    def evaluate(*args, preview=False):
+        calls.append(("vote", preview))
+        return {"name": "炒面", "kind": "食物", "items": []}, False
+
+    monkeypatch.setattr(photo_vision, "_run_model", run)
+    monkeypatch.setattr(recipe_subject, "evaluate", evaluate)
+    assert photo_vision.preview_recipe(photo)["subject"]["name"] == "炒面"
+    assert photo_vision.cutout_and_analyze_photo(photo, mode="recipe")[2]["subject"]["name"] == "炒面"
+    assert calls == [("crop", True), ("vote", True), ("crop", False), ("vote", False)]

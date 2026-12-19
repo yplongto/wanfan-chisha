@@ -2,7 +2,39 @@ const { infer } = require('./mobile')
 const grocery = require('./grocery')
 const live = require('./live')
 const quick = require('./quick')
+const { recall } = require('./recipe-memory')
 const { fruitEvidence } = require('./fruit')
+
+// Share a single load across the viewfinder and shutter. A missed
+// callback or slow network cannot stall object recognition or editing.
+let head, pending
+function loadDishes() {
+  if (head || pending) return
+  let complete
+  pending = new Promise(resolve => { complete = resolve })
+  const request = pending
+  function ready(mod) {
+    if (mod?.rank && mod?.choose) head = mod
+    if (pending === request) pending = null
+    clearTimeout(timeout)
+    complete()
+  }
+  const timeout = setTimeout(ready, 1500)
+  try {
+    const sync = require('../dishmodel/classifier.js', ready, () => ready())
+    if (sync?.rank) ready(sync)
+  } catch (_) { ready() }
+}
+
+async function dishRank(embedding, patches, cancelled) {
+  if (!head && pending) {
+    let timer
+    await Promise.race([pending, new Promise(resolve => { timer = setTimeout(resolve, 65) })])
+    clearTimeout(timer)
+  }
+  if (cancelled?.()) return null
+  try { return head?.rank(embedding, patches) } catch (_) { return null }
+}
 
 const SIZE = 160
 const FRAME = [0, 0, SIZE, SIZE]
@@ -21,23 +53,61 @@ const vessels = [...cups, ...bottles]
 const glasses = [442, 573]
 const drinkware = [...vessels, ...glasses]
 const keyboards = [509, 879]
+const servingDishes = [470, 522, 545, 568, 660, 810, 869, 910, 924]
 const SPACE_BAR = 811
 const JACKFRUIT = 956
 const groups = [
   ['猫', cats, PET], ['狗', Array.from({ length: 118 }, (_, i) => i + 152), PET],
-  ['金鱼', [2], PET], ['鹦鹉', [88, 89, 90, 91], PET], ['兔子', [333], PET],
-  ['仓鼠', [334], PET], ['豚鼠', [339], PET], ['龟', [36, 37, 38], PET],
+  ['鱼', [1, 390, 395, 396, 397, 398], PET], ['鲨鱼', [3, 4, 5], PET],
+  ['鸵鸟', [10], PET], ['秃鹫', [24], PET], ['鳄鱼', [50, 51], PET],
+  ['蜘蛛', [71, 73, 74, 75, 76, 77, 78], PET], ['蝎子', [72], PET],
+  ['孔雀', [85], PET], ['蜂鸟', [95], PET], ['考拉', [106], PET],
+  ['水母', [108], PET], ['蜗牛', [114], PET], ['火烈鸟', [131], PET],
+  ['鹈鹕', [145], PET], ['企鹅', [146], PET], ['鲸鱼', [148, 149], PET],
+  ['豹', [289, 290, 291, 294], PET], ['瓢虫', [302], PET], ['蚂蚁', [311], PET],
+  ['螳螂', [316], PET], ['蜻蜓', [320, 321], PET], ['海星', [328], PET],
+  ['马', [340], PET], ['野猪', [343, 344], PET], ['河马', [345], PET],
+  ['骆驼', [355], PET], ['水獭', [361], PET], ['树懒', [365], PET],
+  ['猩猩', [366, 367, 368], PET], ['小熊猫', [388], PET],
+  ['金鱼', [2], PET], ['热带鱼', [393, 394], PET], ['鹦鹉', [88, 89, 90, 91], PET],
+  ['小鸟', [11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21], PET], ['鹰', [22, 23], PET], ['猫头鹰', [25], PET],
+  ['鸡', [8, 9], PET], ['鸭子', [98, 99], PET], ['鹅', [100], PET], ['天鹅', [101], PET],
+  ['兔子', [331, 332, 333], PET], ['仓鼠', [334], PET], ['松鼠', [336], PET], ['豚鼠', [339], PET],
+  ['龟', [34, 35, 36, 37, 38], PET], ['青蛙', [31, 32, 33], PET], ['蝴蝶', [322, 323, 324, 325, 326, 327], PET],
+  ['狐狸', [278, 279, 280, 281], PET], ['大熊猫', [389], PET], ['大象', [102, 386, 387], PET],
+  ['猪', [342], PET], ['牛', [346, 347], PET], ['绵羊', [349], PET], ['斑马', [341], PET],
+  ['狮子', [292], PET], ['老虎', [293], PET], ['熊', [295, 296, 297, 298], PET], ['蜜蜂', [310], PET],
+  ['猴子', [371, 372, 373, 374, 375, 376, 377, 378, 379, 380, 381, 382, 383], PET],
+  ['蛇', [53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64, 65, 66, 67, 68, 69], PET],
+  ['蜥蜴', [39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49], PET],
   ['杯子', cups], ['瓶罐', bottles], ['酒杯', glasses], ['碗', [660, 810]],
   ['盘子', [924]], ['热水壶', pots],
   ['平底锅', [568]], ['炒锅', [910]], ['炖锅', [522, 545]], ['汤勺', [619]],
   ['锅铲', [814]], ['木勺', [911]], ['漏勺', [829]], ['菜刀', [500]],
   ['微波炉', [652]], ['冰箱', [761]], ['烤面包机', [860]], ['洗碗机', [535]],
+  ['吉他', [403, 547]], ['气球', [418]], ['杠铃', [423]], ['棒球', [430]],
+  ['望远镜', [448]], ['录音机', [483]], ['电锯', [492]], ['教堂', [498]],
+  ['头盔', [519, 561]], ['鼓', [542]], ['哑铃', [544]], ['圆号', [567]],
+  ['垃圾车', [570]], ['加油机', [572]], ['高尔夫球', [575]], ['钢琴', [580]],
+  ['沙漏', [605]], ['打火机', [627]], ['信箱', [638]], ['降落伞', [702]],
+  ['电钻', [741]], ['收音机', [755]], ['橄榄球', [769]], ['红绿灯', [921]],
+  ['咖啡机', [551]], ['炉灶', [828]], ['华夫饼机', [892]], ['大锅', [470]], ['研钵', [667]],
+  ['围裙', [412]], ['抹布', [534]], ['碗碟架', [730]], ['瓶盖', [456]], ['开罐器', [474]], ['开瓶器', [513]],
+  ['纸盒', [479]], ['塑料袋', [729]], ['购物篮', [791]], ['购物车', [792]], ['水桶', [464]], ['扫把', [463]],
   ['秤', [779]], ['托盘', [869]], ['垃圾桶', [413]], ['纸巾', [701, 1000]],
   ['毛巾', [435]], ['枕头', [722]], ['肥皂分配器', [805]], ['吹风机', [590]],
   ['台灯', [847]], ['电风扇', [546]], ['洗衣机', [898]], ['吸尘器', [883]],
   ['花盆', [739]], ['花瓶', [884]], ['背包', [415]], ['雨伞', [880]],
   ['笔', [419, 564]], ['笔盒', [710]], ['尺子', [770]], ['橡皮擦', [768]],
   ['键盘', keyboards], ['鼠标', [674]], ['手机', [488]], ['笔记本电脑', [621, 682]],
+  ['台式电脑', [528]], ['显示器', [665, 783]], ['电视', [852]], ['打印机', [743]], ['电话机', [529]],
+  ['相机', [733, 760]], ['三脚架', [873]], ['音箱', [633]], ['麦克风', [651]], ['电子手表', [532]],
+  ['书桌', [527]], ['书架', [454]], ['衣柜', [895]], ['沙发', [832]], ['椅子', [560, 766]], ['被子', [751]],
+  ['手提包', [749]], ['袜子', [807]], ['凉鞋', [775]], ['香水', [712]], ['口红', [630]], ['药瓶', [721]],
+  ['书', [918, 922]], ['衣服', [475, 611, 835, 842]], ['牛仔裤', [609]],
+  ['篮球', [431]], ['足球', [806]], ['排球', [891]], ['网球', [853]], ['乒乓球', [723]], ['球拍', [753]],
+  ['汽车', [438, 469, 512, 610, 628, 657, 718, 752, 818]], ['摩托车', [666, 671]],
+  ['客车', [655, 780, 875]], ['火车', [467, 548, 821]], ['飞机', [405, 896]],
   ['遥控器', [762]], ['玩具熊', [851]], ['太阳镜', [838]], ['时钟', [410, 531, 893]],
   ['钱包', [894]], ['运动鞋', [771]], ['自行车', [445, 672]],
   ['玉米', [988], FOOD], ['螃蟹', [119, 120, 122], FOOD],
@@ -47,6 +117,7 @@ const groups = [
 ]
 const foods = '鳄梨酱 清汤 火锅 甜点 冰淇淋 冰棍 法棍 贝果 椒盐卷饼 汉堡 热狗 土豆泥 卷心菜 西兰花 花菜 西葫芦 金丝瓜 橡实南瓜 奶油南瓜 黄瓜 洋蓟 彩椒 刺菜蓟 蘑菇 苹果 草莓 橙子 柠檬 无花果 菠萝 香蕉 菠萝蜜 释迦果 石榴'.split(' ')
 foods.forEach((name, i) => groups.push([name, [925 + i], FOOD]))
+const foodIds = groups.filter(([, , kind]) => kind === FOOD).flatMap(([, ids]) => ids)
 
 function alphaBounds(pixels, [x, y, w, h]) {
   const columns = new Uint16Array(SIZE)
@@ -179,10 +250,10 @@ function result(winner, looks) {
   let name = winner.name
   let tip = '可以记录为生活用品，不参与做菜推荐。'
   if (winner.ids === pots) tip = '请核对壶嘴、把手和底座，确认是电热水壶、保温壶、茶壶还是咖啡壶。'
-  if (name === '猫' && looks.coat) name = looks.coat + '猫咪'
+  if (name === '猫' && looks.coat && !looks.recipe) name = looks.coat + '猫咪'
   if (kind === PET) tip = looks.coat === '金色' && winner.name === '猫'
     ? '这身毛泛着暖金色，有点像金渐层。仅凭毛色还不能确定。'
-    : '看起来是小动物，已跳过食材推荐。'
+    : '看起来是动物，已跳过食材推荐。'
   if (kind === FOOD) tip = name === '蘑菇' ? '照片无法判断蘑菇能否食用。' : '这是按外观推测的结果，请按实际食材核对。'
   if (winner.ids === vessels || winner.ids === cups || winner.ids === bottles) {
     tip = name === '疑似保温杯'
@@ -230,7 +301,7 @@ function draw(ctx, image, [x, y, w, h]) {
   return { pixels, frame }
 }
 
-async function inspect(view, grayBackground = false, cancelled) {
+async function inspect(view, grayBackground = false, cancelled, dish = false) {
   const outline = alphaBounds(view.pixels, view.frame)
   if (outline.area < 30) return null
   let input = view.pixels
@@ -242,8 +313,12 @@ async function inspect(view, grayBackground = false, cancelled) {
       input[i + 3] = 255
     }
   }
-  const scores = await infer(input, true, false, cancelled)
-  return scores ? classify(scores, appearance(view.pixels, outline)) : null
+  let embedding, patches
+  const scores = await infer(input, true, false, cancelled, dish ? (vector, cells) => { embedding = vector; patches = cells } : undefined)
+  if (!scores) return null
+  const result = classify(scores, { ...appearance(view.pixels, outline), recipe: dish })
+  if (embedding && !cancelled?.()) result.meal = await dishRank(embedding, patches, cancelled)
+  return result
 }
 
 function square(x, y, side) {
@@ -297,6 +372,45 @@ function crossCheck(first, second) {
   return corroborateCat(first, second)
 }
 
+async function recipePackage(pixels, cancelled) {
+  const box = quick.region(pixels)
+  if (!box || box[3] < box[2] * 1.4) return null
+  const match = await grocery.recognize(pixels, null, null, cancelled).catch(() => null)
+  if (!match || cancelled?.()) return null
+  if (match.source === 'grocery') {
+    const known = quick.catalog(false).some(row => row.name === match.name)
+    if (!known || !match.packageMatch && !(match.score >= .82 && match.margin >= .14)) return null
+  } else if (match.source !== 'package') return null
+  return { ...match, source: 'package', kind: FOOD, tip: '根据包装外观匹配，请核对品名和配料。' }
+}
+
+function mealRivals(winner) {
+  if (!winner) return null
+  const id = winner.ids[0]
+  if (servingDishes.includes(id)) return foodIds
+  // For a plated dish, raw maize, squash or a mushroom can be the
+  // network's nearest ImageNet category even when it is not present.
+  if ([988, 941, 942, 943, 948].includes(id)) return servingDishes
+  return id >= 925 && id <= 936 || id >= 960 && id <= 966 ? servingDishes : null
+}
+
+function recipeResult(first, second, selected) {
+  const winner = selected?.winner
+  if (!winner) return null
+  const rivals = mealRivals(winner)
+  if (rivals || winner.kind === FOOD) {
+    if (!first?.winner || !second?.winner || !sameSubject(first.winner, second.winner)) return null
+    const weaker = Math.min(first.winner.best, second.winner.best)
+    const stronger = Math.max(first.winner.best, second.winner.best)
+    if (weaker < (rivals ? .5 : .38) || stronger < (rivals ? .62 : .5)) return null
+    if (rivals && support(second.scores, rivals).sum >= .10) return null
+    if (rivals && winner.kind === FOOD) {
+      return { ...result(winner, selected.looks), items: [], tentative: true, tip: '仅按外观推测，未确认菜名和主料。' }
+    }
+  }
+  return result(winner, selected.looks)
+}
+
 function indexStock(scope, items, active) {
   if (!scope || !active()) return
   let canvas
@@ -318,6 +432,7 @@ function indexStock(scope, items, active) {
 async function read(path, options) {
   try {
     if (options?.cancelled?.()) return null
+    if (options?.dish && !options.quickOnly) loadDishes()
     const canvas = wx.createOffscreenCanvas({ type: '2d', width: SIZE, height: SIZE })
     const image = canvas.createImage()
     await new Promise((resolve, reject) => {
@@ -333,11 +448,21 @@ async function read(path, options) {
     const outline = alphaBounds(overview.pixels, overview.frame)
     if (outline.area < 30) return null
     if (options?.dish) {
-      const dish = live.reuse(options.preview, overview.pixels) || quick.match(overview.pixels, true)
+      const prior = !options.quickOnly && recall(overview.pixels, options)
+      if (prior) return prior
+      const preview = live.reuse(options.preview, overview.pixels)
+      if (!outline.masked && options.onSticker && head?.sticker) {
+        options.onSticker(() => head.sticker(image, preview?.mask))
+      }
+      if (preview?.source === 'semantic' && preview.stable && !options.quickOnly) return preview
+      const dish = preview || quick.match(overview.pixels, true)
       if (dish?.source === 'dish') return { ...dish, kind: FOOD, tip: '根据相似菜品推荐，请核对菜名和主料。' }
-      if (options.quickOnly) return null
+      if (options.quickOnly || options.cancelled?.()) return null
+      const pack = await recipePackage(overview.pixels, options.cancelled)
+      if (options.cancelled?.()) return null
+      if (pack) return pack
     }
-    if (options?.fridge) {
+    if (options?.fridge && !options.dish) {
       const match = live.reuse(options.preview, overview.pixels, options.onFeatures) ||
         await grocery.recognize(overview.pixels, options.scope, options.onFeatures, options.cancelled).catch(() => null)
       if (match) {
@@ -371,18 +496,30 @@ async function read(path, options) {
       secondary = square(width / 2, height / 2, short * .80)
     }
     if (options?.quickOnly) return null
-    const first = await inspect(primary, false, options?.cancelled)
+    const first = await inspect(primary, false, options?.cancelled, options?.dish)
     if (options?.cancelled?.()) return null
     const confirmed = confirmFruit(fruit, first)
     if (confirmed) return confirmed
     const initial = first && first.winner
-    const confident = initial && (initial.ids === keyboards ? initial.sum >= .60 : initial.best >= .62)
-    if (confident && first.top !== JACKFRUIT && initial.ids !== vessels && initial.ids !== bottles) {
+    const rivals = options?.dish && mealRivals(initial)
+    const meal = first?.meal && head.choose(first.meal)
+    // A plated dish can contain the raw ingredient identified by
+    // ImageNet. Require strong dish evidence before replacing that label.
+    const prepared = meal && initial?.kind === FOOD && !meal.tentative &&
+      (meal.name.includes(initial.name) || meal.items?.includes(initial.name))
+    const protectedObject = initial && !rivals && !prepared && (initial.kind !== FOOD || initial.best >= .62)
+    if (meal && !protectedObject && (!meal.tentative || meal.stable)) return meal
+    const checkMeal = (meal || first?.meal?.affinity >= .56 || (options?.dish && pending)) && !protectedObject
+    if (options?.dish && !checkMeal && !initial && first?.peak < .08) return null
+    if (!checkMeal && rivals && (initial.best < .5 || support(first.scores, rivals).sum >= .10)) return null
+    const clearPet = options?.dish && initial?.kind === PET && initial.ids.includes(first.top) && initial.best >= .18 && initial.sum >= .78
+    const confident = initial && !rivals && (initial.ids === keyboards ? initial.sum >= .60 : initial.best >= .62 || clearPet)
+    if (confident && !checkMeal && first.top !== JACKFRUIT && initial.ids !== vessels && initial.ids !== bottles) {
       return result(initial, first.looks)
     }
     // A tighter crop on gray checks that the white matte did not drive the label.
     if (options?.cancelled?.()) return null
-    const second = await inspect(draw(ctx, image, secondary), outline.masked, options?.cancelled)
+    const second = await inspect(draw(ctx, image, secondary), outline.masked, options?.cancelled, options?.dish)
     if (options?.cancelled?.()) return null
     let selected = crossCheck(first, second)
     // A broad silhouette can be ambiguous between cats and dogs. Use a
@@ -393,9 +530,23 @@ async function read(path, options) {
       const [sx, sy, sw] = secondary
       const box = outline.masked ? square(sx + sw / 2, sy + sw / 2, sw * .93)
         : square(width / 2, height / 2, long * .96)
-      const close = await inspect(draw(ctx, image, box), true, options?.cancelled)
+      const close = await inspect(draw(ctx, image, box), true, options?.cancelled, options?.dish)
       if (options?.cancelled?.()) return null
       if (close?.winner?.ids === cats && close.winner.sum >= .26) selected = close
+    }
+    if (options?.dish) {
+      const object = recipeResult(first, second, selected)
+      if (object && object.kind !== FOOD && !mealRivals(selected.winner)) return object
+      // Disagreement between two distinct animal or object votes is
+      // not evidence that the image contains a meal.
+      if ([first, second].some(view => {
+        const w = view?.winner
+        return w && w.kind !== FOOD && !mealRivals(w) && w.best >= .38
+      })) return object?.kind === FOOD ? null : object
+      const choice = first?.meal ? head.choose(first.meal, second?.meal)
+        : second?.meal && head.choose(second.meal)
+      if (choice && (!object || object.tentative || choice.tentative === false)) return choice
+      return object || null
     }
     if (options?.fridge && selected?.winner?.name === '瓶罐') return null
     return selected ? result(selected.winner, selected.looks) : null
@@ -404,4 +555,7 @@ async function read(path, options) {
   }
 }
 
-module.exports = { read, describe, indexStock, warmup: grocery.warmup, tracking: live.tracking }
+module.exports = { read, describe, indexStock, warmup: grocery.warmup, tracking(scope, update, dish) {
+  if (dish) loadDishes()
+  return live.tracking(scope, update, dish, (f, stop, prior) => head?.preview?.(f, stop, inspect, mealRivals, prior))
+} }

@@ -87,6 +87,78 @@ test('ImageNet + background slots retain food, pet and household categories', ()
   }
 })
 
+test('expanded labels agree with the bundled ImageNet slots including background', () => {
+  const bytes = Buffer.from(require('../miniprogram/vision/weights').bytes, 'base64')
+  const archive = bytes.indexOf('PK\x03\x04')
+  assert.ok(archive > 0)
+  const start = archive + 30 + bytes.readUInt16LE(archive + 26) + bytes.readUInt16LE(archive + 28)
+  const labels = bytes.subarray(start, start + bytes.readUInt32LE(archive + 18)).toString().trim().split('\n')
+  assert.equal(labels.length, 1001)
+  assert.equal(labels[0], 'background')
+  for (const [slot, label, name] of [
+    [8, 'cock', '鸡'], [9, 'hen', '鸡'], [19, 'magpie', '小鸟'], [25, 'great grey owl', '猫头鹰'],
+    [34, 'loggerhead', '龟'], [98, 'drake', '鸭子'], [100, 'goose', '鹅'], [278, 'red fox', '狐狸'],
+    [331, 'wood rabbit', '兔子'], [332, 'hare', '兔子'], [336, 'fox squirrel', '松鼠'],
+    [342, 'hog', '猪'], [347, 'water buffalo', '牛'], [389, 'giant panda', '大熊猫'], [394, 'anemone fish', '热带鱼'],
+    [412, 'apron', '围裙'], [456, 'bottlecap', '瓶盖'], [474, 'can opener', '开罐器'], [513, 'corkscrew', '开瓶器'],
+    [528, 'desktop computer', '台式电脑'], [551, 'espresso maker', '咖啡机'], [633, 'loudspeaker', '音箱'],
+    [665, 'monitor', '显示器'], [721, 'pill bottle', '药瓶'], [729, 'plastic bag', '塑料袋'], [730, 'plate rack', '碗碟架'],
+    [733, 'Polaroid camera', '相机'], [760, 'reflex camera', '相机'], [783, 'screen', '显示器'],
+    [806, 'soccer ball', '足球'], [828, 'stove', '炉灶'], [852, 'television', '电视'], [892, 'waffle iron', '华夫饼机']
+  ]) {
+    assert.equal(labels[slot].split(',')[0], label)
+    const subject = describe(scores({ [slot]: .81 }), opaque)
+    assert.equal(subject?.name, name, label)
+    assert.equal(subject.kind, slot < 399 ? '宠物' : '生活用品')
+    assert.equal(describe(scores({ [slot]: .18 }), opaque), null, label)
+  }
+})
+
+test('recipe fallback identifies objects and animals but skips an inconclusive second pass', async () => {
+  const options = { dish: true, quickOnly: false }
+  for (const [votes, name, kind] of [
+    [{ 733: .83 }, '相机', '生活用品'], [{ 551: .89 }, '咖啡机', '生活用品'],
+    [{ 331: .47, 333: .37 }, '兔子', '宠物'], [{ 282: .34, 283: .28, 286: .19 }, '猫', '宠物'],
+    [{ 955: .83 }, '香蕉', '食物']
+  ]) {
+    useCanvas(opaque, [scores(votes)])
+    const subject = await read('local', options)
+    assert.equal(subject?.name, name)
+    assert.equal(subject.kind, kind)
+    assert.notEqual(subject.source, 'dish')
+    assert.equal(calls, 1)
+  }
+  useCanvas(opaque, [scores({ 964: .06, 924: .05 })])
+  assert.equal(await read('local', options), null)
+  assert.equal(calls, 1)
+  useCanvas(opaque, [scores({ 733: .83 })])
+  assert.equal(await read('local', { ...options, quickOnly: true }), null)
+  assert.equal(calls, 0)
+})
+
+test('recipe mode rejects ambiguous plates and mixed meals instead of suggesting ingredients', async () => {
+  const options = { dish: true, quickOnly: false }
+  for (const votes of [
+    [{ 924: .78, 927: .09, 960: .07 }], [{ 927: .72, 810: .13 }], [{ 960: .43 }],
+    [{ 810: .81 }, { 924: .82 }], [{ 927: .88 }, { 927: .39 }], [{ 924: .92 }, { 924: .66, 964: .17 }],
+    [{ 964: .73 }, { 955: .7 }], [{ 946: .32 }, { 946: .36 }]
+  ]) {
+    useCanvas(opaque, votes.map(scores))
+    assert.equal(await read('local', options), null)
+    assert.equal(calls, votes.length)
+  }
+  useCanvas(opaque, [scores({ 964: .83 }), scores({ 964: .72 })])
+  const item = await read('local', options)
+  assert.equal(item?.name, '披萨')
+  assert.equal(item.tentative, true)
+  assert.deepEqual(item.items, [])
+  assert.notEqual(item.source, 'dish')
+  useCanvas(opaque, [scores({ 924: .86 }), scores({ 924: .69 })])
+  assert.equal((await read('local', options))?.name, '盘子')
+  useCanvas(opaque, [scores({ 927: .72, 810: .13 })])
+  assert.equal((await read('local'))?.name, '火锅')
+})
+
 test('coat color refines a domestic cat guess after class evidence', () => {
   const domestic = scores({ 282: .11, 283: .16, 287: .26 })
   const pet = describe(domestic, gold)

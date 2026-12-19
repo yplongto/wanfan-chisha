@@ -256,3 +256,52 @@ test('bottle mask rejects flat backgrounds, preserves label interiors and remove
   assert.equal(alpha(11, 250), 0)
   assert.equal(alpha(101, 25), 0)
 })
+
+test('a live dish needs two consistent predictions and a matching still', async t => {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'] })
+  t.mock.method(require('../miniprogram/vision/quick'), 'match', () => null)
+  const match = { name: '炒面', source: 'semantic', kind: '食物', stable: true, tentative: true }
+  const predict = t.mock.fn(async () => match)
+  const tracker = live.tracking({}, () => {}, true, predict)
+  await tracker.frame(frame(120))
+  assert.equal(tracker.current(), null)
+  t.mock.timers.tick(132)
+  await tracker.frame(frame(122))
+  const preview = tracker.current()
+  assert.equal(preview.match, match)
+  assert.equal(live.reuse(preview, live.overview(frame(121))), match)
+  assert.equal(live.reuse(preview, live.overview(frame(40))), null)
+  await tracker.frame(frame(120))
+  assert.equal(predict.mock.callCount(), 2)
+  await tracker.frame(frame(40))
+  assert.equal(tracker.current(), null)
+  tracker.stop()
+})
+
+test('moving the camera invalidates a semantic result even during the throttle', async t => {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'] })
+  t.mock.method(require('../miniprogram/vision/quick'), 'match', () => null)
+  let finish, cancelled
+  const predict = (_, stop) => { cancelled = stop; return new Promise(resolve => { finish = resolve }) }
+  const tracker = live.tracking({}, () => assert.fail('unexpected update'), true, predict)
+  const work = tracker.frame(frame(55))
+  await tracker.frame(frame(202))
+  assert.equal(cancelled(), true)
+  finish({ name: '蛋糕', stable: true, source: 'semantic' })
+  await work
+  assert.equal(tracker.current(), null)
+  tracker.stop()
+})
+
+test('dish camera crops copy frame bytes, preserve padding and cannot overrule a pet', async () => {
+  const { crop, recognize } = require('../miniprogram/dishmodel/viewfinder')
+  const input = frame(92, 320, 160)
+  const view = crop(input, false)
+  assert.deepEqual(view.frame, [0, 40, 160, 80])
+  assert.equal(view.pixels[3], 0)
+  new Uint8Array(input.data).fill(0)
+  assert.equal(view.pixels[(80 * 160 + 80) * 4], 92)
+  const result = await recognize(input, () => false,
+    async () => ({ meal: { affinity: .8 }, winner: { kind: '宠物' } }), () => null, () => assert.fail())
+  assert.equal(result, null)
+})

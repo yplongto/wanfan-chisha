@@ -260,7 +260,7 @@ for (const target of ['fridge', 'menu', 'recipes']) {
       }
       await capture()
       assert.equal(prepare.mock.callCount(), 1)
-      assert.equal(prepare.mock.calls[0].arguments[2].analyzeMode, target === 'fridge' && !editing ? 'fridge' : undefined)
+      assert.equal(prepare.mock.calls[0].arguments[2].analyzeMode, editing ? undefined : target === 'fridge' ? 'fridge' : 'recipe')
       assert.equal(analyze.mock.callCount(), target === 'fridge' && !editing ? 1 : 0)
       assert.equal(p.data[target === 'fridge' ? 'fridgePhoto' : 'photo'], 'wxfile://usr/cutout.png')
       assert.equal(room.mock.callCount(), 0)
@@ -851,7 +851,7 @@ test('MobileCLIP never narrows a multi-ingredient recipe or a legacy non-cutout 
   p.openAddDish()
   await capture()
   await p.analyzeDishPhoto()
-  assert.deepEqual(p.data.dishPicks.map(row => row.name), ['青椒', '鸡蛋', '番茄'])
+  assert.deepEqual(p.data.dishPicks.map(row => row.name), ['苹果', '青椒', '鸡蛋', '番茄'], 'keep the local match alongside all cloud ingredients')
   assert.deepEqual(p.data.draft.ingredients, [])
 })
 
@@ -908,8 +908,32 @@ for (const target of ['menu', 'recipes', 'planner']) {
     assert.equal(prepare.mock.callCount(), 1)
     assert.equal(subject.mock.callCount(), 1)
     assert.equal(subject.mock.calls[0].arguments[1].dish, true)
+    assert.equal(subject.mock.calls[0].arguments[1].quickOnly, false)
+    assert.equal(prepare.mock.calls[0].arguments[2].analyzeMode, 'recipe')
+    assert.equal(prepare.mock.calls[0].arguments[2].analyzeText, '', 'automatic cover upload excludes draft text')
   })
 }
+
+test('saving a new recipe cancels recognition but reuses the pending cover upload', async t => {
+  const { p, capture, prepare, subject, analyze } = setup(t, 'recipes', true)
+  const local = deferred(), upload = combinedUpload(prepare)
+  subject.mock.mockImplementationOnce(() => local.promise)
+  p.editDraft(event({ field: 'title' }, '手写菜名'))
+  const scan = capture()
+  const save = p.saveDish()
+  assert.equal(subject.mock.calls[0].arguments[1].cancelled(), true)
+  upload.resolve({ engine: 'dish', ingredients: ['鸡蛋'], subject: { name: '炒蛋', source: 'dish', kind: '食物' } })
+  await Promise.all([scan, save])
+  local.resolve(apple)
+  await tick()
+  assert.equal(p.local.dishes[0].photo, ref)
+  assert.equal(p.local.dishes[0].title, '手写菜名')
+  assert.deepEqual(p.local.dishes[0].ingredients, [])
+  assert.equal(p.data.subject, null)
+  assert.deepEqual(p.data.dishPicks, [])
+  assert.equal(prepare.mock.callCount(), 1)
+  assert.equal(analyze.mock.callCount(), 0)
+})
 
 test('a quick save waits only for the cutout and never requests a second upload', async t => {
   const { p, capture, prepare, analyze } = setup(t, 'fridge', true)
@@ -1263,7 +1287,9 @@ test('a new local dish shows separate title and ingredient suggestions without a
   const dish = { name: '家常豆腐', kind: '食物', items: ['豆腐', '小葱', '豆腐'], source: 'dish' }
   subject.mock.mockImplementation(async () => dish)
   await capture()
-  assert.equal(subject.mock.calls[0].arguments[1].quickOnly, true)
+  assert.equal(subject.mock.callCount(), 1)
+  assert.equal(subject.mock.calls[0].arguments[1].dish, true)
+  assert.equal(subject.mock.calls[0].arguments[1].quickOnly, false)
   assert.equal(p.data.draft.title, '')
   assert.deepEqual(p.data.dishPicks.map(row => row.name), ['豆腐', '小葱'])
   p.useSubject()
@@ -1425,4 +1451,106 @@ test('a transparent thumbnail is generated after rendering, never replaces the o
   p.retakePhoto()
   t.mock.timers.tick(2)
   assert.equal(render.mock.callCount(), 1)
+})
+
+test('recipe memory is populated only on a successful save and receives only the confirmed title', async t => {
+  const { p, capture, subject } = setup(t, 'recipes', true)
+  const remember = t.mock.fn()
+  subject.mock.mockImplementation(async (_path, options) => {
+    options.onFeatures(remember)
+    return null
+  })
+  p.changePhotoMode(event({ method: 'device' }))
+  await capture()
+  p.editDraft(event({ field: 'title' }, '自家拌面'))
+  const save = p.saveLocal
+  p.saveLocal = () => false
+  await p.saveDish()
+  assert.equal(remember.mock.callCount(), 0)
+  p.saveLocal = save
+  await p.saveDish()
+  assert.deepEqual(remember.mock.calls.map(c => c.arguments), [['自家拌面']])
+})
+
+test('hiding during an inline shutter cancels its timer and rejects a late upload', async t => {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'] })
+  const { p, prepare, removed } = setup(t, 'recipes', true)
+  let shutter
+  wx.createCameraContext = () => ({ takePhoto(options) { shutter = options } })
+  wx.chooseMedia = () => assert.fail('no system camera after hiding')
+  p.captureWithCamera()
+  p.onHide()
+  t.mock.timers.tick(5500)
+  await shutter.success({ tempImagePath: image })
+  assert.equal(prepare.mock.callCount(), 0)
+  assert.equal(p.captureSelection, null)
+  assert.deepEqual(removed, [image])
+})
+
+test('a system photo picker survives the page hide it causes', async t => {
+  const { p } = setup(t, 'recipes', true)
+  let picker
+  wx.chooseMedia = options => { picker = options }
+  p.chooseFromAlbum()
+  const pending = p.captureSelection
+  p.onHide()
+  assert.ok(pending)
+  assert.equal(p.captureSelection, pending)
+  picker.fail({ errMsg: 'cancel' })
+  assert.equal(p.captureSelection, null)
+})
+
+test('a local recipe matte is temporary and cannot hide the downloaded cover', async t => {
+  const { p, subject, prepare, preview } = setup(t, 'recipes', true)
+  p.active = true
+  const setData = p.setData
+  p.setData = function(values, done) { setData.call(this, values); done?.() }
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const upload = deferred()
+  const sticker = 'data:image/png;base64,preview'
+  prepare.mock.mockImplementationOnce(async () => upload.promise)
+  preview.mock.mockImplementationOnce(async () => 'wxfile://usr/final.png')
+  subject.mock.mockImplementation(async (_, options) => {
+    options.onSticker(() => sticker)
+    return { kind: '食物', source: 'semantic', name: '炒面', items: [] }
+  })
+  const capture = p.captureImage(({ success }) => success(image))
+  await tick()
+  t.mock.timers.tick(1)
+  assert.equal(p.data.localSticker, sticker)
+  assert.equal(p.data.photo, image)
+  assert.equal(p.captureDraft.path, image)
+  assert.equal(prepare.mock.calls[0].arguments[0], image)
+  upload.resolve(ref)
+  await capture
+  await tick()
+  assert.equal(p.data.localSticker, '')
+  assert.equal(p.data.photo, 'wxfile://usr/final.png')
+  assert.equal(p.data.photoRef, ref)
+  assert.equal(p.captureDraft.path, image)
+})
+
+test('a dish matte cannot arrive after retake or replace a non-food photo', async t => {
+  const { p, subject, capture } = setup(t, 'recipes', true)
+  p.active = true
+  p.changePhotoMode(event({ method: 'device' }))
+  const setData = p.setData
+  p.setData = function(values, done) { setData.call(this, values); done?.() }
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const render = t.mock.fn(() => 'data:image/png;base64,preview')
+  let kind = '宠物'
+  subject.mock.mockImplementation(async (_, options) => {
+    options.onSticker(render)
+    return { kind, name: kind === '食物' ? '炒面' : '猫', source: 'semantic' }
+  })
+  await capture()
+  t.mock.timers.tick(1)
+  assert.equal(render.mock.callCount(), 0)
+  p.retakePhoto()
+  kind = '食物'
+  await capture()
+  p.retakePhoto()
+  t.mock.timers.tick(1)
+  assert.equal(render.mock.callCount(), 0)
+  assert.equal(p.data.localSticker, '')
 })

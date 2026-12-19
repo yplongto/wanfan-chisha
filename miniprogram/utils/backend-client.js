@@ -260,6 +260,7 @@ module.exports = {
   batchAddFridge: items => post('/fridge/batch', { items }),
   patchFridgeItem: (itemId, payload) => request({ path: `${API}/fridge/${encodeURIComponent(itemId)}`, method: 'PATCH', data: payload }),
   collabRoom: payload => post('/collab/room', payload),
+  previewRecipe: data => photoRequest(post('/collab/analyze-photo/recipe-preview', data, 9000), 9000),
   analyzeCollabPhoto: payload => post('/collab/analyze-photo', payload, 20000),
   uploadCollabMedia: (data, ms = 20000) => photoRequest(post('/collab/media', data, ms), ms),
   getCollabMedia: mediaId => get(`/collab/media/${encodeURIComponent(mediaId)}`)

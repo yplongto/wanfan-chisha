@@ -90,7 +90,7 @@ test('fridge upload returns the preview and candidates in one request, with a pe
 test('large photos retain exact bytes across chunks, all sharing one upload deadline', async t => {
   const { requests } = camera(t, { 'wxfile://tmp_800': 190000, 'wxfile://tmp_640': 140000, 'wxfile://tmp_512': 150000 })
   t.mock.timers.enable({ apis: ['Date'], now: 1000 })
-  const result = { engine: 'cloud', ingredients: ['辣椒'] }
+  const result = { engine: 'cloud', ingredients: ['辣椒'], subject: { name: '辣椒炒肉', kind: '食物', source: 'dish' } }
   wx.cloud.callContainer = o => {
     requests.push(o)
     t.mock.timers.tick(1100)
@@ -195,17 +195,27 @@ test('remote save falls back to a saved file when cloud transport fails', async 
 
 test('the capture UI reports an upload without promising a cutout when the service skipped it', async t => {
   const { captureModeControls } = require('../miniprogram/utils/capture-mode')
-  camera(t, { 'wxfile://tmp_800': 42000 })
+  const { requests } = camera(t, { 'wxfile://tmp_640': 42000 })
   t.mock.method(media, 'resolveMediaRef', async () => '')
   for (const cutout of [false, true]) {
-    wx.cloud.callContainer = o => o.success({ statusCode: 200, data: { ref, cutout } })
+    wx.cloud.callContainer = o => {
+      requests.push(o)
+      o.success({ statusCode: 200, data: { ref, cutout, ingredients: [] } })
+    }
     const p = {
-      ...captureModeControls, captureDraft: { path }, data: { editorTarget: 'menu' },
+      ...captureModeControls, captureDraft: { path }, data: { editorTarget: 'menu', draft: { ingredients: [] } },
+      scanLocalPhoto: async () => {},
       setData(changes) { Object.assign(this.data, changes) }
     }
     await p.processCapture(path)
     assert.equal(p.data.photoRef, ref)
-    assert.equal(p.data.photoTiming, cutout ? '云端抠图完成' : '照片已上传')
+    assert.match(p.data.photoTiming, cutout ? /云端抠图完成$/ : /照片已上传$/)
+    assert.match(p.data.photoTiming, /手动填写/)
+    assert.equal(requests.length, 1, 'an explicit empty response is final')
+    const { data } = requests.pop()
+    assert.equal(data.analyze_mode, 'recipe')
+    assert.equal(data.remove_bg, true)
+    assert.equal(data.data_base64, jpeg(42000))
   }
 })
 

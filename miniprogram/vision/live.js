@@ -63,7 +63,7 @@ function same(a, b) {
   return sum < a.length * 9
 }
 
-function tracking(scope, update, dish = false) {
+function tracking(scope, update, dish = false, predict) {
   let previous, stable, busy = false, stopped = false, next = 0, epoch = 0, expiry
   function reset() {
     clearTimeout(expiry)
@@ -79,10 +79,10 @@ function tracking(scope, update, dish = false) {
   }
   async function inspect(frame) {
     const now = Date.now()
-    if (stopped || (now < next && !stable)) return
+    if (stopped || (now < next && !stable && !busy)) return
     // Stop offering a previous label as soon as the subject moves, even
     // during the inference throttle. Stable frames only need a signature.
-    next = now + 120
+    if (!busy) next = now + 120
     const pixels = overview(frame)
     if (!pixels) return reset()
     const sample = signature(pixels)
@@ -93,19 +93,20 @@ function tracking(scope, update, dish = false) {
     if (stable || (previous && (!same(previous.sample, sample) || now - previous.at > STALE_MS))) reset()
     if (busy) return
     const ticket = epoch
+    if (!previous) previous = { sample, at: now }
     let remember
     busy = true
     try {
       const cancelled = () => stopped || ticket !== epoch
-      const match = dish ? quick.match(pixels, true)
+      const match = dish ? quick.match(pixels, true) || await predict?.(frame, cancelled, previous?.name)
         : await grocery.recognize(pixels, scope, fn => { remember = fn }, cancelled)
       if (stopped || ticket !== epoch) return
-      const confident = match?.source === 'dish' || (match?.score >= .74 && match?.margin >= .09)
-      if (!match?.name || !confident || Date.now() - now > 180) {
+      const confident = (dish && match?.stable) || match?.source === 'dish' || (match?.score >= .74 && match?.margin >= .09)
+      if (!match?.name || !confident || Date.now() - now > (dish ? 360 : 180)) {
         next = now + 320
         return reset()
       }
-      if (previous?.name === match.name && previous.source === match.source) {
+      if (previous?.name === match.name && previous.source === match.source && same(previous.sample, sample)) {
         stable = { match, sample, remember, started: previous.at }
         touch(now)
         update(match.name)

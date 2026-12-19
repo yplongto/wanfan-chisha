@@ -54,7 +54,7 @@ def _rank(rgb, portion):
     return rows[first], float(scores[first]), float(scores[first] - scores[second]), similarity
 
 
-def recognize(image: Image.Image, *, sticker: bool = False) -> list[str] | None:
+def recognize(image: Image.Image, *, sticker: bool = False) -> tuple[str, list[str]] | None:
     if min(image.size) < 96 or max(image.size) > 2 * min(image.size):
         return None
     thumb = image.copy()
@@ -67,11 +67,11 @@ def recognize(image: Image.Image, *, sticker: bool = False) -> list[str] | None:
     if score < .94:
         # A known but unlabelled dish should not spawn unrelated ingredients.
         if not row[1] and score >= .91 and margin >= .045:
-            return []
+            return row[0], []
         return None
     if score >= .989 and alignment >= .97 and margin > .006:
-        return row[1]
-    if margin < .03:
+        return row[0], row[1] or []
+    if margin < .03 or alignment < .88:
         return None
     if margin < .07:
         # Tight alpha bounds have already removed the margins. Verify
@@ -79,4 +79,4 @@ def recognize(image: Image.Image, *, sticker: bool = False) -> list[str] | None:
         closer = _rank(rgb, .86 if sticker else .75)
         if not closer or closer[0][0] != row[0] or closer[1] < .93 or closer[2] < .025:
             return None
-    return row[1]
+    return row[0], row[1] or []

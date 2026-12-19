@@ -30,3 +30,9 @@ project.private.config.json
 *.db-shm
 *.db-wal
 backend/data/
+
+/backend/models/u2netp.onnx
+/backend/models/u2netp_recipe_256.onnx
+/backend/models/mobileclip2_s0_vision.onnx
+/backend/models/mobileclip2_s0_dishes.onnx
+/backend/models/mobileclip2_s0_dishes_optimized.onnx

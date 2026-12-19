@@ -1047,6 +1047,8 @@ def test_upload_and_analyze_original_image_in_one_response(client: TestClient, m
         {"name": "鸡琵琶腿", "amount": 2.6, "unit": "千克", "confidence": 1.0, **kind},
         {"name": "鸡蛋", "amount": 3, "unit": "个", "confidence": 1.0, **kind},
     ]
+    if mode == "recipe":
+        assert saved["subject"] == {"name": "鸡琵琶腿", "kind": "食物", "source": "package"}
     raw = base64.b64decode(saved["data_base64"], validate=True)
     assert len(raw) == saved["size_bytes"] and saved["media_id"] == "m_" + hashlib.sha256(raw).hexdigest()[:20]
     assert saved["ref"] == "collab-media://" + saved["media_id"]
@@ -1055,7 +1057,7 @@ def test_upload_and_analyze_original_image_in_one_response(client: TestClient, m
     assert client.get(media, headers={"X-Wx-Openid": B}).status_code == 404
     if chunked:
         assert client.post(MEDIA_PATH, headers=headers, json=final).json() == saved
-        assert client.post(MEDIA_PATH, headers=headers, json=payload).json() == {k: v for k, v in saved.items() if k not in ("ingredients", "engine")}
+        assert client.post(MEDIA_PATH, headers=headers, json=payload).json() == {k: v for k, v in saved.items() if k not in ("ingredients", "engine", "subject")}
     assert calls == [(960, 640)]
 
 
@@ -1160,3 +1162,31 @@ def test_media_auth_requires_exact_photo_field_not_remark_text(client: TestClien
     room(client, B, "add", code=code, dish={"id": "spoof", "title": "假装引用", "remark": uploaded["ref"]})
     room(client, B, "changeFridge", code=code, added=[{"name": "胡萝卜", "storedDate": DAY, "remark": uploaded["ref"]}])
     assert client.get(f"{MEDIA_PATH}/{uploaded['media_id']}", headers={"X-Wx-Openid": B}).status_code == 404
+
+
+def test_recipe_thumbnail_requires_identity_and_does_not_create_media(client, monkeypatch):
+    path = ANALYZE_PATH + "/recipe-preview"
+    image = Path(__file__).resolve().parents[2] / "miniprogram/assets/dishes/hz0004.jpg"
+    packet = media_payload("image/jpeg", image.read_bytes())
+    headers = {"X-Wx-Openid": A}
+    monkeypatch.setattr(photo_vision, "_vision_llm", lambda *_: pytest.fail("external vision"))
+    monkeypatch.setattr(photo_vision, "_cutout_png", lambda *_: pytest.fail("unnecessary cutout"))
+    with closing(sqlite3.connect(app.state.store.db_path)) as db:
+        version = db.execute("PRAGMA data_version").fetchone()
+        assert client.post(path, json=packet).status_code == 401
+        assert client.post(path, headers=headers, json={**packet, "data_base64": "a" * 76001}).status_code == 422
+        result = client.post(path, headers=headers, json=packet)
+        assert result.status_code == 200 and result.json()["subject"]["name"] == "农家小炒肉"
+        assert "ref" not in result.json()
+        assert db.execute("PRAGMA data_version").fetchone() == version
+
+
+@pytest.mark.parametrize("mode", ["recipe", "fridge"])
+def test_collab_reanalysis_never_uses_configured_external_vision(client, monkeypatch, mode):
+    monkeypatch.setattr(photo_vision, "_vision_llm", lambda *_: pytest.fail("external vision"))
+    monkeypatch.setattr(photo_vision, "_find_model", lambda _: None)
+    monkeypatch.setattr(photo_vision, "_recognize_package", lambda _: [])
+    image = media_payload("image/png", (ICON_DIR / "tomato.png").read_bytes())
+    result = client.post(ANALYZE_PATH, headers={"X-Wx-Openid": A}, json={**image, "mode": mode, "text": "番茄"})
+    assert result.status_code == 200
+    assert result.json()["engine"] != "vision_llm"

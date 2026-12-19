@@ -90,8 +90,9 @@ function prepare() {
   return model
 }
 
-function* predict(rgba, compact) {
+function* predict(rgba, compact, onEmbedding) {
   const model = prepare()
+  let embedding, patches
   let size = compact ? 64 : 160, channels = 3
   let x = new Int16Array(size * size * 3)
   for (let i = 0, j = 0; i < rgba.length; i += 4) {
@@ -139,20 +140,29 @@ function* predict(rgba, compact) {
       for (let i = 0; i < out; i++) vector[i] /= size * size
       return vector
     }
+    // Layer 22 is overwritten by the next pair of convolutions.
+    if (l === 22 && onEmbedding) patches = new Uint8Array(y)
     if (l === 26) {
       x = new Int16Array(out)
       for (let i = 0; i < y.length; i++) x[i % out] += y[i]
-      for (let i = 0; i < out; i++) x[i] = Math.round(x[i] / 25)
+      if (onEmbedding) embedding = new Float32Array(out)
+      for (let i = 0; i < out; i++) {
+        const mean = x[i] / 25
+        if (embedding) embedding[i] = mean
+        x[i] = Math.round(mean)
+      }
       size = 1
     }
   }
   const values = Array.from(x, v => Math.exp(v * 0.146457195))
   const total = values.reduce((a,b) => a + b)
-  return values.map(v => v / total)
+  const scores = values.map(v => v / total)
+  if (embedding) onEmbedding(embedding, patches)
+  return scores
 }
 
-function infer(rgba, cooperative = false, compact = false, cancelled) {
-  const graph = predict(rgba, compact)
+function infer(rgba, cooperative = false, compact = false, cancelled, onEmbedding) {
+  const graph = predict(rgba, compact, onEmbedding)
   function resume() {
     if (cancelled?.()) return null
     const start = Date.now()

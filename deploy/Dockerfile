@@ -32,7 +32,11 @@ RUN pip install --no-cache-dir . \
     && install -d -m 0750 -o app -g app /app/data
 
 COPY backend/scripts/ ./scripts/
-RUN python3 /app/scripts/download_vision_models.py --dest /app/models
+RUN python3 /app/scripts/download_vision_models.py --dest /app/models \
+    && pip install --no-cache-dir --target /tmp/onnx-build 'onnx>=1.17,<2' \
+    && PYTHONPATH=/tmp/onnx-build python3 /app/scripts/prepare_dish_encoder.py --dest /app/models --optimize \
+    && PYTHONPATH=/tmp/onnx-build python3 /app/scripts/prepare_recipe_mask.py --dest /app/models \
+    && rm -rf /tmp/onnx-build
 
 VOLUME ["/app/data"]
 EXPOSE 8000
