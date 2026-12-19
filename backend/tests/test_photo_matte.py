@@ -201,3 +201,59 @@ def test_recipe_mask_uses_256_input_and_restores_source_dimensions(monkeypatch):
     result = photo_vision._model_mask(image, Path("u2netp_recipe_256.onnx"))
     assert result.size == image.size
     assert result.getpixel((205, 130)) > 241 and result.getpixel((0, 0)) == 0
+
+
+def test_compact_plate_mask_rejects_blurry_empty_and_invalid_outputs():
+    from app import plate_matte
+
+    good = np.zeros((80, 80), dtype=np.float32)
+    good[15:65, 15:65] = 1
+    assert plate_matte._reliable(good)
+    assert not plate_matte._reliable(good * .76)
+    assert not plate_matte._reliable(np.ones_like(good))
+    assert not plate_matte._reliable(1 - good)
+    assert not plate_matte._reliable(good * np.nan)
+    assert not plate_matte._reliable(good[:40, :40])
+    assert plate_matte.predict(Image.new("RGB", (160, 200), "blue")) is None
+    assert plate_matte.predict(Image.new("RGB", (90, 200), "red")) is None
+    out = plate_matte._session().run(None, {"image": np.zeros((1, 5, 80, 80), np.float32)})[0]
+    assert out.shape == (1, 1, 80, 80) and np.isfinite(out).all()
+
+
+def test_fast_plate_fallback_only_when_needed_and_never_changes_existing_alpha(monkeypatch):
+    from app import plate_matte
+
+    events = []
+    rgb = Image.new("RGB", (180, 180), "white")
+    ImageDraw.Draw(rgb).ellipse((12, 12, 168, 168), fill="orange")
+    alpha = Image.new("L", rgb.size)
+    ImageDraw.Draw(alpha).ellipse((12, 12, 168, 168), fill=255)
+    monkeypatch.setattr(photo_vision, "fast_matte", lambda *_: None)
+    monkeypatch.setattr(photo_vision, "closeup_mask", lambda *args, **kw: None)
+    monkeypatch.setattr(photo_vision, "_find_model", lambda _: Path("u2netp.onnx"))
+    monkeypatch.setattr(photo_vision, "_recipe_mask", lambda *_: events.append("normal") or alpha)
+    monkeypatch.setattr(plate_matte, "predict", lambda *_: events.append("small") or alpha)
+    assert photo_vision._cutout_png(rgb.copy(), allow_fast=True, plated=True)[1]
+    assert events == ["small"]
+
+    def broken(_):
+        raise RuntimeError("not available")
+
+    monkeypatch.setattr(plate_matte, "predict", broken)
+    assert photo_vision._cutout_png(rgb.copy(), allow_fast=True, plated=True)[1]
+    assert events == ["small", "normal"]
+    rgb.putalpha(alpha)
+    assert photo_vision._cutout_png(rgb, allow_fast=True, plated=True)[1]
+    assert events == ["small", "normal"]
+
+
+def test_plate_rim_needs_source_edge_not_only_a_round_prediction():
+    from app import plate_matte
+    import cv2
+
+    mask = cv2.circle(np.zeros((256, 256), np.float32), (128, 128), 100, 1, -1)
+    gray = np.full(mask.shape, 40, np.uint8)
+    assert plate_matte._plate_rim(cv2, gray, mask) is None
+    gray[mask > 0] = 180
+    rim = plate_matte._plate_rim(cv2, gray, mask)
+    assert rim is not None and rim[128, 128] == 255 and rim[0, 0] == 0

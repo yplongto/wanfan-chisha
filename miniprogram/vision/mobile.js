@@ -1,6 +1,8 @@
 // Inference for the single bundled MobileNet V1 0.5/160 graph, NHWC.
 // Each descriptor contains weights offset, zero point, bias offset,
 // output channels, stride and the input * filter / output scale.
+const kernels = require('../utils/vision-kernels')
+kernels.warmup()
 let buffer
 
 function clamp(value) {
@@ -112,7 +114,9 @@ function* predict(rgba, compact, onEmbedding) {
     if (!work[slot] || work[slot].length < length) work[slot] = new Int16Array(length)
     const y = work[slot].subarray(0, length)
     const layer = { weights, biases, stride, scale, zero }
-    if (l === 0 || (l % 2 === 1 && l !== 27)) {
+    if (kernels.convolve(buffer, model.layers[l], x, y, size, channels, l)) {
+      yield
+    } else if (l === 0 || (l % 2 === 1 && l !== 27)) {
       const rows = Math.max(1, Math.floor(BLOCK / (side * out * (l === 0 ? 27 : 9))))
       for (let row = 0; row < side; row += rows) {
         spatial(x, y, size, channels, layer, l === 0, row, Math.min(row + rows, side))

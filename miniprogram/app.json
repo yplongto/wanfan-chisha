@@ -1,7 +1,7 @@
 {
   "pages": ["pages/index/index"],
   "subPackages": [{"root":"vision","pages":["about"]},{"root":"dishmodel","pages":["about"]}],
-  "preloadRule": {"pages/index/index":{"network":"wifi","packages":["dishmodel"]}},
+  "preloadRule": {"pages/index/index":{"network":"wifi","packages":["vision"]}},
   "window": {
     "navigationStyle": "custom",
     "backgroundColor": "#ffffff",

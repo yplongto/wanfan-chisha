@@ -1,9 +1,10 @@
 const { infer } = require('./mobile')
 const grocery = require('./grocery')
 const live = require('./live')
+const mealScene = require('../utils/meal-scene')
 const quick = require('./quick')
 const { recall } = require('./recipe-memory')
-const { fruitEvidence } = require('./fruit')
+const { fruitEvidence } = require('../utils/fruit')
 
 // Share a single load across the viewfinder and shutter. A missed
 // callback or slow network cannot stall object recognition or editing.
@@ -301,7 +302,7 @@ function draw(ctx, image, [x, y, w, h]) {
   return { pixels, frame }
 }
 
-async function inspect(view, grayBackground = false, cancelled, dish = false) {
+async function inspect(view, grayBackground = false, cancelled, dish = false, single = false) {
   const outline = alphaBounds(view.pixels, view.frame)
   if (outline.area < 30) return null
   let input = view.pixels
@@ -317,7 +318,18 @@ async function inspect(view, grayBackground = false, cancelled, dish = false) {
   const scores = await infer(input, true, false, cancelled, dish ? (vector, cells) => { embedding = vector; patches = cells } : undefined)
   if (!scores) return null
   const result = classify(scores, { ...appearance(view.pixels, outline), recipe: dish })
-  if (embedding && !cancelled?.()) result.meal = await dishRank(embedding, patches, cancelled)
+  if (embedding && !cancelled?.()) {
+    result.table = !single && mealScene.multiple(embedding)
+    result.meal = await dishRank(embedding, patches, cancelled)
+    if (result.table && result.meal && head.choose(result.meal)?.tentative === false) result.table = false
+    // Electronics, wallets and other rectangular items can be mistaken
+    // for desserts. Do not offer a recipe on weak food evidence.
+    if (result.meal?.affinity < .61 && !result.winner &&
+        support(scores, [420, 488, 529, 593, 598, 606, 627, 711, 749, 768, 788, 845, 894]).sum > .18) {
+      result.meal = null
+      result.unrelated = true
+    }
+  }
   return result
 }
 
@@ -434,28 +446,67 @@ async function read(path, options) {
     if (options?.cancelled?.()) return null
     if (options?.dish && !options.quickOnly) loadDishes()
     const canvas = wx.createOffscreenCanvas({ type: '2d', width: SIZE, height: SIZE })
-    const image = canvas.createImage()
-    await new Promise((resolve, reject) => {
-      image.onload = resolve
-      image.onerror = reject
-      image.src = path
-    })
+    let image
+    if (options?.sensor) {
+      // Avoid a lossy second JPEG decode on never-before-seen subjects.
+      const { width, height, data } = options.sensor
+      image = wx.createOffscreenCanvas({ type: '2d', width, height })
+      const context = image.getContext('2d')
+      const rgba = context.createImageData ? context.createImageData(width, height) : context.getImageData(0, 0, width, height)
+      rgba.data.set(data)
+      context.putImageData(rgba, 0, 0)
+    } else {
+      image = canvas.createImage()
+      await new Promise((resolve, reject) => {
+        image.onload = resolve
+        image.onerror = reject
+        image.src = path
+      })
+    }
     if (options?.cancelled?.()) return null
     const ctx = canvas.getContext('2d')
+    if (options?.focus) {
+      const box = mealScene.region(image.width, image.height, options.focus)
+      if (!box) return { outside: true }
+      const crop = wx.createOffscreenCanvas({ type: '2d', width: 320, height: 320 })
+      crop.getContext('2d').drawImage(image, ...box, 0, 0, 320, 320)
+      if (options.onFocus) {
+        try {
+          const jpeg = crop.toDataURL('image/jpeg', .72)
+          if (jpeg.length <= 76023 && jpeg.startsWith('data:image/jpeg;base64,/9j/')) options.onFocus(jpeg)
+        } catch (_) { /* Local crop inference still works. */ }
+      }
+      image = crop
+    }
     const { width, height } = image
     if (!(width > 0 && height > 0)) return null
     const overview = draw(ctx, image, [0, 0, width, height])
+    function previewFrame() {
+      if (options?.sensor) return options.sensor
+      const [x, y, w, h] = overview.frame
+      const data = new Uint8ClampedArray(w * h * 4)
+      for (let j = 0; j < h; j++) {
+        const start = ((y + j) * SIZE + x) * 4
+        data.set(overview.pixels.subarray(start, start + w * 4), j * w * 4)
+      }
+      return { data, width: w, height: h }
+    }
     const outline = alphaBounds(overview.pixels, overview.frame)
     if (outline.area < 30) return null
+    let colorful
     if (options?.dish) {
-      const prior = !options.quickOnly && recall(overview.pixels, options)
+      const prior = !options.focus && !options.quickOnly && recall(overview.pixels, options)
       if (prior) return prior
       const preview = live.reuse(options.preview, overview.pixels)
-      if (!outline.masked && options.onSticker && head?.sticker) {
-        options.onSticker(() => head.sticker(image, preview?.mask))
+      if (!outline.masked && options.onSticker) {
+        options.onSticker(() => {
+          const frame = previewFrame()
+          return require('../utils/frame-matte').preview(frame, preview?.mask) || head?.sticker?.(image, preview?.mask)
+        })
       }
       if (preview?.source === 'semantic' && preview.stable && !options.quickOnly) return preview
       const dish = preview || quick.match(overview.pixels, true)
+      if (!dish && !options.quickOnly) colorful = mealScene.appearance(overview.pixels, true)
       if (dish?.source === 'dish') return { ...dish, kind: FOOD, tip: '根据相似菜品推荐，请核对菜名和主料。' }
       if (options.quickOnly || options.cancelled?.()) return null
       const pack = await recipePackage(overview.pixels, options.cancelled)
@@ -465,6 +516,7 @@ async function read(path, options) {
     if (options?.fridge && !options.dish) {
       const match = live.reuse(options.preview, overview.pixels, options.onFeatures) ||
         await grocery.recognize(overview.pixels, options.scope, options.onFeatures, options.cancelled).catch(() => null)
+      if (options.onSticker) options.onSticker(() => require('../utils/frame-matte').preview(previewFrame()))
       if (match) {
         if (match.source === 'package' && options.onSticker) {
           const box = quick.region(overview.pixels)
@@ -473,6 +525,8 @@ async function read(path, options) {
         return { ...result({ name: match.name, kind: FOOD }, {}), ...match }
       }
       if (options.cancelled?.()) return null
+      const green = mealScene.appearance(overview.pixels, false)
+      if (green) return green
     }
     const fruit = fruitEvidence(overview.pixels, SIZE, outline.area)
     if (fruit?.strong) return result({ name: fruit.name, kind: FOOD }, {})
@@ -496,8 +550,10 @@ async function read(path, options) {
       secondary = square(width / 2, height / 2, short * .80)
     }
     if (options?.quickOnly) return null
-    const first = await inspect(primary, false, options?.cancelled, options?.dish)
+    const first = await inspect(primary, false, options?.cancelled, options?.dish, !!options?.focus)
     if (options?.cancelled?.()) return null
+    if (first?.unrelated) return null
+    if (first?.table && !options?.focus && first.winner?.kind !== PET) return { table: true }
     const confirmed = confirmFruit(fruit, first)
     if (confirmed) return confirmed
     const initial = first && first.winner
@@ -508,6 +564,7 @@ async function read(path, options) {
     const prepared = meal && initial?.kind === FOOD && !meal.tentative &&
       (meal.name.includes(initial.name) || meal.items?.includes(initial.name))
     const protectedObject = initial && !rivals && !prepared && (initial.kind !== FOOD || initial.best >= .62)
+    if (colorful && !protectedObject && (!meal || meal.tentative)) return colorful
     if (meal && !protectedObject && (!meal.tentative || meal.stable)) return meal
     const checkMeal = (meal || first?.meal?.affinity >= .56 || (options?.dish && pending)) && !protectedObject
     if (options?.dish && !checkMeal && !initial && first?.peak < .08) return null
@@ -519,7 +576,7 @@ async function read(path, options) {
     }
     // A tighter crop on gray checks that the white matte did not drive the label.
     if (options?.cancelled?.()) return null
-    const second = await inspect(draw(ctx, image, secondary), outline.masked, options?.cancelled, options?.dish)
+    const second = await inspect(draw(ctx, image, secondary), outline.masked, options?.cancelled, options?.dish, true)
     if (options?.cancelled?.()) return null
     let selected = crossCheck(first, second)
     // A broad silhouette can be ambiguous between cats and dogs. Use a
@@ -535,6 +592,7 @@ async function read(path, options) {
       if (close?.winner?.ids === cats && close.winner.sum >= .26) selected = close
     }
     if (options?.dish) {
+      if (second?.unrelated && first?.meal?.affinity < .62) return null
       const object = recipeResult(first, second, selected)
       if (object && object.kind !== FOOD && !mealRivals(selected.winner)) return object
       // Disagreement between two distinct animal or object votes is
@@ -545,6 +603,15 @@ async function read(path, options) {
       })) return object?.kind === FOOD ? null : object
       const choice = first?.meal ? head.choose(first.meal, second?.meal)
         : second?.meal && head.choose(second.meal)
+      // For bowls, a tight crop can remove the broth and leave only
+      // chunks. Check the entire sensor image before proposing a dry dish.
+      if (options.sensor && height > width && first?.top === second?.top && [926, 927].includes(first?.top) &&
+          Math.min(first.peak, second.peak) > .3 && (!choice || choice.tentative && !/汤|锅|羹/.test(choice.name))) {
+        const whole = await inspect(overview, false, options.cancelled, true, true)
+        if (options.cancelled?.()) return null
+        const soup = whole?.meal && head.choose(whole.meal)
+        if (soup && /汤|锅|羹/.test(soup.name)) return { ...soup, tentative: true, items: [] }
+      }
       if (choice && (!object || object.tentative || choice.tentative === false)) return choice
       return object || null
     }
@@ -555,7 +622,8 @@ async function read(path, options) {
   }
 }
 
-module.exports = { read, describe, indexStock, warmup: grocery.warmup, tracking(scope, update, dish) {
+module.exports = { read, describe, indexStock, warmup: grocery.warmup, tracking(scope, update, dish, recipes) {
   if (dish) loadDishes()
-  return live.tracking(scope, update, dish, (f, stop, prior) => head?.preview?.(f, stop, inspect, mealRivals, prior))
+  return live.tracking(scope, update, dish, (f, stop, prior, pixels) => head?.preview?.(f, stop, inspect, mealRivals, prior, pixels),
+    recipes, frame => head?.maskFor?.(frame), dish ? read : null)
 } }

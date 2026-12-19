@@ -71,7 +71,7 @@ def measure(client, path: Path, mode: str) -> dict:
     }
 
 
-def summary(rows: list[dict]) -> dict:
+def summary(rows: list[dict], *, mode: str = "fridge") -> dict:
     times = [r["ms"] for r in rows]
     return {
         "photos": len(rows), "hits": sum(r["hit"] for r in rows), "valid_png": sum(r["cutout"] for r in rows),
@@ -79,7 +79,7 @@ def summary(rows: list[dict]) -> dict:
         "declined": sum(not r["first"] for r in rows),
         "incorrect": sum(bool(r["first"]) and not r["hit"] for r in rows),
         "errors": sum(r["status"] != 200 for r in rows), "engines": dict(Counter(r["engine"] for r in rows)),
-        "within_50_ms": sum(r["ms"] <= 50 and r["hit"] and r["cutout"] for r in rows),
+        "within_50_ms": sum(r["ms"] <= 50 and r["hit"] and (mode == "preview" or r["cutout"]) for r in rows),
         "p50_ms": round(statistics.median(times), 2),
         "p95_ms": round(statistics.quantiles(times, n=100, method="inclusive")[94] if len(times) > 1 else times[0], 2),
     }
@@ -107,8 +107,8 @@ def run(files: list[Path], rounds: int, mode: str) -> dict:
             if app.state.store is not None:
                 app.state.store.close()
     return {
-        "first_request_ms": rows[0]["ms"], "all": summary(rows),
-        "rounds": [summary(rows[i:i + len(files)]) for i in range(0, len(rows), len(files))], "results": rows,
+        "first_request_ms": rows[0]["ms"], "all": summary(rows, mode=mode),
+        "rounds": [summary(rows[i:i + len(files)], mode=mode) for i in range(0, len(rows), len(files))], "results": rows,
     }
 
 

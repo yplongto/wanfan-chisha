@@ -218,10 +218,10 @@ test('quick cloud option is consumed once and retaking defaults to device only',
   await capture()
   assert.equal(p.data.subject.name, dish.name)
   assert.equal(p.data.previewOnce, false)
-  assert.equal(scan.mock.callCount(), 0)
+  assert.equal(scan.mock.callCount(), 1, 'check for multiple dishes before sending a thumbnail')
   await capture()
   assert.equal(quick.mock.callCount(), 1)
-  assert.equal(scan.mock.callCount(), 1)
+  assert.equal(scan.mock.callCount(), 2)
   assert.equal(upload.mock.callCount(), 0)
 })
 

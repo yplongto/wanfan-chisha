@@ -1,9 +1,14 @@
 // Offline replay for <directory>/<expected name>/<photo>. Mac/Node timings
 // start when the camera file is available and end before the native UI paints.
-const { readdirSync } = require('node:fs')
+const { readdirSync, readFileSync } = require('node:fs')
 const { join, resolve } = require('node:path')
 const { createCanvas, Image, loadImage } = require('@napi-rs/canvas')
 const review = require('../miniprogram/utils/photo-review')
+const kernels = require('../miniprogram/utils/vision-kernels')
+const accelerated = process.argv.includes('--simd')
+if (accelerated) global.WXWebAssembly = {
+  instantiate: path => WebAssembly.instantiate(readFileSync(join(__dirname, '../miniprogram', path)))
+}
 const scene = require('../miniprogram/vision/scene')
 const live = require('../miniprogram/vision/live')
 const originalReuse = live.reuse
@@ -16,6 +21,7 @@ live.reuse = (...args) => {
 
 const target = process.argv[4] || 'fridge'
 const measureSticker = process.argv.includes('--sticker')
+const shutter = process.argv.includes('--shutter')
 let page
 global.Page = definition => { page = definition }
 global.wx = {
@@ -42,17 +48,21 @@ async function preview(pageInstance, file) {
   ctx.drawImage(image, 0, 0, width, height)
   const frame = { data: ctx.getImageData(0, 0, width, height).data.buffer, width, height }
   const tracker = scene.tracking(pageInstance.fridgeScope, name => pageInstance.setData({ cameraHint: name }), target === 'recipes')
-  pageInstance.frameWatch = { tracker, scope: pageInstance.fridgeScope }
+  pageInstance.frameWatch = { tracker, scope: pageInstance.fridgeScope, target }
   await tracker.frame(frame)
   await new Promise(resolve => setTimeout(resolve, 128))
   await tracker.frame(frame)
+  if (shutter) {
+    await new Promise(resolve => setTimeout(resolve, 34))
+    await tracker.frame(frame)
+  }
 }
 
 async function measure(folder, expected, file, withPreview) {
   const path = join(folder, expected, file)
   let stickerAt, png
   const instance = {
-    ...page, fridgeScope: {}, active: measureSticker,
+    ...page, fridgeScope: {}, active: measureSticker || shutter,
     data: { ...structuredClone(page.data), editor: true, editorMode: 'camera', editorTarget: target, backendConfigured: true },
     setData(values, done) {
       Object.assign(this.data, values)
@@ -69,8 +79,13 @@ async function measure(folder, expected, file, withPreview) {
   const previewMs = withPreview ? +(performance.now() - trackingStart).toFixed(3) : 0
   reused = reusedMask = false
   const hint = instance.data.cameraHint
+  if (!shutter && instance.frameWatch) {
+    instance.frameWatch.tracker.snapshot = () => null
+    instance.frameWatch.tracker.capture = () => null
+  }
   const start = performance.now()
-  await instance.captureImage(({ success }) => success(path), { inlineCamera: withPreview })
+  let cameraRead = false
+  await instance.captureImage(({ success }) => { cameraRead = true; return success(path) }, { inlineCamera: withPreview })
   const ms = +(performance.now() - start).toFixed(3)
   // The page schedules its local PNG after the first editable result.
   // Drain that task before measuring or recording a missing preview.
@@ -87,14 +102,14 @@ async function measure(folder, expected, file, withPreview) {
       if (data[j] === 0) transparent++
       if (data[j] > 192) solid++
     }
-    validSticker = transparent > 0 && solid > 0 && Math.max(image.width, image.height) <= 176
+    validSticker = transparent > 0 && solid > 0 && Math.max(image.width, image.height) <= 224
     if (!validSticker) throw Error('Invalid dish sticker')
   }
   const first = target === 'fridge' ? instance.data.fridgeCandidates[0]?.name : instance.data.subject?.name
   const ingredients = instance.data.dishPicks.map(row => row.name)
   const alternatives = instance.data.subject?.alternatives?.slice(0, 2) || []
   const tentative = Boolean(instance.data.subject?.tentative)
-  return { expected, file, first: first || '', hint, ingredients, alternatives, tentative, hit: first === expected, ms,
+  return { expected, file, frameCapture: !cameraRead, precomputed: !!instance.captureDraft?.precomputed, table: !!instance.data.tablePhoto, first: first || '', hint, ingredients, alternatives, tentative, hit: first === expected, ms,
     ...(withPreview ? { reused, previewMs } : {}),
     ...(measureSticker ? { stickerMs: stickerMs ?? null, validSticker: !!validSticker, reusedMask } : {}) }
 }
@@ -126,7 +141,8 @@ async function run() {
       .filter(file => file.isFile() && /\.(jpe?g|png|webp)$/i.test(file.name))
       .map(file => [name, file.name]))
   if (!files.length) throw Error('Missing pictures in <folder>/<expected name>')
-  const report = {}
+  if (accelerated && !(await kernels.warmup())) throw Error('Unable to start SIMD kernels')
+  const report = { accelerated }
   if (target === 'fridge') scene.warmup()
   const modes = process.argv.includes('--file-only') ? ['file'] :
     process.argv.includes('--preview-only') ? ['preview'] : ['file', 'preview']
@@ -143,6 +159,8 @@ async function run() {
       report[mode].cachedStickers = cached.length ? summary(cached) : { count: 0 }
     }
     if (mode === 'preview') {
+      const frames = rows.filter(r => r.frameCapture)
+      report[mode].frames = frames.length ? summary(frames) : { count: 0 }
       const hits = rows.filter(r => r.reused)
       report[mode].reused = hits.length ? summary(hits) : { count: 0 }
       report[mode].includingPreview = summary(rows.map(r => ({ ...r, ms: r.ms + r.previewMs })))

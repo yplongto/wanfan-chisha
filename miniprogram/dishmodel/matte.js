@@ -1,5 +1,5 @@
 // Small, disposable 40×40 foreground mask. Only parameters are cached.
-// The thumbnail is always drawn from the verified still, never a camera frame.
+const { usable, applyMask } = require('../utils/frame-matte')
 let layers
 function load() {
   if (layers) return layers
@@ -99,20 +99,6 @@ function input(pixels, w, h) {
   return high - low >= 28 ? data : null
 }
 
-function usable(mask) {
-  if (mask?.length !== 1600) return false
-  let area = 0, center = 0, uncertain = 0
-  for (let y = 0, p = 0; y < 40; y++) {
-    for (let x = 0; x < 40; x++, p++) {
-      const v = mask[p]
-      if (v > 128) area++
-      if (x >= 14 && x < 26 && y >= 14 && y < 26 && v > 192) center++
-      if (v > 48 && v < 207) uncertain++
-    }
-  }
-  return area > 240 && area < 1430 && center >= 114 && uncertain < 360
-}
-
 function maskFor(frame) {
   const x = input(new Uint8Array(frame.data), frame.width, frame.height)
   if (!x) return null
@@ -135,19 +121,7 @@ function preview(image, cached) {
     if (!data) return ''
     mask = predict(data)
   }
-  if (!usable(mask)) return ''
-  for (let y = 0, p = 3; y < height; y++) {
-    const sy = Math.max(0, Math.min(39, (y + .5) * 40 / height - .5))
-    const row = Math.floor(sy), next = Math.min(39, row + 1), fy = sy - row
-    for (let x = 0; x < width; x++, p += 4) {
-      const sx = Math.max(0, Math.min(39, (x + .5) * 40 / width - .5))
-      const col = Math.floor(sx), right = Math.min(39, col + 1), fx = sx - col
-      const a = mask[row * 40 + col] * (1 - fx) + mask[row * 40 + right] * fx
-      const b = mask[next * 40 + col] * (1 - fx) + mask[next * 40 + right] * fx
-      const alpha = Math.max(0, Math.min(1, (a + fy * (b - a) - 70) / 110))
-      pixels[p] = Math.round(pixels[p] * alpha)
-    }
-  }
+  if (!applyMask({ data: pixels, width, height }, mask)) return ''
   ctx.putImageData(frame, 0, 0)
   const png = canvas.toDataURL('image/png')
   return png.startsWith('data:image/png;base64,') && png.length < 192000 ? png : ''

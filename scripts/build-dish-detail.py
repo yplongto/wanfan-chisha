@@ -121,10 +121,14 @@ def combine(previous, current, old_records, update_records):
     return combined
 
 
-def export(net):
+def export(net, *, expanded=False):
     path = ROOT / "backend/app/data/dish_detail.npz"
     with np.load(path.with_name("dish_head.npz"), allow_pickle=False) as fallback:
-        if not np.array_equal(net["names"], fallback["names"]):
+        if expanded:
+            if not set(fallback["names"]) < set(net["names"]) or len(set(net["names"])) != len(net["names"]):
+                raise ValueError("The expansion must include the existing dishes and at least one new label")
+            path = path.with_name("dish_expanded.npz")
+        elif not np.array_equal(net["names"], fallback["names"]):
             raise ValueError("Dish labels must match the existing head")
     scale = net["2.weight"] / np.sqrt(net["2.running_var"] + 1e-5)
     hidden = net["1.weight"] * scale[:, None]
@@ -147,6 +151,7 @@ if __name__ == "__main__":
     parser.add_argument("--previous-manifest", type=Path, help="Compile old and updated heads using sample counts")
     parser.add_argument("--base-head", type=Path, help="Keep the original expert and update the second one")
     parser.add_argument("--base-split", type=Path, help="Manifest used to compile the original two experts")
+    parser.add_argument("--expanded", action="store_true", help="Train an auxiliary classifier with new and replayed classes")
     parser.add_argument("--train-only", action="store_true", help="Save a teacher checkpoint without replacing service weights")
     args = parser.parse_args()
     if args.train_only and (not args.save or args.previous_manifest or args.base_head or args.base_split):
@@ -170,4 +175,4 @@ if __name__ == "__main__":
                           json.loads(args.base_split.read_text()))
     elif args.previous_manifest:
         net = combine(initial, net, json.loads(args.previous_manifest.read_text()), json.loads(args.manifest.read_text()))
-    export(net)
+    export(net, expanded=args.expanded)

@@ -47,29 +47,26 @@ function rank(features, patches) {
     for (let i = 0; i < x.length; i++) dot += net.weights[at++] * x[i]
     scores[row] = net.bias[row] + dot * net.scale[row] * scale
   }
-  let logits, consensus = false
+  let logits, extension, consensus = false
   if (patches && affinity >= .49) {
-    try { logits = require('./regions').project(patches, features, net.names) } catch (_) { /* try texture only */ }
-    // Run the context model only for ambiguous photos. The texture
-    // model remains a fallback if context weights are unavailable.
+    try { logits = require('./regions').project(patches, features, net.names) } catch (_) { /* optional */ }
     if (!logits || confidenceOf(logits) < .72) {
-      let context, other
-      try { context = require('./context').project(patches, features, net.names) } catch (_) { /* optional */ }
-      other = context?.logits
-      if (!other) {
-        try { other = require('./patches').project(patches, features, net.names) } catch (_) { /* keep regional votes */ }
+      let context
+      try { context = require('./context').project(patches, features, net.names)?.logits } catch (_) { /* optional */ }
+      if (logits && context) {
+        consensus = logits.indexOf(Math.max(...logits)) === context.indexOf(Math.max(...context))
+        for (let i = 0; i < logits.length; i++) logits[i] += .57 * (context[i] - logits[i])
+      } else if (context) logits = context
+      if (!logits || confidenceOf(logits) < .68) {
+        try { extension = require('./patches').expanded(patches, features, net.names) } catch (_) { /* optional */ }
+        if (!logits && extension) logits = extension.logits.slice(0, net.names.length)
       }
-      if (logits && other) {
-        consensus = logits.indexOf(Math.max(...logits)) === other.indexOf(Math.max(...other))
-        const weight = context ? .57 : .35
-        for (let i = 0; i < logits.length; i++) logits[i] += weight * (other[i] - logits[i])
-      } else if (other) logits = other
     }
   }
   if (logits && net.prior) {
     for (let j = 0; j < logits.length; j++) logits[j] += net.prior[j]
   }
-  return { scores, affinity, names: net.names, logits, consensus }
+  return { scores, affinity, names: net.names, logits, consensus, extension }
 }
 
 function confidenceOf(logits, peak = Math.max(...logits)) {
@@ -78,12 +75,12 @@ function confidenceOf(logits, peak = Math.max(...logits)) {
   return 1 / total
 }
 
-function choose(first, second) {
+function chooseKnown(first, second) {
   if (!first) return null
   // Do not discard the only valid texture view or mix it with an
   // incompatible linear score when one crop is outside the food domain.
   if (second && Boolean(first.logits) !== Boolean(second.logits)) {
-    return choose(first.logits ? first : second)
+    return chooseKnown(first.logits ? first : second)
   }
   const { scores, names } = first
   const affinity = second ? (first.affinity + second.affinity) / 2 : first.affinity
@@ -124,7 +121,7 @@ function choose(first, second) {
       const a = confidenceOf(first.logits), b = confidenceOf(second.logits)
       const view = a > b ? first : second
       if (Math.max(a, b) < (view.consensus ? .35 : .48)) return null
-      const single = choose(view)
+      const single = chooseKnown(view)
       if (!single) return null
       const alternatives = top.map(row => row.name).filter(value => value !== single.name).slice(0, 2)
       return { ...single, alternatives, items: [], tentative: true, stable: false }
@@ -146,14 +143,48 @@ function choose(first, second) {
     tip: '根据实拍菜图推测，请核对菜名。' }
 }
 
-async function preview(frame, cancelled, inspect, rivals, previous) {
+function choose(first, second) {
+  if (!first) return null
+  const result = chooseKnown(first, second)
+  const a = first.extension, b = second?.extension
+  if ((!a && !b) || (result && !result.tentative)) return result
+  const affinity = second ? (first.affinity + second.affinity) / 2 : first.affinity
+  // Require food evidence even when both crops favour an extra class.
+  if (affinity < .50 || (affinity < .57 && Math.max(...first.scores) < -.61 &&
+      (!second || Math.max(...second.scores) < -.61))) return result
+  const { names, logits } = a || b
+  const values = a && b ? logits.map((value, i) => (value + b.logits[i]) * .5) : logits
+  const peak = Math.max(...values), index = values.indexOf(peak)
+  const name = names[index], confidence = confidenceOf(values, peak)
+  const agreed = a && b && a.logits.indexOf(Math.max(...a.logits)) === b.logits.indexOf(Math.max(...b.logits))
+  if (index < first.names.length) {
+    // A separate training run can corroborate a low-confidence regional
+    // vote. Keep it editable and never infer ingredients from this rescue.
+    if (result || !second || !a || !b || !first.logits || !second.logits || affinity < .63) return result
+    const known = first.logits.map((value, i) => (value + second.logits[i]) * .5)
+    if (known.indexOf(Math.max(...known)) !== index || confidenceOf(known) < .14 ||
+        confidence < (agreed ? .18 : .32)) return null
+    return { name, source: 'semantic', kind: '食物', tentative: true, stable: false,
+      items: [], alternatives: [], tip: '根据实拍菜图推测，请核对菜名。' }
+  }
+  if (confidence < (affinity < .60 ? .55 : agreed ? .23 : .34)) return result
+  const contenders = result ? [result.name, ...result.alternatives] : []
+  if (result && confidence < (result.stable ? .72 : agreed ? .39 : .52)) {
+    return { ...result, alternatives: [name, ...result.alternatives].slice(0, 2) }
+  }
+  return { name, source: 'semantic', kind: '食物', tentative: true,
+    stable: confidence >= .62 || (agreed && confidence >= .36), items: [],
+    alternatives: contenders.slice(0, 2), tip: '根据实拍菜图推测，请核对菜名。' }
+}
+
+async function preview(frame, cancelled, inspect, rivals, previous, overview) {
   // The native frame is only valid in this callback. On a second matching
   // frame keep just the small alpha map, never a reference to its pixels.
   let mask
   if (previous && !cancelled()) {
     try { mask = require('./matte').maskFor(frame) } catch (_) { /* optional preview */ }
   }
-  const match = await require('./viewfinder').recognize(frame, cancelled, inspect, rivals, choose)
+  const match = await require('./viewfinder').recognize(frame, cancelled, inspect, rivals, choose, overview)
   return mask && match?.name === previous ? { ...match, mask } : match
 }
 
@@ -161,4 +192,4 @@ function sticker(image, mask) {
   return require('./matte').preview(image, mask)
 }
 
-module.exports = { rank, choose, preview, sticker }
+module.exports = { rank, choose, preview, sticker, maskFor: frame => require('./matte').maskFor(frame) }

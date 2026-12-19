@@ -24,14 +24,15 @@ def prepare(x, center=None):
     return out, center
 
 
-@lru_cache(maxsize=1)
-def _model():
+@lru_cache(maxsize=2)
+def _model(filename="dish_detail.npz"):
     try:
-        with np.load(Path(__file__).parent / "data" / "dish_detail.npz", allow_pickle=False) as data:
+        with np.load(Path(__file__).parent / "data" / filename, allow_pickle=False) as data:
             names = data["names"].tolist()
             params = [data[key].astype(np.float32) for key in ("center", "hidden", "shift", "output", "bias")]
         width = params[2].size
-        if width not in (512, 1024):
+        if (width not in (512, 1024) or not isinstance(names, list) or len(names) < 3
+                or not all(isinstance(name, str) and name for name in names) or len(set(names)) != len(names)):
             return None
         shapes = [(3072,), (width, 3072), (width,), (len(names), width), (len(names),)]
         if any(x.shape != shape or not np.isfinite(x).all() for x, shape in zip(params, shapes)):
@@ -47,6 +48,20 @@ def scores(views, labels):
     model = _model()
     if model is None or model[0] != labels:
         return None
+    return _predict(views, model)
+
+
+def expanded_scores(views, labels):
+    """Score additional dishes from the same encoder pass. Never invent a label index."""
+    if views.ndim != 2 or views.shape[1] != 3072 or not np.isfinite(views).all():
+        return None
+    model = _model("dish_expanded.npz")
+    if model is None or not set(labels) < set(model[0]):
+        return None
+    return model[0], _predict(views, model)
+
+
+def _predict(views, model):
     _, center, matrix, shift, output, bias = model
     inputs, _ = prepare(views, center)
     values = np.einsum("ij,kj->ik", inputs, matrix) + shift

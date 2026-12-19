@@ -22,7 +22,7 @@ import httpx
 import numpy as np
 from PIL import Image, ImageDraw, ImageFilter, ImageOps
 
-from app import dish_vision, fast_grocery, recipe_subject
+from app import dish_vision, fast_grocery, plate_matte, recipe_subject
 from app.collector import _parse_ingredient
 from app.fast_matte import fast_matte
 from app.photo_matte import closeup_mask, refine_mask, restore_package
@@ -195,6 +195,16 @@ def _session_options():
     return options
 
 
+def _release_recipe_encoder() -> None:
+    # Burst reuse is limited to the pre-optimized graph. Drop its weights
+    # before allocating the OCR reader or the much larger segmentation buffers.
+    global _MOBILECLIP_SESSION, _MOBILECLIP_PATH
+    if _MOBILECLIP_SESSION is not None and os.getenv("VISION_CACHE_MOBILECLIP") != "1":
+        _MOBILECLIP_SESSION = _MOBILECLIP_PATH = None
+        if _MALLOC_TRIM is not None:
+            _MALLOC_TRIM(ctypes.c_size_t(0))
+
+
 def _run_model(path: Path, inputs: Iterable[np.ndarray], *,
                enough: Callable[[np.ndarray], bool] | None = None) -> list[np.ndarray]:
     global _U2NET_PATH, _U2NET_SESSION, _MOBILECLIP_PATH, _MOBILECLIP_SESSION
@@ -205,9 +215,12 @@ def _run_model(path: Path, inputs: Iterable[np.ndarray], *,
         optimized = path.name == "mobileclip2_s0_dishes_optimized.onnx"
         detailed = optimized or path.name == "mobileclip2_s0_dishes.onnx"
         mobileclip = detailed or path.name == "mobileclip2_s0_vision.onnx"
-        # A resident MobileCLIP session can overlap OCR and U2Net. Opt in
-        # only on workers with sufficient memory. Never retain photo tensors.
-        keep_clip = mobileclip and os.getenv("VISION_CACHE_MOBILECLIP") == "1"
+        # Cache only model parameters, never images. The default uses a
+        # single slot for the optimized recipe encoder between quick requests.
+        policy = os.getenv("VISION_CACHE_MOBILECLIP")
+        keep_clip = mobileclip and (policy == "1" or (policy is None and optimized))
+        if u2net:
+            _release_recipe_encoder()
         if u2net and path != _U2NET_PATH:
             _U2NET_SESSION = _U2NET_PATH = None
         if mobileclip and (not keep_clip or path != _MOBILECLIP_PATH):
@@ -399,7 +412,12 @@ def _cutout_png(image: Image.Image, *, allow_fast: bool = False, familiar: bool 
                     return _encode_fast_cutout(rgb, mask)
             except Exception as error:
                 _LOG.warning("Fast matte unavailable (%s)", type(error).__name__)
-        if (path := _find_model("u2netp.onnx")) is not None:
+        if plated and allow_fast:
+            try:
+                alpha = plate_matte.predict(rgb)
+            except Exception as error:
+                _LOG.warning("Plate mask unavailable (%s)", type(error).__name__)
+        if alpha is None and (path := _find_model("u2netp.onnx")) is not None:
             try:
                 if plated:
                     alpha = _recipe_mask(rgb, path)
@@ -507,6 +525,7 @@ def _ocr_extract_lines(rgb: Image.Image) -> list[tuple[str, float]]:
             from rapidocr_onnxruntime import RapidOCR
 
             cv2.setNumThreads(1)
+            _release_recipe_encoder()
             ocr = _package_reader(RapidOCR)
             if all(hasattr(ocr, name) for name in ("auto_text_det", "get_crop_img_list", "text_rec")):
                 lines = _read_label(ocr, rgb)
@@ -1029,6 +1048,7 @@ def _may_have_label(image: Image.Image) -> bool:
         import cv2
         from rapidocr_onnxruntime import RapidOCR
 
+        _release_recipe_encoder()
         reader = _package_reader(RapidOCR)
         scale = 160 / max(image.size)
         small = cv2.resize(np.asarray(image), None, fx=scale, fy=scale, interpolation=cv2.INTER_LINEAR)
@@ -1048,6 +1068,35 @@ def _may_have_label(image: Image.Image) -> bool:
 def _has_detail(rgb: Image.Image) -> bool:
     gray = np.asarray(rgb.resize((48, 48)).convert("L"), dtype=np.int16)
     return np.count_nonzero(np.abs(np.diff(gray)) > 8) >= 12
+
+
+def _pepper_stir_fry(rgb, views, subject):
+    """Check competing meat titles against both the description and the plate interior."""
+    if not subject or subject["kind"] != "食物" or len(views) < 2:
+        return subject
+    words, _, _, vectors = recipe_subject._labels()
+    title = "彩椒炒肉"
+    if title not in words:
+        return subject
+    similarity = np.einsum("ij,kj->ik", views[:, :512], vectors)
+    match = similarity[:, words.index(title)]
+    if match.min() < .24 or match.mean() < similarity.mean(axis=0).max() - .012:
+        return subject
+    # Exclude decorative rims and require textured food with three distinct
+    # colours. A red tablecloth and a single green pepper are insufficient.
+    side = round(min(rgb.size) * .64)
+    left, top = (rgb.width - side) // 2, (rgb.height - side) // 2
+    center = rgb.crop((left, top, left + side, top + side)).resize((64, 64), Image.Resampling.BILINEAR)
+    red, green, blue = np.asarray(center, np.float32).transpose(2, 0, 1)
+    scarlet = (red > 145) & (green < red * .56) & (green > red * .16) & (blue < green * .65)
+    yellow = (red > 160) & (green > red * .62) & (green < red * .90) & (blue < green * .34)
+    leaf = (green > 65) & (green >= red * .90) & (green - blue > 32) & (blue < green * .65)
+    if (np.mean(scarlet) < .025 or np.mean(yellow) < .025 or np.mean(leaf) < .025
+            or np.mean(np.abs(np.diff(green)) > 18) < .06):
+        return subject
+    choices = [subject["name"], *subject.get("alternatives", []), "清炒彩椒"]
+    return {"name": title, "kind": "食物", "source": "semantic", "tentative": True, "items": [],
+            "alternatives": list(dict.fromkeys(c for c in choices if c != title))[:2]}
 
 
 def _recipe_analysis(image: Image.Image, text: str, *, preview: bool = False) -> dict:
@@ -1070,6 +1119,7 @@ def _recipe_analysis(image: Image.Image, text: str, *, preview: bool = False) ->
             names, units, _ = _ingredient_embeddings()
             subject, block_guesses = recipe_subject.evaluate(views, pantry, names, _HOUSEHOLD_PRODUCTS, preview=preview)
             if subject:
+                subject = _pepper_stir_fry(rgb, views, subject)
                 suggested = []
                 for name in subject.get("items", []):
                     index = names.index(name) if name in names else None

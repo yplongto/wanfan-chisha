@@ -228,7 +228,10 @@ async function encodeJpeg(src, keepSmaller, sizes = [[800, 0.78], [640, 0.68]]) 
 // uploading the original or to the persistent cover endpoint.
 async function previewRecipe(path, current) {
   let thumbnail
-  await encodeJpeg(path, data => {
+  if (path.startsWith('data:image/jpeg;base64,/9j/')) {
+    const data = path.slice(23)
+    if (data.length <= singleLimit && data.length % 4 === 0 && /^[A-Za-z0-9+/]+={0,2}$/.test(data)) thumbnail = data
+  } else await encodeJpeg(path, data => {
     if (data && data.length <= singleLimit && detectMime(data) === 'image/jpeg') thumbnail = data
     return !!thumbnail
   }, [[384, .76], [320, .65]])
@@ -252,7 +255,7 @@ function compressPhoto(src, options, ms) {
   })
 }
 
-async function uploadPhoto(photo, maxSize, deadline, { removeBg = true, current, onCutout, analyzeMode, analyzeText = '', onAnalysis, dishCover }) {
+async function uploadPhoto(photo, maxSize, deadline, { removeBg = true, current, onCutout, analyzeMode, analyzeText = '', onAnalysis, dishCover, unpackaged }) {
   const uploadMedia = payload => {
     if (current && !current()) throw new Error('已取消上传')
     const left = deadline - Date.now()
@@ -271,6 +274,19 @@ async function uploadPhoto(photo, maxSize, deadline, { removeBg = true, current,
   // Dish covers have no packaging text to preserve. Aim for a single
   // request, retaining the first (higher quality) JPEG if both need chunks.
   const sizes = dishCover ? [[640, 72], [512, 68]] : [[800, 76], [640, 68], [512, 60]]
+  // compressedWidth constrains only one axis of a portrait. For dish
+  // covers, decode once and bound the long edge, aiming for one request.
+  // Preserve package label detail in fridge mode.
+  if ((dishCover || unpackaged) && wx.createOffscreenCanvas) {
+    if (current && !current()) throw new Error('已取消上传')
+    let best = ''
+    await encodeJpeg(photo, data => {
+      if (!data || detectMime(data) !== 'image/jpeg') return false
+      if (!best || data.length <= singleLimit) best = data
+      return data.length <= singleLimit
+    }, [[640, .76], [512, .72], [448, .68]]).catch(() => {})
+    if (best) keepSmaller(best)
+  }
   if (wx.compressImage && !data_base64) for (const [compressedWidth, quality] of sizes) {
     if (current && !current()) throw new Error('已取消上传')
     const compress = size => compressPhoto(photo, { quality, ...size }, 1000)

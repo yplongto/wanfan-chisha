@@ -27,10 +27,53 @@ def evaluate(views: np.ndarray, pantry: np.ndarray, names: list[str], household:
     if fallback and fallback["kind"] == "忽略":
         return None, True
     try:
-        return _trained(views, fallback, preview=preview), False
+        subject = _trained(views, fallback, preview=preview)
     except (OSError, ValueError, KeyError, IndexError):
         # Old installations may only have the original text vectors.
         return fallback, False
+    try:
+        return _expand(views, subject, fallback), False
+    except (OSError, ValueError, KeyError, IndexError):
+        return subject, False
+
+
+def _expand(views, subject, fallback):
+    """Let a new dish compete only where the original vote is uncertain.
+
+    The new head also knows every old class. A strong vote for an old dish
+    or any non-food result is never relabelled by the expansion.
+    """
+    if (views.shape[1] != 3072 or (subject and (subject["kind"] != "食物" or not subject.get("tentative")))
+            or (fallback and fallback["kind"] != "食物")):
+        return subject
+    known, center, _, _ = _dish_head()
+    embedding = views[:, :512].mean(axis=0)
+    if np.dot(embedding, center) < .39 * np.linalg.norm(center):
+        return subject
+    expanded = dish_detail.expanded_scores(views, known)
+    if expanded is None:
+        return subject
+    labels, scores = expanded
+    mean = scores.mean(axis=0)
+    best, runner = np.argsort(-mean)[:2]
+    name = labels[best]
+    if name in known or (subject and name == subject["name"]) or mean[best] < 2.25:
+        return subject
+    gap = mean[best] - mean[runner]
+    consistent = len(views) > 1 and np.all(scores.argmax(axis=1) == best)
+    supported = fallback and name == fallback["name"]
+    # A close prediction is still useful as a choice, but never attach a
+    # previous dish's ingredients to a title that has just been changed.
+    if ((consistent and mean[best] >= 3.6 and gap >= 1.05)
+            or (supported and gap >= .35) or (mean[best] >= 4.8 and gap >= 2.0)):
+        choices = [subject["name"], *subject.get("alternatives", [])] if subject else []
+        choices.append(labels[runner])
+        return {"name": name, "kind": "食物", "source": "semantic", "tentative": True, "items": [],
+                "alternatives": list(dict.fromkeys(c for c in choices if c != name))[:2]}
+    if subject and gap >= .25:
+        choices = dict.fromkeys([name, *subject.get("alternatives", [])])
+        return {**subject, "alternatives": list(choices)[:2]}
+    return subject
 
 
 def _semantic(views: np.ndarray, pantry: np.ndarray, names: list[str], household: set[str]) -> dict | None:
@@ -257,7 +300,7 @@ def clear_dish(features: np.ndarray, *, preview: bool = False) -> bool:
         features = features.copy()
         row = features[0, :512]
         row /= max(float(np.linalg.norm(row)), 1e-8)
-        if np.dot(row, center) < .55 * np.linalg.norm(center):
+        if np.dot(row, center) < (.48 if preview else .55) * np.linalg.norm(center):
             return False
         head = (labels, center, weights, bias)
         combined, consensus = _combine(features, head, preview=preview)
@@ -266,7 +309,9 @@ def clear_dish(features: np.ndarray, *, preview: bool = False) -> bool:
         scores = combined[0]
         best, second = np.argsort(-scores)[:2]
         gap = scores[best] - scores[second]
-        if scores[best] < -.16 or gap < .36:
+        # On a thumbnail, both classifiers must still agree and the text
+        # vote below must not contradict them. A close cover keeps both crops.
+        if scores[best] < -.16 or gap < (.28 if preview else .36):
             return False
         words, groups, _, vectors = _labels()
         visual = np.einsum("ij,j->i", vectors, row)

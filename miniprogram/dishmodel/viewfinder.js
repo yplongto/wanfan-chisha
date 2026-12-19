@@ -27,12 +27,17 @@ function crop(frame, detail) {
   return { pixels, frame: [0, y0, 160, y1 - y0] }
 }
 
-async function recognize(frame, cancelled, inspect, rivals, choose) {
+async function recognize(frame, cancelled, inspect, rivals, choose, overview) {
   if (cancelled() || Math.min(frame.width, frame.height) < 96) return null
   const primary = crop(frame, false), detail = crop(frame, true)
   const a = await inspect(primary, false, cancelled, true)
+  if (!cancelled() && a?.table && a.winner?.kind !== '宠物') return { table: true, source: 'table' }
   if (cancelled() || !a?.meal || a.meal.affinity < .6 || (a.winner && !rivals(a.winner))) return null
   const first = choose(a.meal)
+  if (!first || first.tentative) {
+    const colorful = require('../utils/meal-scene').appearance(overview || primary.pixels, true)
+    if (colorful) return colorful
+  }
   if (!first?.stable) return null
   // Only one look is needed for an unambiguous subject. Otherwise verify
   // the tighter crop before showing the live title.

@@ -1131,3 +1131,67 @@ def test_preview_calibration_never_leaks_to_cover_or_fridge(monkeypatch):
     assert photo_vision.preview_recipe(photo)["subject"]["name"] == "炒面"
     assert photo_vision.cutout_and_analyze_photo(photo, mode="recipe")[2]["subject"]["name"] == "炒面"
     assert calls == [("crop", True), ("vote", True), ("crop", False), ("vote", False)]
+
+
+def test_quick_recipe_reuses_only_optimized_encoder_and_evicts_before_masks(monkeypatch, model_sessions):
+    graph = Path("mobileclip2_s0_dishes_optimized.onnx")
+    frame = np.ones((1, 3, 4, 4))
+    ref = weakref.ref(frame)
+    for _ in range(2):
+        photo_vision._run_model(graph, [frame])
+    del frame
+    assert ref() is None and len(model_sessions) == 1
+    photo_vision._run_model(Path("u2netp_recipe_256.onnx"), [np.ones(1)])
+    assert model_sessions[0]() is None and photo_vision._MOBILECLIP_SESSION is None
+    monkeypatch.setenv("VISION_CACHE_MOBILECLIP", "0")
+    photo_vision._run_model(graph, [np.ones(1)])
+    assert model_sessions[-1]() is None
+
+
+def test_secondary_dish_head_can_extend_but_not_erase_legacy_categories(monkeypatch):
+    from app import dish_detail, recipe_subject
+
+    known, center, _, _ = recipe_subject._dish_head()
+    views = np.zeros((2, 3072), np.float32)
+    views[:, :512] = center / np.linalg.norm(center)
+    names, logits = dish_detail.expanded_scores(views, known)
+    assert set(known) < set(names) and len(names) == 164
+    assert logits.shape == (2, len(names)) and np.isfinite(logits).all()
+    assert dish_detail.expanded_scores(views[:, :512], known) is None
+    assert dish_detail.expanded_scores(views, [*known, "不存在的菜"]) is None
+    assert dish_detail.expanded_scores(views * np.nan, known) is None
+    guessed = {"name": "红烧肉", "kind": "食物", "items": ["猪肉"], "tentative": True}
+    replacement = names.index("京酱肉丝")
+    logits[:] = 0
+    logits[:, replacement] = 5.5
+    monkeypatch.setattr(dish_detail, "expanded_scores", lambda *_: (names, logits))
+    actual = recipe_subject._expand(views, guessed, None)
+    assert actual["name"] == "京酱肉丝" and actual["items"] == [] and actual["tentative"]
+    assert actual["alternatives"][0] == "红烧肉" and guessed["items"] == ["猪肉"]
+    for skip in ({"name": "狗", "kind": "宠物", "tentative": True}, {**guessed, "tentative": False}):
+        assert recipe_subject._expand(views, skip, None) is skip
+    assert recipe_subject._expand(-views, guessed, None) is guessed
+    logits[:, replacement] = .5
+    assert recipe_subject._expand(views, guessed, None) is guessed
+
+
+def test_pepper_vote_needs_both_views_and_food_colors_in_center(monkeypatch):
+    from app import recipe_subject
+
+    views = np.zeros((2, 512), dtype=np.float32)
+    views[:, 0] = .29
+    views[:, 1] = .293
+    monkeypatch.setattr(recipe_subject, "_labels", lambda: (
+        ["彩椒炒肉", "大盘鸡"], ["菜品"] * 2, ["彩椒", "鸡肉"], np.eye(2, 512)))
+    previous = {"name": "大盘鸡", "kind": "食物", "items": ["鸡肉"]}
+    image = Image.new("RGB", (160, 160), "white")
+    draw = ImageDraw.Draw(image)
+    for x in range(0, 160, 4):
+        shade = [(210, 65, 15), (236, 165, 33), (95, 140, 35)][(x // 4) % 3]
+        draw.rectangle((x, 0, x + 3, 159), fill=shade)
+    result = photo_vision._pepper_stir_fry(image, views, previous)
+    assert result["name"] == "彩椒炒肉" and result["tentative"] and result["items"] == []
+    assert photo_vision._pepper_stir_fry(image, views[:1], previous) is previous
+    assert photo_vision._pepper_stir_fry(image, -views, previous) is previous
+    draw.rectangle((20, 20, 140, 140), fill="white")
+    assert photo_vision._pepper_stir_fry(image, views, previous) is previous

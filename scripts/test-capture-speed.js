@@ -664,7 +664,7 @@ for (const [action, change] of Object.entries({
     assert.doesNotMatch(before.photoTiming, /中…/)
     upload.resolve({ engine: 'mobileclip', ingredients: ['香蕉', '梨'] })
     await done
-    assert.deepEqual(p.data, { ...before, fridgePhotoRef: ref, fridgePhoto: 'wxfile://usr/cutout.png' })
+    assert.deepEqual(p.data, { ...before, cloudPhoto: true, fridgePhotoRef: ref, fridgePhoto: 'wxfile://usr/cutout.png' })
     assert.equal(analyze.mock.callCount(), 0)
   })
 }
@@ -1381,7 +1381,10 @@ test('timing reports shutter, first rendered suggestion and cutout without reset
   upload.resolve({ engine: 'ocr', ingredients: [apple] })
   await pending
   await tick()
-  assert.match(p.data.photoBreakdown, /首个建议 99 ms.*抠图显示 4400 ms/)
+  assert.doesNotMatch(p.data.photoBreakdown, /抠图显示/)
+  t.mock.timers.tick(17)
+  p.onPhotoLoaded({ currentTarget: { dataset: { capture: p.data.captureTime, layer: 'cloud' } } })
+  assert.match(p.data.photoBreakdown, /首个建议 99 ms.*抠图显示 4417 ms/)
 })
 
 test('a slow optional dish request never disables the form or restores an edited ingredient', async t => {

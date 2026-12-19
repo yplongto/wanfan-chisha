@@ -24,6 +24,11 @@ const cameraPreview = {
     const target = this.data.editorTarget
     const dish = target !== 'fridge'
     const watch = this.frameWatch = { scope, target }
+    // Load concurrently with the vision subpackage on the first recipe
+    // camera open. The home page's preload budget only fits one model.
+    if (dish && wx.loadSubpackage) {
+      try { wx.loadSubpackage({ name: 'dishmodel', fail() {} }) } catch (_) {}
+    }
     const active = () => this.frameWatch === watch && scope === this.fridgeScope && this.data.editorTarget === target && wantsPreview(this)
     const fail = () => { if (this.frameWatch === watch) this.stopCameraPreview() }
     try {
@@ -36,7 +41,7 @@ const cameraPreview = {
             if (!active()) return
             const label = name && describe(name).kind !== '生活用品' ? name : ''
             if (this.data.cameraHint !== label) this.setData({ cameraHint: label })
-          }, dish)
+          }, dish, dish ? this.data.recipeLibrary : null)
           watch.listener = camera.onCameraFrame(frame => {
             if (active()) watch.tracker.frame(frame)
           })

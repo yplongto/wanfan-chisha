@@ -5,6 +5,7 @@ const media = require('./media-sync')
 const review = require('./photo-review')
 
 const captureModeData = {
+  tablePhoto: false, focusReady: false, framePhoto: false, showFrameSource: false, cloudPhoto: false, captureTime: 0,
   supplementing: false, localPhoto: false, hasOriginal: false, localSticker: '', photoTiming: '', photoBreakdown: '', fridgeAlternatives: [],
   manualFoods: ['鸡蛋', '番茄', '土豆', '红薯', '青菜']
 }
@@ -131,6 +132,14 @@ function fridgeResults(result, text, singleSubject) {
 const captureModeControls = {
   showOriginal() {
     const path = this.captureDraft?.path || this.captureDraft?.saved
+    if (this.captureDraft?.frame) {
+      if (this.data.localSticker || this.data.showFrameSource) {
+        const show = !this.data.showFrameSource
+        if (show) this.captureDraft.png = this.data.localSticker
+        this.setData({ showFrameSource: show, localSticker: show ? '' : this.captureDraft.png })
+      }
+      return
+    }
     if (path) wx.previewImage({ urls: [path] })
   },
 
@@ -144,7 +153,8 @@ const captureModeControls = {
     const current = () => this.captureDraft === draft && (!fridge || this.fridgeScope === scope)
     const onCutout = cutout => { draft.cutout = cutout }
     // Keep results on this draft: the same media ID can be analyzed with different text.
-    const options = { removeBg: true, current, onCutout, dishCover: !fridge }
+    const unpackaged = fridge && draft.preview?.match?.source === 'vegetable'
+    const options = { removeBg: true, current, onCutout, dishCover: !fridge, unpackaged }
     if (fridge && draft.fridgeScan) {
       options.analyzeMode = 'fridge'
       options.analyzeText = draft.fridgeScan.text
@@ -164,11 +174,8 @@ const captureModeControls = {
       draft.ref = ref
       this.setData({ [fridge ? 'fridgePhotoRef' : 'photoRef']: ref })
       media.resolveMediaRef(ref).then(path => {
-        if (current() && path) this.setData({ localSticker: '', [fridge ? 'fridgePhoto' : 'photo']: path }, () => {
-          if (current() && draft.cutout) {
-            draft.previewShown = Date.now()
-            this.showPhotoTimes?.(draft)
-          }
+        if (current() && path && !draft.table) this.setData({
+          localSticker: '', cloudPhoto: !!draft.cutout, [fridge ? 'fridgePhoto' : 'photo']: path
         })
       }).catch(() => {})
       return ref
@@ -268,7 +275,8 @@ const captureModeControls = {
     // A coarse ImageNet guess (e.g. a plate or corn) must not hide
     // a more specific recipe returned from the unmasked full photo.
     const vessel = local && ['碗', '盘子', '托盘', '炒锅', '平底锅', '炖锅'].includes(local.name)
-    const useCloud = cloud && (!local || (local.tentative && !cloud.tentative) ||
+    const keepSpecific = local?.name === '彩椒炒肉' && cloud?.tentative && cloud.kind === '食物'
+    const useCloud = cloud && !keepSpecific && (!local || (local.tentative && !cloud.tentative) ||
       (vessel && cloud.kind === '食物' && !cloud.tentative && Array.isArray(cloud.items)) ||
       (local.source === 'semantic' && local.kind === '食物' && (!cloud.tentative || local.tentative)))
     let subject = useCloud ? cloud : local || null
@@ -318,6 +326,7 @@ const captureModeControls = {
     if (!scan) return this.setData({ processingPhoto: false, photoTiming: status })
     scan.cloudDone = true
     const show = finished => {
+      if (draft.table) return
       const suggestions = this.dishSuggestions(draft.dishMatch, draft.analysis)
       const found = suggestions.subject || suggestions.dishPicks.length
       if (!found && !finished) return this.setData({ photoTiming: '正在本机识别 · ' + status })
@@ -330,6 +339,7 @@ const captureModeControls = {
     if (this.photoScan) show(false)
     await local
     if (!current()) return
+    if (draft.table) { draft.recipeScan = null; return }
     if (ref && !draft.analysis && (!draft.dishMatch || draft.dishMatch.tentative || scan.requested)) {
       // ID-only legacy upload. An explicit empty analysis is already final.
       this.setData({ photoTiming: '正在云端识别 · ' + status })
@@ -351,6 +361,7 @@ const captureModeControls = {
   stopDishAnalysis() {
     this.dishAnalysis = null
     const draft = this.captureDraft
+    if (draft) draft.tap = null
     if (this.data.editorTarget !== 'fridge' && (draft?.recipeScan || this.photoScan)) {
       const photoTiming = draft?.recipeScan?.localTiming || ''
       if (draft) draft.recipeScan = null
@@ -360,30 +371,47 @@ const captureModeControls = {
     if (this.data.supplementing) this.setData({ supplementing: false })
   },
 
-  async previewCloudDish() {
+  async previewCloudDish(event, checkScene = false) {
     const session = this.captureDraft
     const d = this.data
     if (!session?.nameOnly || !session.path || !d.editor || !d.backendConfigured || d.editorTarget === 'fridge' ||
         d.editingDishId || d.saving || d.processingPhoto || this.dishAnalysis || this.photoScan) return
+    if (session.table && !session.focusPath) return
     const request = this.dishAnalysis = {}
     const current = () => request === this.dishAnalysis && session === this.captureDraft && this.data.editor
-    const started = Date.now()
+    const focus = session.focus
     this.setData({ supplementing: true, editorMessage: '' })
     try {
-      const result = session.previewResult || await media.previewRecipe(session.path, current)
+      if (checkScene) {
+        await this.scanLocalPhoto(session.path)
+        if (!current() || session.table) return
+      }
+      const started = Date.now()
+      const result = session.previewResult || await media.previewRecipe(session.focusPath || session.path, current)
       if (!current()) return
       if (!session.previewResult) session.previewTiming = photoDuration(started)
       session.previewResult = result
       const suggestions = this.dishSuggestions(session.dishMatch, result)
       const found = suggestions.subject || suggestions.dishPicks.length
+      const hasCloud = recipeSubject(result?.subject) || recipeRows(result, d.draft).length
       this.setData({
         ...(found ? suggestions : {}), previewChecked: true,
-        photoTiming: found ? (suggestions.localPhoto ? '云端核对后保留本机建议' : '云端识别') + ' · ' + session.previewTiming : '这张图没有明确结果，可手动填写或换个角度'
-      }, () => { if (found) this.markFirstResult(session) })
+        photoTiming: found && !hasCloud ? '云端无明确结果，保留本机建议' :
+          found ? (suggestions.localPhoto ? '云端核对后保留本机建议' : '云端识别') + ' · ' + session.previewTiming : '这张图没有明确结果，可手动填写或换个角度'
+      }, () => {
+        if (session !== this.captureDraft || focus !== session.focus || !found) return
+        if (focus) {
+          if (hasCloud) focus.cloudMs = Date.now() - started
+        } else {
+          this.markFirstResult(session)
+          if (hasCloud && !session.cloudShown) session.cloudShown = Date.now()
+        }
+        this.showPhotoTimes(session)
+      })
     } catch (_) {
       if (current()) {
         this.setData({ editorMessage: '云端快识暂不可用，仍可使用本机识别。' })
-        if (!d.subject) await this.scanLocalPhoto(session.path)
+        if (!checkScene && !d.subject && !session.table) await this.scanLocalPhoto(session.path)
       }
     } finally {
       if (current()) this.stopDishAnalysis()
@@ -394,6 +422,7 @@ const captureModeControls = {
     const { draft, photo, photoRef, editorTarget, backendConfigured } = this.data
     if (editorTarget === 'fridge' || this.data.saving || this.data.analyzing || this.dishAnalysis || (!photo && !photoRef)) return
     const session = this.captureDraft
+    if (session?.table) return
     if (session?.recipeScan) {
       session.recipeScan.requested = true
       return

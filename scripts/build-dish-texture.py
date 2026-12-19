@@ -1,4 +1,4 @@
-"""Offline-only training and export of the phone's local dish classifier.
+"""Train the phone extension on whole and close-up views of each training photo.
 
 The image input is the same as build-dish-heads. Run from an isolated
 environment with torch, onnx, onnxruntime, numpy, OpenCV, Pillow and Node.
@@ -6,7 +6,9 @@ No photos, file names or account data are serialized with the coefficients.
 """
 import argparse
 import base64
+from collections import Counter
 import json
+import math
 from pathlib import Path
 import runpy
 
@@ -38,52 +40,6 @@ def extract(manifest, *, detail=False):
     return maps, pooled, names
 
 
-def train(maps, pooled, names):
-    import math
-    import torch
-    import torch.nn as nn
-    import torch.nn.functional as F
-
-    class Classifier(nn.Module):
-        def __init__(self, count):
-            super().__init__()
-            self.fc = nn.Linear(256, 256)
-            self.bn = nn.BatchNorm1d(256)
-            self.fuse = nn.Linear(256, 256)
-            self.bn2 = nn.BatchNorm1d(256)
-            self.fc2 = nn.Sequential(nn.Dropout(.33), nn.Linear(768, count))
-
-        def forward(self, pixels, vector):
-            x = pixels.float() / 40 - .6
-            if self.training:
-                jitter = torch.empty(x.shape[0], 1, 256, device=x.device).uniform_(.93, 1.07)
-                x = F.dropout1d((x * jitter).transpose(1, 2), .11, True).transpose(1, 2)
-            folded = self.bn(self.fc(x).flatten(0, 1)).relu()
-            patches = self.bn2(self.fuse(folded)).relu().reshape(-1, 100, 256).mean(1)
-            inputs = torch.cat((F.normalize(patches, dim=1) * 9, F.normalize(vector, dim=1) * 6), dim=1)
-            return self.fc2(inputs)
-
-    torch.manual_seed(54)
-    device = "mps" if torch.backends.mps.is_available() else "cpu"
-    classes, targets = np.unique(names, return_inverse=True)
-    center = pooled.mean(axis=0)
-    m = torch.from_numpy(pooled - center).to(device)
-    x = torch.from_numpy(maps).to(device)
-    y = torch.tensor(targets, dtype=torch.long, device=device)
-    model = Classifier(len(classes)).to(device)
-    optimizer = torch.optim.AdamW(model.parameters(), lr=.004, weight_decay=.04)
-    for epoch in range(23):
-        for group in optimizer.param_groups:
-            group["lr"] = .004 * (.1 + .9 * math.cos(epoch / 23 * math.pi / 2) ** 2)
-        for batch in torch.randperm(len(y), device=device).split(256):
-            optimizer.zero_grad(set_to_none=True)
-            logits = model(x[batch], m[batch])
-            loss = F.cross_entropy(logits, y[batch], label_smoothing=.035)
-            loss.backward()
-            optimizer.step()
-    return {"names": classes, "mean": center, **{k: v.detach().cpu().numpy() for k, v in model.state_dict().items()}}
-
-
 def pack(values):
     return base64.b64encode(values.tobytes()).decode("ascii")
 
@@ -96,37 +52,128 @@ def dense(weight, bias):
                 weights=pack(np.rint(weight / scale[:, None]).astype(np.int8)))
 
 
+def compact_inputs(manifest, *, detail):
+    # Match context.pool without materializing a second 100-cell float tensor.
+    maps, pooled, names = extract(manifest, detail=detail)
+    cells = np.empty((len(names), 25, 512), np.uint8)
+    for offset in range(0, len(names), 384):
+        batch = maps[offset:offset + 384].reshape(-1, 5, 2, 5, 2, 256)
+        local = batch.transpose(0, 1, 3, 2, 4, 5).reshape(-1, 25, 4, 256)
+        cells[offset:offset + len(batch), :, :256] = (local.sum(2, dtype=np.uint16) + 2) // 4
+        cells[offset:offset + len(batch), :, 256:] = local.max(2)
+    return cells, pooled, names
+
+
+def base_names():
+    raw = (ROOT / "miniprogram/dishmodel/weights.js").read_text()
+    return json.loads(raw.split("module.exports =", 1)[1])["names"]
+
+
+def train(manifest):
+    import torch
+    from torch import nn
+    from torch.nn import functional as F
+
+    class Compact(nn.Module):
+        def __init__(self, count):
+            super().__init__()
+            self.local = nn.Sequential(nn.BatchNorm1d(512), nn.Linear(512, 128), nn.BatchNorm1d(128),
+                                       nn.ReLU(), nn.Linear(128, 128), nn.BatchNorm1d(128), nn.ReLU())
+            self.output = nn.Sequential(nn.BatchNorm1d(768), nn.Dropout(.32), nn.Linear(768, count))
+
+        def forward(self, pixels, vector):
+            x = F.dropout1d(pixels.float().transpose(1, 2), .065, self.training).transpose(1, 2)
+            h = self.local(x.flatten(0, 1)).view(len(x), 25, 128)
+            return self.output(torch.cat((h.mean(1), (h.square().mean(1) + 1e-5).sqrt(), vector), dim=1))
+
+    rows = json.loads(manifest.read_text())
+    counts = Counter(name for _, name in rows)
+    old = base_names()
+    if (len(dict(rows)) != len(rows) or not set(old) < set(counts) or min(counts.values()) < 10):
+        raise ValueError("Require unique photos, all base labels, new labels and at least 10 examples per class")
+    labels = old + sorted(set(counts) - set(old))
+    lookup = {label: i for i, label in enumerate(labels)}
+    primary, pooled, names = compact_inputs(manifest, detail=False)
+    close, detail, other = compact_inputs(manifest, detail=True)
+    if names != other or names != [name for _, name in rows]:
+        raise ValueError("Inconsistent views in training manifest")
+    torch.manual_seed(91)
+    device = "mps" if torch.backends.mps.is_available() else "cpu"
+    x = torch.as_tensor(np.concatenate([primary, close]), device=device)
+    m = torch.as_tensor(np.concatenate([pooled, detail]), device=device)
+    ids = np.array([lookup[name] for name in names], dtype=np.int64)
+    y = torch.as_tensor(ids, device=device)
+    model = Compact(len(labels)).to(device)
+    optimizer = torch.optim.AdamW(model.parameters(), lr=.004, weight_decay=.04)
+    frequency = np.bincount(ids)
+    weights = torch.tensor((frequency.mean() / frequency)**.8, dtype=torch.float32, device=device)
+    epochs = 27
+    for epoch in range(epochs):
+        for group in optimizer.param_groups:
+            group["lr"] = .004 * (.065 + .935 * math.cos(epoch / epochs * math.pi / 2)**2)
+        for batch in torch.randperm(len(y), device=device).split(384):
+            if len(batch) < 2:
+                continue
+            # Randomize the view without counting two crops as independent photos.
+            indices = batch + torch.randint(2, (len(batch),), device=device) * len(y)
+            optimizer.zero_grad(set_to_none=True)
+            logits = model(x[indices], m[indices])
+            loss = F.cross_entropy(logits, y[batch], weight=weights, label_smoothing=.025)
+            loss.backward()
+            optimizer.step()
+    return dict(names=np.array(labels), **{k: v.detach().cpu().numpy() for k, v in model.state_dict().items()})
+
+
 def export(net):
-    if len(net["names"]) != len(set(net["names"])) or len(net["names"]) < 3:
-        raise ValueError("Invalid dish labels")
+    names = net["names"].tolist()
+    base = base_names()
+    if names[:len(base)] != base or len(names) <= len(base) or len(set(names)) != len(names):
+        raise ValueError("The extension must append unique labels after the original model")
 
-    def folded(affine, normalization, *, first=False):
-        # Fold batch statistics and input normalization before quantizing.
-        scale = net[normalization + ".weight"] / np.sqrt(net[normalization + ".running_var"] + 1e-5)
-        matrix = net[affine + ".weight"] * scale[:, None]
-        bias = ((net[affine + ".bias"] - net[normalization + ".running_mean"]) * scale
-                + net[normalization + ".bias"])
-        if first:
-            bias -= .6 * matrix.sum(axis=1)
-            matrix /= 40
-        return dense(matrix, bias)
+    def stats(key):
+        scale = net[key + ".weight"] / np.sqrt(net[key + ".running_var"] + 1e-5)
+        return scale, net[key + ".bias"] - scale * net[key + ".running_mean"]
 
-    params = dict(names=net["names"].tolist(), mean=pack(net["mean"].astype("<f4")),
-                  patches=folded("fc", "bn", first=True), fused=folded("fuse", "bn2"),
-                  logits=dense(net["fc2.1.weight"], net["fc2.1.bias"]))
-    # The old classifier supplies class order and ingredient hints even
-    # when the texture network runs. Reject incompatible model pairs.
-    model = ROOT / "miniprogram/dishmodel/texture.js"
-    source = model.with_name("weights.js").read_text().split("module.exports =", 1)[1]
-    if params["names"] != json.loads(source)["names"]:
-        raise ValueError("Rebuild dishmodel/weights.js with the same labels before exporting texture.js")
+    def norm(key, width):
+        scale, bias = stats(key)
+        if scale.shape != (width,) or bias.shape != (width,) or not np.isfinite(scale).all() or not np.isfinite(bias).all():
+            raise ValueError("Invalid normalization parameters")
+        return dict(scale=pack(scale.astype("<f4")), bias=pack(bias.astype("<f4")))
+
+    def layer(key, shape, normalization=None):
+        weight, bias = net[key + ".weight"], net[key + ".bias"]
+        if weight.shape != shape or bias.shape != (shape[0],):
+            raise ValueError("Invalid layer shape")
+        if normalization:
+            scale, offset = stats(normalization)
+            weight, bias = weight * scale[:, None], bias * scale + offset
+        return dense(weight, bias)
+
+    params = dict(names=base, extra=names[len(base):], pixels=norm("local.0", 512),
+                  first=layer("local.1", (128, 512), "local.2"),
+                  second=layer("local.4", (128, 128), "local.5"),
+                  features=norm("output.0", 768), output=layer("output.2", (len(names), 768)))
     js = "// Generated by scripts/build-dish-texture.py\nmodule.exports = "
+    target = ROOT / "miniprogram/dishmodel/texture.js"
     payload = (js + json.dumps(params, ensure_ascii=False, separators=(",", ":")) + "\n").encode()
-    runpy.run_path(str(SCRIPTS / "build-dish-heads.py"))["publish"]({model: payload})
-    print(f"Exported {len(net['names'])} classes, {model.stat().st_size} bytes")
+    size = sum(p.stat().st_size for p in target.parent.rglob("*") if p.is_file() and p != target)
+    if size + len(payload) >= 2**21:
+        raise ValueError("Dish model subpackage would exceed the size limit")
+    runpy.run_path(str(SCRIPTS / "build-dish-heads.py"))["publish"]({target: payload})
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("manifest", type=Path)
-    export(train(*extract(parser.parse_args().manifest)))
+    source = parser.add_mutually_exclusive_group(required=True)
+    source.add_argument("manifest", nargs="?", type=Path)
+    source.add_argument("--checkpoint", type=Path)
+    parser.add_argument("--save", type=Path, help="Store training weights outside the deployed model")
+    args = parser.parse_args()
+    if args.checkpoint:
+        with np.load(args.checkpoint, allow_pickle=False) as saved:
+            model = dict(saved)
+    else:
+        model = train(args.manifest)
+    if args.save:
+        np.savez(args.save, **model)
+    export(model)

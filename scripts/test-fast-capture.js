@@ -1,0 +1,214 @@
+const assert = require('node:assert/strict')
+const test = require('node:test')
+const { readFileSync } = require('node:fs')
+const { join } = require('node:path')
+const media = require('../miniprogram/utils/media-sync')
+const api = require('../miniprogram/utils/backend-client')
+const review = require('../miniprogram/utils/photo-review')
+const matte = require('../miniprogram/utils/frame-matte')
+const { region } = require('../miniprogram/utils/meal-scene')
+const live = require('../miniprogram/vision/live')
+
+let definition
+global.Page = p => { definition = p }
+require('../miniprogram/pages/index/index')
+delete global.Page
+const jpeg = 'data:image/jpeg;base64,/9j/AAAA'
+const png = 'data:image/png;base64,iVBORw0KGgo='
+const match = { name: '家常豆腐', kind: '食物', source: 'semantic', stable: true, items: ['豆腐'] }
+const tick = () => new Promise(resolve => setImmediate(resolve))
+
+function setup(t, target = 'recipes') {
+  const takePhoto = t.mock.fn()
+  global.wx = { createCameraContext: () => ({ takePhoto }) }
+  const p = { ...definition, active: true, fridgeScope: {},
+    data: { ...structuredClone(definition.data), editor: true, editorTarget: target, editorMode: 'camera', backendConfigured: true },
+    setData(patch, done) { Object.assign(this.data, patch); done?.() }
+  }
+  const freeze = (value = match) => {
+    p.data.cameraHint = value.name || ''
+    const snap = { jpeg, sticker: value.table ? '' : png, match: value, at: Date.now() - 26 }
+    p.frameWatch = { scope: p.fridgeScope, target, tracker: { current: () => snap, snapshot: () => snap, stop() {} } }
+  }
+  t.after(() => { p.releaseCapture(); delete global.wx })
+  const scan = t.mock.method(review, 'subject', async () => null)
+  const send = t.mock.method(api, 'previewRecipe', async () => ({ subject: match }))
+  const upload = t.mock.method(media, 'preparePhotoForSync', async () => { throw Error('unexpected upload') })
+  return { p, takePhoto, freeze, scan, send, upload }
+}
+
+test('two fresh matching frames can supply the photo, never an old result on movement or teardown', async t => {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 1234 })
+  t.mock.method(matte, 'original', () => jpeg)
+  t.mock.method(matte, 'preview', () => png)
+  t.mock.method(require('../miniprogram/vision/quick'), 'match', () => null)
+  const tracker = live.tracking({}, () => {}, true, async () => match)
+  const frame = { width: 160, height: 160, data: new Uint8Array(160 * 160 * 4).fill(66).buffer }
+  await tracker.frame(frame)
+  assert.equal(tracker.snapshot(), null)
+  t.mock.timers.tick(125)
+  await tracker.frame(frame)
+  assert.equal(tracker.snapshot().jpeg, jpeg)
+  assert.equal(tracker.snapshot().sticker, png)
+  t.mock.timers.tick(116)
+  assert.equal(tracker.snapshot(), null)
+  await tracker.frame(frame)
+  assert.ok(tracker.snapshot())
+  new Uint8Array(frame.data).fill(180)
+  await tracker.frame(frame)
+  assert.equal(tracker.snapshot(), null)
+  assert.equal(tracker.capture(), null)
+  tracker.stop()
+  assert.equal(tracker.current(), null)
+})
+
+test('an unclassified capture requires two fresh views and copies bytes before the native buffer is recycled', async t => {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 1000 })
+  t.mock.method(matte, 'original', view => String(view.data[0]))
+  t.mock.method(require('../miniprogram/vision/quick'), 'match', () => null)
+  const tracker = live.tracking(null, () => {}, true, () => null)
+  const data = new Uint8Array(128 * 128 * 4).fill(67)
+  const frame = { width: 128, height: 128, data: data.buffer }
+  await tracker.frame(frame)
+  assert.equal(tracker.capture(), null)
+  t.mock.timers.tick(60)
+  await tracker.frame(frame)
+  data.fill(0)
+  assert.equal(tracker.capture().jpeg, '67')
+  t.mock.timers.tick(101)
+  assert.equal(tracker.capture(), null)
+  tracker.stop()
+})
+
+for (const target of ['fridge', 'recipes']) test(target + ' verified text-only capture uses neither native shutter nor network', async t => {
+  const { p, freeze, scan, takePhoto, send, upload } = setup(t, target)
+  freeze()
+  p.captureWithCamera()
+  assert.equal(p.data.localSticker, png)
+  assert.equal(p.data.subject.name, match.name)
+  assert.equal(p.captureDraft.stickerShown, undefined)
+  p.onPhotoLoaded({ currentTarget: { dataset: { capture: p.data.captureTime, layer: 'local' } } })
+  assert.match(p.data.photoBreakdown, /取景帧距快门.*首个建议.*本机抠图预览/)
+  p.showOriginal()
+  assert.equal(p.data.localSticker, '')
+  p.showOriginal()
+  assert.equal(p.data.localSticker, png)
+  assert.equal(await p.saveCapturePhoto(jpeg), '')
+  for (const f of [scan, takePhoto, send, upload]) assert.equal(f.mock.callCount(), 0)
+})
+
+test('one-shot cloud check sends just the verified JPEG, and an empty response is not counted as a cloud hit', async t => {
+  const { p, freeze, send, upload, takePhoto } = setup(t)
+  freeze()
+  p.data.previewOnce = true
+  send.mock.mockImplementation(async () => ({}))
+  await p.captureImage(() => assert.fail(), { inlineCamera: true })
+  assert.equal(p.data.subject.name, match.name)
+  assert.equal(p.data.previewOnce, false)
+  assert.deepEqual(send.mock.calls[0].arguments[0], { mime: 'image/jpeg', data_base64: '/9j/AAAA' })
+  assert.equal(p.captureDraft.cloudShown, undefined)
+  assert.match(p.data.photoTiming, /云端无明确结果/)
+  assert.equal(upload.mock.callCount() + takePhoto.mock.callCount(), 0)
+})
+
+test('a saved cover still uses the actual high-quality shutter, never the preview JPEG', t => {
+  const { p, freeze, takePhoto } = setup(t)
+  freeze()
+  p.data.deviceOnly = false
+  p.captureWithCamera()
+  assert.equal(takePhoto.mock.calls[0].arguments[0].quality, 'high')
+  assert.equal(p.data.shutterSticker, png)
+  assert.ok(!p.captureDraft)
+  p.onHide()
+  assert.equal(p.data.shutterSticker, '')
+})
+
+test('multi-plate photos wait for a selected region, even when quick recognition was chosen first', async t => {
+  const { p, scan, send } = setup(t)
+  p.data.previewOnce = true
+  scan.mock.mockImplementationOnce(async () => ({ table: true }))
+  await p.captureImage(({ success }) => success('/tmp/meal.jpg'))
+  assert.equal(send.mock.callCount(), 0)
+  assert.equal(p.data.tablePhoto, true)
+  assert.equal(p.data.subject, null)
+  p.createSelectorQuery = () => ({
+    select() { return this },
+    boundingClientRect(cb) { cb({ width: 180, height: 160, left: 10, top: 30 }); return this },
+    exec() {}
+  })
+  scan.mock.mockImplementationOnce(async (_path, options) => {
+    assert.deepEqual(options.focus, { x: 95, y: 41, w: 180, h: 160 })
+    options.onFocus(jpeg)
+    return null
+  })
+  p.focusDish({ changedTouches: [{ clientX: 105, clientY: 71 }] })
+  await tick()
+  assert.ok(p.data.focusReady)
+  assert.equal(p.data.subject, null)
+  await p.previewCloudDish()
+  assert.equal(send.mock.callCount(), 1)
+  assert.equal(send.mock.calls[0].arguments[0].data_base64, '/9j/AAAA')
+  assert.equal(p.data.subject.name, match.name)
+  assert.match(p.data.photoBreakdown, /选区快识/)
+  await p.analyzeDishPhoto()
+  assert.equal(scan.mock.callCount(), 2)
+})
+
+test('letterbox, edge clamping and malformed touches respect the selected photo', () => {
+  assert.equal(region(300, 600, { x: 30, y: 90, w: 300, h: 200 }), null)
+  assert.equal(region(300, 600, { x: NaN, y: 90, w: 300, h: 200 }), null)
+  assert.deepEqual(region(300, 600, { x: 150, y: 100, w: 300, h: 200 }), [82.5, 232.5, 135, 135])
+  assert.deepEqual(region(600, 300, { x: 200, y: 200, w: 200, h: 300 }), [465, 165, 135, 135])
+})
+
+test('the packaged SIMD graph matches the JS encoder, region feature maps and dish ranking', async t => {
+  const kernels = require('../miniprogram/utils/vision-kernels')
+  const { infer } = require('../miniprogram/vision/mobile')
+  const head = require('../miniprogram/dishmodel/classifier')
+  global.wx = { base64ToArrayBuffer: d => Uint8Array.from(Buffer.from(d, 'base64')).buffer }
+  t.after(() => { delete global.wx; delete global.WXWebAssembly })
+  const inputs = [64, 160, 160, 160].map((n, k) => Uint8ClampedArray.from({ length: n * n * 4 },
+    (_, i) => (i * 13 + i * i % 131 + k * 37) % 256))
+  function run(pixels) {
+    let vector, patches
+    const scores = infer(pixels, false, pixels.length === 64 * 64 * 4, null, (v, p) => { vector = v; patches = p })
+    return { scores, vector, patches, rank: vector && head.rank(vector, patches) }
+  }
+  const before = inputs.map(run)
+  global.WXWebAssembly = { instantiate: path => WebAssembly.instantiate(readFileSync(join(__dirname, '../miniprogram', path))) }
+  assert.equal(await kernels.warmup(), true)
+  for (let i = 0; i < inputs.length; i++) {
+    const { scores, vector, patches, rank } = run(inputs[i])
+    assert.deepEqual({ scores, vector, patches }, { scores: before[i].scores, vector: before[i].vector, patches: before[i].patches })
+    if (rank) {
+      assert.deepEqual(head.choose(rank), head.choose(before[i].rank))
+      if (rank.logits) assert.ok(rank.logits.every((v, k) => Math.abs(v - before[i].rank.logits[k]) < .0002))
+    }
+  }
+})
+
+test('an uncertain photo can be prepared privately but must be invalidated on motion before shutter', async t => {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 1000 })
+  t.mock.method(matte, 'original', () => jpeg)
+  t.mock.method(require('../miniprogram/vision/quick'), 'match', () => null)
+  const updates = []
+  const classify = t.mock.fn(async (_jpeg, options) => {
+    assert.equal(options.sensor.data[0], 42)
+    options.onSticker(() => png)
+    return { ...match, tentative: true, stable: false }
+  })
+  const tracker = live.tracking({}, name => updates.push(name), true, () => null, [], null, classify)
+  const frame = { width: 128, height: 128, data: new Uint8Array(128 * 128 * 4).fill(42).buffer }
+  await tracker.frame(frame)
+  t.mock.timers.tick(42)
+  await tracker.frame(frame)
+  assert.ok(tracker.snapshot().reviewed)
+  assert.equal(tracker.snapshot().sticker, png)
+  assert.equal(tracker.current(), null)
+  assert.deepEqual(updates, [])
+  assert.equal(classify.mock.callCount(), 1)
+  new Uint8Array(frame.data).fill(221)
+  await tracker.frame(frame)
+  assert.equal(tracker.snapshot(), null)
+  tracker.stop()
+})

@@ -1,4 +1,4 @@
-// Quantized projection of 100 independent regions. Decode once per subpackage.
+// The extended classifier pools 100 regions into 25 neighbouring groups.
 // No pixel values, embeddings or scores remain attached to the model.
 let model
 
@@ -10,74 +10,41 @@ function dense(raw, width, rows) {
   return { bias, scale, weights }
 }
 
-function load(names) {
-  if (model) return model
+// This small classifier keeps the original label order at the front.
+// Its extra classes are absent from the older, larger regional networks.
+function expanded(pixels, pooled, names) {
+  if (pixels?.length !== 25600 || pooled?.length !== 512) return null
   const raw = require('./texture')
   if (raw.names.length !== names.length || raw.names.some((name, i) => name !== names[i])) return null
-  const mean = new Float32Array(wx.base64ToArrayBuffer(raw.mean))
-  if (mean.length !== 512) return null
-  model = { mean, layer: dense(raw.patches, 256, 256),
-    fused: dense(raw.fused, 256, 256), output: dense(raw.logits, 768, names.length) }
-  return model
-}
-
-function transform(pixels, { weights, bias, scale }, result, pool) {
-  // Adjacent pixels reuse the same filter weights. Accumulators are
-  // exact for a dot product of 256 unsigned and signed bytes.
-  for (let i = 0; i < 256; i++) {
-    const base = i * 256, b = bias[i], s = scale[i]
-    let value = 0
-    for (let p = 0; p < pixels.length; p += 1024) {
-      let a = 0, c = 0, d = 0, e = 0
-      for (let k = p, q = base; k < p + 256; k++, q++) {
-        const w = weights[q]
-        a += pixels[k] * w
-        c += pixels[k + 256] * w
-        d += pixels[k + 512] * w
-        e += pixels[k + 768] * w
-      }
-      if (pool) {
-        value += Math.max(0, a * s + b) + Math.max(0, c * s + b) +
-          Math.max(0, d * s + b) + Math.max(0, e * s + b)
-      } else {
-        result[p + i] = Math.max(0, a * s + b)
-        result[p + i + 256] = Math.max(0, c * s + b)
-        result[p + i + 512] = Math.max(0, d * s + b)
-        result[p + i + 768] = Math.max(0, e * s + b)
-      }
+  const { pool, transform } = require('./context')
+  const { normalizer, normalize, linear } = require('./regions')
+  if (!model) {
+    if (!raw.extra?.length || new Set(names.concat(raw.extra)).size !== names.length + raw.extra.length) return null
+    model = {
+      names: names.concat(raw.extra), pixels: normalizer(raw.pixels, 512), features: normalizer(raw.features, 768),
+      first: dense(raw.first, 512, 128), second: dense(raw.second, 128, 128),
+      output: dense(raw.output, 768, names.length + raw.extra.length)
     }
-    if (pool) result[i] = value / (pixels.length / 256)
   }
-}
-
-function normalize(x, start, end, factor) {
-  let square = 0
-  for (let i = start; i < end; i++) square += x[i] * x[i]
-  const scale = factor / (Math.sqrt(square) || 1)
-  for (let i = start; i < end; i++) x[i] *= scale
+  const x = normalize(pool(pixels), model.pixels)
+  const cells = transform(transform(x, 512, model.first), 128, model.second)
+  const features = new Float32Array(768)
+  for (let j = 0; j < 128; j++) {
+    let sum = 0, squares = 0
+    for (let k = j; k < cells.length; k += 128) {
+      sum += cells[k]
+      squares += cells[k] * cells[k]
+    }
+    features[j] = sum / 25
+    features[128 + j] = Math.sqrt(squares / 25 + 1e-5)
+  }
+  features.set(pooled, 256)
+  const logits = linear(normalize(features, model.features), model.output, false)
+  return logits.every(Number.isFinite) ? { names: model.names, logits } : null
 }
 
 function project(pixels, pooled, names) {
-  if (pixels?.length !== 25600 || pooled?.length !== 512) return null
-  const net = load(names)
-  if (!net) return null
-  const x = new Float32Array(768)
-  const hidden = new Float32Array(pixels.length)
-  // Keep both hot loops on a single typed-array representation. Every
-  // input byte is represented exactly and the encoded map is left intact.
-  transform(new Float32Array(pixels), net.layer, hidden, false)
-  transform(hidden, net.fused, x, true)
-  for (let i = 0; i < 512; i++) x[256 + i] = pooled[i] - net.mean[i]
-  normalize(x, 0, 256, 9)
-  normalize(x, 256, x.length, 6)
-  const logits = new Float32Array(names.length)
-  const { weights, scale, bias } = net.output
-  for (let i = 0, p = 0; i < logits.length; i++) {
-    let dot = 0
-    for (let j = 0; j < x.length; j++) dot += x[j] * weights[p++]
-    logits[i] = bias[i] + scale[i] * dot
-  }
-  return logits
+  return expanded(pixels, pooled, names)?.logits.subarray(0, names.length) || null
 }
 
-module.exports = { project, dense }
+module.exports = { project, expanded, dense }

@@ -36,6 +36,22 @@ function load(names) {
 // Four cells share one filter. Write the first projection to the low
 // channels of each cell or pool the last projection without storing it.
 function projectCells(x, width, { weights, scale, bias }, dest, pool) {
+  const accelerated = require('../utils/vision-kernels').project(x, width, weights, bias.length)
+  if (accelerated) {
+    for (let row = 0; row < bias.length; row++) {
+      let sum = 0, square = 0
+      for (let cell = 0; cell < 100; cell++) {
+        const v = Math.max(0, accelerated[cell * bias.length + row] * scale[row] + bias[row])
+        if (pool) { sum += v; square += v * v }
+        else dest[cell * 384 + row] = v
+      }
+      if (pool) {
+        dest[row] = sum / 100
+        dest[row + 320] = Math.sqrt(square / 100 + 1e-5)
+      }
+    }
+    return
+  }
   for (let row = 0; row < bias.length; row++) {
     const offset = row * width, s = scale[row], b = bias[row]
     let sum = 0, square = 0

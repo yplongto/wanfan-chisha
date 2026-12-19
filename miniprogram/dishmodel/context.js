@@ -37,8 +37,17 @@ function pool(pixels) {
 
 // Apply a row to four cells at once. The 25th cell is handled separately.
 function transform(x, width, { bias, scale, weights }) {
-  const result = new Float32Array(25 * 224)
-  for (let row = 0; row < 224; row++) {
+  const rows = bias.length
+  const accelerated = require('../utils/vision-kernels').project(x, width, weights, rows)
+  if (accelerated) {
+    for (let j = 0; j < accelerated.length; j++) {
+      const k = j % rows
+      accelerated[j] = Math.max(0, accelerated[j] * scale[k] + bias[k])
+    }
+    return accelerated
+  }
+  const result = new Float32Array(25 * rows)
+  for (let row = 0; row < rows; row++) {
     const offset = row * width, s = scale[row], bias0 = bias[row]
     for (let cell = 0; cell < 24; cell += 4) {
       let a = 0, b = 0, c = 0, d = 0
@@ -50,15 +59,15 @@ function transform(x, width, { bias, scale, weights }) {
         c += x[j + 2 * width] * w
         d += x[j + 3 * width] * w
       }
-      const p = cell * 224 + row
+      const p = cell * rows + row
       result[p] = Math.max(0, a * s + bias0)
-      result[p + 224] = Math.max(0, b * s + bias0)
-      result[p + 448] = Math.max(0, c * s + bias0)
-      result[p + 672] = Math.max(0, d * s + bias0)
+      result[p + rows] = Math.max(0, b * s + bias0)
+      result[p + 2 * rows] = Math.max(0, c * s + bias0)
+      result[p + 3 * rows] = Math.max(0, d * s + bias0)
     }
     let dot = 0
     for (let j = 0; j < width; j++) dot += x[24 * width + j] * weights[offset + j]
-    result[24 * 224 + row] = Math.max(0, dot * s + bias0)
+    result[24 * rows + row] = Math.max(0, dot * s + bias0)
   }
   return result
 }
@@ -84,4 +93,4 @@ function project(pixels, pooled, names) {
   return logits.every(Number.isFinite) ? { logits, prior: net.prior } : null
 }
 
-module.exports = { project, pool }
+module.exports = { project, pool, transform }

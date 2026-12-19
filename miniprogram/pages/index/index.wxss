@@ -501,7 +501,9 @@
 .capture-mode-camera .capture-scroll { height: 0; }
 .capture-mode-camera .capture-body { padding-top: 8rpx; }
 .capture-mode-camera .capture-footer { padding-top: 12rpx; }
+.shutter-preview { position: absolute; z-index: 2; top: 14rpx; left: 50%; transform: translateX(-50%); width: 88%; height: 30vh; background: #fbf5eb; border-radius: 28rpx; }
 .capture-camera-stage {
+  position: relative;
   flex: none;
   display: flex;
   flex-direction: column;
