@@ -1,6 +1,10 @@
 // A missing subpackage or unsupported Canvas must never block photo editing.
 function subject(path, options) {
   if (!path || typeof wx === 'undefined' || !wx.createOffscreenCanvas) return Promise.resolve(null)
+  if (options?.dish && !options.quickOnly && wx.loadSubpackage) {
+    try { wx.loadSubpackage({ name: 'dishmodel', fail() {} }) } catch (_) {}
+    try { wx.loadSubpackage({ name: 'dishvocab', fail() {} }) } catch (_) {}
+  }
   return new Promise(resolve => {
     let done = false
     const finish = value => { done = true; clearTimeout(timer); resolve(value) }

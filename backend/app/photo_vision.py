@@ -22,7 +22,7 @@ import httpx
 import numpy as np
 from PIL import Image, ImageDraw, ImageFilter, ImageOps
 
-from app import dish_vision, fast_grocery, plate_matte, recipe_subject
+from app import dish_fast, dish_vision, fast_grocery, plate_matte, recipe_subject
 from app.collector import _parse_ingredient
 from app.fast_matte import fast_matte
 from app.photo_matte import closeup_mask, refine_mask, restore_package
@@ -42,9 +42,14 @@ _MALLOC_TRIM = getattr(ctypes.CDLL(None), "malloc_trim", None) if sys.platform =
 _EMBEDDINGS_PATH = Path(__file__).resolve().parent / "data" / "ingredient_embeddings.npz"
 _MAX_IMAGE_PIXELS = 4_000_000
 _MAX_CUTOUT_PNG_BYTES = 220 * 1024
+_LUT_7BIT = [round(round(z * 127 / 255) * 255 / 127) for z in range(256)] * 3 + list(range(256))
+_LUT_6BIT = [round(round(z * 63 / 255) * 255 / 63) for z in range(256)] * 3 + list(range(256))
 _MODES = {"fridge": 6, "recipe": 5}
 _VISUAL_PRIOR_PENALTY = {
-    **dict.fromkeys(("一次性手套", "湿巾", "抽纸", "垃圾袋", "密封袋", "冰袋", "洗发水", "沐浴露", "洗手液", "洗洁精", "面膜"), 0.075),
+    **dict.fromkeys((
+        "一次性手套", "湿巾", "抽纸", "垃圾袋", "密封袋", "冰袋", "保鲜膜", "烘焙纸", "锡纸",
+        "洗发水", "沐浴露", "洗手液", "洗洁精", "洗衣液", "面膜", "护肤品", "牙膏", "药品", "矿泉水瓶",
+    ), 0.075),
     **dict.fromkeys(("鸡精", "五香粉", "八角", "紫菜", "海带", "鹌鹑蛋", "鸭蛋", "皮蛋", "蛋白粉"), 0.060),
     **dict.fromkeys(("汤圆", "茶叶", "淀粉", "榨菜", "火锅底料", "红豆", "黄豆", "板栗", "红枣", "芋头"), 0.045),
 }
@@ -71,24 +76,28 @@ _OCR_ALIASES = {
     "炼乳": ("炼奶",),
     "咖喱块": ("咖喱", "百梦多"),
     "香油": ("芝麻油",),
-    "酸奶": ("安慕希", "纯甄", "莫斯利安", "风味发酵乳"),
-    "牛奶": ("优诺", "鲜牛奶", "纯牛奶", "牛乳", "鲜牛乳", "巴氏杀菌乳", "巴氏杀菌牛乳", "调制乳", "每日鲜语", "光明", "特仑苏", "金典"),
-    "鸡琵琶腿": ("生鲜鸡琵琶腿", "琵琶腿", "鸡小腿", "chicken drumsticks", "drumsticks", "drumsticys"),
+    "酸奶": ("安慕希", "纯甄", "莫斯利安", "风味发酵乳", "风味酸乳", "发酵乳", "低温酸乳", "酸牛乳"),
+    "牛奶": ("优诺", "鲜牛奶", "纯牛奶", "牛乳", "鲜牛乳", "巴氏杀菌乳", "巴氏杀菌牛乳", "巴氏杀菌鲜牛乳", "调制乳", "灭菌乳", "每日鲜语", "光明", "特仑苏", "金典"),
+    "鸡琵琶腿": ("生鲜鸡琵琶腿", "琵琶腿", "鸡小腿", "鸡琵腿", "鸡琶腿", "chicken drumsticks", "chicken drumstick", "drumsticks", "drumstick", "drumsticys", "drumstics", "drumstcks"),
     "鸡胸肉": ("生鲜鸡胸肉", "鸡大胸", "鸡小胸", "chicken breast"),
     "鸡腿肉": ("无骨鸡腿肉", "去骨鸡腿肉", "鸡上腿"),
+    "猪里脊": ("猪里脊肉", "小里脊", "猪通脊"),
+    "番茄": ("圣女果", "小番茄", "西红柿"),
+    "小葱": ("香葱",),
+    "盐": ("食用盐", "食盐", "海盐", "精制盐", "加碘精制盐"),
     "红酸汤": ("玉梦红酸汤", "凯里红酸汤", "贵州红酸汤", "酸汤"),
     "豆腐": ("内酯豆腐", "嫩豆腐", "老豆腐", "北豆腐", "南豆腐", "卤水豆腐", "盒装豆腐", "绢豆腐", "千页豆腐"),
     "小米椒": ("小米辣", "鲜小米椒", "鲜小米辣"),
     "辣椒面": ("辣椒粉",),
     "猪肉梅干菜锅盔": ("梅干菜猪肉锅盔",),
-    "肉桂面包": ("肉桂卷", "肉桂包", "肉桂吐司"),
+    "肉桂面包": ("肉桂卷", "肉桂卷面包", "肉桂包", "肉桂吐司", "肉桂吐司面包"),
     "面包": ("全麦面包", "欧包", "贝果", "可颂", "法棍", "吐司面包", "手撕面包"),
     "魔芋面": ("代餐魔芋面", "魔芋凉面", "魔芋丝"),
     "牛筋丸": ("牛肉丸", "潮汕牛筋丸", "手打牛筋丸"),
-    "冻饺子": ("速冻水饺", "水饺", "手工水饺"),
-    "苹果苏打": ("苹果苏打水",),
-    "柑橘苏打": ("柑橘苏打水",),
-    "苏打水": ("气泡水", "苏打气泡水"),
+    "冻饺子": ("速冻水饺", "速冻饺子", "水饺", "手工水饺"),
+    "苹果苏打": ("苹果苏打水", "苹果苏打气泡水", "苹果味苏打水", "苹果味苏打气泡水", "apple soda", "apple soda water"),
+    "柑橘苏打": ("柑橘苏打水", "柑橘苏打气泡水", "柑橘味苏打水", "柑橘味苏打气泡水", "橘子苏打", "橘子苏打水", "citrus soda", "citrus soda water", "orange soda", "orange soda water"),
+    "苏打水": ("气泡水", "苏打气泡水", "soda water"),
     "苹果汁": ("苹果nfc", "nfc苹果汁", "nfc果汁", "苹果原汁"),
     "白萝卜": ("白玉萝卜", "青萝卜"),
     "年糕": ("切片年糕", "水磨年糕", "宁波年糕"),
@@ -106,13 +115,14 @@ _OCR_ALIASES = {
     "保温壶": ("保温水壶",),
     "茶壶": ("泡茶壶",),
     "桶装水": ("农夫山泉", "怡宝", "大桶水"),
-    "矿泉水": ("饮用天然水", "饮用纯净水"),
+    "矿泉水": ("饮用天然水", "饮用纯净水", "天然矿泉水", "饮用矿物质水"),
     "可乐": ("可口可乐", "百事可乐"),
 }
 _OCR_ALIAS_NAMES = {alias: name for name, aliases in _OCR_ALIASES.items() for alias in aliases}
+_OCR_BRAND_ONLY_ALIASES = frozenset(("农夫山泉", "怡宝", "优诺", "光明", "丘比"))
 _OCR_EXTRA_PRODUCTS = {
     **dict.fromkeys(("白醋", "菜籽油", "玉米油", "葵花籽油", "香醋", "豆浆", "红酸汤", "牛奶", "苹果苏打", "柑橘苏打", "苏打水", "苹果汁"), "瓶"),
-    **dict.fromkeys(("鸡琵琶腿", "鸡胸肉", "鸡腿肉", "魔芋面", "牛筋丸", "冻饺子", "年糕", "辣椒面", "芹菜碎"), "袋"),
+    **dict.fromkeys(("鸡琵琶腿", "鸡胸肉", "鸡腿肉", "猪里脊", "魔芋面", "牛筋丸", "冻饺子", "年糕", "辣椒面", "芹菜碎"), "袋"),
     **dict.fromkeys(("锅盔", "猪肉梅干菜锅盔", "南瓜馒头", "肉桂面包", "面包"), "个"),
     "小米椒": "盒",
     "黄豆酱": "瓶",
@@ -137,26 +147,65 @@ _HOUSEHOLD_PRODUCTS = _CONTAINER_UNITS.keys() | {
     "洗发水", "沐浴露", "洗手液", "护肤品", "面膜", "牙膏", "药品", "冰袋",
 }
 _OCR_METADATA = re.compile(
-    r"配料(?:表)?|营养(?:成分)?|生产(?:日期|商|厂家)|保质期|(?:股份)?有限公司|"
-    r"地址|电话|热线|标准(?:号|代号)?|许可证|贮存|储存|食用方法"
+    r"配料(?:表)?|营养(?:成分)?|生产(?:日期|商|厂家|企业|批号|地)|"
+    r"(?:受|被)?委托(?:方|商|生产|加工)?|制造(?:商|企业)|经销(?:商|企业)|总经销|出品(?:商|方)|监制|"
+    r"原?产地|保质期|(?:股份)?有限公司|地址|电话|热线|客服|网址|官网|邮编|"
+    r"(?:产品|执行)?标准(?:号|代号)?|质量等级|许可证|"
+    r"[贮储][存藏]|保存(?:方法|条件|方式)|开封后|"
+    r"(?:食用|饮用|烹饪|加热|冲调)(?:方法|建议|提示|方式)|温馨提示|注意事项|"
+    r"致敏(?:物质|原)?|过敏原|食品添加剂|固形物|氨基酸态氮"
 )
-_OCR_NUTRITION = re.compile(r"^\s*(?:蛋白质|(?:反式|饱和)?脂肪|碳水|能量|每\s*100|nrv\b|(?:钠|钙|维生素\s*[a-z]*)\s*[:\d])")
+_OCR_NUTRITION = re.compile(
+    r"^\s*(?:蛋白质|(?:反式|饱和)?脂肪|碳水|能量|热量|膳食纤维|胆固醇|每\s*(?:100|份)|nrv\b|"
+    r"(?:钠|钙|钾|铁|锌|维生素\s*[a-z]*)\s*[:\d])"
+)
 _OCR_QUALIFIERS = re.compile(r"原味|香甜|柔滑|特级|精选|风味|发酵|杀菌|添加|含量|低糖|低脂|无糖|零糖")
-_OCR_NOISE = re.compile(r"正大食品|世界乒联|官方合作(?:伙伴)?|安心菜|非转基因(?:大豆)?|生活饮用水")
+_OCR_NOISE = re.compile(
+    r"正大食品|世界乒联|官方合作(?:伙伴)?|安心菜|生活饮用水|"
+    r"非转基因(?:大豆|黄豆|菜籽|玉米|原料|有机)?|"
+    r"(?:0|零|无|不)(?:添加|含)(?:[\u3400-\u9fff]{0,2}(?:蔗糖|白砂糖|白糖|砂糖|果糖|糖浆|糖|防腐剂|色素|香精|增稠剂|甜味剂|植脂末|反式脂肪酸?|卡路里|脂肪|盐))?|"
+    r"(?:0|零|无|低)(?:蔗糖|白砂糖|白糖|反式脂肪酸?|脂肪|胆固醇|防腐剂|色素|香精)|"
+    r"[\u3400-\u9fff]{1,4}(?<!净)含量\s*[≥>=:：]?\s*\d*(?:\.\d+)?%?|"
+    r"[\u3400-\u9fff]{0,4}(?:自然|传统|古法|低温)发酵(?!乳)"
+)
 _OCR_PRODUCT_NAME = re.compile(
     r"[\u3400-\u9fff]{1,7}[腿翅胸排爪肚肝筋腱腩条片块丝丁馅丸饺包卷饼糕腐干皮竹汤煲粥面粉米线奶酪乳浆汁水茶咖酒醋油酱盐糖精料椒葱蒜姜菜瓜果豆菇菌笋藕薯芋蛋鱼虾蟹贝蛤蚝螺肉肠纸膜袋液膏盒罐杯壶]"
 )
 _OCR_HOUSEHOLD_SUFFIXES = tuple("盒壶杯锅碗盘袋膜纸机秤刀板布刷架桶瓶")
+_OCR_NON_HOUSEHOLD_WORD = re.compile(
+    r"(?:^|[\u3400-\u9fff])(?:火锅|干锅|香锅|回锅|出锅|下锅|起锅|开锅|手机|主机|相机|生机|随机|开机|关机|待机|时机|良机)$|"
+    r"^(?:每|开|拆|整|单|一|两|多|大|小|中|冷|热|冰|鲜|原|装)[瓶袋盒包杯碗桶罐盘]$|"
+    r"^(?:大盘|拼盘|冷盘|果盘)$"
+)
+_OCR_PACKAGE_CONTAINER = re.compile(
+    r"(?:[挤济]挤瓶|挤压瓶|挤瓶|玻璃瓶|塑料瓶|环保瓶|真空袋|铝箔袋|独立小?袋|包装袋|礼盒|彩盒|纸盒|包装盒|瓶罐|量贩桶|家庭桶)"
+)
+_OCR_GENERIC_LEGAL_CATEGORY = re.compile(
+    r"(?:(?:半固态|固态|液态)?复合?调味料|调味料|调味酱|配料|原料|主料|辅料|调料|"
+    r"(?:植物蛋白|碳酸|风味|果味|含乳|乳酸菌|固体|功能|运动)?饮料|"
+    r"(?:酿造|配制)?食醋|汽水)"
+)
+_OCR_GENERIC_SUBTYPES = {
+    "酱油": frozenset(("生抽", "老抽")),
+    "面包": frozenset(("肉桂面包",)),
+    "苏打水": frozenset(("苹果苏打", "柑橘苏打")),
+    "果汁": frozenset(("苹果汁",)),
+    "辣椒酱": frozenset(("老干妈",)),
+}
+_OCR_MEAT_CUTS = frozenset((
+    "猪里脊", "五花肉", "排骨", "猪蹄", "肥牛", "牛腩", "鸡胸肉", "鸡琵琶腿", "鸡腿肉", "鸡腿", "鸡翅", "鸡爪",
+))
 # Keep punctuation and numbers as boundaries when joining fragments across OCR boxes.
 _OCR_WORD = re.compile(r"[\u3400-\u9fff]+(?:nfc)?|nfc[\u3400-\u9fff]+|[a-z]+(?:[ -]+[a-z]+)*|[^\s\u3400-\u9fffa-z]+")
 _OCR_UNITS = {
     "g": "克", "克": "克", "kg": "千克", "千克": "千克",
-    "ml": "毫升", "mi": "毫升", "毫升": "毫升", "l": "升", "升": "升",
+    "ml": "毫升", "mi": "毫升", "m1": "毫升", "毫升": "毫升", "l": "升", "升": "升", "枚": "个",
 }
-_OCR_AMOUNT_PATTERN = r"(\d+(?:\.\d+)?)\s*(千克|毫升|kg|ml|mi|g|克|l|升)(?![a-z])"
-_OCR_AMOUNT = re.compile(rf"(?<![0-9.a-z%-]){_OCR_AMOUNT_PATTERN}")
+_OCR_AMOUNT_PATTERN = r"(\d+(?:\.\d+)?)\s*(千克|毫升|kg|ml|mi|m1|g|克|l|升|枚)(?![0-9a-z])"
+_OCR_AMOUNT = re.compile(rf"(?<![0-9.a-z%/-]){_OCR_AMOUNT_PATTERN}")
 _OCR_AMOUNT_LABEL = r"净含量|净重|规格|容量|net\s*wt|净量"
-_OCR_LABELED_AMOUNT = re.compile(rf"(?:{_OCR_AMOUNT_LABEL})[\s:()]*{_OCR_AMOUNT_PATTERN}")
+_OCR_LABELED_AMOUNT_PATTERN = r"(\d+(?:\.\d+)?)\s*(千克|毫升|kg|ml|mi|m1|g|克|l|i|升|枚)(?![0-9a-z])"
+_OCR_LABELED_AMOUNT = re.compile(rf"(?:{_OCR_AMOUNT_LABEL})[\s:()]*{_OCR_LABELED_AMOUNT_PATTERN}")
 _OCR_JUICE_DETAIL = re.compile(r"\s*(?:100\s*%\s*|精选|纯)?(苹果|果汁)(?:含量)?(?:\s*[:≥]?\s*100\s*%)?\s*")
 _OCR_APPLE_AMOUNT = re.compile(r"苹果\s*(?:净重|净含量)?\s*:?\s*\d+(?:\.\d+)?\s*(?:千克|克|kg|g|斤|个|颗|袋|盒)")
 _RECIPE_DISH_TITLE = re.compile(r"[炒煎蒸炖焖烩拌][\u3400-\u9fff]+|红烧|清蒸|油炸|干锅|[汤羹煲炖焗]$")
@@ -195,14 +244,32 @@ def _session_options():
     return options
 
 
+def _release_package_reader() -> bool:
+    clear = getattr(_package_reader, "cache_clear", None)
+    info = getattr(_package_reader, "cache_info", None)
+    if clear is None or (info is not None and not info().currsize):
+        return False
+    clear()
+    return True
+
+
 def _release_recipe_encoder() -> None:
     # Burst reuse is limited to the pre-optimized graph. Drop its weights
     # before allocating the OCR reader or the much larger segmentation buffers.
     global _MOBILECLIP_SESSION, _MOBILECLIP_PATH
     if _MOBILECLIP_SESSION is not None and os.getenv("VISION_CACHE_MOBILECLIP") != "1":
         _MOBILECLIP_SESSION = _MOBILECLIP_PATH = None
+        gc.collect(0)
         if _MALLOC_TRIM is not None:
             _MALLOC_TRIM(ctypes.c_size_t(0))
+
+
+def _release_u2net_session() -> bool:
+    global _U2NET_SESSION, _U2NET_PATH
+    if _U2NET_SESSION is None:
+        return False
+    _U2NET_SESSION = _U2NET_PATH = None
+    return True
 
 
 def _run_model(path: Path, inputs: Iterable[np.ndarray], *,
@@ -219,12 +286,29 @@ def _run_model(path: Path, inputs: Iterable[np.ndarray], *,
         # single slot for the optimized recipe encoder between quick requests.
         policy = os.getenv("VISION_CACHE_MOBILECLIP")
         keep_clip = mobileclip and (policy == "1" or (policy is None and optimized))
+        trimmed = False
         if u2net:
             _release_recipe_encoder()
-        if u2net and path != _U2NET_PATH:
+            if _MALLOC_TRIM is not None:
+                if _release_package_reader():
+                    trimmed = True
+                if dish_fast.release():
+                    trimmed = True
+        if u2net and path != _U2NET_PATH and _U2NET_SESSION is not None:
             _U2NET_SESSION = _U2NET_PATH = None
-        if mobileclip and (not keep_clip or path != _MOBILECLIP_PATH):
+            trimmed = True
+        if mobileclip and _MALLOC_TRIM is not None:
+            if _release_package_reader():
+                trimmed = True
+            if _release_u2net_session():
+                trimmed = True
+        if mobileclip and (not keep_clip or path != _MOBILECLIP_PATH) and _MOBILECLIP_SESSION is not None:
             _MOBILECLIP_SESSION = _MOBILECLIP_PATH = None
+            trimmed = True
+        if trimmed:
+            gc.collect(0)
+            if _MALLOC_TRIM is not None:
+                _MALLOC_TRIM(ctypes.c_size_t(0))
         session = _U2NET_SESSION if u2net else None
         if keep_clip:
             session = _MOBILECLIP_SESSION
@@ -312,6 +396,7 @@ def _border_mask(rgb: Image.Image) -> Image.Image:
             ImageDraw.floodfill(fallback, (0, 0), 2)
             padded = np.asarray(fallback)
         else:
+            cv2.setNumThreads(1)
             cv2.floodFill(padded, None, (0, 0), 2, flags=4)
         connected = padded[1:-1, 1:-1] == 2
         return Image.fromarray(np.where(connected, 0, 255).astype(np.uint8)).filter(ImageFilter.GaussianBlur(0.8))
@@ -331,21 +416,23 @@ def _cutout_canvas(image: Image.Image, size: int) -> Image.Image:
     return canvas
 
 
-def _png_bytes(image: Image.Image, *, strategy: int = -1) -> bytes:
+def _png_bytes(image: Image.Image, *, strategy: int = -1, compress_level: int = 3) -> bytes:
     with BytesIO() as buffer:
-        image.save(buffer, format="PNG", compress_level=3, compress_type=strategy)
+        image.save(buffer, format="PNG", compress_level=compress_level, compress_type=strategy)
         return buffer.getvalue()
 
 
 def _encode_fast_cutout(rgb: Image.Image, mask: Image.Image) -> tuple[bytes, bool, Image.Image]:
     import cv2
 
-    x, y, width, height = cv2.boundingRect(np.asarray(mask))
+    cv2.setNumThreads(1)
+    mask_np = np.asarray(mask)
+    x, y, width, height = cv2.boundingRect(mask_np)
     if not width or not height:
         raise ValueError("Empty mask")
     # Avoid repeated full PNG encodes. Broad subjects need more pixels of
     # actual color data than slender objects in the same square.
-    density = cv2.countNonZero(np.asarray(mask)) / max(width, height)**2
+    density = cv2.countNonZero(mask_np) / max(width, height)**2
     side = 448 if density > .56 else 512
     scale = side * .88 / max(width, height)
     w, h = max(1, round(width * scale)), max(1, round(height * scale))
@@ -355,20 +442,18 @@ def _encode_fast_cutout(rgb: Image.Image, mask: Image.Image) -> tuple[bytes, boo
     # Interpolate premultiplied colors to prevent a light halo on dark backgrounds.
     canvas = Image.new("RGBA", (side, side))
     canvas.paste(subject.resize((w, h), Image.Resampling.BILINEAR), ((side - w) // 2, (side - h) // 2))
-    if density > .69:
-        # Keep the full alpha channel; reserve the palette path for noise.
-        lut = [round(round(z * 127 / 255) * 255 / 127) for z in range(256)]
-        encoded = canvas.point(lut * 3 + list(range(256)))
-    else:
-        encoded = canvas
-    # Transparent runs and repeated colors compress cheaply. Retry the
-    # original lossless encoder before considering any reduction in quality.
-    png = _png_bytes(encoded, strategy=zlib.Z_RLE)
-    if len(png) > _MAX_CUTOUT_PNG_BYTES:
+    if (width, height) == (w, h):
+        # Pillow short-circuits same-size resize without zeroing transparent RGB.
+        canvas.paste((0, 0, 0, 0), mask=canvas.getchannel("A").point([255] + [0] * 255))
+    encoded = canvas.point(_LUT_7BIT) if density > .69 else canvas
+    # Transparent runs and repeated colors compress cheaply with level-1 RLE.
+    # Only retry lossless compression when the first encode is close to the limit.
+    png = _png_bytes(encoded, strategy=zlib.Z_RLE, compress_level=1)
+    if _MAX_CUTOUT_PNG_BYTES < len(png) <= _MAX_CUTOUT_PNG_BYTES * 1.18:
         png = _png_bytes(encoded)
     if len(png) <= _MAX_CUTOUT_PNG_BYTES:
         return png, True, canvas
-    return _compact_cutout(canvas, True)
+    return _compact_cutout(canvas, True, fast=True)
 
 
 def remove_background_to_png(image_bytes: bytes) -> tuple[bytes, bool]:
@@ -398,11 +483,18 @@ def _recipe_mask(rgb: Image.Image, base: Path) -> Image.Image | None:
 
 
 def _cutout_png(image: Image.Image, *, allow_fast: bool = False, familiar: bool = False,
-                plated: bool = False) -> tuple[bytes, bool, Image.Image]:
+                plated: bool = False, fast_pred=None) -> tuple[bytes, bool, Image.Image]:
     rgb = image if image.mode == "RGB" else image.convert("RGB")
     alpha = image.getchannel("A") if image.mode == "RGBA" else None
     if alpha is None or alpha.getextrema() == (255, 255):
         alpha = None
+        if plated and allow_fast and fast_pred is not None:
+            try:
+                mask = dish_fast.mask_from_prediction(rgb, fast_pred)
+                if mask is not None:
+                    return _encode_fast_cutout(rgb, mask)
+            except Exception as error:
+                _LOG.warning("Fast backbone matte unavailable (%s)", type(error).__name__)
         if allow_fast and min(rgb.size) >= 96:
             try:
                 mask = fast_matte(rgb)
@@ -415,6 +507,8 @@ def _cutout_png(image: Image.Image, *, allow_fast: bool = False, familiar: bool 
         if plated and allow_fast:
             try:
                 alpha = plate_matte.predict(rgb)
+                if alpha is not None:
+                    return _encode_fast_cutout(rgb, alpha)
             except Exception as error:
                 _LOG.warning("Plate mask unavailable (%s)", type(error).__name__)
         if alpha is None and (path := _find_model("u2netp.onnx")) is not None:
@@ -455,11 +549,11 @@ def _cutout_png(image: Image.Image, *, allow_fast: bool = False, familiar: bool 
     return _compact_cutout(canvas, cutout)
 
 
-def _compact_cutout(canvas: Image.Image, cutout: bool) -> tuple[bytes, bool, Image.Image]:
+def _compact_cutout(canvas: Image.Image, cutout: bool, *, fast: bool = False) -> tuple[bytes, bool, Image.Image]:
     # Preserve small print and the full alpha channel on textured packages.
     # Six bits per color channel still yields far more colors than a palette.
-    lut = [round(round(z * 63 / 255) * 255 / 63) for z in range(256)]
-    compact = _png_bytes(canvas.point(lut * 3 + list(range(256))))
+    reduced = canvas.point(_LUT_6BIT)
+    compact = _png_bytes(reduced, strategy=zlib.Z_RLE, compress_level=1) if fast else _png_bytes(reduced)
     if len(compact) <= _MAX_CUTOUT_PNG_BYTES:
         return compact, cutout, canvas
 
@@ -472,7 +566,7 @@ def _compact_cutout(canvas: Image.Image, cutout: bool) -> tuple[bytes, bool, Ima
     palette.extend([0] * (1024 - len(palette)))
     palette[-4:] = [0, 0, 0, 0]
     indexed.putpalette(palette, rawmode="RGBA")
-    return _png_bytes(indexed), cutout, canvas
+    return _png_bytes(indexed, compress_level=1 if fast else 3), cutout, canvas
 
 
 @lru_cache(maxsize=1)
@@ -526,6 +620,8 @@ def _ocr_extract_lines(rgb: Image.Image) -> list[tuple[str, float]]:
 
             cv2.setNumThreads(1)
             _release_recipe_encoder()
+            if _MALLOC_TRIM is not None and dish_fast.release():
+                _MALLOC_TRIM(ctypes.c_size_t(0))
             ocr = _package_reader(RapidOCR)
             if all(hasattr(ocr, name) for name in ("auto_text_det", "get_crop_img_list", "text_rec")):
                 lines = _read_label(ocr, rgb)
@@ -533,7 +629,11 @@ def _ocr_extract_lines(rgb: Image.Image) -> list[tuple[str, float]]:
                 # quantity, re-check small print using a larger detector input.
                 if lines and max(rgb.size) > 600:
                     text = " ".join(word for word, score in lines if score >= .55)
-                    if re.search(r"净含量|净重|规格|称量|优诺|牛乳|锅盔", text) and not _OCR_AMOUNT.search(text.casefold()):
+                    needs_amount = (
+                        re.search(r"净含量|净重|净量|规格|容量|称量|net\s*wt|优诺|牛乳|锅盔|清美|豆浆|红酸汤|魔芋|苏打|豆腐|鲜奶|牛奶|酸奶", text, re.I)
+                        and not _OCR_AMOUNT.search(text.casefold())
+                    )
+                    if needs_amount or not _parse_ocr_items(lines):
                         extra = _read_label(ocr, rgb, side=672)
                         if extra:
                             extra_words = {word for word, _ in extra}
@@ -574,14 +674,37 @@ def _ocr_product_words(words: list[tuple[str, float]], names: dict[str, str]) ->
         candidate, confidence = word, score
         for end in range(index, len(words)):
             part, part_score = words[end]
-            if not part[0].isalpha() or len(candidate) + len(part) > max_length:
+            if not part[0].isalpha():
                 break
-            candidate += part
+            sep = " " if candidate[-1].isascii() and candidate[-1].isalpha() and part[0].isascii() and part[0].isalpha() else ""
+            if len(candidate) + len(sep) + len(part) > max_length:
+                break
+            candidate += sep + part
             confidence = min(confidence, part_score)
             # Two complete products (e.g. 苹果 and 苏打水) can also spell a brand/flavor alias.
             if candidate in names and not (candidate in _OCR_ALIAS_NAMES and word in names and part in names):
                 word, score, index = candidate, confidence, end + 1
         yield word, score
+
+
+def _valid_ocr_amount(match: re.Match[str], *, labeled: bool) -> tuple[float, str] | None:
+    amount = float(match[1])
+    raw_unit = match[2]
+    unit = "升" if labeled and raw_unit == "i" else _OCR_UNITS[raw_unit]
+    if not (0 < amount <= 1_000_000):
+        return None
+    if raw_unit == "枚":
+        return (amount, unit) if amount.is_integer() and amount <= 60 else None
+    if labeled or unit in ("千克", "升") or amount >= 15:
+        return amount, unit
+    return None
+
+
+def _extract_ocr_amount(text: str) -> tuple[float, str] | None:
+    labeled = next((v for m in _OCR_LABELED_AMOUNT.finditer(text) if (v := _valid_ocr_amount(m, labeled=True))), None)
+    if labeled is not None:
+        return labeled
+    return next((v for m in _OCR_AMOUNT.finditer(text) if (v := _valid_ocr_amount(m, labeled=False))), None)
 
 
 def _parse_ocr_items(lines: list[tuple[str, float]]) -> list[PhotoIngredient]:
@@ -596,9 +719,10 @@ def _parse_ocr_items(lines: list[tuple[str, float]]) -> list[PhotoIngredient]:
         line = normalize("NFKC", part).casefold().strip()
         label = _OCR_METADATA.search(line)
         if after_ingredient_header:
-            after_ingredient_header = False
             if not label and not re.match(_OCR_AMOUNT_LABEL, line) and not _OCR_AMOUNT.search(line):
+                after_ingredient_header = bool(re.search(r"[、,，(（]", line))
                 continue
+            after_ingredient_header = False
         if _OCR_NUTRITION.search(line):
             words.append(("/", score))
             continue
@@ -617,11 +741,29 @@ def _parse_ocr_items(lines: list[tuple[str, float]]) -> list[PhotoIngredient]:
         return []
     units, names, keywords = _ocr_catalog()
     items: dict[str, PhotoIngredient] = {}
+    explicit_items: set[str] = set()
+    flavor_sodas: set[str] = set()
     for word, score in _ocr_product_words(words, names):
+        if word.endswith("有机"):
+            word = word[:-2]
+            if not word:
+                continue
+        if word not in names and word.endswith(("口味", "风味", "味")):
+            if "苹果" in word:
+                flavor_sodas.add("苹果苏打")
+            elif any(citrus in word for citrus in ("柑橘", "橘子", "香橙")):
+                flavor_sodas.add("柑橘苏打")
+            continue
+        if word not in names and _OCR_NON_HOUSEHOLD_WORD.search(word):
+            continue
         household_suffix = word.endswith(_OCR_HOUSEHOLD_SUFFIXES)
         keyword = word if word in names else next((
             key for key in keywords if word.endswith(key) and (not household_suffix or names[key] in _HOUSEHOLD_PRODUCTS)
         ), None)
+        if keyword is not None and not household_suffix and (subtypes := _OCR_GENERIC_SUBTYPES.get(names[keyword])):
+            specific = next((key for key in keywords if key in word and names[key] in subtypes), None)
+            if specific is not None:
+                keyword = specific
         if keyword is None and not household_suffix and not word.endswith(("奶粉", "乳粉")):
             keyword = next((key for key in keywords if key in word), None)
         unknown_household = keyword is None and household_suffix and 1 < len(word) <= 36
@@ -633,23 +775,67 @@ def _parse_ocr_items(lines: list[tuple[str, float]]) -> list[PhotoIngredient]:
             name, confidence = word, round(min(0.9, score), 3)
         else:
             continue
+        if keyword is None or keyword not in _OCR_BRAND_ONLY_ALIASES:
+            explicit_items.add(name)
         if name not in items or items[name]["confidence"] < confidence:
             item: PhotoIngredient = {"name": name, "amount": None, "unit": units.get(name, ""), "confidence": confidence}
             if unknown_household:
                 item["kind"] = "生活用品"
             items[name] = item
 
+    if "苏打水" in items and len(flavor_sodas) == 1 and not ({"苹果苏打", "柑橘苏打"} & items.keys()):
+        soda_name = next(iter(flavor_sodas))
+        soda = items.pop("苏打水")
+        items[soda_name] = {**soda, "name": soda_name, "unit": units.get(soda_name, "瓶")}
+        explicit_items.add(soda_name)
+
     text = "\n".join(quantity_lines)
-    # Packaging copy shares the label with the food. Keep separate items
-    # when their own quantities are present, e.g. a multi-product receipt.
-    if "蚝油" in items or "黄豆酱" in items:
+    detected_amount = _extract_ocr_amount(text)
+
+    def _is_measured(item_name: str) -> bool:
+        return bool(re.search(re.escape(item_name) + r"[ \t:：]*\d", text))
+
+    # Multi-category brands (e.g. 农夫山泉 on NFC apple juice or 550ml water,
+    # 光明/优诺 on yogurt) should yield to the specific product printed on the same label.
+    if "桶装水" in items and "桶装水" not in explicit_items and len(items) > 1 and not _is_measured("桶装水"):
+        if "矿泉水" in items and not _is_measured("矿泉水"):
+            large_jug = detected_amount is not None and (
+                (detected_amount[1] == "升" and detected_amount[0] >= 4)
+                or (detected_amount[1] == "毫升" and detected_amount[0] >= 4000)
+            )
+            items.pop("矿泉水" if large_jug else "桶装水")
+        else:
+            items.pop("桶装水")
+    if "牛奶" in items and "牛奶" not in explicit_items and not _is_measured("牛奶"):
+        if {"酸奶", "冰淇淋", "黄油", "淡奶油", "芝士"} & items.keys():
+            items.pop("牛奶")
+    if "沙拉酱" in items and "沙拉酱" not in explicit_items and not _is_measured("沙拉酱"):
+        if {"芝麻酱", "花生酱", "果酱"} & items.keys():
+            items.pop("沙拉酱")
+
+    # Packaging copy and legal product categories share the label with the food.
+    # Keep separate items when their own quantities are present, e.g. a multi-product receipt.
+    has_food = any(
+        item["name"] not in _HOUSEHOLD_PRODUCTS and item.get("kind") != "生活用品"
+        for item in items.values()
+    )
+    if has_food and len(items) > 1:
+        has_specific_tea = any(name.endswith("茶") and name not in {"茶饮料", "茶叶"} for name in items)
+        has_meat_cut = bool(_OCR_MEAT_CUTS & items.keys())
         for name in list(items):
-            if re.search(re.escape(name) + r"\s*\d", text):
+            if len(items) == 1 or _is_measured(name):
                 continue
-            container = re.fullmatch(r"(?:[挤济]挤瓶|挤压瓶|挤瓶|瓶罐)", name)
+            container = _OCR_PACKAGE_CONTAINER.fullmatch(name)
+            generic_legal = _OCR_GENERIC_LEGAL_CATEGORY.fullmatch(name)
             brand_fragment = "蚝油" in items and re.fullmatch(r"海天.{1,3}汤", name)
-            duplicate = "黄豆酱" in items and name == "黄豆"
-            if container or brand_fragment or duplicate:
+            duplicate = (
+                ("黄豆酱" in items and name == "黄豆")
+                or ({"生抽", "老抽"} & items.keys() and name == "酱油")
+                or ({"苹果苏打", "柑橘苏打"} & items.keys() and name == "苏打水")
+                or (has_specific_tea and name == "茶饮料")
+                or (has_meat_cut and re.fullmatch(r".*冷?鲜肉", name))
+            )
+            if container or generic_legal or brand_fragment or duplicate:
                 items.pop(name)
     # Juice cartons repeat the fruit and the generic drink name. Keep separately measured fruit.
     if "苹果汁" in items:
@@ -664,13 +850,8 @@ def _parse_ocr_items(lines: list[tuple[str, float]]) -> list[PhotoIngredient]:
         item = next(iter(items.values()))
         if item["name"] in _CONTAINER_UNITS or item.get("kind") == "生活用品":
             return [item]
-        labeled_match = _OCR_LABELED_AMOUNT.search(text)
-        match = labeled_match or _OCR_AMOUNT.search(text)
-        if match is not None:
-            amount = float(match[1])
-            unit = _OCR_UNITS[match[2]]
-            if 0 < amount <= 1_000_000 and (labeled_match is not None or unit in ("千克", "升") or amount >= 15):
-                item.update(amount=amount, unit=unit)
+        if detected_amount is not None:
+            item.update(amount=detected_amount[0], unit=detected_amount[1])
     return list(items.values())
 
 
@@ -695,7 +876,7 @@ def _grocery_examples() -> tuple[np.ndarray, np.ndarray]:
         return data["names"], data["vectors"].astype(np.float32)
 
 
-def _grocery_match(views: np.ndarray) -> PhotoIngredient | None:
+def _grocery_match(views: np.ndarray, *, min_score: float = .74, min_margin: float = .045) -> PhotoIngredient | None:
     # Compare to labeled visual examples in the same image embedding space.
     # Require both absolute similarity and separation from other food names.
     try:
@@ -709,14 +890,16 @@ def _grocery_match(views: np.ndarray) -> PhotoIngredient | None:
     best = scores.argmax()
     score, name = float(scores[best]), str(names[best])
     margin = score - scores[names != name].max(initial=0)
-    if not (score >= .74 and margin >= .045):
+    if not (score >= min_score and margin >= min_margin):
         return None
     return _grocery_item(name, score)
 
 
-def _mobileclip_ingredients(rgb: Image.Image, path: Path, *, single_subject: bool = False) -> list[PhotoIngredient]:
+def _mobileclip_ingredients(
+    rgb: Image.Image, path: Path, *, single_subject: bool = False, allow_examples: bool = False,
+) -> list[PhotoIngredient]:
     normalized = _visual_features(rgb, path, single_subject=single_subject)
-    return _rank_ingredients(normalized, single_subject=single_subject)
+    return _rank_ingredients(normalized, single_subject=single_subject, allow_examples=allow_examples)
 
 
 def _visual_features(rgb: Image.Image, path: Path, *, single_subject: bool, recipe: bool = False,
@@ -760,10 +943,17 @@ def _pantry_scores(normalized: np.ndarray) -> np.ndarray:
     return scores
 
 
-def _rank_ingredients(normalized: np.ndarray, *, single_subject: bool) -> list[PhotoIngredient]:
+def _rank_ingredients(normalized: np.ndarray, *, single_subject: bool, allow_examples: bool = False) -> list[PhotoIngredient]:
     names, units, _ = _ingredient_embeddings()
     if single_subject and (match := _grocery_match(normalized)):
         return [match]
+    if allow_examples and not single_subject:
+        match = (
+            _grocery_match(normalized[:1], min_score=.76, min_margin=.08)
+            or _grocery_match(normalized, min_score=.76, min_margin=.08)
+        )
+        if match:
+            return [match]
     scores = _pantry_scores(normalized)
     full, peaks = scores[0], scores[1:].max(axis=0)
     if single_subject:
@@ -932,7 +1122,7 @@ def _recognize_package(image: Image.Image) -> list[PhotoIngredient]:
             label = " ".join(text for text, confidence in lines if confidence >= .65)
             if item["name"] == "豆腐" and "老豆腐" in label:
                 item["name"] = "老豆腐"
-            if item["name"] == "牛奶" and re.search("鲜牛[奶乳]|巴氏杀菌牛乳", label):
+            if item["name"] == "牛奶" and re.search("鲜牛[奶乳]|巴氏杀菌牛?乳", label):
                 item["name"] = "鲜牛奶"
         return items
     except Exception as error:
@@ -962,10 +1152,13 @@ def _local_analysis(image: Image.Image, recognized: list[PhotoIngredient], *, mo
         try:
             # The detector and reader are no longer needed. Avoid overlapping
             # their sessions with the largest model on small Linux containers.
-            if _MALLOC_TRIM is not None:
-                _package_reader.cache_clear()
+            if _MALLOC_TRIM is not None and _release_package_reader():
+                gc.collect(0)
                 _MALLOC_TRIM(ctypes.c_size_t(0))
-            predicted = _mobileclip_ingredients(rgb, path, single_subject=single_subject)
+            if mode == "fridge" and not single_subject:
+                predicted = _mobileclip_ingredients(rgb, path, single_subject=False, allow_examples=True)
+            else:
+                predicted = _mobileclip_ingredients(rgb, path, single_subject=single_subject)
             return {"ingredients": _merge_ingredients([*typed, *predicted], mode=mode), "engine": "mobileclip"}
         except Exception as error:
             _LOG.warning("MobileCLIP photo analysis failed (%s)", type(error).__name__)
@@ -1044,25 +1237,32 @@ def _matched_analysis(match: fast_grocery.Match, text: str) -> dict:
 def _may_have_label(image: Image.Image) -> bool:
     # A different face of the same package may contain a new product name
     # or amount. Always re-read printed labels from this photo.
-    try:
-        import cv2
-        from rapidocr_onnxruntime import RapidOCR
+    with _MODEL_LOCK:
+        try:
+            import cv2
+            from rapidocr_onnxruntime import RapidOCR
 
-        _release_recipe_encoder()
-        reader = _package_reader(RapidOCR)
-        scale = 160 / max(image.size)
-        small = cv2.resize(np.asarray(image), None, fx=scale, fy=scale, interpolation=cv2.INTER_LINEAR)
-        boxes, _ = reader.auto_text_det(cv2.cvtColor(small, cv2.COLOR_RGB2BGR))
-        if boxes is None or not len(boxes):
-            return False
-        if len(boxes) > 1:
+            cv2.setNumThreads(1)
+            _release_recipe_encoder()
+            if _MALLOC_TRIM is not None and dish_fast.release():
+                _MALLOC_TRIM(ctypes.c_size_t(0))
+            reader = _package_reader(RapidOCR)
+            scale = 160 / max(image.size)
+            small = cv2.resize(np.asarray(image), None, fx=scale, fy=scale, interpolation=cv2.INTER_LINEAR)
+            boxes, _ = reader.auto_text_det(cv2.cvtColor(small, cv2.COLOR_RGB2BGR))
+            if boxes is None or not len(boxes):
+                return False
+            if len(boxes) > 1:
+                return True
+            # An isolated tiny logo rarely carries a product name. Known printed
+            # packages bypass this check and always run the full label reader.
+            box = np.asarray(boxes[0], dtype=np.float32)
+            return cv2.contourArea(box) > small.shape[0] * small.shape[1] * .025
+        except Exception:
             return True
-        # An isolated tiny logo rarely carries a product name. Known printed
-        # packages bypass this check and always run the full label reader.
-        box = np.asarray(boxes[0], dtype=np.float32)
-        return cv2.contourArea(box) > small.shape[0] * small.shape[1] * .025
-    except Exception:
-        return True
+        finally:
+            if _MALLOC_TRIM is not None:
+                _MALLOC_TRIM(ctypes.c_size_t(0))
 
 
 def _has_detail(rgb: Image.Image) -> bool:
@@ -1099,7 +1299,8 @@ def _pepper_stir_fry(rgb, views, subject):
             "alternatives": list(dict.fromkeys(c for c in choices if c != title))[:2]}
 
 
-def _recipe_analysis(image: Image.Image, text: str, *, preview: bool = False) -> dict:
+def _recipe_analysis(image: Image.Image, text: str, *, preview: bool = False,
+                     fast_out: list | None = None) -> dict:
     """Only use local models here. This path also runs during a cover upload."""
     typed = _text_ingredients(text, mode="recipe") if text else []
     rgb = _subject_rgb(image)
@@ -1109,15 +1310,47 @@ def _recipe_analysis(image: Image.Image, text: str, *, preview: bool = False) ->
     path = _find_model("mobileclip2_s0_vision.onnx")
     views = None
     block_guesses = False
-    if not match and path and min(rgb.size) >= 64 and _has_detail(rgb):
+    fast_pred = None
+    # Fast end-to-end RepViT-M0.9 path (~11ms Mac / ~25ms Linux): handles confident
+    # in-distribution dishes immediately without loading 45MB MobileCLIP2-S0,
+    # and passes logits + semantic mask forward when MobileCLIP2 ensemble or cutout runs.
+    has_detail = not match and min(rgb.size) >= 64 and _has_detail(rgb)
+    if has_detail and (path is None or path.is_file()):
         try:
             if _MALLOC_TRIM is not None:
-                _package_reader.cache_clear()
+                evicted = _release_package_reader()
+                evicted = _release_u2net_session() or evicted
+                if evicted:
+                    gc.collect(0)
+                    _MALLOC_TRIM(ctypes.c_size_t(0))
+            fast_pred = dish_fast.predict(rgb)
+            if fast_out is not None and fast_pred is not None:
+                fast_out.append(fast_pred)
+            fast_subject = recipe_subject.evaluate_fast(fast_pred) if fast_pred is not None else None
+            if fast_subject:
+                names, units, _ = _ingredient_embeddings()
+                suggested = []
+                for name in fast_subject.get("items", []):
+                    index = names.index(name) if name in names else None
+                    suggested.append({"name": name, "amount": None,
+                                      "unit": units[index] if index is not None else "",
+                                      "confidence": 0.0})
+                return {"engine": "fastnet", "subject": fast_subject,
+                        "ingredients": _merge_ingredients([*typed, *suggested], mode="recipe")}
+        except Exception as error:
+            _LOG.warning("Fast recipe model unavailable (%s)", type(error).__name__)
+    if has_detail and path:
+        try:
+            if _MALLOC_TRIM is not None and _release_package_reader():
+                gc.collect(0)
                 _MALLOC_TRIM(ctypes.c_size_t(0))
             views = _visual_features(rgb, path, single_subject=True, recipe=True, preview=preview)
             pantry = _pantry_scores(views[:, :512])
             names, units, _ = _ingredient_embeddings()
-            subject, block_guesses = recipe_subject.evaluate(views, pantry, names, _HOUSEHOLD_PRODUCTS, preview=preview)
+            eval_kwargs = {"preview": preview}
+            if fast_pred is not None:
+                eval_kwargs["fast_pred"] = fast_pred
+            subject, block_guesses = recipe_subject.evaluate(views, pantry, names, _HOUSEHOLD_PRODUCTS, **eval_kwargs)
             if subject:
                 subject = _pepper_stir_fry(rgb, views, subject)
                 suggested = []
@@ -1167,15 +1400,16 @@ def cutout_and_analyze_photo(image_bytes: bytes, *, mode: str, text: str = "") -
         text = text[:2000].strip()
         if mode == "recipe":
             # _cutout_png can mutate the RGB image. Rank the original first.
+            fast_holder: list = []
             try:
-                analysis = _dish_suggestion(image, text) or _recipe_analysis(image, text)
+                analysis = _dish_suggestion(image, text) or _recipe_analysis(image, text, fast_out=fast_holder)
             except Exception as error:
                 _LOG.warning("Recipe analysis failed (%s)", type(error).__name__)
                 analysis = {}
             subject = analysis.get("subject") or {}
             plated = subject.get("kind") == "食物" and subject.get("source") in ("dish", "semantic")
             png, cutout, _ = _cutout_png(image, allow_fast=True, familiar=analysis.get("engine") == "grocery",
-                                          plated=plated)
+                                          plated=plated, fast_pred=fast_holder[0] if fast_holder else None)
             return png, cutout, analysis
         match, recognized = _fridge_evidence(image)
         # A sticker may be more salient than the peppers underneath.

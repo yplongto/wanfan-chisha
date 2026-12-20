@@ -1,0 +1,367 @@
+// MobileOne-S0 INT8 + FPN Matte. CLIP lives in the v2 head or the v3 vocabulary.
+const kernels = require('../utils/vision-kernels')
+let net, vocabMod, vocabPending
+
+function decode(b64) {
+  return wx.base64ToArrayBuffer(b64)
+}
+
+function loadVocab() {
+  if (vocabMod || vocabPending) return
+  let done
+  vocabPending = new Promise(resolve => { done = resolve })
+  const req = vocabPending
+  function ready(mod) {
+    if (mod?.evaluateOpenVocab && vocabMod !== mod) {
+      vocabMod = mod
+      try { mod.load?.() } catch (_) {}
+    }
+    if (vocabPending === req) vocabPending = null
+    clearTimeout(timer)
+    done()
+  }
+  const timer = setTimeout(ready, 1000)
+  try {
+    const sync = require('../dishvocab/vocab.js', ready, () => ready())
+    if (sync?.evaluateOpenVocab) ready(sync)
+  } catch (_) { ready() }
+}
+
+function load() {
+  if (net !== undefined) return net
+  let raw
+  try {
+    raw = require('./foodnet-weights')
+  } catch (_) {
+    net = null
+    return null
+  }
+  if ((raw?.v !== 2 && raw?.v !== 3) || !Array.isArray(raw.names) || !Array.isArray(raw.layers)) {
+    net = null
+    return null
+  }
+  if (typeof wx === 'undefined' || typeof wx.base64ToArrayBuffer !== 'function') return null
+  try {
+    const w = new Int8Array(decode(raw.w))
+    const b = new Int32Array(decode(raw.b))
+    const s = new Float32Array(decode(raw.s))
+    const unpackLinear = obj => ({
+      w: new Int8Array(decode(obj.w)),
+      s: new Float32Array(decode(obj.s)),
+      b: new Float32Array(decode(obj.b))
+    })
+    let matte = null
+    if (raw.matte) {
+      const mw = new Int8Array(16384)
+      const msb = new Float32Array(256)
+      let mo = 0, so = 0
+      for (const key of ['lat2', 'lat1', 'lat0', 'smooth']) {
+        const lw = new Int8Array(decode(raw.matte[key].w))
+        mw.set(lw, mo)
+        mo += lw.length
+        msb.set(new Float32Array(decode(raw.matte[key].s)), so)
+        so += 16
+        msb.set(new Float32Array(decode(raw.matte[key].b)), so)
+        so += 16
+      }
+      msb.set(new Float32Array(decode(raw.matte.out)), 128)
+      matte = { w: mw.subarray(0, mo), sb: msb, tapScales: raw.matte.tapScales }
+    }
+    let table = null
+    if (raw.table?.w && Number.isFinite(raw.table.threshold)) {
+      const tw = new Int8Array(decode(raw.table.w))
+      const outC = raw.layers[raw.layers.length - 1]?.[2]
+      if (tw.length > 0 && (!outC || tw.length === outC)) {
+        table = { w: tw, threshold: raw.table.threshold }
+      }
+    }
+    net = {
+      names: raw.names,
+      layers: raw.layers,
+      lastScale: raw.lastScale,
+      w, b, s,
+      cls: unpackLinear(raw.cls),
+      clip: raw.clip == null ? null : unpackLinear(raw.clip),
+      matte,
+      table
+    }
+    kernels.prepareFoodNet?.(net)
+    loadVocab()
+    return net
+  } catch (_) {
+    net = null
+    return null
+  }
+}
+
+// Pure-JS fallback for legacy WeChat clients without WXWebAssembly SIMD128.
+function clampU8(v) { return v <= 0 ? 0 : v >= 255 ? 255 : (v + 0.5) | 0 }
+function runJS(rgba, model) {
+  let cur = new Int16Array(80 * 80 * 48)
+  let nxt = new Int16Array(80 * 80 * 48)
+  for (let i = 0, j = 0; i < rgba.length; i += 4) {
+    const a = rgba[i + 3]
+    if (a === 255) {
+      cur[j++] = rgba[i] - 128
+      cur[j++] = rgba[i + 1] - 128
+      cur[j++] = rgba[i + 2] - 128
+    } else {
+      for (let c = 0; c < 3; c++) cur[j++] = (255 + (((rgba[i + c] - 255) * a) / 255 | 0)) - 128
+    }
+  }
+  let side = 160
+  const { w, b, s, layers } = model
+  for (let l = 0; l < layers.length; l++) {
+    const [kind, inC, outC, stride, wOff, bOff] = layers[l]
+    if (kind === 0) {
+      const oh = side / stride
+      for (let oy = 0; oy < oh; oy++) {
+        const iy0 = oy * stride - 1
+        for (let ox = 0; ox < oh; ox++) {
+          const ix0 = ox * stride - 1
+          const outPos = (oy * oh + ox) * outC
+          for (let k = 0; k < outC; k++) {
+            let acc = b[bOff + k]
+            for (let ky = 0; ky < 3; ky++) {
+              const iy = iy0 + ky
+              if (iy < 0 || iy >= side) continue
+              for (let kx = 0; kx < 3; kx++) {
+                const ix = ix0 + kx
+                if (ix < 0 || ix >= side) continue
+                const px = (iy * side + ix) * 3
+                const wt = wOff + ((ky * 3 + kx) * 3) * outC + k
+                acc += cur[px] * w[wt] + cur[px + 1] * w[wt + outC] + cur[px + 2] * w[wt + outC * 2]
+              }
+            }
+            nxt[outPos + k] = clampU8(acc * s[bOff + k])
+          }
+        }
+      }
+      side = oh
+    } else if (kind === 1) {
+      const oh = side / stride
+      for (let oy = 0; oy < oh; oy++) {
+        const iy0 = oy * stride - 1
+        for (let ox = 0; ox < oh; ox++) {
+          const ix0 = ox * stride - 1
+          const outPos = (oy * oh + ox) * inC
+          for (let k = 0; k < inC; k++) {
+            let acc = b[bOff + k]
+            for (let ky = 0; ky < 3; ky++) {
+              const iy = iy0 + ky
+              if (iy < 0 || iy >= side) continue
+              for (let kx = 0; kx < 3; kx++) {
+                const ix = ix0 + kx
+                if (ix < 0 || ix >= side) continue
+                acc += cur[(iy * side + ix) * inC + k] * w[wOff + (ky * 3 + kx) * inC + k]
+              }
+            }
+            nxt[outPos + k] = clampU8(acc * s[bOff + k])
+          }
+        }
+      }
+      side = oh
+    } else {
+      const n = side * side
+      for (let p = 0; p < n; p++) {
+        const xOff = p * inC, yOff = p * outC
+        for (let k = 0; k < outC; k++) {
+          let acc = b[bOff + k]
+          const wk = wOff + k * inC
+          for (let j = 0; j < inC; j++) acc += cur[xOff + j] * w[wk + j]
+          nxt[yOff + k] = clampU8(acc * s[bOff + k])
+        }
+      }
+    }
+    const tmp = cur; cur = nxt; nxt = tmp
+  }
+  const nCells = side * side
+  const outC = layers[layers.length - 1][2]
+  const inv = model.lastScale / nCells
+  const gap = new Float32Array(outC)
+  for (let c = 0; c < outC; c++) {
+    let sum = 0
+    for (let p = 0; p < nCells; p++) sum += cur[p * outC + c]
+    gap[c] = sum * inv
+  }
+  const lin = (head) => {
+    const out = new Float32Array(head.b.length)
+    for (let k = 0; k < out.length; k++) {
+      let sum = 0
+      const off = k * outC
+      for (let j = 0; j < outC; j++) sum += gap[j] * head.w[off + j]
+      out[k] = sum * head.s[k] + head.b[k]
+    }
+    return out
+  }
+  const logits = lin(model.cls)
+  if (!model.clip) return { logits, clip: null, mask: null, gap }
+  const clip = lin(model.clip)
+  let norm = 0
+  for (let i = 0; i < clip.length; i++) norm += clip[i] * clip[i]
+  norm = Math.sqrt(norm) || 1
+  for (let i = 0; i < clip.length; i++) clip[i] /= norm
+  return { logits, clip, mask: null, gap }
+}
+
+function isTable(gap, model = load()) {
+  const tbl = model?.table
+  if (!tbl || !gap || gap.length !== tbl.w.length) return false
+  let dot = 0, norm = 0
+  for (let i = 0; i < gap.length; i++) {
+    const v = gap[i]
+    dot += v * tbl.w[i]
+    norm += v * v
+  }
+  return norm > 0 && dot > tbl.threshold * Math.sqrt(norm)
+}
+
+function infer(rgba, wantMatte = true, options = {}) {
+  const model = load()
+  if (!model || rgba?.length !== 160 * 160 * 4) return null
+  const out = kernels.foodnetRun(rgba, model, wantMatte) || (!options.wasmOnly && runJS(rgba, model))
+  if (!out) return null
+  return { ...out, names: model.names, table: isTable(out.gap, model) }
+}
+
+function softmaxTop(logits) {
+  let max = -Infinity, top = 0, second = 1, third = 2
+  for (let i = 0; i < logits.length; i++) if (logits[i] > max) { max = logits[i]; top = i }
+  let s2 = -Infinity, s3 = -Infinity
+  let sum = 0
+  for (let i = 0; i < logits.length; i++) {
+    const v = logits[i]
+    sum += Math.exp(v - max)
+    if (i === top) continue
+    if (v > s2) { s3 = s2; third = second; s2 = v; second = i }
+    else if (v > s3) { s3 = v; third = i }
+  }
+  return { top, second, third, p1: 1 / sum, gap: logits[top] - logits[second] }
+}
+
+function unitMean(a, b) {
+  if (!a || !b || a.length !== b.length) return null
+  const vec = new Float32Array(a.length)
+  let norm = 0
+  for (let i = 0; i < vec.length; i++) {
+    vec[i] = a[i] + b[i]
+    norm += vec[i] * vec[i]
+  }
+  norm = Math.sqrt(norm) || 1
+  for (let i = 0; i < vec.length; i++) vec[i] /= norm
+  return vec
+}
+
+function promote128(voc, p1, gap) {
+  const bestKnown = Number.isFinite(voc.bestKSim) ? voc.bestKSim
+    : (voc.topGroup === '菜品' && voc.topName === voc.uName ? voc.topSim - voc.topGap : voc.bestDishSim)
+  const strong = voc.protoSim >= voc.p50 && p1 >= 0.72 && gap >= 1.40 && voc.sTextSim >= voc.uSim - 0.015
+  const confident = voc.protoSim >= voc.p15 && p1 >= 0.45
+  return !strong && voc.uSim >= (confident ? 0.245 : 0.185) &&
+    voc.uSim >= voc.bestNonFoodSim + 0.09 &&
+    voc.uSim > voc.sTextSim + (confident ? 0.055 : 0.022) &&
+    voc.uSim >= bestKnown + (confident ? 0.038 : 0.014)
+}
+
+// Full-space cosine thresholds follow backend/app/recipe_subject.py.
+function promote512(voc, p1, gap, inDistOk) {
+  const strong = voc.protoSim >= voc.p50 && p1 >= 0.80 && gap >= 1.8 && voc.sTextSim >= voc.uSim - 0.018
+  const confident = inDistOk && p1 >= 0.62 && gap >= 1.45
+  return !strong && voc.uSim >= (confident ? 0.248 : 0.235) &&
+    voc.uSim >= voc.bestNonFoodSim + 0.008 &&
+    voc.uSim > voc.sTextSim + (confident ? 0.024 : 0.015) &&
+    voc.uSim >= voc.bestKSim + (confident ? 0.024 : 0.006) &&
+    (voc.uSim - (voc.u2Sim ?? -2) >= 0.005 || voc.uSim >= 0.275)
+}
+
+function avgVec(a, b) {
+  if (!a || !b || a.length !== b.length) return a || b || null
+  const out = new Float32Array(a.length)
+  for (let i = 0; i < a.length; i++) out[i] = 0.5 * (a[i] + b[i])
+  return out
+}
+
+function decide(first, second, options) {
+  if (!first) return null
+  const names = first.names
+  const n = names.length
+  const logits = second ? new Float32Array(n) : first.logits
+  const clip = second ? unitMean(first.clip, second.clip) : first.clip
+  const features = second ? avgVec(first.gap, second.gap) : first.gap
+  if (second) {
+    for (let i = 0; i < n; i++) logits[i] = 0.55 * first.logits[i] + 0.45 * second.logits[i]
+  }
+  const { top, second: sec, third, p1, gap } = softmaxTop(logits)
+  const sName = names[top]
+  const vocEngine = options?.vocab || vocabMod
+  const voc = vocEngine?.evaluateOpenVocab ? vocEngine.evaluateOpenVocab(clip, top, sName, names, features) : null
+  if (!voc && (p1 < 0.75 || gap < 1.8)) return { needObjectCheck: true, mask: first.mask }
+  const full = voc?.dim === 512
+  const inDistOk = !!voc && voc.protoSim >= voc.p15 - (full ? 0 : 0.05)
+  const tentative = !(p1 >= 0.58 && gap >= 1.15 && inDistOk)
+
+  if (voc) {
+    const dishMargin = voc.bestDishSim - voc.bestNonFoodSim
+    const nonFood = full
+      ? (voc.affinity != null && voc.affinity < 0.26) || dishMargin < -0.015 ||
+        (voc.topGroup !== '菜品' && voc.topSim >= 0.22 && voc.topGap >= 0.020)
+      : (voc.topGroup !== '菜品' && voc.topSim >= 0.16 && voc.topSim >= voc.bestDishSim - 0.005) ||
+        (voc.bestNonFoodSim >= 0.135 && dishMargin < 0.165) ||
+        (voc.bestNonFoodSim >= 0.225 && dishMargin < 0.24)
+    const weakOod = full ? p1 < 0.42 && !inDistOk && voc.bestDishSim < 0.22
+      : p1 < 0.42 && voc.protoSim < voc.p15 - 0.08 && voc.bestDishSim < 0.16
+    if (nonFood || weakOod) {
+      return { needObjectCheck: true, mask: first.mask }
+    }
+    const promote = full ? promote512(voc, p1, gap, inDistOk) : promote128(voc, p1, gap)
+    if (voc.uName && promote) {
+      if (!options?.focus && first.table) return { table: true, source: 'table' }
+      const alts = [sName, voc.u2Name, names[sec]].filter((v, i, a) => v && v !== voc.uName && a.indexOf(v) === i).slice(0, 2)
+      return {
+        name: voc.uName, source: 'semantic', kind: '食物',
+        tentative: true, stable: full ? voc.uSim >= 0.280 && voc.uSim - voc.sTextSim >= 0.035
+          : voc.uSim >= 0.27 && voc.uSim - voc.sTextSim >= 0.055,
+        items: [], alternatives: alts, mask: first.mask,
+        tip: '按开放菜品外观推测，请核对菜名。'
+      }
+    }
+    if (full && voc.affinity != null && voc.affinity < 0.40 && !inDistOk && p1 < 0.55) {
+      return { needObjectCheck: true, mask: first.mask }
+    }
+  }
+  // Multi-plate table guard: trigger tap-to-focus unless already focused or an overwhelmingly confident single dish
+  if (voc && !options?.focus && first.table && (tentative || p1 < 0.94 || gap < 3.0 || voc.protoSim < voc.p50)) {
+    return { table: true, source: 'table' }
+  }
+  const stable = inDistOk && ((p1 >= 0.44 && gap >= 0.85) ||
+    (!!second && p1 >= 0.32 && gap >= 0.55 && softmaxTop(first.logits).top === softmaxTop(second.logits).top))
+  const alts = [names[sec], names[third]]
+  if (voc?.uName && voc.uSim >= (full ? 0.23 : 0.175) && voc.uSim > voc.sTextSim + (full ? 0.005 : 0.01)) alts.unshift(voc.uName)
+  const uniqueAlts = alts.filter((v, i, a) => v && v !== sName && a.indexOf(v) === i).slice(0, 2)
+  const items = !tentative && voc ? voc.itemsFor(sName) : []
+  return {
+    name: sName, source: 'semantic', kind: '食物',
+    tentative, stable, items,
+    alternatives: tentative ? uniqueAlts : [],
+    mask: first.mask,
+    tip: '根据实拍菜图推测，请核对菜名。'
+  }
+}
+
+function warmup() {
+  kernels.warmup?.()
+  const fresh = net === undefined
+  const model = load()
+  if (model && !fresh) {
+    kernels.prepareFoodNet?.(model)
+    if (!vocabMod) loadVocab()
+    else try { vocabMod.load?.() } catch (_) {}
+  }
+  return !!model
+}
+
+function available() {
+  return !!load()
+}
+
+module.exports = { available, load, loadVocab, warmup, infer, decide, isTable, runJS }

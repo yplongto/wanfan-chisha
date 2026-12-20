@@ -1,188 +1,415 @@
-# 名称	英文视觉描述	可选主料（仅供核对）
+# 名称	英文视觉描述（菜品可用 | 分隔多个短语）	可选主料（仅供核对）
 [菜品]
 番茄炒蛋	Chinese stir fried tomato chunks with yellow scrambled eggs	番茄 鸡蛋
-番茄蛋花汤	Chinese tomato egg drop soup	番茄 鸡蛋
-番茄豆腐汤	tomato and white tofu cube soup	番茄 豆腐
-蒸蛋	Chinese steamed egg custard in a bowl	鸡蛋
-煎蛋	fried sunny side up egg	鸡蛋
-炒鸡蛋	scrambled eggs	鸡蛋
-青椒炒鸡蛋	green peppers stir fried with scrambled eggs	青椒 鸡蛋
-韭菜炒鸡蛋	Chinese chives stir fried with scrambled eggs	韭菜 鸡蛋
-西葫芦炒鸡蛋	stir fried zucchini slices with scrambled eggs	西葫芦 鸡蛋
-菠菜炒鸡蛋	Chinese spinach with scrambled eggs	菠菜 鸡蛋
-虾仁滑蛋	scrambled eggs with shrimp	虾仁 鸡蛋
+番茄蛋花汤	Chinese tomato egg drop soup with wispy yellow egg ribbons and red tomato wedges in light broth	番茄 鸡蛋
+番茄豆腐汤	soft white tofu cubes and red tomato wedges in orange tomato broth	番茄 豆腐
+蒸蛋	smooth pale yellow Chinese steamed egg custard with a glossy soy sauce surface|silky yellow steamed egg custard covered with crumbled browned pork and scallions	鸡蛋
+煎蛋	a sunny-side-up fried egg with a bright round yolk and lacy browned edges	鸡蛋
+炒鸡蛋	fluffy golden scrambled eggs in loose folded curds|golden scrambled egg pieces with shredded carrot and black fungus in glossy red garlic sauce	鸡蛋
+青椒炒鸡蛋	glossy green bell pepper pieces tossed with golden scrambled egg curds	青椒 鸡蛋
+韭菜炒鸡蛋	short dark green chive strips folded through yellow scrambled eggs	韭菜 鸡蛋
+西葫芦炒鸡蛋	thin green-edged zucchini half moons stir-fried with soft yellow eggs	西葫芦 鸡蛋
+菠菜炒鸡蛋	wilted dark spinach leaves tangled with golden scrambled eggs	菠菜 鸡蛋
+虾仁滑蛋	pink curled shrimp nestled in glossy soft scrambled eggs	虾仁 鸡蛋
 麻婆豆腐	Sichuan mapo tofu cubes with minced meat in spicy red sauce	豆腐 肉末
-家常豆腐	Chinese home style stir fried golden tofu slices	豆腐
-小葱拌豆腐	cold white tofu with chopped green onions	豆腐 小葱
-皮蛋豆腐	Chinese century egg on cold tofu	皮蛋 豆腐
-白菜炖豆腐	Chinese cabbage stewed with tofu	白菜 豆腐
-酸辣土豆丝	Chinese stir fried shredded potatoes with dried chili	土豆
-炒土豆片	Chinese stir fried potato slices	土豆
-清炒西兰花	stir fried broccoli florets	西兰花
-干锅花菜	Chinese dry pot stir fried cauliflower	花菜
-蒜蓉生菜	Chinese cooked lettuce in garlic sauce	生菜
-白灼菜心	blanched Chinese choy sum green leafy vegetable stalks	菜心
-清炒空心菜	stir fried water spinach	空心菜
-上汤娃娃菜	Chinese baby napa cabbage in broth	娃娃菜
-手撕包菜	Chinese stir fried torn cabbage leaves with chilies	包菜
-香菇青菜	Chinese bok choy with shiitake mushrooms	青菜 香菇
-干煸四季豆	Sichuan dry fried green beans	四季豆
-红烧茄子	Chinese braised eggplant in brown sauce	茄子
+家常豆腐	Chinese home-style tofu with golden fried triangles in brown sauce and peppers	豆腐
+小葱拌豆腐	cold white tofu cubes scattered with finely chopped bright green scallions	豆腐 小葱
+皮蛋豆腐	chilled silken tofu topped with dark translucent century egg wedges and soy dressing	皮蛋 豆腐
+白菜炖豆腐	large white tofu blocks nestled among soft crinkled napa cabbage leaves in a deep pot of pale broth	白菜 豆腐
+酸辣土豆丝	a mound of pale yellow julienned potato strips stir-fried with dried red chilies	土豆
+炒土豆片	thin round potato slices stir-fried until golden with lightly browned edges	土豆
+清炒西兰花	bright green stir-fried broccoli florets with glossy branching stems	西兰花
+干锅花菜	dry pot cauliflower with charred white florets and dried red chilies in a shallow metal pan	花菜
+蒜蓉生菜	wilted green lettuce leaves topped with a mound of minced garlic	生菜
+白灼菜心	a neat bundle of blanched choy sum with bright green stems lined up and leafy tips in light soy sauce	菜心
+清炒空心菜	glossy stir-fried water spinach with long hollow green stems and narrow wilted leaves	空心菜
+上汤娃娃菜	pale yellow baby napa cabbage wedges fanned out in golden broth|baby napa cabbage wedges topped with clear glass noodles, golden garlic and red chili bits	娃娃菜
+手撕包菜	ragged torn cabbage leaves with browned curled edges and dried red chilies	包菜
+香菇青菜	glossy brown shiitake caps surrounded by a ring of green baby bok choy	青菜 香菇
+干煸四季豆	Sichuan dry-fried green beans with blistered wrinkled skins and dried red chilies	四季豆
+红烧茄子	soft purple-skinned eggplant chunks coated in glossy dark brown soy glaze	茄子
 烤茄子	whole roasted eggplant split open with minced garlic	茄子
-地三鲜	Chinese stir fried eggplant potatoes and green bell peppers	茄子 土豆 青椒
-拍黄瓜	Chinese smashed cucumber salad	黄瓜
-凉拌木耳	Chinese black wood ear mushroom salad	木耳
-凉拌藕片	Chinese sliced lotus root salad	莲藕
+地三鲜	glossy purple eggplant chunks, golden potato wedges and green pepper squares in brown sauce	茄子 土豆 青椒
+拍黄瓜	Chinese smashed cucumber salad with jagged green chunks and minced garlic	黄瓜
+凉拌木耳	glossy ruffled black wood ear mushrooms tossed with garlic and red chili rings	木耳
+凉拌藕片	chilled thin lotus root rounds with wheel-like holes tossed in red chili oil, minced garlic and cilantro	莲藕
 虎皮青椒	whole blistered pan fried green chili peppers	青椒
-蔬菜沙拉	mixed fresh green vegetable salad
-水果拼盘	mixed fruit platter
-红烧肉	Chinese red braised pork belly cubes with fat layers in soy sauce	五花肉
+蔬菜沙拉	a bowl of fresh mixed green vegetable salad with crisp lettuce leaves, cherry tomatoes and sliced cucumber|Caesar salad with crisp romaine lettuce leaves, toasted croutons, shaved parmesan cheese and creamy dressing|Greek vegetable salad with chunky cucumber, ripe red tomatoes, red onion, black olives and white feta cheese|a fresh garden salad of leafy greens, colorful chopped vegetables and vinaigrette dressing
+水果拼盘	a platter of colorful sliced fresh fruit arranged in overlapping rows
+红烧肉	Chinese red braised pork belly cubes with fat layers in soy sauce|glossy pork belly chunks braised with long wrinkled strips of dried bamboo shoots	五花肉
 回锅肉	Sichuan twice cooked pork belly slices with green leeks	五花肉
-辣椒炒肉	Chinese stir fried pork slices with green chili peppers	猪肉 青椒
-青椒肉丝	Chinese green pepper strips with shredded pork	青椒 猪肉
-鱼香肉丝	Sichuan shredded pork with carrot and black fungus	猪肉 胡萝卜 木耳
-糖醋里脊	Chinese sweet and sour battered pork strips	里脊肉
-锅包肉	Chinese crispy fried pork slices in sweet sour sauce	猪肉
+辣椒炒肉	thin seared pork slices tossed with long blistered green chilies	猪肉 青椒
+青椒肉丝	fine pale pork shreds stir-fried with matching strips of bright green pepper	青椒 猪肉
+鱼香肉丝	Sichuan shredded pork with orange carrot matchsticks and black fungus in reddish garlic sauce	猪肉 胡萝卜 木耳
+糖醋里脊	finger-length battered pork strips coated in shiny scarlet sweet and sour sauce	里脊肉
+锅包肉	wide flat crispy pork slices in pale amber glaze with fine carrot and ginger shreds	猪肉
 糖醋排骨	Chinese sweet and sour pork ribs with dark glaze	排骨
-蒸排骨	Chinese steamed pork ribs	排骨
-红烧猪蹄	Chinese braised pig trotters in soy sauce	猪蹄
-东坡肉	Dongpo large square braised pork belly	五花肉
-蒜泥白肉	thin sliced boiled pork belly with garlic chili sauce	五花肉
-香肠炒饭	sausage fried rice	香肠 米饭
-牛排	grilled beef steak	牛排
-酱牛肉	Chinese sliced cold braised beef shank	牛肉
+蒸排骨	Cantonese dim sum steamed pork rib chunks with black beans in a small saucer	排骨
+红烧猪蹄	chunky braised pig trotters with glossy reddish brown skin and exposed bones	猪蹄
+东坡肉	Dongpo pork belly in a tall square block with layers of meat and shiny mahogany skin	五花肉
+蒜泥白肉	overlapping paper-thin pork belly slices draped in minced garlic and red chili oil	五花肉
+香肠炒饭	fried rice studded with prominent round red sausage coins and chopped green scallions	香肠 米饭
+牛排	a grilled beef steak with dark sear marks served on a dinner plate|a thick pan-seared beef steak sliced open to show a juicy pink center and browned crust|a seared ribeye or sirloin beef steak garnished with butter, herbs or peppercorn sauce|a grilled T-bone or strip steak with a charred brown exterior served on a plate with sides	牛排
+酱牛肉	overlapping cold soy-braised beef shank slices with a marbled pattern of pale tendon	牛肉
 小炒黄牛肉	Chinese stir fried thin slices of beef with red and green chilies	牛肉 辣椒
 黑椒牛柳	black pepper beef strips with onions and bell peppers	牛肉
-土豆烧牛肉	Chinese beef stew with potato chunks	土豆 牛肉
-番茄牛腩	beef brisket stew with tomatoes	番茄 牛腩
-咖喱牛肉	beef curry with potatoes	牛肉 土豆
-水煮牛肉	Sichuan sliced beef in red chili oil broth	牛肉
-烤羊肉串	grilled lamb skewers	羊肉
-烤羊排	grilled lamb chops	羊排
-羊肉汤	Chinese mutton soup with sliced lamb	羊肉
+土豆烧牛肉	tender brown beef cubes and golden potato chunks in thick soy gravy	土豆 牛肉
+番茄牛腩	chunky beef brisket and soft red tomato wedges in rich orange-red stew	番茄 牛腩
+咖喱牛肉	beef chunks and diced potatoes coated in thick golden brown curry	牛肉 土豆
+水煮牛肉	Sichuan poached beef slices in fiery red oil with a mound of chili flakes and minced garlic	牛肉
+烤羊肉串	rows of grilled lamb skewers with alternating cubes of charred meat and browned fat	羊肉
+烤羊排	grilled lamb chops with browned crusts and long bare rib bones	羊排
+羊肉汤	thin slices of lamb and chopped cilantro floating in milky white mutton broth	羊肉
 宫保鸡丁	Kung pao chicken diced chicken with peanuts and dried chili peppers	鸡肉 花生
-可乐鸡翅	Chinese glossy soy glazed chicken wings	鸡翅
-炸鸡	crispy fried chicken
+可乐鸡翅	Chinese cola chicken wings with a sticky dark caramel glaze	鸡翅
+炸鸡	craggy golden brown pieces of crispy deep-fried chicken piled in a basket|Japanese karaage with small irregular golden chicken thigh bites served with a lemon wedge|Korean fried chicken pieces coated in sticky bright red glaze and white sesame seeds
 辣子鸡	Chongqing spicy fried chicken cubes covered with dried red chili peppers	鸡肉 干辣椒
-大盘鸡	Xinjiang big plate chicken stew with potatoes and peppers	鸡肉 土豆
-黄焖鸡	Chinese braised yellow chicken stew in a clay pot	鸡肉
-香菇滑鸡	Chinese steamed chicken pieces with shiitake mushrooms	鸡肉 香菇
+大盘鸡	Xinjiang big plate chicken with bone-in chunks, potatoes, peppers and broad noodles in red gravy	鸡肉 土豆
+黄焖鸡	Chinese braised chicken chunks with mushrooms and green peppers in thick golden gravy in a clay pot	鸡肉
+香菇滑鸡	Cantonese steamed chicken chunks with dark shiitake slices in glossy juices	鸡肉 香菇
 口水鸡	Sichuan sliced poached chicken in red chili oil with sesame seeds	鸡肉
-白切鸡	Chinese sliced poached chicken with pale yellow skin	鸡肉
-凉拌鸡丝	Chinese cold shredded chicken salad	鸡肉
-烤鸭	sliced Peking roast duck	鸭肉
-啤酒鸭	Chinese beer braised duck pieces	鸭肉
+白切鸡	Chinese sliced poached chicken with pale yellow skin|Hakka golden skin salt baked chicken chopped on a plate	鸡肉
+凉拌鸡丝	a mound of shredded poached chicken tossed with cucumber strips and chili dressing|Xinjiang shredded chicken with purple onion slivers and green pepper strips in peppercorn dressing	鸡肉
+烤鸭	Peking roast duck slices with shiny crisp amber skin arranged in a fan|sliced Beijing duck served with thin pancakes and scallion strips	鸭肉
+啤酒鸭	bone-in duck chunks braised in dark beer gravy with ginger and peppers	鸭肉
 清蒸鲈鱼	Chinese whole steamed sea bass with shredded scallions in soy sauce	鲈鱼
-红烧鱼	Chinese whole fish braised in brown sauce	鱼
-烤鱼	Chinese spicy whole grilled fish in a rectangular pan	鱼
+红烧鱼	a whole braised fish with diagonal cuts in glossy dark soy gravy|Anhui fermented mandarin fish cooked whole in red-brown sauce with diced peppers and garlic	鱼
+烤鱼	a whole butterflied grilled fish covered in chilies and vegetables in a rectangular metal tray	鱼
 酸菜鱼	Chinese sliced fish in yellow pickled mustard green soup	鱼 酸菜
-水煮鱼	Sichuan fish slices in hot chili oil with dried red peppers	鱼
-煎三文鱼	pan seared salmon fillet	三文鱼
-白灼虾	boiled whole pink prawns	虾
-油焖大虾	Chinese glossy red braised whole prawns in sauce	虾
-黄油煎虾	garlic butter pan fried shrimp	虾
-小龙虾	cooked red crawfish
-蒸螃蟹	steamed whole orange crabs	螃蟹
-炒花甲	Chinese stir fried clams in shells	花甲
-生鱼片	sashimi raw fish slices
-火锅	Chinese bubbling hot pot
-麻辣香锅	Chinese spicy dry pot stir fried mixed meat and vegetables
-麻辣烫	Chinese spicy malatang soup with mixed vegetables and meatballs
-鸡汤	Chinese clear chicken soup	鸡肉
+水煮鱼	Sichuan fish slices in hot chili oil with dried red peppers|white fish fillets and silky scoops of soft tofu in red broth under dried chili pieces	鱼
+煎三文鱼	a pan-seared salmon fillet with golden crispy skin and tender pink flaky flesh on a plate|a grilled salmon steak with dark char marks garnished with fresh herbs and a lemon wedge|a roasted glazed salmon fillet served alongside green vegetables or salad on a dinner plate	三文鱼
+白灼虾	whole boiled pink prawns with heads and whiskers arranged around a dipping saucer	虾
+油焖大虾	Chinese glossy red braised whole prawns in sauce|Shanghai fried shell-on river shrimp with curled tails and crackling glossy amber shells	虾
+黄油煎虾	curled peeled shrimp sizzling in yellow garlic butter with browned edges	虾
+小龙虾	a heap of bright red cooked crayfish with intact claws in oily chili sauce
+蒸螃蟹	whole steamed orange crabs with folded legs stacked in a bamboo steamer	螃蟹
+炒花甲	stir-fried clams in open striped shells tossed with red chili and scallions	花甲
+生鱼片	Japanese sashimi platter with thick slices of raw pink salmon, red tuna and white fish on shredded daikon
+火锅	a bubbling Chinese hot pot of red chili broth surrounded by plates of raw sliced meat and greens|Chinese hotpot with floating dried chilies and peppercorns in a round metal pot|Chaoshan clear beef hot pot surrounded by round beef balls and plates of thin fresh red beef slices|a round yin-yang divided hot pot with fiery red chili broth on one side and pale mushroom broth on the other|Chongqing red chili oil hotpot with a square metal grid dividing the broth into nine bubbling sections|a traditional copper hot pot with a tall central chimney surrounded by rolls of thin pink lamb|a simmering hot pot of bright red tomato broth with floating tomato slices and mushrooms
+麻辣香锅	Chinese dry hot pot with lotus root slices, meat and vegetables coated in chili oil and sesame seeds|mala xiang guo stir-fry with dried red chilies and mixed vegetables in a shallow pan
+麻辣烫	malatang soup with fish balls, greens, tofu and noodles in creamy orange spicy broth|a deep bowl of Chinese spicy hot pot soup piled with mixed vegetables and skewered fish cakes|a bowl of Sichuan maocai with lotus root slices, tofu skin and meat in deep red chili broth
+鸡汤	clear golden Chinese chicken broth with bone-in chicken pieces and tiny beads of oil|clear coconut chicken hot pot with pale chicken pieces and long white strips of coconut flesh|milky pepper broth filled with curled pale pork tripe strips and chopped chicken in a casserole	鸡肉
 玉米排骨汤	Chinese soup with chunks of corn on the cob and pork ribs	玉米 排骨
-冬瓜排骨汤	Chinese winter melon and pork rib soup	冬瓜 排骨
-莲藕排骨汤	lotus root slices and pork rib soup	莲藕 排骨
-紫菜蛋花汤	seaweed egg drop soup	紫菜 鸡蛋
-酸辣汤	Chinese hot and sour soup
-鲫鱼豆腐汤	Chinese milky fish soup with white tofu cubes	鱼 豆腐
-米饭	bowl of steamed white rice
-蛋炒饭	Chinese fried rice with egg	米饭 鸡蛋
-煲仔饭	Cantonese clay pot rice with sausage	米饭
-韩式拌饭	Korean bibimbap rice bowl with vegetables and egg	米饭
-饭团	Japanese onigiri rice ball
-寿司	sushi
-白粥	plain white rice congee	大米
-皮蛋瘦肉粥	century egg and pork congee	皮蛋 猪肉 大米
-饺子	Chinese boiled dumplings
-煎饺	pan fried potstickers
-馄饨	wonton dumpling soup
-小笼包	xiao long bao soup dumplings in bamboo basket
-包子	white steamed stuffed buns
-馒头	Chinese steamed mantou bread
-油条	Chinese long fried dough sticks
+冬瓜排骨汤	translucent pale winter melon slabs and pork ribs in clear broth	冬瓜 排骨
+莲藕排骨汤	pinkish lotus root wheels and bone-in pork ribs in light brown broth	莲藕 排骨
+紫菜蛋花汤	dark crinkled seaweed and pale yellow egg ribbons floating in clear broth	紫菜 鸡蛋
+酸辣汤	thick reddish brown Chinese hot and sour soup with fine tofu strips, black fungus and egg ribbons
+鲫鱼豆腐汤	a whole crucian carp surrounded by white tofu cubes in milky fish broth	鱼 豆腐
+米饭	a small bowl heaped with fluffy steamed white rice grains
+蛋炒饭	Chinese egg fried rice with loose white grains, golden scrambled egg bits and scallions|fluffy fried rice dotted with pink shrimp, diced ham, green peas and golden scrambled egg	米饭 鸡蛋
+煲仔饭	Cantonese clay pot rice topped with overlapping red Chinese sausage slices and greens over a crisp rice crust	米饭
+韩式拌饭	Korean bibimbap with colorful vegetables in separate wedges around a fried egg and red chili paste|a black stone bowl of mixed rice with julienned carrots, spinach, bean sprouts and egg yolk	米饭
+饭团	triangular Japanese onigiri made of white rice with a strip of black nori
+寿司	Japanese nigiri sushi with glossy raw fish draped over small oblong rice mounds|assorted sushi platter with salmon nigiri and sliced seaweed rice rolls|Korean gimbap rounds with black seaweed edges and colorful strips of egg, carrot and yellow pickled radish
+白粥	a bowl of plain white rice congee with soft swollen grains in milky liquid	大米
+皮蛋瘦肉粥	thick white rice congee with dark century egg chunks and pale shredded pork	皮蛋 猪肉 大米
+饺子	Chinese boiled dumplings with smooth pale crescent wrappers and pinched seams|a plate of plump boiled jiaozi with pleated edges and dipping vinegar
+煎饺	pan-fried crescent potstickers with golden crisp flat bottoms and pleated white tops
+馄饨	thin folded wonton dumplings with translucent trailing wrappers in clear scallion broth
+小笼包	Shanghai xiao long bao soup dumplings with tightly pleated tops in a bamboo steamer
+包子	round white steamed stuffed buns with pinched pleats meeting at the top
+馒头	Chinese mantou steamed bread with smooth white domes and flat cut sides
+油条	long paired sticks of golden fried dough with bubbled crusts and airy hollow centers
 芝麻烧饼	Chinese round baked flatbread coated with sesame seeds
-葱油饼	Chinese scallion pancake
-煎饼果子	Chinese rolled street crepe with egg and crispy cracker
-粽子	Chinese sticky rice dumpling wrapped in bamboo leaves
-汤圆	white glutinous rice balls in sweet soup
-牛肉面	Chinese beef noodle soup	牛肉 面条
+葱油饼	flaky round Chinese scallion pancake with browned spiral layers and green onion flecks
+煎饼果子	folded Chinese street crepe with egg, dark bean sauce and a crisp fried cracker inside|jianbing wrapped around a crunchy rectangular wafer with scallions and sesame seeds
+粽子	triangular sticky rice dumplings wrapped in dark bamboo leaves and tied with string
+汤圆	smooth white glutinous rice balls floating in clear sweet soup|soft tangyuan dumplings split open to reveal black sesame filling
+牛肉面	Chinese noodle soup with long wheat noodles, sliced beef and scallions in amber broth|Lanzhou clear beef broth hand pulled noodles with radish slices chili oil and cilantro	牛肉 面条
 番茄鸡蛋面	Chinese noodle soup with long white noodles scrambled egg pieces and red tomato chunks	番茄 鸡蛋 面条
-炒面	Chinese chow mein stir fried noodles	面条
-炸酱面	Chinese noodles topped with soybean meat sauce and shredded cucumber	面条
-凉面	cold Chinese noodles with cucumber	面条
-螺蛳粉	Liuzhou river snail rice noodle soup
-米粉	rice noodle soup
-意面	Italian spaghetti with sauce
-方便面	instant ramen noodles
-披萨	pizza
-汉堡	hamburger
-三明治	sandwich
-炸薯条	french fries	土豆
-蛋挞	Portuguese egg custard tarts
-提拉米苏	tiramisu dessert with cocoa powder
-芝士蛋糕	cheesecake
-冰淇淋	ice cream
-芒果布丁	mango pudding
-奶茶	bubble milk tea with tapioca pearls
-咖啡	cup of coffee
+炒面	glossy brown Chinese chow mein noodles tangled with cabbage and thin carrot strips|Japanese yakisoba with brown sauce-coated noodles, cabbage and bright red pickled ginger	面条
+炸酱面	Chinese noodles topped with soybean meat sauce and shredded cucumber|Korean jajangmyeon with thick noodles under glossy nearly black bean sauce, diced onions and cucumber strips	面条
+凉面	cold Chinese wheat noodles topped with shredded cucumber, chili oil and sesame dressing	面条
+螺蛳粉	Liuzhou rice noodles in red snail broth with fried bean curd sheets, peanuts and pickled bamboo shoots|luosifen soup with round white noodles and crunchy golden tofu skin in chili oil
+米粉	thin white rice noodles in clear soup with leafy greens and chopped scallions|Guilin round white rice noodles topped with crispy pork slices, pickled long beans and roasted peanuts|flat rice noodles in orange sour broth with tomato, pickled bamboo shoots, black beans and sliced pork
+意面	long strands of Italian spaghetti twirled into a mound with red tomato sauce and grated cheese|spaghetti bolognese topped with chunky red minced beef and tomato sauce and grated parmesan|long pasta strands coated in creamy white sauce with crisp bacon pieces and cracked black pepper
+方便面	tightly curled instant ramen noodles in seasoned broth with dehydrated vegetable flakes
+披萨	a round pizza with a blistered crust, melted mozzarella and red tomato sauce cut into wedges|a triangular slice of cheesy pizza with browned bubbling toppings
+汉堡	a classic beef hamburger in a toasted sesame bun with melted cheese, lettuce and tomato|a thick juicy cheeseburger on a brioche bun with grilled beef patty, pickles and sauce|a stacked American burger served on a plate with crisp lettuce, onion and a toasted bun
+三明治	triangular sandwich halves showing layers of lettuce, ham and cheese between bread slices|banh mi sandwich in a split crusty baguette with pork, pickled carrot, cucumber and cilantro
+炸薯条	a pile of long thin golden french fries with crisp browned tips	土豆
+蛋挞	Portuguese egg tarts with flaky pastry shells and blistered yellow custard centers|small round baked custard tarts with crimped golden pastry edges
+提拉米苏	a square slice of Italian tiramisu with alternating coffee-soaked ladyfingers and pale mascarpone cream dusted with dark cocoa powder|layered tiramisu dessert topped with a velvety blanket of dark cocoa powder on a dessert plate
+芝士蛋糕	a smooth triangular slice of creamy New York baked cheesecake with a golden graham cracker crust|a wedge of dense pale cheesecake topped with red berry compote, fresh strawberries or fruit glaze|a thick wedge of Basque burnt cheesecake with a deeply caramelized wrinkled top and soft pale center
+冰淇淋	rounded scoops of ice cream with ridged surfaces in a dessert cup|ice cream scoops stacked on a crisp waffle cone
+芒果布丁	a smooth bright yellow mango pudding topped with diced ripe mango
+奶茶	a clear takeaway cup of tan bubble milk tea with black tapioca pearls and a wide straw
+咖啡	a cup of dark brewed coffee with a thin ring of bubbles at the rim|cup of latte coffee with white steamed milk latte art foam
 清蒸鱼	Chinese steamed whole white fish with thin green onions	鱼
 糖醋鱼	Chinese sweet and sour fried fish with red sauce	鱼
-松鼠桂鱼	Chinese squirrel shaped mandarin fish with sweet and sour sauce	鱼
-西湖醋鱼	Hangzhou whole fish in dark vinegar sauce	鱼
-红烧带鱼	Chinese fried hairtail fish in brown sauce	带鱼
-蒜蓉扇贝	scallops on shells with minced garlic and noodles	扇贝
-烤生蚝	baked oysters on the half shell	生蚝
-虾饺	dim sum har gow translucent shrimp dumplings	虾仁
-清炒虾仁	Chinese stir fried peeled shrimp	虾仁
-西兰花炒虾仁	stir fried shrimp and broccoli	西兰花 虾仁
-蒜蓉粉丝虾	Chinese steamed prawns on garlic glass noodles	虾 粉丝
-白切肉	thinly sliced boiled pork belly on a plate	五花肉
-红烧狮子头	large braised pork meatballs in brown sauce	肉末
-红烧牛肉	Chinese braised beef chunks in gravy	牛肉
-夫妻肺片	Sichuan sliced beef and tripe in red chili oil	牛肉
-三杯鸡	Taiwanese three cup chicken with basil	鸡肉
+松鼠桂鱼	deep-fried mandarin fish with diamond-cut flesh flaring into crisp spikes under bright sweet and sour glaze	鱼
+西湖醋鱼	Hangzhou whole butterflied fish blanketed in glossy dark vinegar sauce with fine ginger shreds	鱼
+红烧带鱼	short flat silver-skinned ribbonfish sections seared and braised in dark soy sauce	带鱼
+蒜蓉扇贝	fan-shaped scallop shells holding coils of glass noodles, scallop meat and minced garlic	扇贝
+烤生蚝	grilled oysters in rough half shells with bubbling golden chopped garlic	生蚝
+虾饺	Cantonese har gow with pink shrimp visible through translucent pleated dumpling skins	虾仁
+清炒虾仁	plump curled pale pink peeled shrimp stir-fried in a light glossy sauce|pearly white stir-fried river shrimp scattered with slender green tea leaves	虾仁
+西兰花炒虾仁	bright green broccoli florets stir-fried with curled pink shrimp	西兰花 虾仁
+蒜蓉粉丝虾	split orange prawns arranged in a circle over glass noodles topped with chopped garlic	虾 粉丝
+白切肉	overlapping thin boiled pork belly slices showing alternating white fat and pale meat beside a dipping saucer	五花肉
+红烧狮子头	oversized round pork meatballs in glossy dark gravy with green bok choy	肉末
+红烧牛肉	Chinese red-braised beef cubes with dark glossy soy gravy and star anise	牛肉
+夫妻肺片	Sichuan cold sliced beef and honeycomb tripe in red chili oil with crushed peanuts	牛肉
+三杯鸡	Taiwanese three cup chicken with caramelized bone-in pieces and bright basil leaves in a clay pot	鸡肉
 木须肉	Chinese scrambled eggs stir fried with pork cucumber and black fungus	鸡蛋 猪肉 木耳
-鱼香茄子	Chinese garlic eggplant strips with spicy sauce	茄子
-肉末茄子	Chinese eggplant with ground pork	茄子 肉末
-青椒土豆炒肉	Chinese pork strips stir fried with green peppers and potato slices	青椒 土豆 猪肉
-番茄土豆炖牛肉	Chinese beef stew with tomatoes and potato chunks	番茄 土豆 牛肉
+鱼香茄子	long purple eggplant strips glazed in reddish Sichuan garlic sauce with scallions	茄子
+肉末茄子	tender purple eggplant batons topped with crumbled browned pork in thick sauce	茄子 肉末
+青椒土豆炒肉	thin oval potato slices stir-fried with browned pork slivers and long green pepper strips	青椒 土豆 猪肉
+番茄土豆炖牛肉	beef cubes and golden potato chunks simmered with softened tomatoes in thick orange-red stew	番茄 土豆 牛肉
 豆豉鲮鱼油麦菜	Chinese stir fried Chinese lettuce with black beans and canned fried dace	油麦菜 豆豉鲮鱼
-蚝油生菜	Chinese cooked lettuce with oyster sauce	生菜
-清炒豆芽	Chinese stir fried mung bean sprouts	豆芽
-蚂蚁上树	pan fried glass noodles with ground pork	粉丝 猪肉
-番茄牛肉面	Chinese beef noodle soup with tomatoes	番茄 牛肉 面条
-酸辣粉	Sichuan spicy sour sweet potato glass noodles	红薯粉
-担担面	Sichuan dan dan noodles with minced pork	面条
-肠粉	Cantonese steamed rice noodle rolls
-凉皮	Chinese cold skin noodles with chili oil
-豆腐脑	Chinese silky tofu pudding in a bowl	豆腐
-蛋包饭	omurice omelette covering fried rice	米饭 鸡蛋
-盖浇饭	bowl of white rice with cooked toppings	米饭
-烧卖	Chinese steamed siu mai dumplings
-面包	loaf of freshly baked bread
-吐司	slices of white sandwich toast bread
-饼干	assorted cookies
-蛋糕	sponge cake
-布丁	caramel custard pudding
-银耳汤	sweet white fungus soup with red dates	银耳
-酸奶	yogurt
+蚝油生菜	bright green blanched lettuce leaves with thick dark oyster sauce drizzled down the center|blanched glossy green lettuce leaves drizzled with soy sauce	生菜
+清炒豆芽	a tangle of crisp white stir-fried bean sprouts with tiny yellow tips	豆芽
+蚂蚁上树	translucent brown glass noodles speckled with minced pork and chopped scallions	粉丝 猪肉
+番茄牛肉面	long wheat noodles and beef slices in bright red soup with soft tomato wedges	番茄 牛肉 面条
+酸辣粉	translucent sweet potato glass noodles in red chili vinegar broth with peanuts and cilantro|Sichuan hot and sour noodles with dark glossy strands and pickled vegetables	红薯粉
+担担面	Sichuan dan dan noodles topped with crumbly minced pork, preserved greens and red chili oil|thin wheat noodles in spicy sesame sauce with ground pork and chopped peanuts	面条
+肠粉	glossy white Cantonese steamed rice noodle rolls folded into broad tubes in sweet soy sauce|cheung fun dim sum with pink shrimp visible through translucent rice sheets
+凉皮	wide slippery white liangpi noodle ribbons tossed with chili oil, cucumber strips and spongy wheat gluten cubes
+豆腐脑	delicate scoops of white silken tofu pudding topped with dark savory gravy and scallions|douhua soft tofu curds in a shallow bowl of clear sweet syrup	豆腐
+蛋包饭	Japanese omurice with a smooth yellow omelet wrapped over an oval mound of fried rice and red ketchup stripes	米饭 鸡蛋
+盖浇饭	Chinese rice bowl with saucy stir-fried meat and vegetables spilling over half the white rice	米饭
+烧卖	open-topped Cantonese siu mai dumplings with wrinkled yellow wrappers and orange roe|Chinese shumai with glossy brown sticky rice peeking out of ruffled wrappers
+面包	a freshly baked bread loaf with a rounded golden crust and soft pale crumb
+吐司	stacked square slices of white sandwich bread with thin brown crusts
+饼干	assorted small golden baked cookies with stamped patterns and crumbly edges
+蛋糕	a slice of fluffy sponge cake with pale yellow crumb and whipped cream frosting|chocolate sponge cake layered with whipped cream and dark cherries|a slice of matcha cake with alternating green sponge and white cream layers under green tea powder|a wedge of strawberry shortcake with fresh red strawberry halves layered between white cream and vanilla sponge|a slice of mille crepe cake with many paper-thin golden pancakes alternating with white cream
+布丁	smooth caramel custard flan with a shiny amber top and a puddle of syrup
+银耳汤	translucent ruffled white fungus in syrupy sweet soup with whole red dates	银耳
+酸奶	thick white yogurt with soft swirls in a small cup with a spoon
 柠檬水	lemon slices in a glass of lemonade	柠檬
-豆浆	glass of white soy milk
-橙汁	glass of orange juice
-绿茶	cup of Chinese green tea
-彩椒炒肉	a plate of Chinese stir fried meat with colorful bell peppers	彩椒
-南瓜馒头	Chinese bright yellow pumpkin shaped steamed buns on a plate	南瓜
-青菜丸子汤	Chinese clear soup with meatballs and green bok choy	青菜
+豆浆	a glass of pale creamy soy milk with fine foam around the rim
+橙汁	vivid orange juice with suspended pulp in a tall clear glass
+绿茶	translucent pale green tea with loose leaves unfurling in a glass
+彩椒炒肉	thin browned meat strips stir-fried with glossy red, yellow and green bell pepper pieces	彩椒
+南瓜馒头	bright yellow steamed buns shaped like miniature ribbed pumpkins with tiny stems on top	南瓜
+青菜丸子汤	pale meatballs nestled among whole bright green baby bok choy stalks in clear soup	青菜
+丸子汤	round pale pork meatballs floating in clear broth flecked with chopped scallions|large smooth white fish balls in clear scallion broth with one split to show dark minced pork filling	肉末
+京酱肉丝	Beijing shredded pork in sweet brown bean sauce with shredded scallions and tofu skin	猪肉
+佛跳墙	Fujian seafood stew with whole abalone and dark sea cucumber in rich golden broth in a lidded ceramic jar
+农家小炒肉	Hunan stir fried pork belly slices with green and red chili peppers	五花肉 青椒
+凉拌海带丝	Chinese cold shredded kelp seaweed salad with chili and garlic	海带
+凉拌西红柿	sliced fresh red tomatoes sprinkled with white sugar on a plate	番茄
+剁椒鱼头	Hunan steamed large fish head covered in bright red chopped chili peppers	鱼头 辣椒
+南瓜粥	thick orange pumpkin rice porridge with soft orange pumpkin chunks and swollen white rice grains	南瓜 大米
+南瓜饼	golden pan fried round Chinese pumpkin pancakes	南瓜
+卤蛋	brown soy sauce braised whole hard boiled eggs|Chinese marbled dark soy sauce tea eggs with cracked shells	鸡蛋
+叉烧	Cantonese glossy red roasted char siu pork slices	猪肉
+土豆泥	a fluffy mound of pale mashed potatoes with a pool of brown gravy in the center	土豆
+土豆焖豆角	soft golden potato wedges and long olive green bean segments braised in soy gravy	土豆 四季豆
+孜然羊肉	Chinese stir fried lamb slices coated with cumin seeds and chili flakes	羊肉
+木耳炒肉丝	Chinese stir fried shredded pork with black wood ear mushrooms	猪肉 木耳
+松仁玉米	Chinese stir fried sweet yellow corn kernels with pine nuts and carrots	玉米
+梅菜扣肉	Cantonese steamed braised pork belly slices over dark preserved mustard greens	五花肉 梅干菜
+毛血旺	Sichuan spicy red chili broth pot with duck blood curd tripe and bean sprouts
+毛豆	boiled green edamame soybean pods in a bowl	毛豆
+水煮肉片	Sichuan poached pork slices in fiery red chili oil broth with bean sprouts	猪肉
+泡椒凤爪	white pickled chicken feet with green pickled chili peppers|glossy deboned chicken feet tossed with lemon slices, cilantro and red chili rings	鸡爪
+海带汤	broad dark green kelp ribbons floating in clear light broth	海带
+清炒菠菜	glossy wilted spinach with dark crinkled leaves and slender green stems	菠菜
+炒苦瓜	thin stir-fried bitter melon crescents with ridged bright green edges	苦瓜
+炒青菜	glossy stir-fried bok choy with thick pale stems and dark green leaves	青菜
+炒鱿鱼	Chinese stir fried squid rings and tentacles with peppers	鱿鱼
+炸鸡腿	crispy golden deep fried chicken drumsticks	鸡腿
+煎豆腐	golden pan fried rectangular tofu slices on a plate|flat rectangular tofu slabs in a golden egg crust with shallow savory gravy	豆腐
+玉米	boiled yellow sweet corn on the cob	玉米
+皮皮虾	rows of steamed mantis shrimp with pink segmented shells and flattened tails	皮皮虾
+紫薯馒头	round steamed mantou buns with smooth lavender purple sweet potato dough	紫薯
+红烧牛肉面	Chinese braised beef chunk noodle soup in dark broth with greens	牛肉 面条
+红烧鸡爪	Chinese glossy brown braised chicken feet in soy sauce|Cantonese dim sum chicken feet with wrinkled reddish skin and black beans in a small steamer	鸡爪
+罗宋汤	chunky tomato-red borscht soup with shredded cabbage, diced potatoes and pieces of beef	番茄 牛肉
+羊肉串	Xinjiang lamb chunks heavily dusted with red chili flakes and cumin on long metal skewers	羊肉
+肉夹馍	Chinese Shaanxi crispy flatbread burger stuffed with chopped braised pork	猪肉
+花卷	white steamed dough twisted into layered flower shapes with green scallions between the folds	面粉
+花生米	fried crispy shelled red peanuts on a plate	花生
+芹菜香干	Chinese stir fried celery stalks with sliced brown spiced tofu	芹菜 香干
+莲藕	overlapping ivory lotus root slices with a circular pattern of large holes	莲藕
+蒜蓉油麦菜	Chinese stir fried long green leaf lettuce with minced garlic	油麦菜
+蚝油杏鲍菇	Chinese stir fried sliced king oyster mushrooms in dark oyster sauce	杏鲍菇
+螃蟹	a platter of cooked red-orange crabs with broad shells and folded claws	螃蟹
+豆角肉丝	Chinese stir fried shredded pork with sliced green beans	猪肉 四季豆
+辣白菜	Korean red spicy fermented napa cabbage kimchi	白菜
+醋溜白菜	Chinese stir fried white napa cabbage strips in glossy vinegar sauce	白菜
+馅饼	pan fried golden round Chinese stuffed meat pie flatbread
+香辣虾	Chinese spicy stir fried red shrimp with dried chili peppers and sesame	虾
+鲍鱼	oval golden abalone meat glazed in brown sauce in iridescent shells	鲍鱼
+鸡蛋卷	thin yellow omelet rolled into a cylinder and sliced into spirals|Japanese tamagoyaki cut into thick rectangular slices showing tightly rolled yellow egg layers	鸡蛋
+黄瓜炒鸡蛋	Chinese stir fried sliced green cucumbers with yellow scrambled eggs	黄瓜 鸡蛋
+臭豆腐	black fried Changsha stinky tofu squares topped with chili sauce and cilantro	豆腐
+香煎土豆	pan fried golden crispy potato chunks with scallions and spices	土豆
+蒜泥茄子	steamed purple eggplant strips topped with minced garlic and red chili	茄子
+炒蚕豆	plump bright green stir-fried broad beans with split skins and chopped scallions	蚕豆
+香煎藕盒	golden battered lotus root rounds cut to reveal minced pork between two perforated slices	莲藕 肉末
+鸡鸭胗	thin curled slices of dark reddish brown poultry gizzards stir-fried with peppers	鸡胗
+拔丝山药	caramelized candied Chinese yam chunks with golden spun sugar threads	山药
+清炒山药	Chinese stir fried crisp white yam slices with wood ear or carrots	山药
+酿苦瓜	sliced green bitter melon rings stuffed with ground pork	苦瓜 肉末
+凉拌腐竹	Chinese cold dried tofu skin yuba salad with chili oil and cucumber	腐竹
+椒盐蘑菇	crispy golden deep fried oyster mushrooms sprinkled with salt and pepper	蘑菇
+西芹百合	Chinese stir fried green celery with white lily bulb petals	芹菜 百合
+韭菜炒香干	Chinese stir fried green chives with sliced brown spiced tofu	韭菜 香干
+猪肝	thin irregular slices of dark pork liver stir-fried in glossy brown sauce	猪肝
+猪耳朵	thinly sliced cold spiced pig ears in chili oil	猪耳
+粉蒸排骨	Chinese steamed pork ribs coated in spiced ground rice powder	排骨
+海带炖排骨	Chinese pork rib soup stewed with kelp knots	排骨 海带
+烧鹅	Cantonese glossy crispy skin roast goose chopped with plum sauce	鹅肉
+豉油鸡	Cantonese glossy soy sauce poached chicken chopped on a plate	鸡肉
+腰花	Chinese stir fried scored pork kidney slices in thick brown sauce	猪腰
+猪肉炖粉条	Northeastern Chinese stewed pork belly with glass vermicelli noodles and cabbage	五花肉 粉条
+培根金针菇卷	pan fried bacon rolls wrapped around enoki mushrooms	培根 金针菇
+肚丝	thin pale strips of ridged pork tripe stir-fried with green and red pepper slivers	猪肚
+莴笋肉丝	Chinese stir fried shredded green celtuce lettuce stem with pork strips	莴笋 猪肉
+葱爆羊肉	Beijing stir fried sliced lamb with abundant white leek scallion segments	羊肉 大葱
+芝士虾球	breaded golden shrimp balls with small orange tails and melted cheese stretching from the center	虾
+甲鱼	Chinese braised softshell turtle pieces with dark gelatinous skin in glossy brown stew
+鳝鱼	Chinese braised shredded eel in glossy dark brown sauce with garlic|a mound of slender dark eel strips in glossy soy gravy topped with garlic and sizzling scallion oil	鳝鱼
+鸡蛋饼	thin pan fried Chinese savory egg pancake crepe with scallions	鸡蛋 面粉
+土豆鸡蛋饼	a flat golden potato and egg pancake with crisp shredded potato strands around the edges	土豆 鸡蛋
+红薯粥	rice porridge congee with orange sweet potato chunks	红薯 大米
+乌鸡汤	Chinese herbal broth with pieces of black-skinned silkie chicken and red goji berries	乌鸡
+西湖牛肉羹	Hangzhou thick silky minced beef and egg white soup with cilantro	牛肉 鸡蛋
+菠菜猪肝汤	Chinese clear soup with sliced pork liver and green spinach leaves	猪肝 菠菜
+味噌汤	cloudy beige Japanese miso broth with small white tofu cubes, dark wakame and scallion rings	豆腐
+黄金如意肉卷	sliced yellow egg crepe rolls stuffed with seasoned meat filling	鸡蛋 肉末
+冰糖雪梨	Chinese sweet stewed whole pear with rock sugar and goji berries in a bowl	梨
+日式拉面	a deep bowl of Japanese ramen noodle soup with round chashu pork slices, a soft-boiled egg half and upright black nori|wavy yellow Japanese ramen noodles in rich tonkotsu or soy broth topped with sliced pork, bamboo shoots and scallions	面条
+华夫饼	Belgian grid patterned golden waffle with syrup or berries
+章鱼小丸子	Japanese round takoyaki octopus balls topped with mayo and bonito flakes
+马卡龙	pastel French macarons with smooth domed shells, ruffled edges and a thin cream filling
+甜甜圈	round ring glazed frosted donut doughnut pastry
+越南河粉	a steaming bowl of Vietnamese pho beef noodle soup with thin white flat rice noodles, sliced beef and clear aromatic broth|Vietnamese pho soup topped with fresh bean sprouts, Thai basil, cilantro, red chili slices and a lime wedge	牛肉 米粉
+泰式炒河粉	Thai pad thai stir-fried flat rice noodles with scrambled egg, shrimp or tofu, bean sprouts and crushed peanuts|a plate of glossy amber pad thai rice noodles garnished with green chives, chopped peanuts and a fresh lime wedge
+春卷	crispy golden fried cylindrical spring rolls on a plate|fresh Vietnamese rice paper rolls with pink shrimp, white vermicelli and mint visible through translucent wrappers
+热狗	american hot dog sausage in long soft bun with mustard and ketchup
+松饼	a tall stack of fluffy golden American breakfast pancakes topped with melting butter and maple syrup|round golden griddle pancakes stacked on a plate with fresh berries, syrup or whipped cream
+洋葱圈	crispy golden deep-fried battered onion rings
+法式洋葱汤	french onion soup in crock bowl topped with melted browned gruyere cheese and toasted bread
+过桥米线	Yunnan rice noodles in a large steaming bowl of golden broth surrounded by small plates of thinly sliced meat and greens	米线
+热干面	Wuhan hot dry noodles coated in thick brown sesame paste and chopped scallions	面条
+油泼面	Shaanxi wide hand pulled noodles topped with sizzling red chili oil and garlic	面条
+葱油拌面	Shanghai noodles tossed in dark caramelized scallion oil with crispy fried scallions	面条
+鸭血粉丝汤	Nanjing duck blood curd and glass vermicelli soup with fried tofu puffs	鸭血 粉丝
+生煎包	Shanghai pan fried pork buns with crispy bottom sesame seeds and chopped scallions
+叉烧包	fluffy white Cantonese steamed buns with cracked tops revealing glossy red diced char siu pork
+流沙包	Cantonese round white steamed buns oozing golden salted egg yolk custard|soft white steamed buns split around a dense bright yellow custard filling
+干锅牛蛙	browned bullfrog legs with green pepper chunks and dried chilies piled in a small metal wok	牛蛙
+干锅肥肠	curled golden pork intestine rings stir-fried with dried red chilies and onions in a shallow wok	肥肠
+剁椒金针菇	steamed enoki mushrooms covered in red chopped chili and garlic	金针菇
+青椒酿肉	seared green peppers split lengthwise with browned minced pork filling visible in each open half	青椒 肉末
+蛋黄焗南瓜	fried golden pumpkin strips coated in sandy salted egg yolk	南瓜
+烤冷面	griddled Chinese noodle sheets wrapped around sausage and egg, brushed with red sauce and cut into rolls
+铁板鱿鱼	grilled spicy squid skewers on a sizzling iron plate	鱿鱼
+炸牛奶	short rectangular golden breaded milk custard sticks cut open to show a smooth white milky center
+杨枝甘露	Hong Kong chilled yellow mango pomelo sago dessert soup in a bowl	芒果
+红糖糍粑	crispy fried glutinous rice cake bars drizzled with dark brown sugar syrup and soybean flour
+冰粉	Sichuan clear jelly bowl topped with brown sugar syrup raisins peanuts and hawthorn
+寿喜锅	Japanese sukiyaki with marbled beef slices, grilled tofu and shiitake arranged in sections in dark broth	牛肉 豆腐
+韩式部队锅	Korean budae jjigae army stew hot pot with ramen noodles spam sausage cheese and kimchi
+辣炒年糕	Korean tteokbokki cylindrical rice cakes in thick glossy red gochujang sauce	年糕
+参鸡汤	Korean samgyetang whole stuffed chicken ginseng soup in a stone pot	鸡肉
+烤五花肉	Korean grilled pork belly slices sizzling on a barbecue grill with lettuce	五花肉
+鳗鱼饭	Japanese unagi don grilled glazed eel fillet over white rice in a box	鳗鱼 米饭
+亲子丼	Japanese oyakodon simmered chicken and runny egg over rice in a bowl	鸡肉 鸡蛋 米饭
+天妇罗	Japanese crispy light battered fried shrimp and vegetables tempura	虾
+乌冬面	Japanese thick white udon noodle soup with fish cake and green onions
+关东煮	Japanese oden simmered daikon radish fish cakes and skewers in light broth
+大阪烧	Japanese savory okonomiyaki pancake drizzled with dark sauce mayo and bonito flakes
+冬阴功汤	Thai tom yum goong red spicy sour shrimp soup with lemongrass and mushrooms	虾
+咖喱蟹	cracked orange crab shells coated in thick yellow Thai curry with soft egg curds	螃蟹
+菠萝炒饭	yellow fried rice served inside a hollowed fresh pineapple half	米饭 菠萝
+芒果糯米饭	Thai sweet sticky rice with sliced ripe yellow mango and coconut cream	芒果
+冰糖葫芦	Chinese candied hawthorn fruit skewers coated in shiny hard sugar glaze
+烤红薯	roasted whole sweet potato split open showing bright orange flesh	红薯
+驴肉火烧	a rectangular flaky golden flatbread pocket split along one edge with dark sliced donkey meat spilling out
+麻球	golden hollow fried glutinous rice balls coated in white sesame seeds
+月饼	round golden brown Chinese mooncakes with embossed floral tops and scalloped edges
+蛋黄酥	round flaky Chinese pastries with glossy golden tops and black sesame seeds|a cut pastry showing a whole salted egg yolk inside dark bean paste and thin flaky layers
+青团	glossy emerald green glutinous rice balls qingtuan
+可颂	crescent-shaped golden French croissant with crisp overlapping bands of flaky pastry
+贝果	round baked bagel bread ring with a hole in the center
+泡芙	round golden choux pastry shells split open and filled with piped cream
+法棍	a long slender French baguette with diagonal slashes across a golden crackled crust|toasted baguette slices with golden garlic butter and chopped green parsley on the cut faces
+酸梅汤	glass of dark amber Chinese plum drink with ice
+羊肉泡馍	Shaanxi lamb stew densely filled with tiny torn flatbread cubes, sliced mutton and translucent vermicelli	羊肉
+胡辣汤	Henan thick dark peppery soup with beef gluten and wood ear mushrooms
+烤包子	Xinjiang baked golden square samsa pastries stuffed with lamb
+馕	a large flat round Xinjiang naan with a deeply stamped center, thick raised rim and rows of tiny perforations
+盐水鸭	Nanjing cold salted duck chopped into bone-in pieces with ivory skin and pinkish gray meat arranged on a platter	鸭肉
+八宝粥	thick purple eight treasure rice porridge studded with red beans, peanuts and dates
+绿豆粥	green mung bean porridge with abundant split green mung beans and dark green skins in pale green broth
+小米粥	vivid golden yellow millet porridge with tiny round yellow millet grains covering the surface
+清炒芦笋	Chinese stir fried green asparagus spears	芦笋
+清炒荷兰豆	glossy flat green snow pea pods with tiny peas visible through their skins	荷兰豆
+清炒丝瓜	tender pale green stir-fried loofah wedges with translucent centers	丝瓜
+红烧冬瓜	Chinese braised translucent winter melon cubes in brown sauce	冬瓜
+鱼头泡饼	a large braised fish head in a deep pan of brown gravy surrounded by flatbread wedges	鱼头 烙饼
+溜肉段	crisp battered pork nuggets and green pepper chunks in translucent garlic gravy	猪肉 青椒 淀粉
+东北大拉皮	wide clear starch noodle sheets surrounded by neat piles of shredded cucumber, carrot and pork	拉皮 黄瓜 胡萝卜 猪肉
+腌笃鲜	Shanghai milky pork soup with pale bamboo shoot wedges, cured pork and knotted tofu skin	腌肉 猪肉 春笋 百叶结
+四喜烤麸	spongy brown wheat gluten cubes tossed with black fungus, peanuts and lily buds	烤麸 木耳 花生 黄花菜
+叫花鸡	a whole roasted chicken revealed inside torn lotus leaves and a cracked baked clay shell	鸡肉 荷叶
+客家酿豆腐	Hakka tofu blocks with browned minced pork centers simmered in light gravy	豆腐 肉末
+脆皮烧肉	Cantonese crispy roast pork belly in neat rows of square bites with golden bubbled crackling above distinct white fat and pale meat layers	五花肉
+菠萝咕噜肉	Cantonese sweet and sour pork nuggets with yellow pineapple chunks and colorful pepper squares in bright red glaze	猪肉 菠萝 彩椒
+干炒牛河	Cantonese beef chow fun with broad brown rice noodles, seared beef slices and white bean sprouts|wok-fried flat rice noodle ribbons with beef and green chives	河粉 牛肉 豆芽 韭黄
+避风塘炒蟹	cracked red crab pieces buried in crisp golden garlic crumbs and dried chili flakes	螃蟹 大蒜 干辣椒
+萝卜糕	rectangular pan-fried turnip cake slices with crisp golden faces and flecks of Chinese sausage	白萝卜 粘米粉 腊肠
+糯米鸡	a square lotus leaf parcel opened to reveal sticky brown rice with chicken and shiitake filling	糯米 鸡肉 香菇 荷叶
+马蹄糕	translucent amber water chestnut cake cut into slabs with white crunchy pieces suspended inside	马蹄 马蹄粉
+菠萝包	Hong Kong pineapple buns with a domed cracked golden cookie crust|a warm pineapple bun split around a thick slab of pale butter	面粉 鸡蛋 黄油
+串串香	Chengdu hot pot crowded with long bamboo skewers of meat and vegetables simmering in red chili broth|Sichuan bamboo skewers of cold sliced meat and vegetables fanned out in a ceramic pot of sesame-speckled red oil	牛肉 豆皮 莲藕 火锅底料
+酸汤肥牛	thin curled beef slices and white enoki mushrooms in vivid yellow sour chili broth with red and green pepper rings	肥牛 金针菇 黄灯笼椒
+粉蒸肉	thick pork belly slices covered in coarse spiced rice crumbs and steamed over sweet potato chunks	五花肉 蒸肉米粉 红薯
+干煸牛肉丝	Sichuan dry-fried wiry brown beef shreds tossed with celery matchsticks and red chili threads	牛肉 芹菜 干辣椒
+辣椒擂皮蛋	blistered green peppers crushed with dark century egg pieces and garlic in a mortar	青椒 皮蛋 大蒜
+西红柿炒西葫芦	thin green zucchini half moons tossed with red tomato wedges in orange juices	番茄 西葫芦
+手抓饼	flaky griddled flatbread pulled into thin crisp layers and wrapped around fried egg and lettuce|a blistered layered flatbread filled with egg and folded around lettuce and sausage	面粉 鸡蛋 生菜
+韭菜盒子	golden pan-fried semicircular pockets with crimped edges and chopped green chive and egg filling	面粉 韭菜 鸡蛋
+武汉豆皮	Wuhan pan-fried golden egg crepe squares layered with sticky rice and diced pork and mushrooms	糯米 鸡蛋 猪肉 香菇
+烤面筋	spiral wheat gluten skewers with charred ridges coated in red chili flakes and cumin	面筋 辣椒粉 孜然
+狼牙土豆	crinkle-cut potato sticks coated in red chili seasoning and scattered with chopped cilantro	土豆 辣椒粉 香菜
+烤苕皮	a grilled translucent sweet potato starch sheet folded around chopped pickles and scallions on a skewer	苕皮 榨菜 小葱
+蚵仔煎	Taiwanese oyster omelet with translucent crisp starch edges, leafy greens and pink sweet chili sauce	生蚝 鸡蛋 生菜 红薯淀粉
+卤肉饭	Taiwanese white rice topped with glossy finely diced braised pork belly, a brown egg half and pickles|lu rou fan with dark minced pork gravy spooned over steamed rice	米饭 五花肉 卤蛋 酸菜
+鸡排	large flat Taiwanese fried chicken cutlet with a rough golden peppered crust sliced into strips	鸡胸肉 红薯淀粉 黑胡椒
+刀削面	Shanxi knife-cut noodles with thick irregular tapered ribbons and curled edges in savory broth	面粉 青菜
+炒年糕	oval white rice cake slices stir-fried with green cabbage and thin pork slivers	年糕 白菜 猪肉
+新疆手抓饭	Xinjiang lamb pilaf with orange carrot strips, raisins and large bone-in lamb pieces over oily rice	大米 羊肉 胡萝卜 葡萄干
+海鲜粥	creamy rice porridge topped with orange shrimp, open clams and white squid rings|creamy rice porridge in an earthenware pot with whole orange prawns and chopped scallions|Cantonese rice congee topped with fish slices, peanuts, fried dough and thin egg strips	大米 虾 花甲 鱿鱼
+疙瘩汤	small irregular flour dumplings in tomato broth with yellow egg ribbons and chopped greens	面粉 番茄 鸡蛋 青菜
+日式咖喱饭	Japanese curry rice with a neat mound of white rice beside smooth brown curry with carrot and potato chunks	米饭 咖喱块 胡萝卜 土豆
+猪排饭	golden panko-breaded pork cutlet sliced into strips over white rice with dark tonkatsu sauce	猪排 面包糠 米饭
+牛丼	Japanese gyudon with thin curled soy-braised beef and translucent onions covering a bowl of rice	牛肉 洋葱 米饭
+照烧鸡腿饭	sliced teriyaki chicken thigh with glossy dark glaze and sesame seeds over rice with broccoli	鸡腿 米饭 西兰花 照烧汁
+日式荞麦面	cold brown soba noodles on a bamboo draining mat with shredded nori and a cup of dipping sauce	荞麦面 海苔 酱油
+韩式冷面	Korean naengmyeon with coiled gray buckwheat noodles in icy broth topped with cucumber, pear and half a boiled egg	荞麦面 黄瓜 梨 鸡蛋
+泡菜豆腐汤	Korean kimchi stew with large white tofu slabs, chili-stained napa cabbage and scallions in a black stone bowl	辣白菜 豆腐 猪肉
+韩式炒杂菜	Korean japchae with translucent brown sweet potato noodles, spinach, carrot strips and mushrooms	红薯粉 菠菜 胡萝卜 香菇
+韩式烤牛肉	Korean bulgogi with thin caramelized beef slices, translucent onion strips and sesame seeds	牛肉 洋葱 芝麻
+海南鸡饭	sliced pale poached chicken beside a dome of fragrant chicken rice with cucumber and red chili dipping sauce	鸡肉 大米 黄瓜 辣椒
+叻沙	Singapore laksa with rice noodles, prawns and tofu puffs in orange coconut curry broth|creamy red curry noodle soup with shrimp, fish cake slices and half an egg	米粉 虾 油豆腐 椰奶 咖喱
+肉骨茶	Malaysian bak kut teh with chunky pork ribs, whole garlic and tofu puffs in dark herbal broth	排骨 大蒜 油豆腐
+泰式绿咖喱鸡	Thai chicken pieces, round eggplants and basil leaves in pale green coconut curry	鸡肉 茄子 椰奶 绿咖喱酱 罗勒
+打抛饭	Thai pad kra pao with minced pork, red chilies and basil beside rice topped with a crisp fried egg	肉末 罗勒 辣椒 米饭 鸡蛋
+印度黄油鸡	Indian butter chicken with roasted chicken chunks in silky orange tomato curry swirled with white cream	鸡肉 番茄 黄油 奶油
+烤鸡	a whole roast chicken with taut golden brown skin and browned drumsticks on a platter	鸡肉
+烤猪肋排	a rack of barbecue pork ribs with parallel exposed bones and sticky dark red glaze	猪肋排 烧烤酱
+炸鱼薯条	British fish and chips with a long golden battered fish fillet, chunky fries and a lemon wedge	鱼 土豆 面粉 柠檬
+千层面	a rectangular slice of baked lasagna with visible pasta sheets, red meat sauce and browned bubbling cheese	千层面皮 牛肉末 番茄 芝士
+西班牙海鲜饭	Spanish paella in a wide shallow pan with saffron yellow rice, whole prawns and open mussel shells	大米 虾 青口贝 藏红花
+墨西哥卷饼	a burrito cut in half showing rice, beans and grilled meat packed inside a soft flour tortilla	卷饼 米饭 红腰豆 牛肉
+塔可	folded open corn tortillas filled with chopped grilled meat, diced onions and cilantro beside lime wedges	玉米饼 牛肉 洋葱 香菜 青柠
+班尼迪克蛋	eggs Benedict with poached eggs and ham on split English muffins covered with yellow hollandaise	鸡蛋 英式松饼 火腿 黄油
+蘑菇浓汤	creamy beige mushroom soup flecked with dark mushroom bits and topped with browned mushroom slices	蘑菇 奶油 黄油
+南瓜浓汤	smooth vivid orange pumpkin soup with a white cream swirl and scattered pumpkin seeds	南瓜 奶油 南瓜子
+瑞士卷	a round slice of Swiss roll cake with a spiral of white cream inside soft golden sponge	鸡蛋 面粉 奶油 白糖
+布朗尼	square chocolate brownies with crackled shiny tops and dense dark fudgy centers	巧克力 黄油 鸡蛋 面粉
+熔岩蛋糕	an individual chocolate lava cake split open with molten dark chocolate flowing onto the plate	巧克力 黄油 鸡蛋 面粉
+肉桂卷	a spiral cinnamon roll with dark cinnamon sugar seams and white icing drizzled over the top	面粉 肉桂粉 黄油 红糖
+雪媚娘	soft white mochi domes dusted with starch and cut open to show whipped cream and fresh fruit	糯米粉 奶油 水果
+双皮奶	Cantonese steamed milk pudding with a delicate wrinkled white milk skin in a small porcelain bowl	牛奶 蛋清 白糖
+芋圆	a Taiwanese dessert bowl of glossy purple and orange taro balls with red beans and dark grass jelly	芋头 红薯 木薯淀粉 红豆 仙草冻
+椰汁西米露	tiny translucent sago pearls suspended in milky white coconut dessert soup	西米 椰奶 白糖
+红豆沙	thick deep red sweet bean soup with softened red beans and a grainy purplish surface	红豆 冰糖
 [宠物]
 猫	domestic cat
 狗	pet dog

@@ -690,6 +690,96 @@ def test_separate_soybeans_and_an_empty_bottle_are_still_recognizable():
     assert bottle["kind"] == "生活用品"
 
 
+@pytest.mark.parametrize(("lines", "name", "amount", "unit"), [
+    # Organic / flavor / packaging / composition claims must not spawn phantom items or drop weight.
+    (["清美", "醇豆浆", "0蔗糖", "非转基因黄豆", "0添加白糖", "植物蛋白饮料", "净含量：1L"], "豆浆", 1, "升"),
+    (["潮汕手打", "牛筋丸", "牛肉含量≥90%", "净含量：500g"], "牛筋丸", 500, "克"),
+    (["盒马有机", "白萝卜", "净含量：500g"], "白萝卜", 500, "克"),
+    (["特仑苏有机", "250mL"], "牛奶", 250, "毫升"),
+    (["苹果味", "苏打气泡水", "0糖0脂0卡", "净含量：330mL"], "苹果苏打", 330, "毫升"),
+    (["柑橘味", "苏打气泡水", "330ml"], "柑橘苏打", 330, "毫升"),
+    (["乐事", "番茄味", "薯片", "75g"], "薯片", 75, "克"),
+    (["康师傅", "红烧牛肉味", "方便面", "105g"], "方便面", 105, "克"),
+    (["肉桂卷面包", "净含量：120g"], "肉桂面包", 120, "克"),
+    (["红豆面包", "净含量：120g"], "面包", 120, "克"),
+    (["火锅", "肥牛卷", "净含量：500g"], "肥牛", 500, "克"),
+    (["鸡胸肉", "开袋", "即食", "100g"], "鸡胸肉", 100, "克"),
+    (["醇豆浆", "每瓶", "净含量：1L"], "豆浆", 1, "升"),
+    # Multi-category brands and GB legal product categories yield to the specific product.
+    (["农夫山泉", "NFC", "苹果汁", "净含量：1L"], "苹果汁", 1, "升"),
+    (["农夫山泉", "饮用天然水", "净含量：550mL"], "矿泉水", 550, "毫升"),
+    (["农夫山泉", "饮用天然水", "净含量：5L"], "桶装水", 5, "升"),
+    (["光明", "莫斯利安", "200g"], "酸奶", 200, "克"),
+    (["优诺", "风味发酵乳", "135g"], "酸奶", 135, "克"),
+    (["丘比", "烘焙芝麻酱", "200ml"], "芝麻酱", 200, "毫升"),
+    (["千禾", "零添加180天", "特级生抽", "酿造酱油", "1L"], "生抽", 1, "升"),
+    (["海天", "草菇老抽", "酿造酱油", "500mL"], "老抽", 500, "毫升"),
+    (["恒顺", "镇江香醋", "酿造食醋", "500mL"], "香醋", 500, "毫升"),
+    (["玉梦红酸汤", "半固态复合调味料", "番茄自然发酵", "净含量：500g"], "红酸汤", 500, "克"),
+    (["可口可乐", "汽水", "净含量：330mL"], "可乐", 330, "毫升"),
+    (["特仑苏", "纯牛奶", "灭菌乳", "3.6g乳蛋白", "250mL"], "牛奶", 250, "毫升"),
+    (["亨氏", "番茄沙司", "挤压瓶", "320g"], "番茄酱", 320, "克"),
+    (["海天", "海天上等蚝油", "挤挤瓶", "590g"], "蚝油", 590, "克"),
+    (["双汇冷鲜肉", "猪里脊", "净重：350g"], "猪里脊", 350, "克"),
+    (["千禧圣女果", "小番茄", "净含量：500g"], "番茄", 500, "克"),
+    # Multi-line English labels, metadata/allergens/ingredient continuations, and amount edge cases.
+    (["CHICKEN", "BREAST", "1kg"], "鸡胸肉", 1, "千克"),
+    (["PEANUT", "BUTTER", "340g"], "花生酱", 340, "克"),
+    (["APPLE", "SODA", "WATER", "330ml"], "苹果苏打", 330, "毫升"),
+    (["代餐魔芋面", "0g脂肪", "220g"], "魔芋面", 220, "克"),
+    (["醇豆浆", "净含量:1I"], "豆浆", 1, "升"),
+    (["鲜鸡蛋", "10枚"], "鸡蛋", 10, "个"),
+    (["白萝卜", "单价：3.9元/500g"], "白萝卜", None, "根"),
+    (["全麦吐司", "过敏原信息：本产品含有小麦、鸡蛋、牛奶", "净含量：400g"], "吐司", 400, "克"),
+    (["玉梦红酸汤", "烹饪建议：炖牛肉、煮鱼", "500g"], "红酸汤", 500, "克"),
+    (["老豆腐", "配料表：", "饮用水、非转基因大豆、", "食品添加剂（葡萄糖酸内酯）、食用盐", "净含量：350g"], "豆腐", 350, "克"),
+])
+def test_ocr_strips_claims_brands_legal_categories_and_metadata(
+    lines: list[str], name: str, amount: float | None, unit: str,
+) -> None:
+    row, = photo_vision._parse_ocr_items([(line, 0.97) for line in lines])
+    assert (row["name"], row["amount"], row["unit"]) == (name, amount, unit)
+
+
+def test_ocr_ignores_back_of_pack_manufacturer_and_origin_blocks() -> None:
+    lines = [
+        ("受委托及生产商：正大食品（宿迁）有限公司(SQ)", 0.95),
+        ("产地：江苏省宿迁市宿豫区", 0.95),
+        ("地址：江苏省宿迁高新技术产业开发区", 0.95),
+    ]
+    assert photo_vision._parse_ocr_items(lines) == []
+
+
+def test_uncropped_fridge_mode_uses_high_margin_grocery_examples_but_recipe_mode_does_not(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    vec = np.zeros(512, dtype=np.float32)
+    vec[0] = 1.0
+    other = np.zeros(512, dtype=np.float32)
+    other[1] = 1.0
+    monkeypatch.setattr(photo_vision, "_grocery_examples", lambda: (np.array(["鸡胸肉", "红酸汤"]), np.stack([vec, other])))
+    monkeypatch.setattr(photo_vision, "_ingredient_embeddings", lambda: (["面包", "鸡胸肉"], ["个", "袋"], np.stack([other, vec])))
+    views = np.stack([vec, other, other, other, other])
+    fridge_match = photo_vision._rank_ingredients(views, single_subject=False, allow_examples=True)
+    assert len(fridge_match) == 1 and fridge_match[0]["name"] == "鸡胸肉"
+    recipe_match = photo_vision._rank_ingredients(views, single_subject=False, allow_examples=False)
+    assert recipe_match[0]["name"] == "鸡胸肉" and len(recipe_match) > 1
+
+
+@pytest.mark.parametrize(("target", "distractor"), [
+    ("香菜", "保鲜膜"), ("牛奶", "护肤品"), ("牛奶", "牙膏"), ("豆浆", "矿泉水瓶"),
+])
+def test_mobileclip_prior_penalizes_wrap_and_cosmetic_distractors(
+    monkeypatch: pytest.MonkeyPatch, target: str, distractor: str,
+) -> None:
+    assert photo_vision._parse_ocr_items([(distractor, 0.97)])[0]["confidence"] == 0.97
+    monkeypatch.setattr(photo_vision, "_ingredient_embeddings", lambda: ([distractor, target], ["", ""], np.eye(3, dtype=np.float32)[:2]))
+    feature = np.array([[0.255, 0.235, (1 - 0.255**2 - 0.235**2)**0.5]], dtype=np.float32)
+    monkeypatch.setattr(photo_vision, "_run_model", lambda path, inputs: [feature for _ in inputs])
+    items = photo_vision._mobileclip_ingredients(Image.new("RGB", (80, 80)), Path("model"), single_subject=True)
+    assert items[0]["name"] == target and items[0]["confidence"] == 0.235
+
+
 def test_recipe_upload_keeps_multi_ingredient_view(monkeypatch):
     flags = []
     monkeypatch.setattr(photo_vision, "_recognize_package", lambda _: [])

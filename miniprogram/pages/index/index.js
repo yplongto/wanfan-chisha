@@ -17,7 +17,7 @@ const { fullstackData, fullstackControls } = require('../../utils/fullstack-cont
 const { searchRecipes, getIngredientInfo } = require('../../utils/planner-recipes')
 const { cameraPreview } = require('../../utils/camera-preview')
 
-const BUILD_LABEL = 'v2.5.0'
+const BUILD_LABEL = 'v2.6.0'
 const DISH_SEARCH_QUICK_TERMS = ['红烧', '番茄', '鸡', '牛肉', '豆腐', '汤']
 
 function searchRecommendRecipes(rawQuery) {
@@ -799,6 +799,7 @@ Page({
     const { menuOnly, photo, planner } = event?.currentTarget.dataset || {}
     this.releaseCapture()
     this.editorRoomCode = this.data.room ? this.data.room.code : ''
+    if (photo) this.warmupCamera?.(true)
     this.setData({
       editor: true,
       editingDishId: '',
@@ -872,6 +873,7 @@ Page({
     this.clearCaptureSelection()
     this.keepFridgeEdits()
     wx.hideKeyboard && wx.hideKeyboard()
+    if (mode === 'camera') this.warmupCamera?.(this.data.editorTarget !== 'fridge')
     this.setData({ editorMode: mode, previewOnce: false, cameraDenied: false, editorMessage: '', fridgeMessage: '' })
   },
 
@@ -1074,6 +1076,7 @@ Page({
   },
 
   choosePhoto(sourceType) {
+    if (this.data.editor) this.warmupCamera?.(this.data.editorTarget !== 'fridge')
     this.captureImage(callbacks => this.selectImage({
       ...callbacks, original: !this.localNamesOnly(), sourceType: Array.isArray(sourceType) ? sourceType : ['album', 'camera']
     }))
@@ -1099,10 +1102,10 @@ Page({
     }
     const frame = canFreeze && nameOnly && !snapshot && watch.tracker?.capture?.()
     const selection = this.captureSelection = { started, inlineCamera }
-    if (inlineCamera) this.setData({ shutterPending: true, shutterHint: preview?.match.name || snapshot?.match?.name || '',
-      shutterSticker: snapshot?.sticker || '' })
+    if (inlineCamera && !frame) this.setData({ shutterPending: true, shutterHint: preview?.match.name || snapshot?.match?.name || '',
+      shutterSticker: snapshot?.sticker || preview?.shot?.sticker || '' })
     this.stopCameraPreview()
-    if (inlineCamera) selection.timer = setTimeout(() => {
+    if (inlineCamera && !frame) selection.timer = setTimeout(() => {
       if (this.captureSelection !== selection) return
       this.onCameraError()
       this.choosePhoto(['camera'])
@@ -1368,8 +1371,15 @@ Page({
         draft.dishMatch = subject
         if (concurrent?.cloudDone) return
       }
+      let localSticker = '', stickerDone = false
+      if (sticker?.fast && this.captureDraft === draft && this.active && !this.data.fridgeBusy &&
+          !draft.ref && !draft.table && (fridge || subject.kind === '食物')) {
+        stickerDone = true
+        try { localSticker = sticker() || '' } catch (_) { /* unsupported canvas, retain original */ }
+      }
       this.setData({
         processingPhoto: false, localPhoto: true,
+        ...(localSticker ? { localSticker } : {}),
         photoTiming: concurrent && !concurrent.cloudDone
           ? timing + (fridge ? '，可先编辑 · 云端识别中…' : '，可先编辑 · 云端抠图和识别中…') : timing,
         subject: alternatives.length ? { ...subject, alternatives } : subject,
@@ -1381,7 +1391,7 @@ Page({
           scan.region.shown = Date.now()
           this.showPhotoTimes(draft)
         } else this.markFirstResult(draft)
-        if (!sticker || this.captureDraft !== draft || (!fridge && subject.kind !== '食物')) return
+        if (stickerDone || !sticker || this.captureDraft !== draft || (!fridge && subject.kind !== '食物')) return
         // The temporary PNG never replaces the source or saved cover.
         setTimeout(() => {
           if (this.captureDraft !== draft || !this.active || this.data.fridgeBusy || draft.ref || draft.table) return

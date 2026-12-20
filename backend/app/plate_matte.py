@@ -56,6 +56,7 @@ def _plate_rim(cv2, gray, mask):
 def predict(rgb: Image.Image) -> Image.Image | None:
     import cv2
 
+    cv2.setNumThreads(1)
     if min(rgb.size) < 96 or max(rgb.size) > min(rgb.size) * 2:
         return None
     small = cv2.resize(np.asarray(rgb), (80, 80), interpolation=cv2.INTER_AREA)

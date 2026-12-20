@@ -1,6 +1,6 @@
 {
   "pages": ["pages/index/index"],
-  "subPackages": [{"root":"vision","pages":["about"]},{"root":"dishmodel","pages":["about"]}],
+  "subPackages": [{"root":"vision","pages":["about"]},{"root":"dishmodel","pages":["about"]},{"root":"dishvocab","pages":["about"]}],
   "preloadRule": {"pages/index/index":{"network":"wifi","packages":["vision"]}},
   "window": {
     "navigationStyle": "custom",

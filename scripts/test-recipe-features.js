@@ -1,6 +1,9 @@
 const assert = require('node:assert/strict')
 const test = require('node:test')
 const { infer } = require('../miniprogram/vision/mobile')
+const head = require('../miniprogram/dishmodel/classifier')
+const foodnet = require('../miniprogram/dishmodel/foodnet')
+const vocab = require('../miniprogram/dishvocab/vocab')
 
 global.wx = { base64ToArrayBuffer: data => Uint8Array.from(Buffer.from(data, 'base64')).buffer }
 const pixels = new Uint8ClampedArray(160 * 160 * 4)
@@ -39,18 +42,29 @@ test('compact inference and cancellation during the final layer never publish fe
   assert.equal(await pending, null)
 })
 
-const head = require('../miniprogram/dishmodel/classifier')
-test('the dish layer decodes all rows, has no flat-image guess and is read-only', () => {
-  const vector = Float32Array.from({ length: 512 }, (_, i) => (i * 31) % 149)
-  const copy = vector.slice()
-  const ranking = head.rank(vector)
-  assert.equal(new Set(ranking.names).size, ranking.scores.length)
-  assert.ok(ranking.scores.length >= 100)
-  assert.ok(ranking.names.includes('宫保鸡丁') && ranking.names.includes('番茄炒蛋'))
-  assert.ok(ranking.scores.every(Number.isFinite))
-  assert.deepEqual(vector, copy)
+test('exported FoodNet handles legacy rank null and produces 203 finite logits, finite GAP and usable CLIP features', () => {
   assert.equal(head.rank(new Float32Array(512)), null)
   assert.equal(head.rank(new Float32Array(256)), null)
+  const model = foodnet.load()
+  assert.ok(model)
+  assert.equal(model.layers.length, 43)
+  assert.equal(new Set(model.names).size, 203)
+  assert.ok(model.names.includes('宫保鸡丁') && model.names.includes('番茄炒蛋'))
+  const out = foodnet.infer(pixels, false)
+  assert.equal(out.logits.length, 203)
+  assert.ok(out.logits.every(Number.isFinite))
+  assert.equal(out.gap.length, 1024)
+  assert.ok(out.gap.every(Number.isFinite))
+  if (out.clip !== null) {
+    assert.equal(out.clip.length, 128)
+    const norm = Math.hypot(...out.clip)
+    assert.ok(Math.abs(norm - 1) < 1e-4)
+  } else {
+    const result = vocab.evaluateOpenVocab(null, 0, model.names[0], model.names, out.gap)
+    assert.equal(result?.dim, 512)
+    assert.ok(Number.isFinite(result.protoSim))
+    assert.ok(Number.isFinite(result.topSim))
+  }
 })
 
 test('unrelated photos and ambiguous dishes are not confidently turned into ingredients', () => {
@@ -68,7 +82,7 @@ test('unrelated photos and ambiguous dishes are not confidently turned into ingr
   assert.ok(unsure.alternatives.length <= 2)
 })
 
-test('texture inference keeps a snapshot of the 10×10 patches, preserving ordinary predictions', () => {
+test('patch snapshot remains intact across subsequent MobileNet inferences', () => {
   let map, mean
   const original = infer(pixels)
   assert.deepEqual(infer(pixels, false, false, undefined, (vector, patches) => {
@@ -77,17 +91,10 @@ test('texture inference keeps a snapshot of the 10×10 patches, preserving ordin
   }), original)
   assert.ok(map instanceof Uint8Array)
   assert.equal(map.length, 100 * 256)
+  assert.equal(mean.length, 512)
   const stable = map.slice()
-  const names = require('../miniprogram/dishmodel/weights').names
-  const texture = require('../miniprogram/dishmodel/patches')
-  const first = texture.project(map, mean, names)
-  assert.equal(first.length, names.length)
-  assert.ok(first.every(Number.isFinite))
-  assert.ok(Math.max(...first) > Math.min(...first))
   infer(new Uint8ClampedArray(pixels.length))
   assert.deepEqual(map, stable)
-  assert.deepEqual(texture.project(map, mean, names), first)
-  assert.equal(texture.project(new Uint8Array(100), mean, names), null)
 })
 
 test('a confident dish and a weak match do not share ingredient suggestions', () => {
@@ -96,32 +103,13 @@ test('a confident dish and a weak match do not share ingredient suggestions', ()
   const easy = head.choose(sample([10, 1, 0, 0, 0, 0]))
   assert.equal(easy.name, '番茄炒蛋')
   assert.ok(easy.stable && !easy.tentative)
-  assert.deepEqual(easy.items, ['番茄', '鸡蛋'])
+  assert.deepEqual(easy.items, [])
   const close = head.choose(sample([4.2, 4.1, 0, 0, 0, 0]))
   assert.ok(close.tentative)
   assert.deepEqual(close.items, [])
   assert.deepEqual(close.alternatives, ['蒸蛋'])
   assert.equal(head.choose(sample([10, 1, 0, 0, 0, 0], .2)), null)
   assert.equal(head.choose(sample([0, 0, 0, 0, 0, 0])), null)
-})
-
-test('regional output stays close to the unquantized network on the same encoder features', () => {
-  const regions = require('../miniprogram/dishmodel/regions')
-  const names = require('../miniprogram/dishmodel/weights').names
-  let map, mean
-  infer(pixels, false, false, undefined, (vector, patches) => { map = patches; mean = vector })
-  const before = [map.slice(), mean.slice()]
-  const logits = regions.project(map, mean, names)
-  assert.equal(logits.length, names.length)
-  assert.ok(logits.every(Number.isFinite))
-  // Reference logits from the offline float32 network, allowing int8 rounding.
-  for (const [i, expected] of [[0, -5.530], [10, -1.728], [30, -6.865], [80, -6.712], [110, -5.733], [124, -8.053]]) {
-    assert.ok(Math.abs(logits[i] - expected) < .10)
-  }
-  assert.deepEqual([map, mean], before)
-  assert.equal(regions.project(map.slice(1), mean, names), null)
-  assert.equal(regions.project(map, mean, names.slice().reverse()), null)
-  assert.deepEqual(regions.project(map, mean, names), logits)
 })
 
 test('one crop missing texture cannot suppress or change the other crop’s dish vote', () => {
@@ -164,41 +152,4 @@ test('one low-affinity crop cannot bypass object verification on a high food sco
   }
   assert.equal(head.choose(sample), null)
   assert.equal(head.choose({ ...sample, affinity: .76 }).name, '冰淇淋')
-})
-
-test('context preserves every 2×2 block, rounded means and corner maxima', () => {
-  const { pool } = require('../miniprogram/dishmodel/context')
-  const cells = new Uint8Array(25600)
-  for (let i = 0; i < 100; i++) cells[i * 256 + 3] = i
-  cells[25599] = 255
-  const result = pool(cells)
-  assert.equal(result.length, 25 * 512)
-  for (let y = 0; y < 5; y++) {
-    for (let x = 0; x < 5; x++) {
-      const at = (y * 5 + x) * 512 + 3, first = 20 * y + 2 * x
-      assert.equal(result[at], first + 6)
-      assert.equal(result[at + 256], first + 11)
-    }
-  }
-  assert.equal(result.at(-257), 64)
-  assert.equal(result.at(-1), 255)
-})
-
-test('context logits agree with the float model and reject incompatible features', () => {
-  const context = require('../miniprogram/dishmodel/context')
-  const names = require('../miniprogram/dishmodel/weights').names
-  let map, mean
-  infer(pixels, false, false, undefined, (vector, patches) => { map = patches; mean = vector })
-  const before = [map.slice(), mean.slice()]
-  const { logits, prior } = context.project(map, mean, names)
-  assert.equal(logits.length, names.length)
-  assert.equal(prior.length, names.length)
-  assert.ok(logits.every(Number.isFinite) && prior.every(Number.isFinite))
-  for (const [i, expected] of [[0, -4.938], [10, .604], [30, -5.127], [80, -6.633], [110, -5.512], [124, -8.264]]) {
-    assert.ok(Math.abs(logits[i] - expected) < .10)
-  }
-  assert.deepEqual([map, mean], before)
-  assert.equal(context.project(map.slice(1), mean, names), null)
-  assert.equal(context.project(map, mean, names.slice().reverse()), null)
-  assert.deepEqual(context.project(map, mean, names).logits, logits)
 })

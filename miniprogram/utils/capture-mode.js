@@ -42,13 +42,16 @@ function recipeName(value) {
   return name && name.length <= 40 && !/^(?:未知|不确定|无法识别|食物|菜品|其他)$/.test(name) ? name : ''
 }
 
+const petName = /^(?:猫|狗|猫咪|小猫|小狗|宠物)$/
+
 function foodName(name) {
-  return name && !/^(?:猫|狗|猫咪|小猫|小狗|宠物)$/.test(name) && review.category(name) !== '生活用品'
+  return name && !petName.test(name) && review.category(name) !== '生活用品'
 }
 
-function dishName(name) {
-  // Fridge classification treats a trailing 盘 or 锅 as a container.
-  return foodName(name) || /(?:拼盘|香锅|火锅)$/.test(name)
+function dishAlternative(name) {
+  // Alternatives lack a kind. Preserve compound dish titles but exclude vessels.
+  return foodName(name) || (/.+[盒锅盘]$/.test(name) &&
+    !/(?:保鲜盒|餐盒|饭盒|炒锅|平底锅|炖锅|蒸锅|汤锅|奶锅|电锅|高压锅|空气炸锅|托盘|果盘|水果盘|餐盘|菜盘|茶盘|烤盘|键盘)$/.test(name))
 }
 
 // Older on-device classifiers return just a name and kind. Remote titles
@@ -57,14 +60,14 @@ function recipeSubject(raw, local = false) {
   const name = recipeName(raw?.name)
   if (!name || !['食物', '生活用品', '宠物'].includes(raw.kind)) return null
   if (!(local && !raw.source) && !['dish', 'semantic', 'package'].includes(raw.source)) return null
-  // Catalog dish names such as 农家一碗香 may also contain utensil words.
-  if (raw.kind === '食物' && raw.source !== 'dish' && !dishName(name)) return null
+  // Typed recipe titles can contain utensil words or end in 盒、锅、盘; reject vessels/household nouns on semantic food subjects.
+  if (raw.kind === '食物' && raw.source !== 'dish' && !dishAlternative(name)) return null
   const subject = { name, kind: raw.kind, source: raw.source || 'semantic', tentative: raw.tentative === true }
   if (local && typeof raw.tip === 'string') subject.tip = raw.tip
   if (raw.kind === '食物') {
     if (Array.isArray(raw.items)) subject.items = raw.items.slice(0, 40).map(recipeName).filter(foodName)
     if (Array.isArray(raw.alternatives)) subject.alternatives = [...new Set(raw.alternatives.slice(0, 10).map(recipeName))]
-      .filter(other => other !== name && dishName(other))
+      .filter(other => other !== name && dishAlternative(other))
   }
   return subject
 }
@@ -272,20 +275,29 @@ const captureModeControls = {
 
   dishSuggestions(local, result) {
     const cloud = recipeSubject(result?.subject)
+    if (cloud && cloud.kind !== '食物' && local?.kind === '食物') {
+      return { subject: cloud, localPhoto: false, dishPicks: [] }
+    }
     // A coarse ImageNet guess (e.g. a plate or corn) must not hide
     // a more specific recipe returned from the unmasked full photo.
     const vessel = local && ['碗', '盘子', '托盘', '炒锅', '平底锅', '炖锅'].includes(local.name)
     const keepSpecific = local?.name === '彩椒炒肉' && cloud?.tentative && cloud.kind === '食物'
-    const useCloud = cloud && !keepSpecific && (!local || (local.tentative && !cloud.tentative) ||
+    // Tentative open-set titles can lack items. Require a link to the local ingredient.
+    const bothFood = local?.kind === '食物' && cloud?.kind === '食物'
+    const refinement = bothFood && cloud.name !== local.name && (cloud.items?.includes(local.name) ||
+      cloud.name.includes(local.name) || (local.name === '螃蟹' && cloud.name.length > 2 && cloud.name.endsWith('蟹')))
+    const useCloud = cloud && !keepSpecific && (!local || refinement || (local.tentative && !cloud.tentative) ||
       (vessel && cloud.kind === '食物' && !cloud.tentative && Array.isArray(cloud.items)) ||
       (local.source === 'semantic' && local.kind === '食物' && (!cloud.tentative || local.tentative)))
     let subject = useCloud ? cloud : local || null
     const localPhoto = Boolean(subject && subject === local)
     const dishPicks = []
     if (subject && subject.kind !== '食物') return { subject, localPhoto, dishPicks }
-    if (local?.kind === '食物' && cloud?.kind === '食物') {
+    if (bothFood) {
       const other = localPhoto ? cloud : local
-      const choices = new Set([...(subject.alternatives || []), other.name, ...(other.alternatives || [])])
+      const primary = subject.alternatives || []
+      const choices = new Set(refinement && useCloud ? [other.name, ...primary] : [...primary, other.name])
+      for (const name of other.alternatives || []) choices.add(name)
       choices.delete(subject.name)
       if (choices.size) subject = { ...subject, alternatives: [...choices].slice(0, 2) }
     }

@@ -15,7 +15,7 @@ function loadDishes() {
   pending = new Promise(resolve => { complete = resolve })
   const request = pending
   function ready(mod) {
-    if (mod?.rank && mod?.choose) head = mod
+    if (mod?.rank && mod?.choose) { head = mod; mod.warmup?.() }
     if (pending === request) pending = null
     clearTimeout(timeout)
     complete()
@@ -27,12 +27,16 @@ function loadDishes() {
   } catch (_) { ready() }
 }
 
-async function dishRank(embedding, patches, cancelled) {
+async function waitHead() {
   if (!head && pending) {
     let timer
     await Promise.race([pending, new Promise(resolve => { timer = setTimeout(resolve, 65) })])
     clearTimeout(timer)
   }
+}
+
+async function dishRank(embedding, patches, cancelled) {
+  await waitHead()
   if (cancelled?.()) return null
   try { return head?.rank(embedding, patches) } catch (_) { return null }
 }
@@ -499,10 +503,7 @@ async function read(path, options) {
       if (prior) return prior
       const preview = live.reuse(options.preview, overview.pixels)
       if (!outline.masked && options.onSticker) {
-        options.onSticker(() => {
-          const frame = previewFrame()
-          return require('../utils/frame-matte').preview(frame, preview?.mask) || head?.sticker?.(image, preview?.mask)
-        })
+        options.onSticker(require('../utils/frame-matte').stickerTask(previewFrame, preview?.mask, preview && options.preview?.shot?.sticker, () => head?.sticker?.(image, preview?.mask)))
       }
       if (preview?.source === 'semantic' && preview.stable && !options.quickOnly) return preview
       const dish = preview || quick.match(overview.pixels, true)
@@ -550,6 +551,14 @@ async function read(path, options) {
       secondary = square(width / 2, height / 2, short * .80)
     }
     if (options?.quickOnly) return null
+    if (options?.dish && !outline.masked) {
+      await waitHead()
+      if (options.cancelled?.()) return null
+      if (head?.scanDish) {
+        const fast = head.scanDish(primary.pixels, () => draw(ctx, image, secondary).pixels, previewFrame, options, colorful, !options.focus)
+        if (fast) return fast
+      }
+    }
     const first = await inspect(primary, false, options?.cancelled, options?.dish, !!options?.focus)
     if (options?.cancelled?.()) return null
     if (first?.unrelated) return null
@@ -622,8 +631,9 @@ async function read(path, options) {
   }
 }
 
-module.exports = { read, describe, indexStock, warmup: grocery.warmup, tracking(scope, update, dish, recipes) {
-  if (dish) loadDishes()
+function warmup(dish) { if (dish) { loadDishes(); head?.warmup?.() } else grocery.warmup() }
+module.exports = { read, describe, indexStock, warmup, tracking(scope, update, dish, recipes) {
+  if (dish) warmup(true)
   return live.tracking(scope, update, dish, (f, stop, prior, pixels) => head?.preview?.(f, stop, inspect, mealRivals, prior, pixels),
     recipes, frame => head?.maskFor?.(frame), dish ? read : null)
 } }

@@ -36,6 +36,15 @@ def test_dockerfile_runs_as_non_root_with_healthcheck_and_one_worker():
     args = json.loads(command[1])
     assert args[args.index("--workers") + 1] == "1"
     assert args[args.index("--port") + 1] == "8000"
+    assert "OMP_NUM_THREADS=1" in dockerfile
+    assert "OPENBLAS_NUM_THREADS=1" in dockerfile
+    assert "MALLOC_ARENA_MAX=2" in dockerfile
+    assert "COPY backend/app/ ./app/" in dockerfile
+    assert "find /app/app -type f ! -perm -0004 -exec chmod 0644 {} +" in dockerfile
+    assert "find /app/models -type f ! -perm -0004 -exec chmod 0644 {} +" in dockerfile
+    data_dir = ROOT / "backend" / "app" / "data"
+    for asset in ("dish_fast.onnx", "dish_fast_meta.npz", "dish_unified_clip.npz", "recipe_subjects.npz"):
+        assert (data_dir / asset).is_file(), asset
 
 
 def test_compose_preserves_sqlite_volume_and_waits_for_permissions():

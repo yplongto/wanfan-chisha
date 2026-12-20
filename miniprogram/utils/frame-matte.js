@@ -48,10 +48,28 @@ function original(frame) {
   } catch (_) { return '' }
 }
 
+// FoodNet sees a centred square. Wide frames are padded above and below.
+function primarySide(width, height) {
+  return width > height * 1.12 ? width : Math.min(width, height) * .94
+}
+
+function primaryMask(alpha, { width, height }) {
+  const side = primarySide(width, height)
+  const w = side / width, h = side / height
+  return { alpha, crop: [(1 - w) / 2, (1 - h) / 2, w, h] }
+}
+
+function maskBox(mask, width, height) {
+  if (!mask?.crop) return [0, 0, width, height]
+  const [x, y, w, h] = mask.crop
+  return [x * width, y * height, w * width, h * height]
+}
+
 // Look for a bright ceramic rim with a consistent transition to the table.
 // Search coarsely, then refine where the evidence is strongest. No ellipse
 // is drawn for a plate-sized blob without a visible rim on several sides.
-const rays = Array.from({ length: 48 }, (_, k) => [Math.cos(k * Math.PI / 24), Math.sin(k * Math.PI / 24)])
+const rayX = Float64Array.from({ length: 48 }, (_, k) => Math.cos(k * Math.PI / 24))
+const rayY = Float64Array.from({ length: 48 }, (_, k) => Math.sin(k * Math.PI / 24))
 function plate({ width: w, height: h, data: pixels }, mask) {
   const side = Math.min(w, h)
   const luma = new Uint8Array(w * h)
@@ -59,31 +77,37 @@ function plate({ width: w, height: h, data: pixels }, mask) {
     luma[i] = (pixels[p] + 2 * pixels[p + 1] + pixels[p + 2]) >> 2
   }
   let best = 0, cx, cy, rx, ry
-  function check(x, y, a, b, gap) {
+  function check(x, y, a, b, gap, floor) {
     let score = 0
-    for (let i = 0; i < rays.length; i++) {
-      const dx = rays[i][0], dy = rays[i][1]
+    const xMax = w - gap, yMax = h - gap
+    for (let i = 0; i < 48; i++) {
+      const dx = rayX[i], dy = rayY[i]
       const u = x + dx * a, v = y + dy * b
-      if (u < gap || v < gap || u >= w - gap || v >= h - gap) continue
-      const inside = luma[((v - dy * gap) | 0) * w + ((u - dx * gap) | 0)]
-      const outside = luma[((v + dy * gap) | 0) * w + ((u + dx * gap) | 0)]
-      if (inside > 142) score += Math.max(0, Math.min(90, inside - outside - 14))
+      if (u >= gap && v >= gap && u < xMax && v < yMax) {
+        const inside = luma[((v - dy * gap) | 0) * w + ((u - dx * gap) | 0)]
+        if (inside > 142) {
+          const d = inside - luma[((v + dy * gap) | 0) * w + ((u + dx * gap) | 0)] - 14
+          if (d > 0) score += d < 90 ? d : 90
+        }
+      }
+      if (score + (47 - i) * 90 <= floor) return
     }
     if (score > best) { best = score; cx = x; cy = y; rx = a; ry = b }
   }
   const d = side * .04
   for (let x = -2; x <= 2; x++) for (let y = -2; y <= 2; y++) {
     for (let r = 8; r <= 13; r++) for (let s = r - 2; s <= r + 1; s++) {
-      check(w / 2 + x * d, h / 2 + y * d, r * d, s * d, d * .8)
+      check(w / 2 + x * d, h / 2 + y * d, r * d, s * d, d * .8, best < 1239 ? 1239 : best)
     }
   }
   if (best < 1240) return false
   for (let delta = d / 2; delta > .25; delta /= 2) {
     const x = cx, y = cy, a = rx, b = ry
     best = 0
+    const gap = Math.max(1.3, delta * 1.3)
     for (let i = -1; i <= 1; i++) for (let j = -1; j <= 1; j++) {
       for (let k = -1; k <= 1; k++) for (let l = -1; l <= 1; l++) {
-        check(x + i * delta, y + j * delta, a + k * delta, b + l * delta, Math.max(1.3, delta * 1.3))
+        check(x + i * delta, y + j * delta, a + k * delta, b + l * delta, gap, best)
       }
     }
     if (!best) return false
@@ -91,16 +115,20 @@ function plate({ width: w, height: h, data: pixels }, mask) {
   if (best < (mask ? 1800 : 2260)) return false
   // A circular patch of food or a bright arc across one side of the dish
   // must not cut away the foreground found by the independent network.
+  const [left, top, mw, mh] = maskBox(mask, w, h)
   if (mask) {
+    const alpha = mask.alpha || mask
     let overlap = 0, area = 0, disk = 0
     for (let i = 0; i < 1600; i++) {
-      const dx = ((i % 40 + .5) * w / 40 - cx) / rx
-      const dy = (((i / 40 | 0) + .5) * h / 40 - cy) / ry
+      const x = left + (i % 40 + .5) * mw / 40
+      const y = top + ((i / 40 | 0) + .5) * mh / 40
+      if (x < 0 || y < 0 || x >= w || y >= h) continue
+      const dx = (x - cx) / rx, dy = (y - cy) / ry
       if (dx * dx + dy * dy < 1) {
         disk++
-        if (mask[i] > 128) overlap++
+        if (alpha[i] > 128) overlap++
       }
-      if (mask[i] > 128) area++
+      if (alpha[i] > 128) area++
     }
     if (overlap < area * .9 || overlap < disk * .73) return false
   }
@@ -108,41 +136,82 @@ function plate({ width: w, height: h, data: pixels }, mask) {
     const dy = (y + .5 - cy) / ry
     for (let x = 0; x < w; x++, p += 4) {
       const dx = (x + .5 - cx) / rx
-      pixels[p] = 255 * ((1 - dx * dx - dy * dy) * rx * .4)
+      pixels[p] = x + .5 < left || x + .5 >= left + mw || y + .5 < top || y + .5 >= top + mh
+        ? 0 : 255 * ((1 - dx * dx - dy * dy) * rx * .4)
     }
   }
   return true
 }
 
 function usable(mask) {
+  mask = mask?.alpha || mask
   if (mask?.length !== 1600) return false
-  let area = 0, center = 0, uncertain = 0
+  let area = 0, center = 0, centerMid = 0, midSolid = 0, clear = 0, solid = 0, uncertain = 0, diff = 0
   for (let y = 0, p = 0; y < 40; y++) {
     for (let x = 0; x < 40; x++, p++) {
       const v = mask[p]
       if (v > 128) area++
-      if (x >= 14 && x < 26 && y >= 14 && y < 26 && v > 192) center++
-      if (v > 48 && v < 207) uncertain++
+      if (v <= 76) clear++
+      else if (v >= 180) solid++
+      else uncertain++
+      if (x >= 10 && x < 30 && y >= 10 && y < 30) {
+        if (v >= 180) midSolid++
+        if (x >= 14 && x < 26 && y >= 14 && y < 26) {
+          if (v > 192) center++
+          if (v > 128) centerMid++
+        }
+      }
+      if (x < 39) diff += Math.abs(v - mask[p + 1])
+      if (y < 39) diff += Math.abs(v - mask[p + 40])
     }
   }
-  return area > 240 && area < 1430 && center >= 114 && uncertain < 360
+  return area > 160 && area < 1510 && clear >= 48 && solid >= 140 &&
+    (center >= 48 || (midSolid >= 80 && centerMid >= 24)) &&
+    uncertain < 680 && diff < 100000
 }
 
 function applyMask({ width, height, data: pixels }, mask) {
   if (!usable(mask)) return false
+  const [left, top, mw, mh] = maskBox(mask, width, height)
+  mask = mask.alpha || mask
+  const sxScale = 40 / mw, syScale = 40 / mh
+  let transparent = 0, solid = 0
   for (let y = 0, p = 3; y < height; y++) {
-    const sy = Math.max(0, Math.min(39, (y + .5) * 40 / height - .5))
-    const row = Math.floor(sy), next = Math.min(39, row + 1), fy = sy - row
+    const py = y + .5
+    if (py < top || py >= top + mh) {
+      for (let x = 0; x < width; x++, p += 4) pixels[p] = 0
+      transparent += width
+      continue
+    }
+    const sy = Math.max(0, Math.min(39, (py - top) * syScale - .5))
+    const row = sy | 0, next = row < 39 ? row + 1 : 39, fy = sy - row
+    const r0 = row * 40, r1 = next * 40
     for (let x = 0; x < width; x++, p += 4) {
-      const sx = Math.max(0, Math.min(39, (x + .5) * 40 / width - .5))
-      const col = Math.floor(sx), right = Math.min(39, col + 1), fx = sx - col
-      const a = mask[row * 40 + col] * (1 - fx) + mask[row * 40 + right] * fx
-      const b = mask[next * 40 + col] * (1 - fx) + mask[next * 40 + right] * fx
-      const alpha = Math.max(0, Math.min(1, (a + fy * (b - a) - 70) / 110))
-      pixels[p] = Math.round(pixels[p] * alpha)
+      const px = x + .5
+      if (px < left || px >= left + mw) {
+        pixels[p] = 0
+        transparent++
+        continue
+      }
+      const sx = Math.max(0, Math.min(39, (px - left) * sxScale - .5))
+      const col = sx | 0, right = col < 39 ? col + 1 : 39, fx = sx - col
+      const a = mask[r0 + col] * (1 - fx) + mask[r0 + right] * fx
+      const b = mask[r1 + col] * (1 - fx) + mask[r1 + right] * fx
+      const v = a + fy * (b - a)
+      let alpha
+      if (v <= 76) alpha = 0
+      else if (v >= 180) alpha = pixels[p]
+      else {
+        const t = (v - 76) * (1 / 104)
+        alpha = (pixels[p] * t * t * (3 - 2 * t) + .5) | 0
+      }
+      pixels[p] = alpha
+      if (alpha === 0) transparent++
+      else if (alpha > 192) solid++
     }
   }
-  return true
+  const n = width * height
+  return transparent >= n * .01 && solid >= n * .04
 }
 
 // A single item on a plain counter may not have a dish mask. Keep the
@@ -208,4 +277,10 @@ function preview(frame, mask) {
   } catch (_) { return '' }
 }
 
-module.exports = { sample, original, preview, usable, applyMask }
+function stickerTask(previewFrame, mask, cached, fallback) {
+  const draw = () => cached || preview(previewFrame(), mask) || fallback?.() || ''
+  if (cached || mask) draw.fast = true
+  return draw
+}
+
+module.exports = { sample, original, preview, stickerTask, usable, applyMask, primarySide, primaryMask }

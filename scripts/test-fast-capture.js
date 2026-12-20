@@ -161,10 +161,10 @@ test('letterbox, edge clamping and malformed touches respect the selected photo'
   assert.deepEqual(region(600, 300, { x: 200, y: 200, w: 200, h: 300 }), [465, 165, 135, 135])
 })
 
-test('the packaged SIMD graph matches the JS encoder, region feature maps and dish ranking', async t => {
+test('the packaged SIMD graph matches the JS encoder and real exported FoodNet', async t => {
   const kernels = require('../miniprogram/utils/vision-kernels')
   const { infer } = require('../miniprogram/vision/mobile')
-  const head = require('../miniprogram/dishmodel/classifier')
+  const foodnet = require('../miniprogram/dishmodel/foodnet')
   global.wx = { base64ToArrayBuffer: d => Uint8Array.from(Buffer.from(d, 'base64')).buffer }
   t.after(() => { delete global.wx; delete global.WXWebAssembly })
   const inputs = [64, 160, 160, 160].map((n, k) => Uint8ClampedArray.from({ length: n * n * 4 },
@@ -172,19 +172,44 @@ test('the packaged SIMD graph matches the JS encoder, region feature maps and di
   function run(pixels) {
     let vector, patches
     const scores = infer(pixels, false, pixels.length === 64 * 64 * 4, null, (v, p) => { vector = v; patches = p })
-    return { scores, vector, patches, rank: vector && head.rank(vector, patches) }
+    return { scores, vector, patches }
   }
   const before = inputs.map(run)
+  const model = foodnet.load()
+  assert.ok(model && model.names.length >= 200, 'exported FoodNet weights must load')
+  const jsFood = foodnet.runJS(inputs[1], model)
   global.WXWebAssembly = { instantiate: path => WebAssembly.instantiate(readFileSync(join(__dirname, '../miniprogram', path))) }
   assert.equal(await kernels.warmup(), true)
   for (let i = 0; i < inputs.length; i++) {
-    const { scores, vector, patches, rank } = run(inputs[i])
+    const { scores, vector, patches } = run(inputs[i])
     assert.deepEqual({ scores, vector, patches }, { scores: before[i].scores, vector: before[i].vector, patches: before[i].patches })
-    if (rank) {
-      assert.deepEqual(head.choose(rank), head.choose(before[i].rank))
-      if (rank.logits) assert.ok(rank.logits.every((v, k) => Math.abs(v - before[i].rank.logits[k]) < .0002))
-    }
   }
+  const wasmFood = foodnet.infer(inputs[1], true, { wasmOnly: true })
+  assert.ok(wasmFood, 'exported FoodNet must run in WASM')
+  assert.equal(wasmFood.logits.length, jsFood.logits.length)
+  const argmax = arr => arr.indexOf(Math.max(...arr))
+  assert.equal(argmax(wasmFood.logits), argmax(jsFood.logits))
+  for (let k = 0; k < jsFood.logits.length; k++) {
+    assert.ok(Math.abs(wasmFood.logits[k] - jsFood.logits[k]) < 0.15, `logit[${k}] mismatch`)
+  }
+  if (jsFood.clip !== null) {
+    assert.equal(jsFood.clip.length, 128)
+    assert.equal(wasmFood.clip?.length, 128)
+    for (let k = 0; k < jsFood.clip.length; k++) {
+      assert.ok(Math.abs(wasmFood.clip[k] - jsFood.clip[k]) < 0.005, `clip[${k}] mismatch`)
+    }
+  } else {
+    assert.equal(wasmFood.clip, null)
+    assert.equal(jsFood.gap.length, 1024)
+    assert.equal(wasmFood.gap.length, 1024)
+    for (let k = 0; k < jsFood.gap.length; k++) {
+      assert.ok(Math.abs(wasmFood.gap[k] - jsFood.gap[k]) < 0.10, `gap[${k}] mismatch`)
+    }
+    const vocab = require('../miniprogram/dishvocab/vocab')
+    const result = vocab.evaluateOpenVocab(null, 0, model.names[0], model.names, wasmFood.gap)
+    assert.equal(result?.dim, 512)
+  }
+  assert.equal(wasmFood.mask?.length, 1600)
 })
 
 test('an uncertain photo can be prepared privately but must be invalidated on motion before shutter', async t => {

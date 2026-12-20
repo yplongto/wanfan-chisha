@@ -63,6 +63,67 @@ test('a subpackage that arrives after the deadline never starts inference', asyn
   assert.equal(read.mock.callCount(), 0)
 })
 
+test('open vocabulary checks the classifier labels before scoring a class prototype', () => {
+  const module = {}
+  const names = ['螃蟹', '豆腐']
+  const weights = {
+    names, vNames: ['咖喱蟹'], vGroups: ['菜品'],
+    vW: new Int8Array(128), vS: [1], cW: new Int8Array(256), cS: [1, 1], cLim: new Float32Array(6)
+  }
+  weights.cW[0] = 1
+  runInNewContext(readFileSync(require.resolve('../miniprogram/dishvocab/vocab'), 'utf8'), {
+    module, wx: { base64ToArrayBuffer: value => value },
+    require(path) { assert.equal(path, './vocab-weights'); return weights }
+  })
+  const { evaluateOpenVocab } = module.exports
+  const clip = new Float32Array(128)
+  clip[0] = 1
+  assert.equal(evaluateOpenVocab(clip, 0, '螃蟹').protoSim, 1)
+  assert.equal(evaluateOpenVocab(clip, 0, '螃蟹', [...names]).protoSim, 1)
+  assert.equal(evaluateOpenVocab(clip, 0, '螃蟹', ['螃蟹']), null)
+  assert.equal(evaluateOpenVocab(clip, 0, '豆腐', ['豆腐', '螃蟹']), null)
+  assert.equal(evaluateOpenVocab(clip, 2, undefined, names), null)
+})
+
+function reconcile(local, subject, ingredients = []) {
+  return captureModeControls.dishSuggestions.call({
+    data: { draft: { ingredients: [] } },
+    suggestedIngredients: match => (match.items || []).map(name => ({ name }))
+  }, local, { subject, ingredients })
+}
+
+test('a cloud pet or household match vetoes even a confident local dish and its ingredients', () => {
+  const local = { name: '彩椒炒肉', kind: '食物', source: 'dish', items: ['彩椒', '猪肉'] }
+  for (const [kind, name] of [['宠物', '猫'], ['生活用品', '水杯']]) {
+    for (const tentative of [true, false]) {
+      const subject = { kind, name, source: 'semantic', tentative }
+      assert.deepEqual(reconcile(local, subject, ['鸡蛋']), { subject, localPhoto: false, dishPicks: [] })
+    }
+  }
+})
+
+test('an unfamiliar cloud dish can refine a local ingredient even with two cloud alternatives', () => {
+  const local = { name: '螃蟹', kind: '食物', source: 'semantic', tentative: false, items: ['螃蟹'] }
+  const cloud = { ...local, name: '咖喱蟹', tentative: true, items: [], alternatives: ['蒸螃蟹', '避风塘炒蟹'] }
+  const result = reconcile(local, cloud)
+  assert.equal(result.subject.name, cloud.name)
+  assert.equal(result.subject.tentative, true)
+  assert.equal(result.localPhoto, false)
+  assert.deepEqual(result.subject.alternatives, ['螃蟹', '蒸螃蟹'])
+  assert.deepEqual(result.dishPicks, [])
+  assert.equal(reconcile(local, { ...cloud, name: '麻婆豆腐' }).subject.name, local.name)
+})
+
+test('a cloud title or its ingredient list can identify a more specific dish', () => {
+  const local = { name: '玉米', kind: '食物', source: 'dish', items: ['玉米'] }
+  for (const [name, items] of [['玉米浓汤', []], ['松仁金粟', ['玉米', '松仁']]]) {
+    const result = reconcile(local, { name, items, kind: '食物', source: 'semantic', tentative: true })
+    assert.equal(result.subject.name, name)
+    assert.deepEqual(result.subject.alternatives, ['玉米'])
+    assert.deepEqual(result.dishPicks.map(row => row.name), items)
+  }
+})
+
 test('local classifier uses the verified MobileNet graph and normalizes output', t => {
   const model = require('../miniprogram/vision/weights')
   const raw = Buffer.from(model.bytes, 'base64')

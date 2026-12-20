@@ -18,6 +18,22 @@ const cameraPreview = {
     this.setData({ deviceOnly: method !== 'cloud', previewOnce: method === 'preview' && d.editorTarget !== 'fridge' })
   },
 
+  warmupCamera(dish) {
+    if (typeof wx === 'undefined' || !wx.createOffscreenCanvas) return
+    if (wx.loadSubpackage) {
+      try { wx.loadSubpackage({ name: 'vision', fail() {} }) } catch (_) {}
+      if (dish) {
+        try { wx.loadSubpackage({ name: 'dishmodel', fail() {} }) } catch (_) {}
+        try { wx.loadSubpackage({ name: 'dishvocab', fail() {} }) } catch (_) {}
+      }
+    }
+    try {
+      require('../vision/scene.js', scene => {
+        try { scene?.warmup?.(dish) } catch (_) {}
+      }, () => {})
+    } catch (_) {}
+  },
+
   onCameraReady() {
     if (this.frameWatch || !wantsPreview(this) || !wx.createCameraContext) return
     const scope = this.fridgeScope
@@ -28,6 +44,7 @@ const cameraPreview = {
     // camera open. The home page's preload budget only fits one model.
     if (dish && wx.loadSubpackage) {
       try { wx.loadSubpackage({ name: 'dishmodel', fail() {} }) } catch (_) {}
+      try { wx.loadSubpackage({ name: 'dishvocab', fail() {} }) } catch (_) {}
     }
     const active = () => this.frameWatch === watch && scope === this.fridgeScope && this.data.editorTarget === target && wantsPreview(this)
     const fail = () => { if (this.frameWatch === watch) this.stopCameraPreview() }
@@ -37,9 +54,11 @@ const cameraPreview = {
         try {
           const camera = wx.createCameraContext()
           if (!camera?.onCameraFrame || !scene.tracking) return fail()
+          try { scene.warmup?.(dish) } catch (_) {}
           watch.tracker = scene.tracking(scope, name => {
             if (!active()) return
-            const label = name && describe(name).kind !== '生活用品' ? name : ''
+            const kind = name && (dish ? watch.tracker?.current?.()?.match?.kind : describe(name).kind)
+            const label = name && kind !== '生活用品' && kind !== '宠物' ? name : ''
             if (this.data.cameraHint !== label) this.setData({ cameraHint: label })
           }, dish, dish ? this.data.recipeLibrary : null)
           watch.listener = camera.onCameraFrame(frame => {

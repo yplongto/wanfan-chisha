@@ -1,72 +1,7 @@
-// Train on centered MobileNet embeddings. Only model coefficients are kept.
-let model
-function load() {
-  if (model) return model
-  const { names, items, center, bias, scale, weights } = require('./weights')
-  const decode = data => wx.base64ToArrayBuffer(data)
-  const candidate = {
-    names, items, center: new Float32Array(decode(center)), bias: new Float32Array(decode(bias)),
-    scale: new Float32Array(decode(scale)), weights: new Int8Array(decode(weights))
-  }
-  if (candidate.center.length !== 512 || candidate.scale.length !== names.length ||
-      candidate.bias.length !== names.length || candidate.weights.length !== names.length * 512) return null
-  try {
-    const prior = require('./class-prior')
-    if (names.every(name => Number.isFinite(prior[name]))) candidate.prior = names.map(name => prior[name])
-  } catch (_) { /* calibration is optional */ }
-  model = candidate
-  return model
-}
-
-function rank(features, patches) {
-  if (features?.length !== 512) return null
-  const net = load()
-  if (!net) return null
-  let norm = 0
-  for (const value of features) norm += value * value
-  if (!(norm > 0)) return null
-  const length = Math.sqrt(norm)
-  const x = new Float32Array(512)
-  let affinity = 0, centered = 0, reference = 0
-  for (let i = 0; i < x.length; i++) {
-    const value = features[i] / length
-    const mean = net.center[i]
-    affinity += value * mean
-    reference += mean * mean
-    x[i] = value - mean
-    centered += x[i] * x[i]
-  }
-  if (!(centered > 0)) return null
-  affinity /= Math.sqrt(reference)
-  // The visual encoder already rules out most non-food scenes. Avoid
-  // projecting 100 cells for them, but retain both legacy score arrays.
-  const scale = 1 / Math.sqrt(centered)
-  const scores = new Float32Array(net.names.length)
-  for (let row = 0, at = 0; row < scores.length; row++) {
-    let dot = 0
-    for (let i = 0; i < x.length; i++) dot += net.weights[at++] * x[i]
-    scores[row] = net.bias[row] + dot * net.scale[row] * scale
-  }
-  let logits, extension, consensus = false
-  if (patches && affinity >= .49) {
-    try { logits = require('./regions').project(patches, features, net.names) } catch (_) { /* optional */ }
-    if (!logits || confidenceOf(logits) < .72) {
-      let context
-      try { context = require('./context').project(patches, features, net.names)?.logits } catch (_) { /* optional */ }
-      if (logits && context) {
-        consensus = logits.indexOf(Math.max(...logits)) === context.indexOf(Math.max(...context))
-        for (let i = 0; i < logits.length; i++) logits[i] += .57 * (context[i] - logits[i])
-      } else if (context) logits = context
-      if (!logits || confidenceOf(logits) < .68) {
-        try { extension = require('./patches').expanded(patches, features, net.names) } catch (_) { /* optional */ }
-        if (!logits && extension) logits = extension.logits.slice(0, net.names.length)
-      }
-    }
-  }
-  if (logits && net.prior) {
-    for (let j = 0; j < logits.length; j++) logits[j] += net.prior[j]
-  }
-  return { scores, affinity, names: net.names, logits, consensus, extension }
+// Legacy frozen-MobileNet dish weights were retired in favor of end-to-end FoodNet.
+const model = null
+function rank() {
+  return null
 }
 
 function confidenceOf(logits, peak = Math.max(...logits)) {
@@ -177,9 +112,14 @@ function choose(first, second) {
     alternatives: contenders.slice(0, 2), tip: '根据实拍菜图推测，请核对菜名。' }
 }
 
+const foodnet = require('./foodnet')
+
 async function preview(frame, cancelled, inspect, rivals, previous, overview) {
-  // The native frame is only valid in this callback. On a second matching
-  // frame keep just the small alpha map, never a reference to its pixels.
+  // The native frame is only valid in this callback. When FoodNet is available
+  // it produces both recognition and the semantic 40x40 foreground mask in one pass.
+  if (foodnet.available()) {
+    return require('./viewfinder').recognize(frame, cancelled, inspect, rivals, choose, overview, foodnet, { wantMatte: Boolean(previous) })
+  }
   let mask
   if (previous && !cancelled()) {
     try { mask = require('./matte').maskFor(frame) } catch (_) { /* optional preview */ }
@@ -189,7 +129,53 @@ async function preview(frame, cancelled, inspect, rivals, previous, overview) {
 }
 
 function sticker(image, mask) {
-  return require('./matte').preview(image, mask)
+  try { return require('./matte').preview(image, mask) } catch (_) { return '' }
 }
 
-module.exports = { rank, choose, preview, sticker, maskFor: frame => require('./matte').maskFor(frame) }
+function warmup() {
+  return Boolean(foodnet.warmup())
+}
+
+function scanDish(primaryPixels, getSecondaryPixels, previewFrame, options, colorful, allowTable = !options?.focus) {
+  if (!foodnet.available()) return null
+  // Live tracking also prepares a still from a sensor copy between frames.
+  const inferOptions = { wasmOnly: !!options?.sensor || !!options?.wasmOnly }
+  const fnA = foodnet.infer(primaryPixels, true, inferOptions)
+  if (options?.cancelled?.()) return null
+  const decideOpts = allowTable === false ? { ...options, focus: true } : options
+  const fnFirst = fnA && foodnet.decide(fnA, null, decideOpts)
+  if (!fnFirst || fnFirst.needObjectCheck) return null
+  if (fnFirst.table) return fnFirst
+  if (fnFirst.mask && options?.onSticker) {
+    const fnMask = fnFirst.mask
+    const draw = () => {
+      const matte = require('../utils/frame-matte')
+      const frame = previewFrame()
+      return matte.preview(frame, matte.primaryMask(fnMask, frame))
+    }
+    draw.fast = true
+    options.onSticker(draw)
+  }
+  if (colorful && fnFirst.tentative) return colorful
+  if (!fnFirst.tentative || fnFirst.stable) {
+    const out = { ...fnFirst }
+    delete out.mask
+    return out
+  }
+  const fnB = foodnet.infer(getSecondaryPixels(), false, inferOptions)
+  if (options?.cancelled?.()) return null
+  const fnBoth = foodnet.decide(fnA, fnB, decideOpts)
+  if (!fnBoth || fnBoth.needObjectCheck) return null
+  const out = { ...fnBoth }
+  delete out.mask
+  return out
+}
+
+module.exports = {
+  rank, choose, preview, sticker, scanDish, warmup,
+  maskFor: frame => { try { return require('./matte').maskFor(frame) } catch (_) { return null } },
+  foodnetAvailable: () => foodnet.available(),
+  inferFoodNet: foodnet.infer,
+  decideFoodNet: (first, second, options) => foodnet.decide(first, second, options),
+  loadVocab: () => foodnet.loadVocab()
+}

@@ -29,6 +29,12 @@ def package(destination: Path) -> None:
             output.comment = src.comment
             for info in src.infolist():
                 data = dockerfile if info.filename == DOCKERFILE else src.read(info)
+                info.create_system = 3
+                if info.is_dir():
+                    info.external_attr = (0o40755 << 16) | 0x10
+                else:
+                    mode = 0o100755 if ((info.external_attr >> 16) & 0o111) else 0o100644
+                    info.external_attr = mode << 16
                 output.writestr(info, data)
         backup_key = hashlib.sha256(b"collab-state/wanfan_chisha.db.gz:" + src.comment).hexdigest()
         print("Commit:", src.comment.decode())

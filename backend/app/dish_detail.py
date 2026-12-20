@@ -64,9 +64,9 @@ def expanded_scores(views, labels):
 def _predict(views, model):
     _, center, matrix, shift, output, bias = model
     inputs, _ = prepare(views, center)
-    values = np.einsum("ij,kj->ik", inputs, matrix) + shift
+    values = inputs @ matrix.T + shift
     values *= .5 * (1 + np.tanh(.79788456 * (values + .044715 * values**3)))
-    return np.einsum("ij,kj->ik", values, output) + bias
+    return values @ output.T + bias
 
 
 @lru_cache(maxsize=2)
@@ -106,3 +106,49 @@ def adjust(logits, evidence, *, preview=False):
     margin = cosine - (limits[1] + limits[2]) * .5
     z = (margin - margin.mean(axis=1, keepdims=True)) / (margin.std(axis=1, keepdims=True) + 1e-6)
     return logits + (.75 if preview else .6) * z
+
+
+@lru_cache(maxsize=1)
+def _unified_model():
+    path = Path(__file__).parent / "data" / "dish_unified_clip.npz"
+    if not path.is_file():
+        return None
+    try:
+        with np.load(path, allow_pickle=False) as data:
+            names = data["names"].tolist()
+            center = data["center"].astype(np.float32)
+            hidden = data["hidden"].astype(np.float32)
+            shift = data["shift"].astype(np.float32)
+            output = data["output"].astype(np.float32)
+            bias = data["bias"].astype(np.float32)
+            centers = data["centers"].astype(np.float32)
+            limits = data["limits"].astype(np.float32)
+            global_center = data["global_center"].astype(np.float32)
+        width = shift.size
+        if (width not in (512, 1024, 1280, 1408, 1536) or not isinstance(names, list) or len(names) < 3
+                or not all(isinstance(name, str) and name for name in names)
+                or len(set(names)) != len(names)
+                or center.shape != (3072,) or shift.shape != (width,)
+                or hidden.shape != (width, 3072) or output.shape != (len(names), width)
+                or bias.shape != (len(names),) or centers.shape != (len(names), 512)
+                or limits.shape != (3, len(names)) or global_center.shape != (512,)):
+            return None
+        if not all(np.isfinite(x).all() for x in (center, hidden, shift, output, bias, centers, limits, global_center)):
+            return None
+        return names, center, hidden, shift, output, bias, centers, limits, global_center
+    except (OSError, ValueError, KeyError, EOFError, BadZipFile):
+        return None
+
+
+def unified_scores(views: np.ndarray, *, preview: bool = False):
+    """Unified full-catalog MobileCLIP2-S0 classifier across all supervised dishes."""
+    if views.ndim != 2 or views.shape[1] != 3072 or not np.isfinite(views).all():
+        return None
+    model = _unified_model()
+    if model is None:
+        return None
+    names, center, hidden, shift, output, bias, centers, limits, global_center = model
+    logits = _predict(views, (names, center, hidden, shift, output, bias))
+    cosine = np.einsum("ij,kj->ik", views[:, :512], centers)
+    adjusted = adjust(logits, (cosine, limits), preview=preview)
+    return names, adjusted, cosine, limits, global_center

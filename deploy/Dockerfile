@@ -27,6 +27,8 @@ RUN pip install --no-cache-dir . \
     && pip uninstall -y opencv-python \
     && pip install --no-cache-dir opencv-python-headless \
     && python3 -c "from rapidocr_onnxruntime import RapidOCR" \
+    && find /app/app -type d ! -perm -0005 -exec chmod 0755 {} + \
+    && find /app/app -type f ! -perm -0004 -exec chmod 0644 {} + \
     && groupadd --gid 10001 app \
     && useradd --uid 10001 --gid app --no-create-home --shell /usr/sbin/nologin app \
     && install -d -m 0750 -o app -g app /app/data
@@ -36,6 +38,8 @@ RUN python3 /app/scripts/download_vision_models.py --dest /app/models \
     && pip install --no-cache-dir --target /tmp/onnx-build 'onnx>=1.17,<2' \
     && PYTHONPATH=/tmp/onnx-build python3 /app/scripts/prepare_dish_encoder.py --dest /app/models --optimize \
     && PYTHONPATH=/tmp/onnx-build python3 /app/scripts/prepare_recipe_mask.py --dest /app/models \
+    && find /app/models -type d ! -perm -0005 -exec chmod 0755 {} + \
+    && find /app/models -type f ! -perm -0004 -exec chmod 0644 {} + \
     && rm -rf /tmp/onnx-build
 
 VOLUME ["/app/data"]

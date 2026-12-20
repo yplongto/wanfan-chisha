@@ -83,7 +83,7 @@ function tracking(scope, update, dish = false, predict, recipes, maskFor, classi
   // stay private until the shutter and never bypass the object checks.
   async function prepare(copy, sample, at) {
     const token = preparing = {}
-    prepareAfter = at + 320
+    prepareAfter = at + 80
     const cancelled = () => stopped || preparing !== token || !recent || !same(sample, recent.sample)
     const jpeg = matte.original(copy)
     if (!jpeg) { preparing = null; return }
