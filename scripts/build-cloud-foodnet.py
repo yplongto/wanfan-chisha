@@ -264,7 +264,8 @@ def evaluate(model: nn.Module, loader: DataLoader, device: torch.device) -> tupl
     return correct1 / max(1, total), correct3 / max(1, total)
 
 
-def train_matte(model: CloudFoodNet, matte_manifest: Path, teacher_onnx: Path, device: torch.device, epochs: int = 24):
+def train_matte(model: CloudFoodNet, matte_manifest: Path, teacher_onnx: Path, device: torch.device,
+                epochs: int = 24, human_matte_manifest: Path | None = None, max_human_masks: int = 4500):
     import onnxruntime as ort
 
     opts = ort.SessionOptions()
@@ -295,6 +296,27 @@ def train_matte(model: CloudFoodNet, matte_manifest: Path, teacher_onnx: Path, d
             masks_56.append(np.rint(cv2.resize(soft, (56, 56), interpolation=cv2.INTER_AREA) * 255.0).astype(np.uint8))
         if (i + 1) % 1000 == 0:
             print(f"  [Matte] Teacher masks {i + 1}/{len(rows)} (kept {len(imgs_224)})", flush=True)
+
+    if human_matte_manifest and human_matte_manifest.exists():
+        hrows = json.loads(human_matte_manifest.read_text())
+        hrng = random.Random(2026)
+        if len(hrows) > max_human_masks:
+            hrows = hrng.sample(hrows, max_human_masks)
+        h_kept = 0
+        for row in hrows:
+            img_rel, mask_rel = row[0], row[1]
+            img_p = Path(img_rel) if Path(img_rel).is_absolute() else human_matte_manifest.parent / img_rel
+            msk_p = Path(mask_rel) if Path(mask_rel).is_absolute() else human_matte_manifest.parent / mask_rel
+            bgr = cv2.imread(str(img_p))
+            msk = cv2.imread(str(msk_p), cv2.IMREAD_GRAYSCALE)
+            if bgr is None or msk is None:
+                continue
+            fg = float((msk > 127).mean())
+            if 0.04 < fg < 0.95:
+                imgs_224.append(cv2.resize(bgr[:, :, ::-1], (224, 224), interpolation=cv2.INTER_AREA))
+                masks_56.append(cv2.resize(msk, (56, 56), interpolation=cv2.INTER_AREA))
+                h_kept += 1
+        print(f"[Matte] Added {h_kept} human foreground masks from {human_matte_manifest.name}", flush=True)
 
     imgs_arr = np.stack(imgs_224)
     masks_arr = np.stack(masks_56)
@@ -459,8 +481,12 @@ def main():
     parser.add_argument("--clip-cache", type=Path, help="Optional NPZ with paths + clip512 embeddings for distillation")
     parser.add_argument("--aux-clip-manifest", type=Path, help="Optional JSON [[rel_path, label], ...] for global open-CLIP alignment")
     parser.add_argument("--aux-clip-cache", type=Path, help="Optional NPZ with paths + clip512 for auxiliary global open-CLIP")
+    parser.add_argument("--extra-aux-clip-cache", type=Path, action="append", default=[],
+                        help="Optional extra NPZ(s) with paths + clip512 (Asian dishes, raw produce, user real photos, non-food negatives)")
+    parser.add_argument("--aux-ratio", type=float, default=0.22, help="Auxiliary open-CLIP sampling ratio per epoch")
     parser.add_argument("--unified-clip", type=Path, help="Optional dish_unified_clip.npz for soft logit distillation")
     parser.add_argument("--matte-manifest", type=Path, help="Matte training manifest JSON")
+    parser.add_argument("--human-matte-manifest", type=Path, help="Optional human foreground mask manifest JSON [[img, mask], ...]")
     parser.add_argument("--teacher-matte", type=Path, help="u2netp_recipe_256.onnx path")
     parser.add_argument("--save", type=Path, required=True, help="Save PyTorch checkpoint (.pt)")
     parser.add_argument("--resume", type=Path, help="Optional resume checkpoint (.pt)")
@@ -545,6 +571,20 @@ def main():
         for i, rel in enumerate(aux_paths):
             aux_by_class[aux_labels.get(rel, "__aux__")].append((rel, -1, i, True))
         print(f"Loaded {len(aux_paths)} auxiliary open-CLIP photos across {len(aux_by_class)} classes", flush=True)
+    for extra_idx, extra_path in enumerate(args.extra_aux_clip_cache or []):
+        if not extra_path or not extra_path.exists():
+            continue
+        ed = np.load(extra_path, allow_pickle=False)
+        e_paths = [str(p) for p in ed["paths"].tolist()]
+        e_clip = ed["clip512"].astype(np.float16)
+        if len(e_paths) and len(e_paths) == len(e_clip):
+            base_idx = len(aux_clip512) if aux_clip512 is not None else 0
+            aux_clip512 = e_clip if aux_clip512 is None else np.concatenate([aux_clip512, e_clip], axis=0)
+            n_buckets = max(1, min(14, len(e_paths) // 200))
+            for j, ep_path in enumerate(e_paths):
+                resolved = ep_path if Path(ep_path).is_absolute() else str((extra_path.parent / ep_path).resolve())
+                aux_by_class[f"__extra_{extra_idx}_{j % n_buckets}__"].append((resolved, -1, base_idx + j, True))
+            print(f"Added {len(e_paths)} extra CLIP-512 photos from {extra_path.name} ({n_buckets} buckets)", flush=True)
 
     dev_loader = preload_dev_loader(args.manifest.parent, dev_samples, res=224, batch_size=64)
 
@@ -619,13 +659,14 @@ def main():
     ])
 
     ema_model = copy.deepcopy(model).eval()
-    est_ep_size = int(round(args.per_class * len(labels) / (0.84 if aux_by_class else 1.0)))
+    aux_ratio = max(0.0, min(0.40, float(args.aux_ratio)))
+    est_ep_size = int(round(args.per_class * len(labels) / (1.0 - aux_ratio if aux_by_class else 1.0)))
     total_steps = args.epochs * max(1, est_ep_size // args.batch_size)
     gstep = 0
 
     for epoch in range(args.epochs):
         t0 = time.time()
-        ep_samples = sample_balanced(train_by_class, args.per_class, rng, aux_by_class=aux_by_class)
+        ep_samples = sample_balanced(train_by_class, args.per_class, rng, aux_by_class=aux_by_class, aux_ratio=aux_ratio)
         loader = DataLoader(
             DishDataset(args.manifest.parent, ep_samples, aux_base_dir=aux_base_dir, train=True),
             batch_size=args.batch_size, shuffle=True, num_workers=args.workers, drop_last=True,
@@ -712,7 +753,8 @@ def main():
 
     # Stage 3: Train multi-task FPN Matte Head (backbone frozen)
     if args.matte_manifest and args.teacher_matte:
-        train_matte(model, args.matte_manifest, args.teacher_matte, device, epochs=24)
+        train_matte(model, args.matte_manifest, args.teacher_matte, device, epochs=24,
+                    human_matte_manifest=args.human_matte_manifest)
         best_state = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
         torch.save({"names": labels, "state_dict": best_state, "dev_top1": best_top1}, args.save)
 

@@ -819,8 +819,10 @@ def test_package_cloudrun_upgrade_sets_unix_permissions(tmp_path: Path) -> None:
     with ZipFile(dest) as zf:
         names = set(zf.namelist())
         assert "deploy/Dockerfile" in names
+        assert "Dockerfile" in names
         assert "backend/app/data/recipe_subjects.npz" in names
         dockerfile = zf.read("deploy/Dockerfile")
+        assert zf.read("Dockerfile") == dockerfile
         assert b"ENV CLOUDRUN_SNAPSHOT_GUARD=" in dockerfile
         assert dockerfile.count(b"\nUSER 10001:10001") == 1
         for info in zf.infolist():
@@ -830,3 +832,55 @@ def test_package_cloudrun_upgrade_sets_unix_permissions(tmp_path: Path) -> None:
                 assert mode == 0o755, (info.filename, oct(mode))
             else:
                 assert mode in (0o644, 0o755), (info.filename, oct(mode))
+
+
+def test_fast_fridge_analysis_and_1view_rank_and_lettuce_key(monkeypatch: pytest.MonkeyPatch) -> None:
+    # 1. 生菜 must stay distinct from 青菜 in _CLOSE_INGREDIENTS
+    assert photo_vision._photo_ingredient_key("生菜") != photo_vision._photo_ingredient_key("青菜")
+
+    # 2. _rank_ingredients handles 1-view embeddings cleanly without ValueError
+    names = ["生菜", "青菜", "土豆"]
+    units = ["棵", "把", "个"]
+    emb = np.eye(512, dtype=np.float32)[:3]
+    monkeypatch.setattr(photo_vision, "_ingredient_embeddings", lambda: (names, units, emb))
+    monkeypatch.setattr(photo_vision, "_ingredient_embeddings_full", lambda: (names, units, emb, None))
+    monkeypatch.setattr(photo_vision, "_grocery_match", lambda *a, **kw: None)
+    single_view = np.zeros((1, 512), dtype=np.float32)
+    single_view[0, 0] = 0.35
+    ranked = photo_vision._rank_ingredients(single_view, single_subject=True)
+    assert ranked and ranked[0]["name"] == "生菜"
+
+    # 3. _fast_fridge_analysis short-circuits confident produce and escalates ambiguous/non-food
+    pred_clear = dish_fast.FastPrediction(
+        names=["番茄炒蛋", "麻婆豆腐", "宫保鸡丁"],
+        logits=np.zeros(3, dtype=np.float32),
+        clip_emb=single_view[0],
+        alpha=np.full((56, 56), 0.1, dtype=np.float32),
+        centers=None, limits=None, global_center=None,
+    )
+    monkeypatch.setattr(
+        photo_vision.recipe_subject, "_open_vocab_summary",
+        lambda *_a, **_kw: {"top_group": "菜品", "top_sim": 0.25},
+    )
+    fast_res = photo_vision._fast_fridge_analysis(pred_clear, "")
+    assert fast_res is not None
+    assert fast_res["ingredients"][0]["name"] == "生菜"
+
+    # Escalate when non-food/pet challenges pantry food
+    monkeypatch.setattr(
+        photo_vision.recipe_subject, "_open_vocab_summary",
+        lambda *_a, **_kw: {"top_group": "宠物", "top_sim": 0.42},
+    )
+    assert photo_vision._fast_fridge_analysis(pred_clear, "") is None
+
+    # 4. ingredient_mask_from_prediction accepts non-plated produce masks
+    alpha_box = np.zeros((56, 56), dtype=np.float32)
+    alpha_box[12:44, 14:42] = 0.92
+    pred_mask = dish_fast.FastPrediction(
+        names=pred_clear.names, logits=pred_clear.logits, clip_emb=pred_clear.clip_emb,
+        alpha=alpha_box, centers=None, limits=None, global_center=None,
+    )
+    rgb = Image.new("RGB", (240, 240), (235, 235, 235))
+    ImageDraw.Draw(rgb).rectangle((55, 50, 185, 190), fill=(60, 175, 70))
+    mask = dish_fast.ingredient_mask_from_prediction(rgb, pred_mask)
+    assert mask is not None and mask.size == (240, 240)

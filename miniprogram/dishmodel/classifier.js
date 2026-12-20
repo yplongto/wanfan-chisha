@@ -171,11 +171,42 @@ function scanDish(primaryPixels, getSecondaryPixels, previewFrame, options, colo
   return out
 }
 
+function scanFridge(primaryPixels, getSecondaryPixels, previewFrame, options) {
+  if (!foodnet.available()) return null
+  const inferOptions = { wasmOnly: !!options?.sensor || !!options?.wasmOnly }
+  const fnA = foodnet.infer(primaryPixels, true, inferOptions)
+  if (!fnA || options?.cancelled?.()) return null
+  if (fnA.mask && options?.onSticker) {
+    const fnMask = fnA.mask
+    const draw = () => {
+      const matte = require('../utils/frame-matte')
+      const frame = previewFrame()
+      return matte.preview(frame, matte.primaryMask(fnMask, frame))
+    }
+    draw.fast = true
+    options.onSticker(draw)
+  }
+  const first = foodnet.decidePantry(fnA, null, options)
+  if (first && (!first.tentative || first.kind !== '食物')) {
+    const out = { ...first }
+    delete out.mask
+    return out
+  }
+  const fnB = getSecondaryPixels ? foodnet.infer(getSecondaryPixels(), false, inferOptions) : null
+  if (options?.cancelled?.()) return null
+  const both = foodnet.decidePantry(fnA, fnB, options) || first
+  if (!both) return null
+  const out = { ...both }
+  delete out.mask
+  return out
+}
+
 module.exports = {
-  rank, choose, preview, sticker, scanDish, warmup,
+  rank, choose, preview, sticker, scanDish, scanFridge, warmup,
   maskFor: frame => { try { return require('./matte').maskFor(frame) } catch (_) { return null } },
   foodnetAvailable: () => foodnet.available(),
   inferFoodNet: foodnet.infer,
   decideFoodNet: (first, second, options) => foodnet.decide(first, second, options),
+  decidePantry: (first, second, options) => foodnet.decidePantry(first, second, options),
   loadVocab: () => foodnet.loadVocab()
 }

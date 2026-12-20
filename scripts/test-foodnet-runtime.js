@@ -1129,3 +1129,51 @@ test('FoodNet warmup queues a v3 bank with either head and retains JS scoring on
     assert.ok(result.stable && result.tentative)
   }
 })
+
+test('semantic conflict forces tentative=true and stable=false even on high closed-set logit', () => {
+  const strong = { ...makeInferOut({ logits: [6.2, 1.0, 0.2, 0.1] }), clip: null }
+  // Simulates ss2_salad_cam: closed-set argmax claims a dish, but prototype rank or raw text contradicts it
+  const conflicted = foodnet.decide(strong, null, { vocab: dishVocab({
+    dim: 512, affinity: .52, protoSim: .52, bestProtoSim: .64, bestProtoName: strong.names[1],
+    p15: .48, p50: .55, p85: .65, topSim: .25, bestDishSim: .25, bestKSim: .25,
+    bestRawKSim: .25, bestRawUSim: .23, bestNonFoodSim: .18, sTextSim: .19, sRawSim: .16,
+    uName: '蔬菜沙拉', uSim: .22, uRawSim: .22, u2Sim: .19
+  }) })
+  assert.equal(conflicted.tentative, true)
+  assert.equal(conflicted.stable, false)
+  assert.deepEqual(conflicted.items, [])
+  assert.ok(conflicted.alternatives.includes(strong.names[1]))
+})
+
+test('pantry 512-d WASM and JS evaluation match and reject pets', async () => {
+  const bytes = fs.readFileSync(join(__dirname, '../miniprogram/utils/vision-kernels.wasm'))
+  const bank = {
+    ...makeBank(2, 4),
+    names: ['番茄炒蛋', '炒青菜', '米饭', '白粥'],
+    vNames: ['番茄炒蛋', '猫'], vGroups: ['菜品', '宠物'],
+    pNames: ['生菜', '土豆'], pUnits: ['棵', '个'],
+    pW: new Int8Array(2 * 512), pS: new Float32Array([0.32, 0.30]), pB: new Float32Array([0, 0]), pDebiasBeta: 0.55
+  }
+  bank.mlp1.b[0] = 1
+  bank.pW[0] = 1
+  bank.vW[512 + 1] = 1
+  bank.vS[1] = 0.35
+  const { instance } = await WebAssembly.instantiate(bytes)
+  const engine = isolatedRuntime('../miniprogram/utils/vision-kernels', {
+    WXWebAssembly: { instantiate: async () => ({ instance }) }
+  })
+  const vocab = runtimeWithWeights('../miniprogram/dishvocab/vocab', bank, engine)
+  await engine.warmup()
+  const gap = new Float32Array(1024)
+  const hit = vocab.evaluatePantry(gap)
+  assert.equal(hit.name, '生菜')
+  assert.equal(hit.unit, '棵')
+  assert.equal(hit.source, 'pantry')
+  // Pet vector dominates on dim 1
+  const petGap = new Float32Array(1024)
+  bank.mlp1.b[0] = 0; bank.mlp1.b[1] = 1
+  const vocabPet = runtimeWithWeights('../miniprogram/dishvocab/vocab', bank, engine)
+  const pet = vocabPet.evaluatePantry(petGap)
+  assert.equal(pet.name, '猫')
+  assert.equal(pet.kind, '宠物')
+})

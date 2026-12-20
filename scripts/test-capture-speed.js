@@ -1224,39 +1224,20 @@ test('legacy apple juice ingredient text is not a second product unless measured
   }
 })
 
-test('local-only shared fridge scan never uploads an image, even after a failed save', async t => {
-  const { p, capture, room, prepare, analyze, save, removed } = setup(t, 'fridge', true)
-  p.data.room = { code: 'ABCDEFGH', canEdit: true }
-  assert.equal(page.data.deviceOnly, true)
-  p.changePhotoMode(event({ method: 'device' }))
-  await capture()
-  assert.equal(p.data.fridgeCandidates[0].name, '苹果')
-  assert.equal(room.mock.callCount(), 0)
-  p.changePhotoMode(event({ method: 'cloud' }))
-  assert.equal(p.data.deviceOnly, true)
-  room.mock.mockImplementationOnce(async () => ({ result: { error: '保存失败' } }))
-  await p.saveFridgeCapture()
-  assert.equal(p.data.editor, true)
-  await p.saveFridgeCapture()
-  assert.equal(p.data.editor, false)
-  assert.equal(room.mock.callCount(), 2)
-  for (const call of room.mock.calls) {
-    const body = call.arguments[0].data
-    assert.equal(body.added[0].name, '苹果')
-    assert.doesNotMatch(JSON.stringify(body), /wxfile|tmp_first|photo|data_base64/)
-  }
-  for (const fn of [prepare, analyze, save]) assert.equal(fn.mock.callCount(), 0)
-  assert.deepEqual(removed, [image])
+test('default capture mode is unified photo+recognition+cutout without a 3-mode toggle', async t => {
+  const { p } = setup(t, 'fridge', true)
+  assert.equal(page.data.deviceOnly, false)
+  assert.equal(p.changePhotoMode, undefined)
+  assert.equal(p.localNamesOnly(), false)
 })
 
 test('a shutter freezes the current preview before releasing its listener and includes camera latency', async t => {
   t.mock.timers.enable({ apis: ['Date', 'setTimeout'] })
-  const { p, subject, prepare } = setup(t, 'fridge', true)
+  const { p, subject, prepare } = setup(t, 'fridge', false)
   const preview = { match: { name: '苹果' } }
   const stop = t.mock.fn()
   p.frameWatch = { tracker: { current: () => preview, stop }, scope: p.fridgeScope }
   p.data.cameraHint = '苹果'
-  p.changePhotoMode(event({ method: 'device' }))
   let shutter
   wx.createCameraContext = () => ({ takePhoto(options) { shutter = options } })
   p.captureWithCamera()
@@ -1279,11 +1260,10 @@ test('removing or renaming an inventory entry clears obsolete remembered names',
   assert.deepEqual(p.fridgeScope.examples, [{ name: '香菜' }])
 })
 
-test('a new local dish shows separate title and ingredient suggestions without any photo upload', async t => {
-  const { p, subject, room, prepare, analyze, save, capture } = setup(t, 'recipes', true)
+test('an offline dish shows separate title and ingredient suggestions without any photo upload', async t => {
+  const { p, subject, room, prepare, analyze, save, capture } = setup(t, 'recipes', false)
   p.data.room = { code: 'ABCDEFGH', canEdit: true, recipes: [] }
   p.editorRoomCode = p.data.room.code
-  p.changePhotoMode(event({ method: 'device' }))
   const dish = { name: '家常豆腐', kind: '食物', items: ['豆腐', '小葱', '豆腐'], source: 'dish' }
   subject.mock.mockImplementation(async () => dish)
   await capture()
@@ -1299,11 +1279,10 @@ test('a new local dish shows separate title and ingredient suggestions without a
   assert.deepEqual(p.data.dishPicks.map(row => row.name), ['小葱'])
   assert.equal(p.data.draft.title, dish.name)
   await p.saveDish()
-  assert.equal(room.mock.callCount(), 1)
-  const payload = room.mock.calls[0].arguments[0].data.dish
-  assert.deepEqual(payload.ingredients.map(row => row.name), ['豆腐'])
-  assert.ok(!payload.photo)
-  for (const fn of [prepare, analyze, save]) assert.equal(fn.mock.callCount(), 0)
+  assert.equal(room.mock.callCount(), 0)
+  assert.ok(p.data.editorMessage)
+  for (const fn of [prepare, analyze]) assert.equal(fn.mock.callCount(), 0)
+  assert.equal(save.mock.callCount(), 1)
 })
 
 test('dish suggestions stay editable while a cloud cutout is pending and survive a weak tofu guess', async t => {
@@ -1408,31 +1387,26 @@ test('a slow optional dish request never disables the form or restores an edited
   assert.equal(p.data.draft.title, '自家菜')
 })
 
-test('new local-only photos request compressed input, cloud covers and edits retain full quality', async t => {
+test('fallback native shutter uses normal quality and album picks retain full quality', async t => {
   const { p } = setup(t, 'recipes', true)
   const photos = [], types = []
   wx.createCameraContext = () => ({ takePhoto({ quality }) { photos.push(quality) } })
   wx.chooseMedia = ({ sizeType, fail }) => { types.push(sizeType); fail({ errMsg: 'cancel' }) }
-  for (const method of ['device', 'cloud']) {
-    p.changePhotoMode(event({ method }))
-    p.captureWithCamera()
-    assert.equal(p.data.shutterPending, true)
-    p.clearCaptureSelection()
-    assert.equal(p.data.shutterPending, false)
-    p.chooseFromAlbum()
-  }
-  p.changePhotoMode(event({ method: 'device' }))
+  p.captureWithCamera()
+  assert.equal(p.data.shutterPending, true)
+  p.clearCaptureSelection()
+  assert.equal(p.data.shutterPending, false)
+  p.chooseFromAlbum()
   p.data.editingDishId = 'already-saved'
   p.captureWithCamera()
   p.clearCaptureSelection()
   p.chooseFromAlbum()
-  assert.deepEqual(photos, ['low', 'high', 'high'])
-  assert.deepEqual(types, [['compressed'], ['original'], ['original']])
+  assert.deepEqual(photos, ['normal', 'normal'])
+  assert.deepEqual(types, [['original'], ['original']])
 })
 
 test('a transparent thumbnail is generated after rendering, never replaces the original and expires on retake', async t => {
-  const { p, capture, subject } = setup(t, 'fridge', true)
-  p.changePhotoMode(event({ method: 'device' }))
+  const { p, capture, subject } = setup(t, 'fridge', false)
   p.active = true
   t.mock.timers.enable({ apis: ['setTimeout'] })
   const setData = p.setData
@@ -1457,13 +1431,12 @@ test('a transparent thumbnail is generated after rendering, never replaces the o
 })
 
 test('recipe memory is populated only on a successful save and receives only the confirmed title', async t => {
-  const { p, capture, subject } = setup(t, 'recipes', true)
+  const { p, capture, subject } = setup(t, 'recipes', false)
   const remember = t.mock.fn()
   subject.mock.mockImplementation(async (_path, options) => {
     options.onFeatures(remember)
     return null
   })
-  p.changePhotoMode(event({ method: 'device' }))
   await capture()
   p.editDraft(event({ field: 'title' }, '自家拌面'))
   const save = p.saveLocal
@@ -1534,9 +1507,8 @@ test('a local recipe matte is temporary and cannot hide the downloaded cover', a
 })
 
 test('a dish matte cannot arrive after retake or replace a non-food photo', async t => {
-  const { p, subject, capture } = setup(t, 'recipes', true)
+  const { p, subject, capture } = setup(t, 'recipes', false)
   p.active = true
-  p.changePhotoMode(event({ method: 'device' }))
   const setData = p.setData
   p.setData = function(values, done) { setData.call(this, values); done?.() }
   t.mock.timers.enable({ apis: ['setTimeout'] })

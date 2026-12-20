@@ -267,8 +267,11 @@ function promote128(voc, p1, gap) {
 function promote512(voc, p1, gap, inDistOk) {
   const strong = voc.protoSim >= voc.p50 && p1 >= 0.80 && gap >= 1.8 && voc.sTextSim >= voc.uSim - 0.018
   const confident = inDistOk && p1 >= 0.62 && gap >= 1.45
+  const uRaw = voc.uRawSim ?? voc.uSim
+  const uRawFloor = voc.debiased ? 0.200 : 0
   return !strong && voc.uSim >= (confident ? 0.248 : 0.235) &&
-    voc.uSim >= voc.bestNonFoodSim + 0.008 &&
+    uRaw >= uRawFloor &&
+    uRaw >= voc.bestNonFoodSim + 0.008 &&
     voc.uSim > voc.sTextSim + (confident ? 0.024 : 0.015) &&
     voc.uSim >= voc.bestKSim + (confident ? 0.024 : 0.006) &&
     (voc.uSim - (voc.u2Sim ?? -2) >= 0.005 || voc.uSim >= 0.275)
@@ -298,17 +301,26 @@ function decide(first, second, options) {
   if (!voc && (p1 < 0.75 || gap < 1.8)) return { needObjectCheck: true, mask: first.mask }
   const full = voc?.dim === 512
   const inDistOk = !!voc && voc.protoSim >= voc.p15 - (full ? 0 : 0.05)
-  const tentative = !(p1 >= 0.58 && gap >= 1.15 && inDistOk)
+  const protoRankGap = full && voc.bestProtoSim != null ? voc.bestProtoSim - voc.protoSim : 0
+  const semanticConflict = full && (
+    protoRankGap > 0.065 ||
+    (voc.sRawSim != null && voc.sRawSim > -1 && voc.sRawSim < 0.175) ||
+    (voc.uName && voc.uSim > voc.sTextSim + 0.015 && (voc.uRawSim ?? voc.uSim) >= 0.205) ||
+    (voc.bestKSim != null && voc.sTextSim > -1 && voc.bestKSim > voc.sTextSim + 0.025)
+  )
+  const tentative = semanticConflict || !(p1 >= 0.58 && gap >= 1.15 && inDistOk)
 
   if (voc) {
-    const dishMargin = voc.bestDishSim - voc.bestNonFoodSim
+    const rawBestDish = full && Number.isFinite(voc.bestRawKSim)
+      ? Math.max(voc.bestRawKSim, voc.bestRawUSim ?? -2) : voc.bestDishSim
+    const dishMargin = rawBestDish - voc.bestNonFoodSim
     const nonFood = full
       ? (voc.affinity != null && voc.affinity < 0.26) || dishMargin < -0.015 ||
         (voc.topGroup !== '菜品' && voc.topSim >= 0.22 && voc.topGap >= 0.020)
       : (voc.topGroup !== '菜品' && voc.topSim >= 0.16 && voc.topSim >= voc.bestDishSim - 0.005) ||
         (voc.bestNonFoodSim >= 0.135 && dishMargin < 0.165) ||
         (voc.bestNonFoodSim >= 0.225 && dishMargin < 0.24)
-    const weakOod = full ? p1 < 0.42 && !inDistOk && voc.bestDishSim < 0.22
+    const weakOod = full ? p1 < 0.42 && !inDistOk && rawBestDish < 0.22
       : p1 < 0.42 && voc.protoSim < voc.p15 - 0.08 && voc.bestDishSim < 0.16
     if (nonFood || weakOod) {
       return { needObjectCheck: true, mask: first.mask }
@@ -333,9 +345,10 @@ function decide(first, second, options) {
   if (voc && !options?.focus && first.table && (tentative || p1 < 0.94 || gap < 3.0 || voc.protoSim < voc.p50)) {
     return { table: true, source: 'table' }
   }
-  const stable = inDistOk && ((p1 >= 0.44 && gap >= 0.85) ||
+  const stable = !semanticConflict && inDistOk && ((p1 >= 0.44 && gap >= 0.85) ||
     (!!second && p1 >= 0.32 && gap >= 0.55 && softmaxTop(first.logits).top === softmaxTop(second.logits).top))
   const alts = [names[sec], names[third]]
+  if (voc?.bestProtoName && voc.bestProtoName !== sName && protoRankGap > 0.04) alts.unshift(voc.bestProtoName)
   if (voc?.uName && voc.uSim >= (full ? 0.23 : 0.175) && voc.uSim > voc.sTextSim + (full ? 0.005 : 0.01)) alts.unshift(voc.uName)
   const uniqueAlts = alts.filter((v, i, a) => v && v !== sName && a.indexOf(v) === i).slice(0, 2)
   const items = !tentative && voc ? voc.itemsFor(sName) : []
@@ -360,8 +373,18 @@ function warmup() {
   return !!model
 }
 
+function decidePantry(first, second, options) {
+  if (!first?.gap) return null
+  const vocEngine = options?.vocab || vocabMod
+  if (!vocEngine?.evaluatePantry) return null
+  const features = second?.gap ? avgVec(first.gap, second.gap) : first.gap
+  const res = vocEngine.evaluatePantry(features)
+  if (!res) return null
+  return { ...res, mask: first.mask }
+}
+
 function available() {
   return !!load()
 }
 
-module.exports = { available, load, loadVocab, warmup, infer, decide, isTable, runJS }
+module.exports = { available, load, loadVocab, warmup, infer, decide, decidePantry, isTable, runJS }

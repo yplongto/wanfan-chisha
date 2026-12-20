@@ -448,7 +448,7 @@ function indexStock(scope, items, active) {
 async function read(path, options) {
   try {
     if (options?.cancelled?.()) return null
-    if (options?.dish && !options.quickOnly) loadDishes()
+    if ((options?.dish || options?.fridge) && !options.quickOnly) loadDishes()
     const canvas = wx.createOffscreenCanvas({ type: '2d', width: SIZE, height: SIZE })
     let image
     if (options?.sensor) {
@@ -559,6 +559,12 @@ async function read(path, options) {
         if (fast) return fast
       }
     }
+    if (options?.fridge && !options?.dish && !outline.masked) {
+      await waitHead()
+      if (options.cancelled?.()) return null
+      const fast = head?.scanFridge?.(primary.pixels, () => draw(ctx, image, secondary).pixels, previewFrame, options)
+      if (fast) return fast
+    }
     const first = await inspect(primary, false, options?.cancelled, options?.dish, !!options?.focus)
     if (options?.cancelled?.()) return null
     if (first?.unrelated) return null
@@ -631,7 +637,7 @@ async function read(path, options) {
   }
 }
 
-function warmup(dish) { if (dish) { loadDishes(); head?.warmup?.() } else grocery.warmup() }
+function warmup(dish) { loadDishes(); head?.warmup?.(); if (!dish) grocery.warmup() }
 module.exports = { read, describe, indexStock, warmup, tracking(scope, update, dish, recipes) {
   if (dish) warmup(true)
   return live.tracking(scope, update, dish, (f, stop, prior, pixels) => head?.preview?.(f, stop, inspect, mealRivals, prior, pixels),

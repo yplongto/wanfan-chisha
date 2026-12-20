@@ -148,23 +148,22 @@ def predict(rgb: Image.Image) -> FastPrediction | None:
                           centers=centers, limits=limits, global_center=global_center)
 
 
-def _reliable_mask(mask: np.ndarray) -> bool:
+def _reliable_mask(mask: np.ndarray, *, plated: bool = True) -> bool:
     if mask.shape != (56, 56) or not np.isfinite(mask).all() or mask.min() < 0 or mask.max() > 1:
         return False
     fg = float(np.mean(mask > 0.45))
     core = float(np.mean(mask[17:39, 17:39] > 0.65))
     uncertain = float(np.mean(mask * (1.0 - mask)))
-    return bool(0.11 < fg < 0.93 and core > 0.68 and uncertain < 0.085)
+    if plated:
+        return bool(0.11 < fg < 0.93 and core > 0.68 and uncertain < 0.085)
+    return bool(0.06 < fg < 0.92 and core > 0.52 and uncertain < 0.095)
 
 
-def mask_from_prediction(rgb: Image.Image, pred: FastPrediction | None) -> Image.Image | None:
-    if pred is None or not _reliable_mask(pred.alpha):
-        return None
+def _refine_guided_mask(rgb: Image.Image, alpha_56: np.ndarray, *, use_plate_rim: bool) -> Image.Image | None:
     if min(rgb.size) < 96 or max(rgb.size) > min(rgb.size) * 2.2:
         return None
     try:
         import cv2
-        from app.plate_matte import _plate_rim
 
         cv2.setNumThreads(1)
         if rgb.mode != "RGB":
@@ -177,7 +176,7 @@ def mask_from_prediction(rgb: Image.Image, pred: FastPrediction | None) -> Image
         size = (round(width * scale), round(height * scale))
         guide = cv2.resize(gray, size, interpolation=cv2.INTER_AREA) if size != rgb.size else gray
         y = guide.astype(np.float32) * (1.0 / 255.0)
-        alpha = cv2.resize(pred.alpha, size, interpolation=cv2.INTER_LINEAR)
+        alpha = cv2.resize(alpha_56, size, interpolation=cv2.INTER_LINEAR)
         kernel = max(5, round(min(size) / 80) * 2 + 1)
 
         def mean(v):
@@ -188,11 +187,26 @@ def mask_from_prediction(rgb: Image.Image, pred: FastPrediction | None) -> Image
         guided = mean(a) * y + mean(fg - a * lum)
         if size != rgb.size:
             guided = cv2.resize(guided, (width, height), interpolation=cv2.INTER_LINEAR)
-        rim = _plate_rim(cv2, gray, guided)
-        if rim is not None:
-            return Image.fromarray(rim)
+        if use_plate_rim:
+            from app.plate_matte import _plate_rim
+
+            rim = _plate_rim(cv2, gray, guided)
+            if rim is not None:
+                return Image.fromarray(rim)
         z = np.clip((guided - 0.25) / 0.40, 0.0, 1.0)
         return Image.fromarray(np.rint(255.0 * z * z * (3.0 - 2.0 * z)).astype(np.uint8))
     except Exception as error:
         _LOG.warning("Fast matte refinement failed (%s)", type(error).__name__)
         return None
+
+
+def mask_from_prediction(rgb: Image.Image, pred: FastPrediction | None) -> Image.Image | None:
+    if pred is None or not _reliable_mask(pred.alpha, plated=True):
+        return None
+    return _refine_guided_mask(rgb, pred.alpha, use_plate_rim=True)
+
+
+def ingredient_mask_from_prediction(rgb: Image.Image, pred: FastPrediction | None) -> Image.Image | None:
+    if pred is None or not _reliable_mask(pred.alpha, plated=False):
+        return None
+    return _refine_guided_mask(rgb, pred.alpha, use_plate_rim=False)

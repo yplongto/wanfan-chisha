@@ -63,7 +63,7 @@ async function measure(folder, expected, file, withPreview) {
   let stickerAt, png
   const instance = {
     ...page, fridgeScope: {}, active: measureSticker || shutter,
-    data: { ...structuredClone(page.data), editor: true, editorMode: 'camera', editorTarget: target, backendConfigured: true },
+    data: { ...structuredClone(page.data), editor: true, editorMode: 'camera', editorTarget: target, backendConfigured: false },
     setData(values, done) {
       Object.assign(this.data, values)
       if (values.localSticker) {
@@ -82,6 +82,7 @@ async function measure(folder, expected, file, withPreview) {
   if (!shutter && instance.frameWatch) {
     instance.frameWatch.tracker.snapshot = () => null
     instance.frameWatch.tracker.capture = () => null
+    instance.frameWatch.tracker.grabFresh = () => null
   }
   const start = performance.now()
   let cameraRead = false

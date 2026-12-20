@@ -184,6 +184,7 @@ const fridgeControls = {
     this.fridgeRead = null
     this.fridgeRevision = null
     this.fridgePollFailures = 0
+    this.fridgeSyncedAt = 0
     const online = this.usesCloudFridge()
     this.setData({
       ...this.fridgeDateData(this.data.todayKey, online ? [] : this.local.fridgeItems, this.data.todayKey),
@@ -226,6 +227,7 @@ const fridgeControls = {
       throw new Error('冰箱数据尚未同步，请稍后重试。')
     }
     this.fridgePollFailures = 0
+    this.fridgeSyncedAt = Date.now()
     if (revision === this.fridgeRevision && this.data.fridgeStatus === 'ready') return
     this.fridgeRevision = revision
     const room = this.data.room

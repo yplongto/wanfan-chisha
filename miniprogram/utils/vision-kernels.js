@@ -242,7 +242,8 @@ function uploadVocab(f, voc) {
   if (clip.out.length !== 512) throw new RangeError('clip dimension')
   const labels = layer(clip.out, voc.vW, voc.vS)
   const classes = layer(clip.out, voc.cW, voc.cS)
-  return { voc, gap, hidden, clip, labels, classes }
+  const pantry = voc.pW && voc.pS ? layer(clip.out, voc.pW, voc.pS) : null
+  return { voc, gap, hidden, clip, labels, classes, pantry }
 }
 
 function prepareVocab(voc) {
@@ -308,5 +309,16 @@ function vocabDotAll(vec, voc, topIdx = 0) {
   return { vSims, cSims, protoSim: cSims[topIdx] ?? 0 }
 }
 
+function vocabDotPantry(vec, voc) {
+  if (vec?.length !== voc.dim || !voc.pW || !voc.pS) return null
+  if (prepareVocab(voc) && kernel.vocab.pantry) {
+    const { clip, pantry } = kernel.vocab
+    clip.out.set(vec)
+    pantry.run()
+    return pantry.out.slice()
+  }
+  return linearJS(vec, voc.pW, voc.pS)
+}
+
 module.exports = { warmup, convolve, project, prepareFoodNet, foodnetReady, foodnetRun,
-  prepareVocab, vocabProject512, vocabDotAll, active: () => !!kernel }
+  prepareVocab, vocabProject512, vocabDotAll, vocabDotPantry, active: () => !!kernel }

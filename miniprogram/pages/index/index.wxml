@@ -42,7 +42,7 @@
     <include src="./onboarding.wxml" />
   </block>
 
-  <block wx:elif="{{tab === 'menu'}}">
+  <view wx:if="{{visitedTabs.menu}}" hidden="{{tab !== 'menu'}}">
     <view class="week-calendar" role="group" aria-label="本周菜单日历">
       <button
         wx:for="{{weekDates}}"
@@ -123,13 +123,13 @@
         </button>
       </view>
     </view>
-  </block>
+  </view>
 
-  <block wx:elif="{{tab === 'fridge'}}">
+  <view wx:if="{{visitedTabs.fridge}}" hidden="{{tab !== 'fridge'}}">
     <include src="./fridge.wxml" />
-  </block>
+  </view>
 
-  <block wx:elif="{{tab === 'recipes'}}">
+  <view wx:if="{{visitedTabs.recipes}}" hidden="{{tab !== 'recipes'}}">
     <view class="subtab-header recipe-subtab-header">
       <view class="subtab-heading-top">
         <view class="title-heading">
@@ -168,9 +168,9 @@
         </button>
       </view>
     </view>
-  </block>
+  </view>
 
-  <block wx:elif="{{tab === 'share'}}">
+  <block wx:if="{{tab === 'share'}}">
     <view class="share-screen">
       <canvas wx:if="{{menuShareLoading}}" id="menu-share-canvas" type="2d" class="menu-share-canvas" aria-hidden="true"></canvas>
       <view class="share-poster-stage">
@@ -201,7 +201,8 @@
     <include src="./settings.wxml" />
   </block>
 
-  <view wx:elif="{{fridgeStatus !== 'ready'}}" class="surface shopping-card" aria-role="status">
+  <block wx:elif="{{tab === 'compare'}}">
+  <view wx:if="{{fridgeStatus !== 'ready'}}" class="surface shopping-card" aria-role="status">
     <text class="shopping-meta">{{fridgeStatus === 'loading' ? '正在同步冰箱库存…' : '冰箱暂时无法同步，重试后查看待买清单。'}}</text>
     <button wx:if="{{fridgeStatus === 'error'}}" class="text-button" bindtap="refreshFridge">重试</button>
   </view>
@@ -311,6 +312,7 @@
     </view>
     <template is="fullstackMarket" data="{{configured: backendConfigured, cityLabel: backendCity.name || area || '选择城市',
       loading: backendMarketLoading, error: backendMarketError, grocery: backendGrocery, radar: backendRadar}}" />
+  </block>
   </block>
 </view>
 
@@ -552,7 +554,7 @@
     </view>
 
     <view wx:if="{{editorMode === 'camera' && !(editorTarget === 'fridge' ? fridgePhoto || fridgePhotoRef : photo || photoRef)}}" class="capture-camera-stage">
-      <camera wx:if="{{!cameraDenied}}" device-position="back" flash="off" resolution="high" frame-size="medium" bindinitdone="onCameraReady" bindstop="stopCameraPreview" binderror="onCameraError" class="capture-live-camera">
+      <camera wx:if="{{!cameraDenied}}" device-position="back" flash="off" resolution="medium" frame-size="medium" bindinitdone="onCameraReady" bindstop="stopCameraPreview" binderror="onCameraError" class="capture-live-camera">
         <cover-view class="capture-reticle"></cover-view>
       </camera>
       <text wx:else class="capture-camera-hint">实时预览暂不可用，可以用系统相机或相册</text>
@@ -562,17 +564,8 @@
         <button wx:elif="{{cameraHint}}" class="quick-name" bindtap="takeNameOnly" aria-label="{{'使用取景建议' + cameraHint + '，不拍照也不上传图片'}}">
           <text>像是 {{cameraHint}}</text><text class="quick-use">{{editorTarget === 'fridge' ? '只填名称 ›' : '填菜名和建议 ›'}}</text>
         </button>
-        <text wx:else class="capture-camera-hint">{{editorTarget === 'fridge' ? '对准一种食材，尽量让包装正面朝向镜头' : '对准一道菜，尽量拍全主料'}}</text>
+        <text wx:else class="capture-camera-hint">{{editorTarget === 'fridge' ? '对准食材拍照，自动上传并抠图识别' : '对准菜品拍照，自动上传并抠图识别'}}</text>
       </view>
-      <block wx:if="{{backendConfigured && !editingDishId && !editingFridgeName}}">
-        <view class="photo-method" role="tablist" aria-label="照片处理方式">
-          <button class="photo-method-option {{deviceOnly && !previewOnce ? 'chosen' : ''}}" role="tab" aria-selected="{{deviceOnly && !previewOnce}}" data-method="device" bindtap="changePhotoMode">本机识别</button>
-          <button wx:if="{{editorTarget !== 'fridge'}}" class="photo-method-option {{previewOnce ? 'chosen' : ''}}" role="tab" aria-selected="{{previewOnce}}" data-method="preview" bindtap="changePhotoMode">云端快识</button>
-          <button class="photo-method-option {{!deviceOnly ? 'chosen' : ''}}" role="tab" aria-selected="{{!deviceOnly}}" data-method="cloud" bindtap="changePhotoMode">云端抠图</button>
-        </view>
-        <view class="capture-photo-mode">{{previewOnce ? '仅本次上传缩略图识别，不存照片' : deviceOnly ? '取景稳定时直接截帧，仅保存文字' : editorTarget === 'fridge' ? '拍照或选图后自动上传并抠图' : '拍照或选图后自动上传、抠图和识别'}}</view>
-      </block>
-      <view wx:else class="capture-photo-mode">{{backendConfigured ? '拍照或选图后自动上传并抠图' : '本机识别'}}</view>
       <view class="capture-camera-actions">
         <button class="capture-photo-chip capture-shutter" bindtap="captureWithCamera" disabled="{{shutterPending || fridgeBusy || saving || analyzing}}">{{shutterPending ? '拍摄中' : cameraDenied ? '系统相机' : '拍照'}}</button>
         <button class="capture-photo-chip capture-photo-chip-muted" bindtap="chooseFromAlbum" disabled="{{shutterPending || fridgeBusy || saving || analyzing}}">从相册选</button>
@@ -587,18 +580,15 @@
               <image wx:if="{{editorTarget === 'fridge' ? fridgePhoto : photo}}" class="capture-photo-preview" mode="aspectFit" src="{{localSticker || (editorTarget === 'fridge' ? fridgePhoto : photo)}}" data-capture="{{captureTime}}" data-layer="{{localSticker ? 'local' : cloudPhoto ? 'cloud' : 'original'}}" bindload="onPhotoLoaded" binderror="onStickerError" bindtap="focusDish" />
               <text wx:else class="capture-camera-hint">{{processingPhoto ? '正在加载照片…' : '照片暂无法预览'}}</text>
             </view>
-            <text wx:if="{{editorTarget === 'fridge' && fridgeBusy && hasOriginal && !fridgePhotoRef && !(deviceOnly && backendConfigured && !editingFridgeName)}}" class="capture-photo-info" aria-role="status">正在保存照片…</text>
+            <text wx:if="{{editorTarget === 'fridge' && fridgeBusy && hasOriginal && !fridgePhotoRef}}" class="capture-photo-info" aria-role="status">正在保存照片…</text>
             <text wx:elif="{{photoTiming}}" class="capture-photo-info" aria-role="status">{{photoTiming}}</text>
-            <text wx:if="{{tablePhoto && !(deviceOnly && backendConfigured)}}" class="capture-photo-info">点选只影响识别，保存的封面仍取自整张照片</text>
+            <text wx:if="{{tablePhoto}}" class="capture-photo-info">点选只影响识别，保存的封面仍取自整张照片</text>
             <text wx:if="{{tablePhoto && subject}}" class="capture-photo-info">点照片里的另一道菜，可重新识别</text>
             <text wx:if="{{photoBreakdown}}" class="capture-photo-metrics">{{photoBreakdown}}</text>
-            <block wx:if="{{deviceOnly && backendConfigured && !editingDishId && !editingFridgeName}}">
-              <text class="capture-photo-info">保存时只记录文字</text>
-              <button wx:if="{{editorTarget !== 'fridge' && hasOriginal && !processingPhoto && !previewChecked && (!tablePhoto || focusReady)}}" class="scan-more" bindtap="previewCloudDish" loading="{{supplementing}}" disabled="{{saving || supplementing}}">{{supplementing ? '云端识别中…' : tablePhoto ? '仅上传所选区域的缩略图识别' : '仅这次上传缩略图到云端识别'}}</button>
-            </block>
             <view class="capture-photo-bar">
               <button class="capture-photo-chip" bindtap="retakePhoto" disabled="{{fridgeBusy || saving || analyzing}}">重拍</button>
-              <button wx:if="{{hasOriginal && (!framePhoto || localSticker || showFrameSource)}}" class="capture-photo-chip capture-photo-chip-muted" bindtap="showOriginal">{{showFrameSource ? '看抠图' : '看原图'}}</button>
+              <button wx:if="{{hasOriginal && (!framePhoto || localSticker || cloudPhoto || showFrameSource)}}" class="capture-photo-chip capture-photo-chip-muted" bindtap="showOriginal">{{showFrameSource ? '看抠图' : '看原图'}}</button>
+              <button wx:if="{{tablePhoto && focusReady && backendConfigured && !previewChecked}}" class="capture-photo-chip" bindtap="previewCloudDish" loading="{{supplementing}}" disabled="{{saving || supplementing}}">云端核对</button>
               <button wx:if="{{editorTarget !== 'fridge' && hasOriginal && !editingDishId && !tablePhoto}}" class="capture-photo-chip capture-photo-chip-muted" bindtap="chooseDishArea" disabled="{{saving}}">选一道</button>
               <button class="capture-photo-chip capture-photo-chip-muted" bindtap="removePhoto" disabled="{{fridgeBusy || saving || analyzing}}">移除</button>
             </view>
@@ -652,7 +642,6 @@
         </view>
         <block wx:if="{{editorTarget === 'fridge'}}">
           <view wx:if="{{editorMode === 'camera' && localPhoto && !subject && !fridgeCandidates.length && !processingPhoto && !editingFridgeName}}" class="scan-meal">
-            <button wx:if="{{deviceOnly && backendConfigured && hasOriginal}}" class="scan-pick" bindtap="retryLocalPhoto">再识别一次</button>
             <text class="scan-small">手动快填</text>
             <button class="scan-pick" wx:for="{{manualFoods}}" wx:key="*this" data-food="{{item}}" bindtap="appendFridgePreset" disabled="{{fridgeBusy}}">＋ {{item}}</button>
           </view>
@@ -667,7 +656,7 @@
             <view wx:if="{{editorMode === 'text' && (fridgePhoto || fridgePhotoRef)}}" class="capture-attached-photo">
               <image wx:if="{{fridgePhoto}}" class="capture-thumb" mode="aspectFit" src="{{fridgePhoto}}" />
               <view class="capture-thumb-copy">
-                <text class="capture-thumb-title">{{deviceOnly && backendConfigured && !editingFridgeName ? '仅供核对，入库只存文字' : '已附食材照片'}}</text>
+                <text class="capture-thumb-title">已附食材照片</text>
               </view>
               <button class="text-button capture-thumb-action" bindtap="chooseFridgePhoto" disabled="{{fridgeBusy}}">换图</button>
               <button class="text-button capture-thumb-action" bindtap="clearFridgePhoto" disabled="{{fridgeBusy}}">移除</button>
@@ -729,8 +718,8 @@
               <view wx:if="{{photo || photoRef}}" class="capture-attached-photo">
                 <image wx:if="{{photo}}" class="capture-thumb" mode="aspectFit" src="{{photo}}" />
                 <view class="capture-thumb-copy">
-                  <text class="capture-thumb-title">{{deviceOnly && backendConfigured && !editingDishId ? '仅供核对，保存时只记录文字' : '已附菜品照片'}}</text>
-                  <text wx:if="{{!(deviceOnly && backendConfigured && !editingDishId)}}" class="capture-thumb-sub">{{editorTarget === 'recipes' ? '保存后将展示在拿手菜单' : editorTarget === 'planner' ? '保存后将展示在 5 日计划' : '保存后将展示在今日菜单'}}</text>
+                  <text class="capture-thumb-title">已附菜品照片</text>
+                  <text class="capture-thumb-sub">{{editorTarget === 'recipes' ? '保存后将展示在拿手菜单' : editorTarget === 'planner' ? '保存后将展示在 5 日计划' : '保存后将展示在今日菜单'}}</text>
                 </view>
                 <button class="text-button capture-thumb-action" bindtap="chooseFromAlbum" disabled="{{saving || analyzing}}">换图</button>
                 <button class="text-button capture-thumb-action" bindtap="removePhoto" disabled="{{saving || analyzing}}">移除</button>
@@ -751,7 +740,7 @@
           <view wx:if="{{draft.ingredients.length || photo || photoRef}}" class="scan-panel scan-dish">
             <view class="scan-heading">
               <text>食材清单</text>
-              <button wx:if="{{(photo || photoRef) && !tablePhoto}}" class="scan-more" bindtap="analyzeDishPhoto" loading="{{supplementing}}" disabled="{{saving || analyzing || supplementing || processingPhoto && deviceOnly}}">{{deviceOnly && backendConfigured && !editingDishId ? '本机识别食材' : (dishPicks.length && backendConfigured ? '云端补充' : '识别食材')}}</button>
+              <button wx:if="{{(photo || photoRef) && !tablePhoto}}" class="scan-more" bindtap="analyzeDishPhoto" loading="{{supplementing}}" disabled="{{saving || analyzing || supplementing}}">{{dishPicks.length && backendConfigured ? '云端补充' : '识别食材'}}</button>
               <button class="scan-more" bindtap="addIngredient" disabled="{{saving || analyzing}}">＋ 添加</button>
             </view>
             <view class="scan-flex scan-row" wx:for="{{draft.ingredients}}" wx:key="rowId">

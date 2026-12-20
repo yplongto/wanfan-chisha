@@ -269,6 +269,14 @@ async function uploadPhoto(photo, maxSize, deadline, { removeBg = true, current,
     if (data && (!data_base64 || data.length < data_base64.length) && detectMime(data) && /^[A-Za-z0-9+/]+={0,2}$/.test(data) && data.length % 4 === 0) data_base64 = data
     return data_base64 && byteSize(data_base64) <= target
   }
+  // Zero-copy fast path: frozen camera frames arrive as compact JPEG data URLs
+  // already sized for single-request upload — skip OffscreenCanvas decode/re-encode!
+  if (typeof photo === 'string' && photo.startsWith('data:image/jpeg;base64,')) {
+    const inline = photo.slice(23)
+    if (keepSmaller(inline)) {
+      // Already encoded & within target size; skip file compression completely.
+    }
+  }
   const read = path => wx.getFileSystemManager().readFileSync(path, 'base64')
   let useWidth = true
   // Dish covers have no packaging text to preserve. Aim for a single
@@ -277,7 +285,7 @@ async function uploadPhoto(photo, maxSize, deadline, { removeBg = true, current,
   // compressedWidth constrains only one axis of a portrait. For dish
   // covers, decode once and bound the long edge, aiming for one request.
   // Preserve package label detail in fridge mode.
-  if ((dishCover || unpackaged) && wx.createOffscreenCanvas) {
+  if (!data_base64 && (dishCover || unpackaged) && wx.createOffscreenCanvas) {
     if (current && !current()) throw new Error('已取消上传')
     let best = ''
     await encodeJpeg(photo, data => {
@@ -348,7 +356,8 @@ async function uploadPhoto(photo, maxSize, deadline, { removeBg = true, current,
 async function preparePhotoForSync(photo, remoteEnabled, options = {}) {
   if (!photo) return ''
   // DevTools and some devices expose persisted local files as virtual HTTP hosts.
-  const local = isTempFile(photo) || /^https?:\/\/(?:usr|store)\//.test(photo)
+  const isDataUrl = typeof photo === 'string' && photo.startsWith('data:image/jpeg;base64,')
+  const local = isDataUrl || isTempFile(photo) || /^https?:\/\/(?:usr|store)\//.test(photo)
   if (!remoteEnabled || !api.isConfigured() || (!local && /^(?:\/assets\/|collab-media:\/\/|cloud:\/\/|https?:\/\/)/.test(photo))) return photo
   try {
     const deadline = Date.now() + 22000
@@ -368,6 +377,17 @@ async function savePhoto(photo, remoteEnabled, options = {}) {
   } catch (error) {
     if (options.current && !options.current()) throw error
     // A personal menu can keep a persistent local copy during an outage.
+  }
+  if (typeof path === 'string' && path.startsWith('data:image/jpeg;base64,')) {
+    const dir = wx.env?.USER_DATA_PATH
+    if (!dir) throw new Error('无法保存照片，请检查本机空间或移除照片后重试。')
+    const savedPath = `${dir}/local_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}.jpg`
+    try {
+      wx.getFileSystemManager().writeFileSync(savedPath, path.slice(23), 'base64')
+      return savedPath
+    } catch (_) {
+      throw new Error('无法保存照片，请检查本机空间或移除照片后重试。')
+    }
   }
   if (!isTempFile(path)) return path
   let source = path

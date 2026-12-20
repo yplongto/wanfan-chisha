@@ -134,12 +134,19 @@ function fridgeResults(result, text, singleSubject) {
 
 const captureModeControls = {
   showOriginal() {
-    const path = this.captureDraft?.path || this.captureDraft?.saved
-    if (this.captureDraft?.frame) {
-      if (this.data.localSticker || this.data.showFrameSource) {
+    const draft = this.captureDraft
+    const path = draft?.path || draft?.saved
+    if (draft?.frame) {
+      const fridge = this.data.editorTarget === 'fridge'
+      const photoKey = fridge ? 'fridgePhoto' : 'photo'
+      if (this.data.localSticker || (this.data.showFrameSource && draft.png)) {
         const show = !this.data.showFrameSource
-        if (show) this.captureDraft.png = this.data.localSticker
-        this.setData({ showFrameSource: show, localSticker: show ? '' : this.captureDraft.png })
+        if (show) draft.png = this.data.localSticker
+        this.setData({ showFrameSource: show, localSticker: show ? '' : draft.png })
+      } else if (this.data.cloudPhoto && path) {
+        const show = !this.data.showFrameSource
+        if (show) draft.cloudPath = this.data[photoKey]
+        this.setData({ showFrameSource: show, [photoKey]: show ? path : (draft.cloudPath || path) })
       }
       return
     }
@@ -177,9 +184,13 @@ const captureModeControls = {
       draft.ref = ref
       this.setData({ [fridge ? 'fridgePhotoRef' : 'photoRef']: ref })
       media.resolveMediaRef(ref).then(path => {
-        if (current() && path && !draft.table) this.setData({
-          localSticker: '', cloudPhoto: !!draft.cutout, [fridge ? 'fridgePhoto' : 'photo']: path
-        })
+        if (current() && path && !draft.table) {
+          draft.cloudPath = path
+          this.setData({
+            localSticker: '', cloudPhoto: !!draft.cutout,
+            ...(!this.data.showFrameSource ? { [fridge ? 'fridgePhoto' : 'photo']: path } : {})
+          })
+        }
       }).catch(() => {})
       return ref
     }).catch(error => {
@@ -205,14 +216,24 @@ const captureModeControls = {
     this.setData({ processingPhoto: false, photoTiming: localTiming || '' })
   },
 
-  async processFridgeCapture(photo) {
+  async processFridgeCapture(photo, { precomputedLocal = false } = {}) {
     const draft = this.captureDraft
     const scope = this.fridgeScope
-    const scan = draft.fridgeScan = { started: draft.started ?? Date.now(), text: this.data.fridgeText.trim() }
+    const preRows = precomputedLocal ? this.data.fridgeCandidates || [] : []
+    const scan = draft.fridgeScan = {
+      started: draft.started ?? Date.now(), text: this.data.fridgeText.trim(),
+      ...(precomputedLocal && preRows.length === 1 ? {
+        localChoice: preRows[0],
+        localTiming: '本机快识 · ' + photoDuration(draft.started ?? Date.now()),
+        confirmed: draft.precomputedSource === 'confirmed'
+      } : {})
+    }
     const current = () => draft === this.captureDraft && draft.fridgeScan === scan && scope === this.fridgeScope
-    this.setData({ processingPhoto: true, photoTiming: '正在识别物品，云端同步抠图，可先手动填写' })
+    if (!precomputedLocal) {
+      this.setData({ processingPhoto: true, photoTiming: '正在识别物品，云端同步抠图，可先手动填写' })
+    }
     const upload = this.cutoutCapture(photo)
-    const local = this.scanLocalPhoto(photo, scan)
+    const local = precomputedLocal ? null : this.scanLocalPhoto(photo, scan)
     let result
     try {
       const ref = await upload
@@ -282,13 +303,20 @@ const captureModeControls = {
     // a more specific recipe returned from the unmasked full photo.
     const vessel = local && ['碗', '盘子', '托盘', '炒锅', '平底锅', '炖锅'].includes(local.name)
     const keepSpecific = local?.name === '彩椒炒肉' && cloud?.tentative && cloud.kind === '食物'
-    // Tentative open-set titles can lack items. Require a link to the local ingredient.
+    // Cloud runs RepViT-M0.9 + MobileCLIP2-S0 1408-d ensemble (far higher accuracy on both
+    // known and open-vocab dishes than the 160px INT8 on-device model). Always let a valid
+    // cloud food subject upgrade a local semantic model guess, while keeping an exact local
+    // recipe-memory ('dish') recall ahead of a tentative cloud guess.
     const bothFood = local?.kind === '食物' && cloud?.kind === '食物'
     const refinement = bothFood && cloud.name !== local.name && (cloud.items?.includes(local.name) ||
       cloud.name.includes(local.name) || (local.name === '螃蟹' && cloud.name.length > 2 && cloud.name.endsWith('蟹')))
-    const useCloud = cloud && !keepSpecific && (!local || refinement || (local.tentative && !cloud.tentative) ||
+    const useCloud = cloud && !keepSpecific && (
+      !local ||
+      refinement ||
+      (local.tentative && (!cloud.tentative || local.source === 'semantic')) ||
       (vessel && cloud.kind === '食物' && !cloud.tentative && Array.isArray(cloud.items)) ||
-      (local.source === 'semantic' && local.kind === '食物' && (!cloud.tentative || local.tentative)))
+      (local.source === 'semantic' && local.kind === '食物' && cloud.kind === '食物' && !cloud.tentative)
+    )
     let subject = useCloud ? cloud : local || null
     const localPhoto = Boolean(subject && subject === local)
     const dishPicks = []
@@ -296,7 +324,8 @@ const captureModeControls = {
     if (bothFood) {
       const other = localPhoto ? cloud : local
       const primary = subject.alternatives || []
-      const choices = new Set(refinement && useCloud ? [other.name, ...primary] : [...primary, other.name])
+      // Always guarantee the conflicting other-source top prediction survives in alternatives!
+      const choices = new Set(localPhoto || refinement ? [other.name, ...primary] : [...primary.slice(0, 1), other.name, ...primary.slice(1)])
       for (const name of other.alternatives || []) choices.add(name)
       choices.delete(subject.name)
       if (choices.size) subject = { ...subject, alternatives: [...choices].slice(0, 2) }
@@ -318,15 +347,20 @@ const captureModeControls = {
     return { subject, localPhoto, dishPicks }
   },
 
-  async processCapture(photo) {
+  async processCapture(photo, { precomputedLocal = false } = {}) {
     const draft = this.captureDraft
     const fridge = this.data.editorTarget === 'fridge'
-    if (fridge && !this.data.editingFridgeName) return this.processFridgeCapture(photo)
+    if (fridge && !this.data.editingFridgeName) return this.processFridgeCapture(photo, { precomputedLocal })
     const scan = !fridge && !this.data.editingDishId
-      ? (draft.recipeScan = { started: draft.started ?? Date.now(), text: '' }) : null
+      ? (draft.recipeScan = {
+        started: draft.started ?? Date.now(), text: '',
+        ...(precomputedLocal && draft.dishMatch ? { localTiming: '本机快识 · ' + photoDuration(draft.started ?? Date.now()) } : {})
+      }) : null
     const current = () => draft === this.captureDraft && !draft.skipAnalysis && (!scan || draft.recipeScan === scan)
-    this.setData({ processingPhoto: true, photoTiming: scan ? '正在本机识别，云端同步抠图和识别…' : '正在云端抠图…' })
-    const local = scan && this.scanLocalPhoto(photo, scan)
+    if (!precomputedLocal) {
+      this.setData({ processingPhoto: true, photoTiming: scan ? '正在本机识别，云端同步抠图和识别…' : '正在云端抠图…' })
+    }
+    const local = scan && !precomputedLocal ? this.scanLocalPhoto(photo, scan) : null
     let status, ref
     try {
       ref = await this.cutoutCapture(photo)
@@ -342,18 +376,24 @@ const captureModeControls = {
       const suggestions = this.dishSuggestions(draft.dishMatch, draft.analysis)
       const found = suggestions.subject || suggestions.dishPicks.length
       if (!found && !finished) return this.setData({ photoTiming: '正在本机识别 · ' + status })
-      const timing = suggestions.localPhoto ? scan.localTiming : found ? '云端识别 · ' + photoDuration(scan.started) : '未看清菜品，可手动填写或重拍'
+      const timing = suggestions.localPhoto ? (scan.localTiming || '本机识别') : found ? '云端识别 · ' + photoDuration(scan.started) : '未看清菜品，可手动填写或重拍'
       this.setData({ ...suggestions, processingPhoto: false, photoTiming: timing + ' · ' + status },
-        () => { if (found) this.markFirstResult?.(draft) })
+        () => {
+          if (found) this.markFirstResult?.(draft)
+          if (!suggestions.localPhoto && found && !draft.cloudShown) {
+            draft.cloudShown = Date.now()
+            this.showPhotoTimes?.(draft)
+          }
+        })
     }
     // Either side can finish first. A tap cancels subsequent suggestions,
     // while the same upload can still supply the preview and saved cover.
     if (this.photoScan) show(false)
-    await local
+    if (local) await local
     if (!current()) return
     if (draft.table) { draft.recipeScan = null; return }
-    if (ref && !draft.analysis && (!draft.dishMatch || draft.dishMatch.tentative || scan.requested)) {
-      // ID-only legacy upload. An explicit empty analysis is already final.
+    if (ref && !draft.analysis && (!draft.dishMatch || scan.requested)) {
+      // ID-only legacy upload. Fetch cloud analysis when local missed or user explicitly requested it.
       this.setData({ photoTiming: '正在云端识别 · ' + status })
       try {
         if (scan.requested) scan.text = recipeText(this.data.draft)
@@ -386,7 +426,7 @@ const captureModeControls = {
   async previewCloudDish(event, checkScene = false) {
     const session = this.captureDraft
     const d = this.data
-    if (!session?.nameOnly || !session.path || !d.editor || !d.backendConfigured || d.editorTarget === 'fridge' ||
+    if ((!session?.nameOnly && !session?.table) || !session.path || !d.editor || !d.backendConfigured || d.editorTarget === 'fridge' ||
         d.editingDishId || d.saving || d.processingPhoto || this.dishAnalysis || this.photoScan) return
     if (session.table && !session.focusPath) return
     const request = this.dishAnalysis = {}

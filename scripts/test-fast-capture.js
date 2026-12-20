@@ -33,7 +33,8 @@ function setup(t, target = 'recipes') {
   t.after(() => { p.releaseCapture(); delete global.wx })
   const scan = t.mock.method(review, 'subject', async () => null)
   const send = t.mock.method(api, 'previewRecipe', async () => ({ subject: match }))
-  const upload = t.mock.method(media, 'preparePhotoForSync', async () => { throw Error('unexpected upload') })
+  const upload = t.mock.method(media, 'preparePhotoForSync', async () => 'collab-media://m_abcd1234abcd1234')
+  t.mock.method(media, 'resolveMediaRef', async () => 'wxfile://usr/cutout.png')
   return { p, takePhoto, freeze, scan, send, upload }
 }
 
@@ -80,10 +81,10 @@ test('an unclassified capture requires two fresh views and copies bytes before t
   tracker.stop()
 })
 
-for (const target of ['fridge', 'recipes']) test(target + ' verified text-only capture uses neither native shutter nor network', async t => {
+for (const target of ['fridge', 'recipes']) test(target + ' verified unified capture shows instant local sticker & name then upgrades via cloud without native shutter', async t => {
   const { p, freeze, scan, takePhoto, send, upload } = setup(t, target)
   freeze()
-  p.captureWithCamera()
+  const pending = p.captureWithCamera()
   assert.equal(p.data.localSticker, png)
   assert.equal(p.data.subject.name, match.name)
   assert.equal(p.captureDraft.stickerShown, undefined)
@@ -93,39 +94,57 @@ for (const target of ['fridge', 'recipes']) test(target + ' verified text-only c
   assert.equal(p.data.localSticker, '')
   p.showOriginal()
   assert.equal(p.data.localSticker, png)
-  assert.equal(await p.saveCapturePhoto(jpeg), '')
+  await pending
+  assert.equal(await p.saveCapturePhoto(jpeg), 'collab-media://m_abcd1234abcd1234')
+  assert.equal(upload.mock.callCount(), 1)
+  for (const f of [scan, takePhoto, send]) assert.equal(f.mock.callCount(), 0)
+})
+
+test('offline verified capture uses neither native shutter nor network', async t => {
+  const { p, freeze, scan, takePhoto, send, upload } = setup(t, 'recipes')
+  p.data.backendConfigured = false
+  freeze()
+  p.captureWithCamera()
+  assert.equal(p.data.localSticker, png)
+  assert.equal(p.data.subject.name, match.name)
   for (const f of [scan, takePhoto, send, upload]) assert.equal(f.mock.callCount(), 0)
 })
 
-test('one-shot cloud check sends just the verified JPEG, and an empty response is not counted as a cloud hit', async t => {
-  const { p, freeze, send, upload, takePhoto } = setup(t)
-  freeze()
-  p.data.previewOnce = true
-  send.mock.mockImplementation(async () => ({}))
-  await p.captureImage(() => assert.fail(), { inlineCamera: true })
+test('unverified fresh live frame freezes immediately on shutter tap even before stability (no wrong-dish drift)', async t => {
+  const { p, takePhoto, scan, upload } = setup(t, 'recipes')
+  p.data.backendConfigured = false
+  const view = { width: 160, height: 160, data: new Uint8ClampedArray(160 * 160 * 4).fill(77) }
+  p.frameWatch = {
+    scope: p.fridgeScope, target: 'recipes',
+    tracker: {
+      current: () => null, snapshot: () => null,
+      grabFresh: () => ({ view, at: Date.now() - 12, encode: () => ({ jpeg, sticker: png }) }),
+      stop() {}
+    }
+  }
+  scan.mock.mockImplementationOnce(async (_path, options) => {
+    assert.equal(options.sensor, view)
+    return match
+  })
+  await p.captureWithCamera()
+  assert.equal(takePhoto.mock.callCount(), 0)
+  assert.equal(upload.mock.callCount(), 0)
+  assert.equal(p.data.photo, jpeg)
   assert.equal(p.data.subject.name, match.name)
-  assert.equal(p.data.previewOnce, false)
-  assert.deepEqual(send.mock.calls[0].arguments[0], { mime: 'image/jpeg', data_base64: '/9j/AAAA' })
-  assert.equal(p.captureDraft.cloudShown, undefined)
-  assert.match(p.data.photoTiming, /云端无明确结果/)
-  assert.equal(upload.mock.callCount() + takePhoto.mock.callCount(), 0)
 })
 
-test('a saved cover still uses the actual high-quality shutter, never the preview JPEG', t => {
-  const { p, freeze, takePhoto } = setup(t)
-  freeze()
-  p.data.deviceOnly = false
+test('fallback native shutter uses normal quality when no live frame is ready and clears preview on hide', t => {
+  const { p, takePhoto } = setup(t)
   p.captureWithCamera()
-  assert.equal(takePhoto.mock.calls[0].arguments[0].quality, 'high')
-  assert.equal(p.data.shutterSticker, png)
+  assert.equal(takePhoto.mock.calls[0].arguments[0].quality, 'normal')
+  assert.equal(p.data.shutterPending, true)
   assert.ok(!p.captureDraft)
   p.onHide()
-  assert.equal(p.data.shutterSticker, '')
+  assert.equal(p.data.shutterPending, false)
 })
 
-test('multi-plate photos wait for a selected region, even when quick recognition was chosen first', async t => {
+test('multi-plate photos wait for a selected region and support targeted cloud verification', async t => {
   const { p, scan, send } = setup(t)
-  p.data.previewOnce = true
   scan.mock.mockImplementationOnce(async () => ({ table: true }))
   await p.captureImage(({ success }) => success('/tmp/meal.jpg'))
   assert.equal(send.mock.callCount(), 0)
@@ -212,28 +231,28 @@ test('the packaged SIMD graph matches the JS encoder and real exported FoodNet',
   assert.equal(wasmFood.mask?.length, 1600)
 })
 
-test('an uncertain photo can be prepared privately but must be invalidated on motion before shutter', async t => {
+test('grabFresh requires two consistent fresh frames without background canvas encoding and rejects stale frames', async t => {
   t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 1000 })
-  t.mock.method(matte, 'original', () => jpeg)
+  const encodeMock = t.mock.method(matte, 'original', () => jpeg)
+  t.mock.method(matte, 'preview', () => png)
   t.mock.method(require('../miniprogram/vision/quick'), 'match', () => null)
-  const updates = []
-  const classify = t.mock.fn(async (_jpeg, options) => {
-    assert.equal(options.sensor.data[0], 42)
-    options.onSticker(() => png)
-    return { ...match, tentative: true, stable: false }
-  })
-  const tracker = live.tracking({}, name => updates.push(name), true, () => null, [], null, classify)
+  const tracker = live.tracking({}, () => {}, true, () => null)
   const frame = { width: 128, height: 128, data: new Uint8Array(128 * 128 * 4).fill(42).buffer }
   await tracker.frame(frame)
-  t.mock.timers.tick(42)
+  // Single unfollowed frame must NOT be frozen as fresh (prevents mid-pan stale capture)
+  assert.equal(tracker.grabFresh(140), null)
+  t.mock.timers.tick(60)
   await tracker.frame(frame)
-  assert.ok(tracker.snapshot().reviewed)
-  assert.equal(tracker.snapshot().sticker, png)
-  assert.equal(tracker.current(), null)
-  assert.deepEqual(updates, [])
-  assert.equal(classify.mock.callCount(), 1)
-  new Uint8Array(frame.data).fill(221)
-  await tracker.frame(frame)
-  assert.equal(tracker.snapshot(), null)
+  // Live frame loop must NEVER call canvas JPEG encoding in the background!
+  assert.equal(encodeMock.mock.callCount(), 0)
+  const fresh = tracker.grabFresh(140)
+  assert.ok(fresh)
+  assert.equal(fresh.view.data[0], 42)
+  const encoded = fresh.encode()
+  assert.equal(encoded.jpeg, jpeg)
+  assert.equal(encodeMock.mock.callCount(), 1)
+  t.mock.timers.tick(141)
+  assert.equal(tracker.grabFresh(140), null)
   tracker.stop()
+  assert.equal(tracker.grabFresh(140), null)
 })

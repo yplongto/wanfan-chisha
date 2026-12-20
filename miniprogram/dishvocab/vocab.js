@@ -46,6 +46,21 @@ function load() {
       if ((gCenter && gCenter.length !== dim) || (vB && vB.length !== nVoc) ||
           !Number.isFinite(debiasBeta)) return null
       adapter = { mlp1, mlp2, gCenter, vB, debiasBeta }
+      if (raw.pW && raw.pS && Array.isArray(raw.pNames) && raw.pNames.length) {
+        const pW = new Int8Array(decode(raw.pW))
+        const pS = new Float32Array(decode(raw.pS))
+        const pB = raw.pB == null ? null : new Float32Array(decode(raw.pB))
+        const pDebiasBeta = raw.pDebiasBeta ?? 0
+        if (pW.length === raw.pNames.length * dim && pS.length === raw.pNames.length &&
+            (!pB || pB.length === raw.pNames.length) && Number.isFinite(pDebiasBeta)) {
+          adapter.pNames = raw.pNames
+          adapter.pUnits = Array.isArray(raw.pUnits) ? raw.pUnits : []
+          adapter.pW = pW
+          adapter.pS = pS
+          adapter.pB = pB
+          adapter.pDebiasBeta = pDebiasBeta
+        }
+      }
       kernels = require('../utils/vision-kernels')
     }
     const supervised = new Set(raw.names)
@@ -73,13 +88,19 @@ function evaluateOpenVocab(clip, topIdx, topName, expectedNames, gap) {
   const nCls = voc.names.length
   if (expectedNames != null && (expectedNames.length !== nCls || !Number.isInteger(topIdx) ||
       topIdx < 0 || topIdx >= nCls || expectedNames[topIdx] !== topName || voc.names[topIdx] !== topName)) return null
-  let protoSim, vSims, affinity = null
+  let protoSim, bestProtoSim = null, bestProtoIdx = -1, vSims, affinity = null
   if (voc.dim === 512) {
     const vec = kernels.vocabProject512(gap, voc)
     if (!vec) return null
     const scores = kernels.vocabDotAll(vec, voc, topIdx)
     vSims = scores.vSims
     protoSim = scores.protoSim
+    if (scores.cSims) {
+      bestProtoSim = -2
+      for (let i = 0; i < scores.cSims.length; i++) {
+        if (scores.cSims[i] > bestProtoSim) { bestProtoSim = scores.cSims[i]; bestProtoIdx = i }
+      }
+    }
     if (voc.gCenter) {
       affinity = 0
       for (let i = 0; i < vec.length; i++) affinity += vec[i] * voc.gCenter[i]
@@ -90,39 +111,45 @@ function evaluateOpenVocab(clip, topIdx, topName, expectedNames, gap) {
   }
   const p15 = topIdx >= 0 && topIdx < nCls ? voc.cLim[topIdx] : 0
   const p50 = topIdx >= 0 && topIdx < nCls ? voc.cLim[nCls + topIdx] : 0
+  const p85 = topIdx >= 0 && topIdx < nCls ? voc.cLim[2 * nCls + topIdx] : 0
 
   let topV = -1, topSim = -2, secSim = -2
-  let sTextSim = -1
+  let sTextSim = -1, sRawSim = -1
   const sIdx = voc.vIndex.get(topName)
   let bestU = -1, bestUSim = -2, secU = -1, secUSim = -2
   let bestDishSim = -2, bestKSim = -2, bestNonFoodSim = -2
+  let bestRawKSim = -2, bestRawUSim = -2, uRawSim = -2
   const nVoc = voc.vNames.length
+  const debiased = Boolean(voc.vB && voc.debiasBeta)
   for (let i = 0; i < nVoc; i++) {
     const raw = vSims ? vSims[i] : dot128(clip, voc.vW, i, voc.vS[i])
     if (raw > topSim) { secSim = topSim; topSim = raw; topV = i }
     else if (raw > secSim) secSim = raw
     const grp = voc.vGroups[i]
     const s = grp === '菜品' && voc.vB ? raw - voc.debiasBeta * voc.vB[i] : raw
-    if (i === sIdx) sTextSim = s
+    if (i === sIdx) { sTextSim = s; sRawSim = raw }
     if (grp === '菜品') {
       if (s > bestDishSim) bestDishSim = s
       if (!voc.supervised.has(voc.vNames[i])) {
-        if (s > bestUSim) { secUSim = bestUSim; secU = bestU; bestUSim = s; bestU = i }
+        if (raw > bestRawUSim) bestRawUSim = raw
+        if (s > bestUSim) { secUSim = bestUSim; secU = bestU; bestUSim = s; bestU = i; uRawSim = raw }
         else if (s > secUSim) { secUSim = s; secU = i }
-      } else if (s > bestKSim) {
-        bestKSim = s
+      } else {
+        if (raw > bestRawKSim) bestRawKSim = raw
+        if (s > bestKSim) bestKSim = s
       }
     } else if (raw > bestNonFoodSim) {
       bestNonFoodSim = raw
     }
   }
   return {
-    ...(vSims && { dim: 512, affinity }),
-    protoSim, p15, p50,
+    ...(vSims && { dim: 512, affinity, debiased, bestProtoSim, bestProtoName: bestProtoIdx >= 0 ? voc.names[bestProtoIdx] : '' }),
+    protoSim, p15, p50, p85,
     topName: topV >= 0 ? voc.vNames[topV] : '',
     topGroup: topV >= 0 ? voc.vGroups[topV] : '',
     topSim, topGap: topSim - secSim,
-    bestDishSim, bestKSim, bestNonFoodSim, sTextSim,
+    bestDishSim, bestKSim, bestNonFoodSim, sTextSim, sRawSim,
+    bestRawKSim, bestRawUSim, uRawSim,
     uName: bestU >= 0 ? voc.vNames[bestU] : '',
     uSim: bestUSim,
     u2Name: secU >= 0 ? voc.vNames[secU] : '',
@@ -131,4 +158,77 @@ function evaluateOpenVocab(clip, topIdx, topName, expectedNames, gap) {
   }
 }
 
-module.exports = { load, evaluateOpenVocab }
+const PANTRY_HOUSEHOLD = new Set([
+  '水杯', '保温杯', '吸管杯', '马克杯', '玻璃杯', '杯子', '热水壶', '保温壶', '茶壶', '冷水壶',
+  '保鲜盒', '收纳盒', '餐盒', '调料罐', '碗', '盘子', '厨房秤', '电饭煲', '空气炸锅', '咖啡机',
+  '榨汁机', '锅', '矿泉水瓶', '砧板', '菜板', '菜刀', '筷子', '勺子', '抹布', '洗碗海绵',
+  '保鲜膜', '锡纸', '烘焙纸', '厨房纸', '抽纸', '垃圾袋', '密封袋', '一次性手套', '湿巾',
+  '洗洁精', '洗碗块', '洗衣液', '洗发水', '沐浴露', '洗手液', '护肤品', '面膜', '牙膏', '药品', '冰袋'
+])
+const PANTRY_PENALTY_HIGH = new Set([
+  '一次性手套', '湿巾', '抽纸', '垃圾袋', '密封袋', '冰袋', '保鲜膜', '烘焙纸', '锡纸',
+  '洗发水', '沐浴露', '洗手液', '洗洁精', '洗衣液', '面膜', '护肤品', '牙膏', '药品', '矿泉水瓶'
+])
+const PANTRY_PENALTY_MID = new Set(['鸡精', '五香粉', '八角', '紫菜', '海带', '鹌鹑蛋', '鸭蛋', '皮蛋', '蛋白粉'])
+const PANTRY_PENALTY_LOW = new Set(['汤圆', '茶叶', '淀粉', '榨菜', '火锅底料', '红豆', '黄豆', '板栗', '红枣', '芋头'])
+
+function pantryPenalty(name) {
+  if (PANTRY_PENALTY_HIGH.has(name)) return 0.075
+  if (PANTRY_PENALTY_MID.has(name)) return 0.060
+  if (PANTRY_PENALTY_LOW.has(name)) return 0.045
+  return 0
+}
+
+function evaluatePantry(gap) {
+  const voc = cache || load()
+  if (!voc || voc.dim !== 512 || !voc.pW || !voc.pNames?.length) return null
+  const vec = kernels.vocabProject512(gap, voc)
+  if (!vec) return null
+  const pSims = kernels.vocabDotPantry(vec, voc)
+  if (!pSims) return null
+  let b1 = -1, s1 = -2, b2 = -1, s2 = -2, b3 = -1, s3 = -2, raw1 = -2
+  const n = voc.pNames.length
+  for (let i = 0; i < n; i++) {
+    const name = voc.pNames[i]
+    const raw = pSims[i]
+    const bias = voc.pB && !PANTRY_HOUSEHOLD.has(name) ? voc.pDebiasBeta * voc.pB[i] : 0
+    const score = raw - bias - pantryPenalty(name)
+    if (score > s1) { s3 = s2; b3 = b2; s2 = s1; b2 = b1; s1 = score; b1 = i; raw1 = raw }
+    else if (score > s2) { s3 = s2; b3 = b2; s2 = score; b2 = i }
+    else if (score > s3) { s3 = score; b3 = i }
+  }
+  if (b1 < 0) return null
+  // Cross-check non-food/pet subjects via the shared recipe_subjects CLIP bank
+  const sub = kernels.vocabDotAll(vec, voc, 0)
+  if (sub?.vSims) {
+    let topV = -1, topSim = -2, secSim = -2
+    for (let i = 0; i < voc.vNames.length; i++) {
+      const r = sub.vSims[i]
+      if (r > topSim) { secSim = topSim; topSim = r; topV = i }
+      else if (r > secSim) secSim = r
+    }
+    const grp = topV >= 0 ? voc.vGroups[topV] : ''
+    if ((grp === '宠物' || grp === '生活用品') && topSim >= Math.max(0.225, raw1 + 0.015) && topSim - secSim >= 0.018) {
+      return { name: voc.vNames[topV], kind: grp, source: 'semantic', score: topSim, margin: topSim - secSim }
+    }
+  }
+  const margin = s1 - s2
+  if (s1 < 0.232 || (s1 < 0.262 && margin < 0.015)) return null
+  const name = voc.pNames[b1]
+  const isHousehold = PANTRY_HOUSEHOLD.has(name)
+  const alts = [b2 >= 0 ? voc.pNames[b2] : '', b3 >= 0 ? voc.pNames[b3] : '']
+    .filter((v, i, a) => v && v !== name && !PANTRY_HOUSEHOLD.has(v) && a.indexOf(v) === i)
+  return {
+    name,
+    unit: voc.pUnits?.[b1] || '',
+    kind: isHousehold ? '生活用品' : '食物',
+    source: 'pantry',
+    score: s1,
+    margin,
+    tentative: s1 < 0.275 || margin < 0.024,
+    alternatives: isHousehold ? [] : alts,
+    tip: isHousehold ? '可以记录为生活用品，不参与做菜推荐。' : '这是按实拍外观识别的食材，请核对名称。'
+  }
+}
+
+module.exports = { load, evaluateOpenVocab, evaluatePantry }

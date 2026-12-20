@@ -17,7 +17,7 @@ const { fullstackData, fullstackControls } = require('../../utils/fullstack-cont
 const { searchRecipes, getIngredientInfo } = require('../../utils/planner-recipes')
 const { cameraPreview } = require('../../utils/camera-preview')
 
-const BUILD_LABEL = 'v2.6.0'
+const BUILD_LABEL = 'v2.7.0'
 const DISH_SEARCH_QUICK_TERMS = ['红烧', '番茄', '鸡', '牛肉', '豆腐', '汤']
 
 function searchRecommendRecipes(rawQuery) {
@@ -249,7 +249,8 @@ Page({
     ...captureModeData,
     buildLabel: BUILD_LABEL,
     cameraHint: '', shutterPending: false, shutterHint: '', shutterSticker: '',
-    deviceOnly: true, previewOnce: false,
+    deviceOnly: false, previewOnce: false,
+    visitedTabs: { menu: true, fridge: false, recipes: false },
     ...plannerData,
     ...fridgeData,
     ...shoppingControlsData,
@@ -576,11 +577,19 @@ Page({
       this.settingsReturnTab = this.data.tab
     }
     this.cancelDishSwipe()
-    this.setData({ tab, swipeOpen: '', menuSheet: false, ...(tab === 'settings' ? {
+    const visit = ['menu', 'fridge', 'recipes'].includes(tab) && !this.data.visitedTabs?.[tab]
+      ? { [`visitedTabs.${tab}`]: true } : {}
+    this.setData({ tab, ...visit, swipeOpen: '', menuSheet: false, ...(tab === 'settings' ? {
       settingsPanel: 'main', settingsTitle: settingsTitles.main, settingsField: ''
     } : {}) })
-    wx.pageScrollTo({ scrollTop: 0, duration: 0 })
-    if (tab === 'fridge' || tab === 'compare') this.refreshFridge()
+    const scrollTop = () => wx.pageScrollTo({ scrollTop: 0, duration: 0 })
+    if (typeof wx.nextTick === 'function') wx.nextTick(scrollTop)
+    else scrollTop()
+    if (tab === 'fridge' || tab === 'compare') {
+      if (this.data.fridgeStatus !== 'ready' || Date.now() - (this.fridgeSyncedAt || 0) >= 3500) {
+        this.refreshFridge()
+      }
+    }
     if (tab === 'compare') this.loadShoppingOffers()
     if (tab === 'settings') {
       this.fetchSavedMenus()
@@ -1058,17 +1067,15 @@ Page({
 
   captureWithCamera() {
     if (this.data.cameraDenied) return this.choosePhoto(['camera'])
-    this.captureImage(({ success, fail }) => wx.createCameraContext().takePhoto({
-      quality: this.localNamesOnly() ? 'low' : 'high',
+    return this.captureImage(({ success, fail }) => wx.createCameraContext().takePhoto({
+      quality: 'normal',
       success: ({ tempImagePath }) => success(tempImagePath),
       fail: () => fail('CAMERA_ERROR')
     }), { inlineCamera: true })
   },
 
   localNamesOnly() {
-    const d = this.data
-    const editing = d.editorTarget === 'fridge' ? d.editingFridgeName : d.editingDishId
-    return Boolean(d.deviceOnly && !editing && d.backendConfigured)
+    return false
   },
 
   chooseFromAlbum() {
@@ -1078,7 +1085,7 @@ Page({
   choosePhoto(sourceType) {
     if (this.data.editor) this.warmupCamera?.(this.data.editorTarget !== 'fridge')
     this.captureImage(callbacks => this.selectImage({
-      ...callbacks, original: !this.localNamesOnly(), sourceType: Array.isArray(sourceType) ? sourceType : ['album', 'camera']
+      ...callbacks, original: true, sourceType: Array.isArray(sourceType) ? sourceType : ['album', 'camera']
     }))
   },
 
@@ -1089,18 +1096,19 @@ Page({
     const started = Date.now()
     const preview = inlineCamera && this.data.cameraHint && this.frameWatch?.scope === this.fridgeScope
       ? this.frameWatch?.tracker?.current() : null
-    const nameOnly = this.localNamesOnly()
-    const previewOnce = nameOnly && !fridge && this.data.previewOnce
-    // For text-only modes the fresh, verified frame IS the capture. A
-    // persistent cover always takes a full photo and checks it separately.
     const watch = this.frameWatch
     const canFreeze = inlineCamera && this.active && watch?.scope === this.fridgeScope &&
       watch?.target === this.data.editorTarget && !this.data.editingDishId && !this.data.editingFridgeName
+    // Unified default "拍照识图抠图": freeze the exact live camera frame at shutter tap
+    // for instant (<50 ms) local recognition + cutout preview, then upgrade seamlessly
+    // via background cloud recognition & cutout without blocking on slow 12MP takePhoto().
     const snapshot = canFreeze && watch.tracker?.snapshot?.()
-    if (snapshot?.jpeg && nameOnly && (snapshot.reviewed || snapshot.match.table || snapshot.match.name === this.data.cameraHint)) {
-      return this.captureFrame(snapshot, started, previewOnce)
+    if (snapshot?.jpeg && (snapshot.reviewed || snapshot.match?.table || snapshot.match?.name === this.data.cameraHint || snapshot.match?.name)) {
+      return this.captureFrame(snapshot, started)
     }
-    const frame = canFreeze && nameOnly && !snapshot && watch.tracker?.capture?.()
+    const fresh = canFreeze && !snapshot && watch.tracker?.grabFresh?.(140)
+    const encoded = fresh?.encode?.()
+    const frame = encoded?.jpeg ? { jpeg: encoded.jpeg, sticker: encoded.sticker || '', at: fresh.at, view: fresh.view } : null
     const selection = this.captureSelection = { started, inlineCamera }
     if (inlineCamera && !frame) this.setData({ shutterPending: true, shutterHint: preview?.match.name || snapshot?.match?.name || '',
       shutterSticker: snapshot?.sticker || preview?.shot?.sticker || '' })
@@ -1122,16 +1130,16 @@ Page({
         if (!photo) return this.onCameraReady()
         this.releaseCapture({ nextPath: photo })
         const ready = Date.now()
-        this.captureDraft = { path: photo, preview, nameOnly, ready, started: inlineCamera ? selection.started : ready,
+        this.captureDraft = { path: photo, preview, nameOnly: false, ready, started: inlineCamera ? selection.started : ready,
           frame: !!frame, frameAt: frame?.at, sensor: frame?.view }
         this.setData({
           captureTime: this.captureDraft.started, framePhoto: !!frame, cloudPhoto: false,
-          localPhoto: nameOnly || !this.data.backendConfigured, hasOriginal: true, previewChecked: false, photoTiming: '', photoBreakdown: '',
+          localPhoto: !this.data.backendConfigured, hasOriginal: true, previewChecked: false, photoTiming: '', photoBreakdown: '',
+          ...(frame?.sticker ? { localSticker: frame.sticker } : {}),
           ...(fridge ? { fridgePhoto: photo, fridgePhotoRef: '', fridgeMessage: '' }
             : { photo, photoRef: '', editorMessage: '' })
         })
-        if (previewOnce) return this.previewCloudDish(null, true)
-        if (this.data.backendConfigured && !nameOnly) return this.processCapture(photo)
+        if (this.data.backendConfigured) return this.processCapture(photo)
         if (!this.data.editingFridgeName) return this.scanLocalPhoto(photo)
       },
       fail: error => {
@@ -1146,22 +1154,25 @@ Page({
     try { return select(callbacks) } catch (_) { callbacks.fail('无法打开相机或相册，请检查微信权限。') }
   },
 
-  captureFrame(snapshot, started, previewOnce) {
+  captureFrame(snapshot, started) {
     const fridge = this.data.editorTarget === 'fridge'
-    const raw = snapshot.match
+    const raw = snapshot.match || {}
     const match = raw.table ? null : { ...raw, kind: raw.kind || '食物' }
     if (match) delete match.mask
     const subject = fridge ? match : recipeSubject(match, true)
+    const cloudSync = Boolean(this.data.backendConfigured && !raw.table)
     this.releaseCapture()
     const draft = this.captureDraft = {
-      path: snapshot.jpeg, frame: true, precomputed: true, started, ready: Date.now(), nameOnly: true, frameAt: snapshot.at,
-      remember: snapshot.remember, dishMatch: fridge ? null : subject, table: !!raw.table
+      path: snapshot.jpeg, frame: true, precomputed: true, started, ready: Date.now(), nameOnly: false, frameAt: snapshot.at,
+      remember: snapshot.remember, dishMatch: fridge ? null : subject, table: !!raw.table,
+      precomputedSource: raw.source || ''
     }
+    const localTiming = '本机快识 · ' + photoDuration(started)
     const patch = {
       localPhoto: true, hasOriginal: true, previewChecked: false, photoBreakdown: '',
       captureTime: started, cloudPhoto: false, localSticker: snapshot.sticker || '', subject, framePhoto: true, tablePhoto: !!raw.table,
       photoTiming: raw.table ? '拍到了多道菜，点照片里想识别的那一道' :
-        '本机取景识别，请核对' + (previewOnce ? ' · 云端核对中…' : ''),
+        cloudSync ? localTiming + '，云端同步抠图和核对中…' : localTiming + '，请核对',
       ...(fridge ? { fridgePhoto: snapshot.jpeg, fridgePhotoRef: '', fridgeMessage: '', fridgeCandidates: candidates([subject]) }
         : { photo: snapshot.jpeg, photoRef: '', editorMessage: '', dishPicks: subject ? this.suggestedIngredients(subject) : [] })
     }
@@ -1169,7 +1180,7 @@ Page({
       if (subject) this.markFirstResult(draft)
       else this.showPhotoTimes(draft)
     })
-    if (previewOnce && !raw.table) return this.previewCloudDish()
+    if (cloudSync) return this.processCapture(snapshot.jpeg, { precomputedLocal: true })
   },
 
   selectImage({ success, fail, sourceType = ['album', 'camera'], original = false }) {

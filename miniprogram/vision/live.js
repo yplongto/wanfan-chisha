@@ -1,5 +1,4 @@
-// Never retain the native buffer. Keep a single reduced scene in memory
-// while the camera is active. A full still must independently match it.
+// Copy reduced scene without retaining native buffer; encode only on shutter tap.
 const matte = require('../utils/frame-matte')
 const { appearance } = require('../utils/meal-scene')
 const { recall } = require('./recipe-memory')
@@ -7,6 +6,25 @@ const grocery = require('./grocery')
 const quick = require('./quick')
 const SIZE = 160
 const STALE_MS = 420
+const SAMPLE_MS = 55
+const STABLE_SAMPLE_MS = 95
+const INFER_MS = 120
+const STEADY_RECHECK_MS = 340
+
+function quickSig(f) {
+  const { width: w, height: h, data: d } = f || {}
+  if (!Number.isInteger(w) || !Number.isInteger(h) || Math.min(w, h) < 64 || !d || d.byteLength !== w * h * 4) return null
+  const src = ArrayBuffer.isView(d) ? new Uint8Array(d.buffer, d.byteOffset, d.byteLength) : new Uint8Array(d)
+  const c = new Uint8Array(768)
+  for (let y = 0, n = 0; y < 16; y++) {
+    const r = Math.floor((y + .5) * h / 16) * w
+    for (let x = 0; x < 16; x++) {
+      const i = (r + Math.floor((x + .5) * w / 16)) * 4
+      c[n++] = src[i]; c[n++] = src[i + 1]; c[n++] = src[i + 2]
+    }
+  }
+  return c
+}
 
 function overview(frame) {
   const { width, height, data } = frame || {}
@@ -67,100 +85,85 @@ function same(a, b) {
 }
 
 function tracking(scope, update, dish = false, predict, recipes, maskFor, classify) {
-  let recent, prepared, preparing, previous, stable, prepareAfter = 0, busy = false, stopped = false, next = 0, epoch = 0, expiry
-  function render(view, match, at) {
-    const jpeg = matte.original(view)
+  let recent, previous, stable, busy = false, stopped = false
+  let nextSample = 0, nextInfer = 0, epoch = 0, expiry
+
+  const frameLimit = dish ? 448 : 640
+
+  function encodeFresh(view, match) {
+    const jpeg = matte.original(view, frameLimit)
     if (!jpeg) return null
-    let mask = match.mask
-    if (dish && !match.table && !mask && maskFor) {
+    let mask = match?.mask
+    if (dish && match && !match.table && !mask && maskFor) {
       try { mask = maskFor(view) } catch (_) { /* optional */ }
     }
-    const sticker = match.table ? '' : matte.preview(view, mask)
-    return { at, jpeg, sticker }
+    const sticker = match?.table ? '' : matte.preview(view, mask)
+    return { jpeg, sticker }
   }
-  // If the strict live-title model declined, run the ordinary photo
-  // pipeline while the same subject remains still. These suggestions
-  // stay private until the shutter and never bypass the object checks.
-  async function prepare(copy, sample, at) {
-    const token = preparing = {}
-    prepareAfter = at + 80
-    const cancelled = () => stopped || preparing !== token || !recent || !same(sample, recent.sample)
-    const jpeg = matte.original(copy)
-    if (!jpeg) { preparing = null; return }
-    try {
-      let remember, draw
-      const result = await classify(jpeg, { dish, sensor: copy, scope, recipes, cancelled,
-        onFeatures: fn => { remember = fn }, onSticker: fn => { draw = fn } })
-      if (cancelled() || Date.now() - at > 240 || !result?.name || result.kind !== '食物') return
-      const sticker = draw?.() || ''
-      if (!cancelled()) prepared = { jpeg, sticker, match: result, sample, at, remember, reviewed: true }
-    } finally {
-      if (preparing === token) preparing = null
-    }
-  }
+
   function reset() {
     clearTimeout(expiry)
     epoch++
-    preparing = prepared = previous = null
+    previous = null
     if (stable) update('')
     stable = null
   }
+
   function touch(now) {
     stable.at = now
     clearTimeout(expiry)
     expiry = setTimeout(reset, STALE_MS)
   }
+
   async function inspect(frame) {
     const now = Date.now()
     if (stopped) return
-    // A missed recognition may still use the current frame as a text-only
-    // photo. Never reuse its predecessor across movement or a long gap.
-    // Stop offering a previous label as soon as the subject moves, even
-    // during the inference throttle. Stable frames only need a signature.
-    const throttled = now < next
+    const qSig = quickSig(frame)
+    if (!qSig) { recent = null; return reset() }
+    if (stable && now < nextSample && now - stable.at < STABLE_SAMPLE_MS && same(stable.qSig, qSig)) return
     const pixels = overview(frame)
     if (!pixels) { recent = null; return reset() }
     const sample = signature(pixels)
-    if (stable && now - stable.at <= STALE_MS && same(stable.sample, sample)) {
-      if (now - stable.renderedAt > 180) {
-        stable.renderedAt = now
-        const view = matte.sample(frame)
-        if (view) stable.shot = render(view, stable.match, now)
-      }
+    const steady = stable && now - stable.at <= STALE_MS && same(stable.sample, sample)
+    const follows = recent && now - recent.at <= 450 && same(recent.sample, sample)
+    if (!recent || now >= nextSample || !follows || (steady && now - recent.at >= STABLE_SAMPLE_MS)) {
+      nextSample = now + (steady ? STABLE_SAMPLE_MS : SAMPLE_MS)
+      const copy = matte.sample(frame, frameLimit)
+      recent = copy ? { view: copy, sample, at: now, follows: !!follows } : null
+    }
+
+    if (steady) {
+      stable.qSig = qSig
       touch(now)
       return
     }
-    if (stable || (previous && (!same(previous.sample, sample) || now - previous.at > STALE_MS))) reset()
-    const follows = recent && now - recent.at <= 150 && same(recent.sample, sample)
-    const copy = matte.sample(frame)
-    recent = copy ? { view: copy, sample, at: now, follows: !!follows } : null
-    if (!follows) { preparing = prepared = null; prepareAfter = 0 }
-    if (prepared && now - prepared.at > 210) prepared = null
-    if (!busy && throttled && follows && now >= prepareAfter && !previous && classify && !prepared && !preparing) {
-      return prepare(copy, sample, now)
+    if (stable || (previous && (!same(previous.sample, sample) || now - previous.at > STALE_MS))) {
+      reset()
     }
-    if (busy || throttled || preparing || prepared) return
-    next = now + 120
+    if (busy || now < nextInfer) return
+
+    nextInfer = now + INFER_MS
     const ticket = epoch
     if (!previous) previous = { sample, at: now }
     let remember
-    const view = previous.checked ? copy : null
     busy = true
     try {
       const cancelled = () => stopped || ticket !== epoch
       const learn = fn => { remember = fn }
-      const match = dish ? recall(pixels, { scope, recipes, onFeatures: learn }) ||
-        quick.match(pixels, true) || await predict?.(frame, cancelled, previous?.name, pixels)
+      const match = dish
+        ? recall(pixels, { scope, recipes, onFeatures: learn }) ||
+          quick.match(pixels, true) || await predict?.(frame, cancelled, previous?.name, pixels)
         : await grocery.recognize(pixels, scope, learn, cancelled) || appearance(pixels, false)
       if (stopped || ticket !== epoch) return
-      const confident = match?.table || match?.source === 'vegetable' || (dish && match?.stable) || match?.source === 'dish' || (match?.score >= .74 && match?.margin >= .09)
+      const confident = match?.table || match?.source === 'vegetable' ||
+        (dish && match?.stable) || match?.source === 'dish' ||
+        (match?.score >= .74 && match?.margin >= .09)
       if ((!match?.name && !match?.table) || !confident || Date.now() - now > (dish ? 360 : 180)) {
-        next = now + 320
+        nextInfer = now + STEADY_RECHECK_MS
         return reset()
       }
       if (previous.checked && previous.name === match.name && previous.source === match.source && same(previous.sample, sample)) {
-        stable = { match, sample, remember, started: previous.at, renderedAt: now, shot: view && render(view, match, now) }
-        recent = null
+        stable = { match, sample, qSig, remember, started: previous.at, at: now }
         touch(now)
         update(match.name || '')
       }
@@ -169,20 +172,37 @@ function tracking(scope, update, dish = false, predict, recipes, maskFor, classi
       busy = false
     }
   }
+
   return {
     frame(frame) { return inspect(frame).catch(reset) },
-    // Only the final two frames need agree on the picture for an
-    // unclassified snapshot. It never supplies a name or a saved cover.
+    grabFresh(maxAgeMs = 140) {
+      const now = Date.now()
+      if (stopped || !recent?.view || !recent.follows || now - recent.at > maxAgeMs) return null
+      const m = stable && now - stable.at <= STALE_MS && same(stable.sample, recent.sample) ? stable : null
+      return { view: recent.view, sample: recent.sample, at: recent.at, follows: recent.follows,
+        match: m?.match || null, remember: m?.remember || null, encode: () => encodeFresh(recent.view, m?.match || null) }
+    },
     capture() {
       if (stopped || !recent?.follows || Date.now() - recent.at > 100) return null
-      const jpeg = matte.original(recent.view)
-      return jpeg ? { jpeg, at: recent.at, view: recent.view } : null
+      const jpeg = matte.original(recent.view, frameLimit)
+      return jpeg ? { jpeg, at: recent.at, view: recent.view, sample: recent.sample } : null
     },
     snapshot() {
-      if (!stopped && prepared && recent?.follows && Date.now() - prepared.at <= 240 &&
-          Date.now() - recent.at <= 100 && same(prepared.sample, recent.sample)) return prepared
-      if (!stable?.shot || stopped || Date.now() - stable.at > 115 || Date.now() - stable.shot.at > 240) return null
-      return { ...stable.shot, confirmedAt: stable.at, match: stable.match, remember: stable.remember }
+      const now = Date.now()
+      if (stopped || !stable || !recent?.view || now - stable.at > 115 || now - recent.at > 115) return null
+      if (!same(stable.sample, recent.sample)) return null
+      const rendered = encodeFresh(recent.view, stable.match)
+      if (!rendered?.jpeg) return null
+      return {
+        at: recent.at,
+        confirmedAt: stable.at,
+        jpeg: rendered.jpeg,
+        sticker: rendered.sticker,
+        view: recent.view,
+        sample: recent.sample,
+        match: stable.match,
+        remember: stable.remember
+      }
     },
     current() { return stable && !stopped && Date.now() - stable.at <= STALE_MS ? stable : null },
     stop() { stopped = true; recent = null; reset() }
@@ -195,4 +215,4 @@ function reuse(preview, pixels, onFeatures) {
   return preview.match
 }
 
-module.exports = { tracking, reuse, overview }
+module.exports = { tracking, reuse, overview, signature, same }

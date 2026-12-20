@@ -16,7 +16,7 @@
 小葱拌豆腐	cold white tofu cubes scattered with finely chopped bright green scallions	豆腐 小葱
 皮蛋豆腐	chilled silken tofu topped with dark translucent century egg wedges and soy dressing	皮蛋 豆腐
 白菜炖豆腐	large white tofu blocks nestled among soft crinkled napa cabbage leaves in a deep pot of pale broth	白菜 豆腐
-酸辣土豆丝	a mound of pale yellow julienned potato strips stir-fried with dried red chilies	土豆
+酸辣土豆丝	a mound of pale yellow julienned potato strips stir-fried with dried red chilies|Chinese stir-fried shredded potato strips with thin sliced green or red chili peppers on a ceramic plate	土豆
 炒土豆片	thin round potato slices stir-fried until golden with lightly browned edges	土豆
 清炒西兰花	bright green stir-fried broccoli florets with glossy branching stems	西兰花
 干锅花菜	dry pot cauliflower with charred white florets and dried red chilies in a shallow metal pan	花菜
@@ -34,7 +34,7 @@
 凉拌木耳	glossy ruffled black wood ear mushrooms tossed with garlic and red chili rings	木耳
 凉拌藕片	chilled thin lotus root rounds with wheel-like holes tossed in red chili oil, minced garlic and cilantro	莲藕
 虎皮青椒	whole blistered pan fried green chili peppers	青椒
-蔬菜沙拉	a bowl of fresh mixed green vegetable salad with crisp lettuce leaves, cherry tomatoes and sliced cucumber|Caesar salad with crisp romaine lettuce leaves, toasted croutons, shaved parmesan cheese and creamy dressing|Greek vegetable salad with chunky cucumber, ripe red tomatoes, red onion, black olives and white feta cheese|a fresh garden salad of leafy greens, colorful chopped vegetables and vinaigrette dressing
+蔬菜沙拉	a bowl of fresh mixed green vegetable salad with crisp lettuce leaves, cherry tomatoes and sliced cucumber|Caesar salad with crisp romaine lettuce leaves, toasted croutons, shaved parmesan cheese and creamy dressing|Greek vegetable salad with chunky cucumber, ripe red tomatoes, red onion, black olives and white feta cheese|a fresh garden salad of leafy greens, colorful chopped vegetables and vinaigrette dressing|a ceramic plate of fresh mixed green and purple lettuce leaves with shredded carrot strips
 水果拼盘	a platter of colorful sliced fresh fruit arranged in overlapping rows
 红烧肉	Chinese red braised pork belly cubes with fat layers in soy sauce|glossy pork belly chunks braised with long wrinkled strips of dried bamboo shoots	五花肉
 回锅肉	Sichuan twice cooked pork belly slices with green leeks	五花肉
@@ -183,7 +183,7 @@
 彩椒炒肉	thin browned meat strips stir-fried with glossy red, yellow and green bell pepper pieces	彩椒
 南瓜馒头	bright yellow steamed buns shaped like miniature ribbed pumpkins with tiny stems on top	南瓜
 青菜丸子汤	pale meatballs nestled among whole bright green baby bok choy stalks in clear soup	青菜
-丸子汤	round pale pork meatballs floating in clear broth flecked with chopped scallions|large smooth white fish balls in clear scallion broth with one split to show dark minced pork filling	肉末
+丸子汤	round pale pork meatballs floating in clear broth flecked with chopped scallions|large smooth white fish balls in clear scallion broth with one split to show dark minced pork filling|a simmering clay pot or casserole of hearty meatballs and vegetables in savory broth	肉末
 京酱肉丝	Beijing shredded pork in sweet brown bean sauce with shredded scallions and tofu skin	猪肉
 佛跳墙	Fujian seafood stew with whole abalone and dark sea cucumber in rich golden broth in a lidded ceramic jar
 农家小炒肉	Hunan stir fried pork belly slices with green and red chili peppers	五花肉 青椒
@@ -207,7 +207,7 @@
 海带汤	broad dark green kelp ribbons floating in clear light broth	海带
 清炒菠菜	glossy wilted spinach with dark crinkled leaves and slender green stems	菠菜
 炒苦瓜	thin stir-fried bitter melon crescents with ridged bright green edges	苦瓜
-炒青菜	glossy stir-fried bok choy with thick pale stems and dark green leaves	青菜
+炒青菜	glossy stir-fried bok choy with thick pale stems and dark green leaves|stir-fried leafy green vegetables glistening with minced garlic and light oil on a ceramic plate	青菜
 炒鱿鱼	Chinese stir fried squid rings and tentacles with peppers	鱿鱼
 炸鸡腿	crispy golden deep fried chicken drumsticks	鸡腿
 煎豆腐	golden pan fried rectangular tofu slices on a plate|flat rectangular tofu slabs in a golden egg crust with shallow savory gravy	豆腐
@@ -410,6 +410,24 @@
 芋圆	a Taiwanese dessert bowl of glossy purple and orange taro balls with red beans and dark grass jelly	芋头 红薯 木薯淀粉 红豆 仙草冻
 椰汁西米露	tiny translucent sago pearls suspended in milky white coconut dessert soup	西米 椰奶 白糖
 红豆沙	thick deep red sweet bean soup with softened red beans and a grainy purplish surface	红豆 冰糖
+烤肉	Japanese yakiniku or Korean BBQ marinated beef and pork slices grilling over a metal wire mesh grill|barbecue sliced beef pieces sizzling on a round tabletop charcoal or electric grill grate|marinated grilled meat slices cooked on a wire grill rack at a barbecue restaurant	牛肉 五花肉
+番茄牛肉丸汤	a clay pot or hot pot of red tomato broth simmered with round beef meatballs, leafy greens and mushrooms|simmering tomato soup casserole filled with tender beef meatballs and sliced vegetables	番茄 牛肉丸
+番茄肥牛	thin curled sliced beef simmered with red tomato wedges and enoki mushrooms in orange-red tomato broth	番茄 肥牛 金针菇
+铁板牛肉	sizzling sliced beef with black pepper sauce and caramelized onions on a hot black iron plate	牛肉 洋葱
+铁板豆腐	golden seared rectangular tofu squares coated in savory sauce and chopped scallions on a sizzling iron platter	豆腐 小葱
+烤鸡翅	char-grilled golden chicken wings brushed with cumin, chili flakes and toasted sesame seeds	鸡翅
+干锅虾	crispy spicy stir-fried prawns with lotus root slices, potato strips and dried chilies in a shallow metal dry-pot wok	虾 莲藕 土豆
+干锅土豆片	golden crispy pan-fried potato slices with seared pork belly and dried red chilies in a shallow metal dry-pot wok	土豆 五花肉
+干锅包菜	charred torn green cabbage leaves stir-fried with pork belly slices and dried red chilies in a metal dry-pot pan	包菜 五花肉
+蒜蓉粉丝娃娃菜	steamed pale yellow baby napa cabbage wedges layered over clear glass noodles topped with golden minced garlic	娃娃菜 粉丝 大蒜
+红烧排骨	Chinese red-braised pork rib chunks coated in glossy mahogany soy glaze topped with scallions	排骨
+排骨汤	clear savory Chinese pork rib soup with chunky ribs, radish or mushrooms in a deep bowl	排骨 白萝卜
+清炒生菜	stir-fried bright green crisp lettuce leaves glistening with light oil on a white plate	生菜
+清炒油麦菜	stir-fried long green Chinese lettuce leaves glistening with light oil on a ceramic plate	油麦菜
+蛋黄鸡翅	crispy golden fried chicken wings coated in sandy yellow salted egg yolk crumbs	鸡翅 咸蛋黄
+烤肠	glossy reddish-brown grilled Chinese sausages with diagonal score marks and crisp charred edges	香肠
+炸鸡块	bite-sized crispy golden breaded fried chicken nuggets piled on a plate	鸡肉
+日式猪排	golden panko-breaded crispy Japanese tonkatsu pork cutlet sliced into strips beside shredded cabbage	猪排 包菜
 [宠物]
 猫	domestic cat
 狗	pet dog

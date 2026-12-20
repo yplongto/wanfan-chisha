@@ -25,7 +25,7 @@
     <view class="fridge-card-list">
       <view class="fridge-item-card {{item.photo ? 'fridge-item-full' : 'fridge-item-compact'}}" wx:for="{{fridgeItems}}" wx:key="name" bindtap="editFridgeItem" data-name="{{item.name}}">
         <block wx:if="{{item.photo}}">
-          <image class="dish-photo" mode="aspectFit" src="{{item.photo}}" />
+          <image class="dish-photo" lazy-load="{{true}}" mode="aspectFit" src="{{item.photo}}" />
           <view class="dish-copy">
             <view class="fridge-item-head">
               <text class="dish-title">{{item.name}}{{item.quantity ? ' ' + item.quantity : ''}}</text>
@@ -36,7 +36,7 @@
         </block>
         <block wx:else>
           <view class="fridge-art-top">
-            <image class="fridge-art-img" mode="aspectFit" src="{{item.art}}" />
+            <image class="fridge-art-img" lazy-load="{{true}}" mode="aspectFit" src="{{item.art}}" />
             <button class="fridge-used-mini" catchtap="removeFridgeItem" data-name="{{item.name}}" aria-label="{{item.name + '用完'}}" disabled="{{fridgeBusy || roomOffline || fridgeStatus !== 'ready' || (room && !room.canEdit)}}">用完</button>
           </view>
           <view class="dish-copy fridge-art-copy">

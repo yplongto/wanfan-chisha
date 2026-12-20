@@ -3,7 +3,7 @@
 function sample(frame, limit = 384) {
   const { width: w, height: h, data } = frame || {}
   const side = Math.max(w, h)
-  if (!Number.isInteger(limit) || limit < 64 || limit > 384 || !Number.isInteger(w) || !Number.isInteger(h) || Math.min(w, h) < Math.max(64, side * .4) ||
+  if (!Number.isInteger(limit) || limit < 64 || limit > 640 || !Number.isInteger(w) || !Number.isInteger(h) || Math.min(w, h) < Math.max(64, side * .4) ||
       side > 8192 || data?.byteLength !== w * h * 4 || (!ArrayBuffer.isView(data) && !(data instanceof ArrayBuffer))) return null
   const src = ArrayBuffer.isView(data) ? new Uint8Array(data.buffer, data.byteOffset, data.byteLength)
     : new Uint8Array(data)
@@ -24,7 +24,7 @@ function sample(frame, limit = 384) {
   return { width, height, data: pixels }
 }
 
-function encode({ width, height, data }, png) {
+function encode({ width, height, data }, png, highDetail = false) {
   const canvas = wx.createOffscreenCanvas({ type: '2d', width, height })
   const ctx = canvas.getContext('2d')
   const image = ctx.createImageData ? ctx.createImageData(width, height) : ctx.getImageData(0, 0, width, height)
@@ -34,17 +34,26 @@ function encode({ width, height, data }, png) {
     const url = canvas.toDataURL('image/png')
     return url?.startsWith('data:image/png;base64,iVBORw0KGgo') && url.length <= 192000 ? url : ''
   }
-  for (const quality of [.82, .64]) {
+  const qualities = highDetail ? [.88, .78, .64] : [.82, .64]
+  const maxChars = highDetail ? 160000 : 76023
+  for (const quality of qualities) {
     const url = canvas.toDataURL('image/jpeg', quality)
-    if (url?.startsWith('data:image/jpeg;base64,/9j/') && url.length <= 76023) return url
+    if (url?.startsWith('data:image/jpeg;base64,/9j/') && url.length <= maxChars) return url
   }
   return ''
 }
 
-function original(frame) {
+function original(frame, limit = 384) {
   try {
-    const view = sample(frame)
-    return view ? encode(view, false) : ''
+    const view = sample(frame, limit)
+    if (!view) return ''
+    const url = encode(view, false, limit > 448)
+    if (url) return url
+    if (limit > 384) {
+      const compact = sample(view, 384)
+      return compact ? encode(compact, false, false) : ''
+    }
+    return ''
   } catch (_) { return '' }
 }
 

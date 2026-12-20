@@ -529,6 +529,7 @@ def test_combined_upload_reads_original_once_and_classifies_in_memory(monkeypatc
     monkeypatch.setattr(rapidocr_onnxruntime, "RapidOCR", OCR)
     monkeypatch.setattr(photo_vision, "_find_model", Path)
     # Exercise the full model when the fast segmenters decline a scene.
+    monkeypatch.setattr(photo_vision.dish_fast, "predict", lambda _: None)
     monkeypatch.setattr(photo_vision, "fast_matte", lambda _: None)
     monkeypatch.setattr(photo_vision, "closeup_mask", lambda *a, **kw: None)
     monkeypatch.setattr(photo_vision, "_model_mask", mask)
@@ -536,7 +537,7 @@ def test_combined_upload_reads_original_once_and_classifies_in_memory(monkeypatc
     saved = upload_collab_media(str(tmp_path / "media.sqlite"), "owner", payload, analyze_mode="fridge")
     expected = ["decode", ("ocr", (960, 600)), ("cutout", (960, 600))]
     if not package:
-        expected.append(("mobileclip", (512, 512), True, (255, 255, 255)))
+        expected.append(("mobileclip", (960, 600), True, (255, 255, 255)))
     assert events == expected
     assert saved["cutout"] and saved["mime"] == "image/png" and saved["data_base64"]
     assert saved["engine"] == ("ocr" if package else "mobileclip")

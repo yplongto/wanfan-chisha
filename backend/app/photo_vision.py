@@ -54,7 +54,7 @@ _VISUAL_PRIOR_PENALTY = {
     **dict.fromkeys(("汤圆", "茶叶", "淀粉", "榨菜", "火锅底料", "红豆", "黄豆", "板栗", "红枣", "芋头"), 0.045),
 }
 _CLOSE_INGREDIENTS = {
-    "西红柿": "番茄", "圣女果": "番茄", "油菜": "青菜", "生菜": "青菜",
+    "西红柿": "番茄", "圣女果": "番茄", "油菜": "青菜",
     "卷心菜": "包菜", "甘蓝": "包菜", "彩椒": "青椒", "甜椒": "青椒",
     "五花肉": "猪肉", "牛腩": "牛肉", "肥牛": "牛肉", "鸡翅": "鸡肉",
     "蘑菇": "口蘑", "马铃薯": "土豆", "芝士": "奶酪",
@@ -302,6 +302,8 @@ def _run_model(path: Path, inputs: Iterable[np.ndarray], *,
                 trimmed = True
             if _release_u2net_session():
                 trimmed = True
+            if not detailed and dish_fast.release():
+                trimmed = True
         if mobileclip and (not keep_clip or path != _MOBILECLIP_PATH) and _MOBILECLIP_SESSION is not None:
             _MOBILECLIP_SESSION = _MOBILECLIP_PATH = None
             trimmed = True
@@ -488,9 +490,10 @@ def _cutout_png(image: Image.Image, *, allow_fast: bool = False, familiar: bool 
     alpha = image.getchannel("A") if image.mode == "RGBA" else None
     if alpha is None or alpha.getextrema() == (255, 255):
         alpha = None
-        if plated and allow_fast and fast_pred is not None:
+        if allow_fast and fast_pred is not None:
             try:
-                mask = dish_fast.mask_from_prediction(rgb, fast_pred)
+                mask = (dish_fast.mask_from_prediction(rgb, fast_pred) if plated
+                        else dish_fast.ingredient_mask_from_prediction(rgb, fast_pred))
                 if mask is not None:
                     return _encode_fast_cutout(rgb, mask)
             except Exception as error:
@@ -569,10 +572,32 @@ def _compact_cutout(canvas: Image.Image, cutout: bool, *, fast: bool = False) ->
     return _png_bytes(indexed, compress_level=1 if fast else 3), cutout, canvas
 
 
+_PANTRY_BIAS_BETA = 0.55
+
+
+@lru_cache(maxsize=1)
+def _ingredient_embeddings_full() -> tuple[list[str], list[str], np.ndarray, np.ndarray | None]:
+    with np.load(_EMBEDDINGS_PATH, allow_pickle=False) as data:
+        names = data["names"].tolist()
+        units = data["units"].tolist()
+        emb = data["embeddings"].astype(np.float32)
+        bias = data["text_bias"].astype(np.float32) if "text_bias" in data else None
+        if bias is not None and (bias.shape != (len(names),) or not np.isfinite(bias).all()):
+            bias = None
+        shift = None
+        if bias is not None:
+            food_mask = np.array([n not in _HOUSEHOLD_PRODUCTS for n in names], dtype=bool)
+            if food_mask.any():
+                med = float(np.median(bias[food_mask]))
+                shift = np.zeros(len(names), dtype=np.float32)
+                shift[food_mask] = _PANTRY_BIAS_BETA * (bias[food_mask] - med)
+        return names, units, emb, shift
+
+
 @lru_cache(maxsize=1)
 def _ingredient_embeddings() -> tuple[list[str], list[str], np.ndarray]:
-    with np.load(_EMBEDDINGS_PATH, allow_pickle=False) as data:
-        return data["names"].tolist(), data["units"].tolist(), data["embeddings"].astype(np.float32)
+    names, units, emb, _ = _ingredient_embeddings_full()
+    return names, units, emb
 
 
 @lru_cache(maxsize=1)
@@ -939,6 +964,9 @@ def _visual_features(rgb: Image.Image, path: Path, *, single_subject: bool, reci
 def _pantry_scores(normalized: np.ndarray) -> np.ndarray:
     names, _, embeddings = _ingredient_embeddings()
     scores = np.einsum("ij,kj->ik", normalized, embeddings)
+    real_names, _, _, shift = _ingredient_embeddings_full()
+    if shift is not None and names == real_names and len(shift) == len(names):
+        scores = scores - shift
     scores -= np.array([_VISUAL_PRIOR_PENALTY.get(name, 0.0) for name in names], dtype=np.float32)
     return scores
 
@@ -955,7 +983,8 @@ def _rank_ingredients(normalized: np.ndarray, *, single_subject: bool, allow_exa
         if match:
             return [match]
     scores = _pantry_scores(normalized)
-    full, peaks = scores[0], scores[1:].max(axis=0)
+    full = scores[0]
+    peaks = scores[1:].max(axis=0) if len(scores) > 1 else full
     if single_subject:
         best_scores = np.maximum(full, peaks)
         first, second = np.argsort(-best_scores, kind="stable")[:2]
@@ -1394,6 +1423,45 @@ def preview_recipe(image_bytes: bytes) -> dict:
         return _dish_suggestion(image, "") or _recipe_analysis(image, "", preview=True)
 
 
+def _fast_fridge_analysis(fast_pred, text: str) -> dict | None:
+    """Fast-path produce/pantry recognition using CloudFoodNet's 512-d CLIP embedding (~0.2ms).
+
+    Only short-circuits MobileCLIP2 when top-1 similarity and margin are unambiguous and
+    not challenged by non-food/pet subjects. Returns None to escalate ambiguous items.
+    """
+    if fast_pred is None or getattr(fast_pred, "clip_emb", None) is None:
+        return None
+    try:
+        vec = fast_pred.clip_emb[None].astype(np.float32)
+        names, units, _ = _ingredient_embeddings()
+        if (gmatch := _grocery_match(vec, min_score=0.78, min_margin=0.06)) is not None:
+            typed = _text_ingredients(text, mode="fridge") if text else []
+            return {"ingredients": _merge_ingredients([*typed, gmatch], mode="fridge"), "engine": "mobileclip"}
+        scores = _pantry_scores(vec)[0]
+        order = np.argsort(-scores, kind="stable")
+        if len(order) < 2:
+            return None
+        first, second = int(order[0]), int(order[1])
+        s1, s2 = float(scores[first]), float(scores[second])
+        gap = s1 - s2
+        if not ((s1 >= 0.255 and gap >= 0.024) or (s1 >= 0.285 and gap >= 0.015)):
+            return None
+        # Guard against non-food/pet photos slipping into pantry food guesses
+        if names[first] not in _HOUSEHOLD_PRODUCTS:
+            ov = recipe_subject._open_vocab_summary(fast_pred.clip_emb, set(fast_pred.names))
+            if ov["top_group"] in ("宠物", "生活用品") and ov["top_sim"] >= s1 + 0.010:
+                return None
+        typed = _text_ingredients(text, mode="fridge") if text else []
+        predicted: list[PhotoIngredient] = [
+            {"name": names[first], "amount": None, "unit": units[first], "confidence": round(s1, 3)}
+        ]
+        if s2 >= 0.22 and gap <= 0.032:
+            predicted.append({"name": names[second], "amount": None, "unit": units[second], "confidence": round(s2, 3)})
+        return {"ingredients": _merge_ingredients([*typed, *predicted], mode="fridge"), "engine": "mobileclip"}
+    except Exception:
+        return None
+
+
 def cutout_and_analyze_photo(image_bytes: bytes, *, mode: str, text: str = "") -> tuple[bytes, bool, dict]:
     with _MODEL_LOCK:
         image = _read_image(image_bytes)
@@ -1412,18 +1480,32 @@ def cutout_and_analyze_photo(image_bytes: bytes, *, mode: str, text: str = "") -
                                           plated=plated, fast_pred=fast_holder[0] if fast_holder else None)
             return png, cutout, analysis
         match, recognized = _fridge_evidence(image)
+        # Preserve original RGB before _cutout_png mutates alpha: leafy produce and
+        # unpackaged items classify far more accurately with natural context intact.
+        orig_rgb = _on_white(image).copy() if not match and not recognized else None
+        fast_pred = None
+        if orig_rgb is not None and min(orig_rgb.size) >= 64 and _has_detail(orig_rgb):
+            try:
+                if _MALLOC_TRIM is not None and _release_package_reader():
+                    gc.collect(0)
+                    _MALLOC_TRIM(ctypes.c_size_t(0))
+                fast_pred = dish_fast.predict(orig_rgb)
+            except Exception as error:
+                _LOG.warning("Fast fridge backbone unavailable (%s)", type(error).__name__)
         # A sticker may be more salient than the peppers underneath.
         # Cross-check ambiguous OCR against the whole photo, before masking.
         original = None
         if len(recognized) == 1 and recognized[0]["name"] == "小米":
             original = ImageOps.pad(_on_white(image), (512, 512), color="white")
-        png, cutout, canvas = _cutout_png(image, allow_fast=True, familiar=bool(match))
+        png, cutout, canvas = _cutout_png(image, allow_fast=True, familiar=bool(match), fast_pred=fast_pred)
         del image
         try:
             if match and not recognized:
                 analysis = _matched_analysis(match, text)
+            elif not recognized and (fast_analysis := _fast_fridge_analysis(fast_pred, text)) is not None:
+                analysis = fast_analysis
             else:
-                analysis = _local_analysis(original or canvas, recognized, mode=mode, text=text, single_subject=True)
+                analysis = _local_analysis(original or orig_rgb or canvas, recognized, mode=mode, text=text, single_subject=True)
         except Exception as error:
             _LOG.warning("Cutout analysis failed (%s)", type(error).__name__)
             analysis = {}

@@ -7,7 +7,7 @@ import hashlib
 import io
 import subprocess
 from pathlib import Path
-from zipfile import ZipFile
+from zipfile import ZipFile, ZipInfo
 
 ROOT = Path(__file__).resolve().parents[1]
 DOCKERFILE = "deploy/Dockerfile"
@@ -36,6 +36,12 @@ def package(destination: Path) -> None:
                     mode = 0o100755 if ((info.external_attr >> 16) & 0o111) else 0o100644
                     info.external_attr = mode << 16
                 output.writestr(info, data)
+            # Also mirror guarded Dockerfile at archive root so CloudRun zip uploads
+            # default to root build context instead of auto-filling buildDir=backend.
+            root_df = ZipInfo("Dockerfile")
+            root_df.create_system = 3
+            root_df.external_attr = 0o100644 << 16
+            output.writestr(root_df, dockerfile)
         backup_key = hashlib.sha256(b"collab-state/wanfan_chisha.db.gz:" + src.comment).hexdigest()
         print("Commit:", src.comment.decode())
         print("Snapshot copy for default storage path: collab-state/backups/" + backup_key + ".db.gz")

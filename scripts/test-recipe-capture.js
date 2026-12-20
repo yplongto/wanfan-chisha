@@ -168,33 +168,20 @@ test('non-food, invalid subjects and weak visual guesses cannot seed the recipe'
   assert.equal(analyze.mock.callCount(), 0)
 })
 
-test('one-shot preview sends only a small JPEG on tap and preserves local text-only saving', async t => {
-  const { p, capture, upload, analyze } = setup(t, null, {})
-  p.data.deviceOnly = true
-  p.data.draft.notes = '不要上传备注'
-  const preview = t.mock.method(api, 'previewRecipe', async () => ({ subject: dish }))
-  wx.createOffscreenCanvas = () => ({
-    createImage: () => ({ width: 1200, height: 600, set src(_) { this.onload() } }),
-    getContext: () => ({ drawImage() {} }),
-    toDataURL(type) {
-      assert.deepEqual([type, this.width, this.height], ['image/jpeg', 384, 192])
-      return 'data:image/jpeg;base64,/9j/AAAA'
-    }
-  })
+test('cloud food prediction always upgrades a local semantic guess while preserving the local guess as an alternative', async t => {
+  const { p, capture } = setup(t,
+    { name: '羊肉串', kind: '食物', source: 'semantic', tentative: false, items: ['羊肉'] },
+    { engine: 'dish', subject: { name: '蔬菜沙拉', kind: '食物', source: 'semantic', tentative: false, alternatives: ['凉拌菜'], items: [] } }
+  )
   await capture()
-  assert.equal(preview.mock.callCount(), 0)
-  await p.previewCloudDish()
-  await p.previewCloudDish()
-  assert.deepEqual(preview.mock.calls.map(c => c.arguments[0]), [{ mime: 'image/jpeg', data_base64: '/9j/AAAA' }])
-  assert.equal(p.data.subject.name, dish.name)
-  assert.equal(p.data.draft.title, '')
-  assert.equal(await p.saveCapturePhoto(p.data.photo), '')
-  assert.equal(upload.mock.callCount() + analyze.mock.callCount(), 0)
+  assert.equal(p.data.subject.name, '蔬菜沙拉')
+  assert.equal(p.data.localPhoto, false)
+  assert.ok(p.data.subject.alternatives.includes('羊肉串'))
 })
 
-test('closing the editor during thumbnail creation prevents transmission', async t => {
-  const { p, capture } = setup(t, null, {})
-  p.data.deviceOnly = true
+test('closing the editor during focused table preview prevents transmission', async t => {
+  const { p } = setup(t, null, {})
+  p.captureDraft = { path: 'wxfile://tmp_dish.jpg', table: true, focusPath: 'wxfile://tmp_crop.jpg' }
   const preview = t.mock.method(api, 'previewRecipe', async () => ({ subject: dish }))
   let image
   wx.createOffscreenCanvas = () => ({
@@ -202,7 +189,6 @@ test('closing the editor during thumbnail creation prevents transmission', async
     getContext: () => ({ drawImage() {} }),
     toDataURL: () => 'data:image/jpeg;base64,/9j/AAAA'
   })
-  await capture()
   const pending = p.previewCloudDish()
   p.closeEditor()
   image.onload()
@@ -211,30 +197,14 @@ test('closing the editor during thumbnail creation prevents transmission', async
   assert.equal(p.data.subject, null)
 })
 
-test('quick cloud option is consumed once and retaking defaults to device only', async t => {
-  const { p, capture, upload, scan } = setup(t, null, {})
-  const quick = t.mock.method(media, 'previewRecipe', async () => ({ subject: dish }))
-  p.changePhotoMode(event({ method: 'preview' }))
+test('unified default mode has no 3-mode selector and always pairs local preview with cloud cutout', async t => {
+  const { p, capture, upload, scan } = setup(t, null, { engine: 'dish', subject: dish })
+  assert.equal(p.changePhotoMode, undefined)
+  assert.equal(p.data.deviceOnly, false)
   await capture()
   assert.equal(p.data.subject.name, dish.name)
-  assert.equal(p.data.previewOnce, false)
-  assert.equal(scan.mock.callCount(), 1, 'check for multiple dishes before sending a thumbnail')
-  await capture()
-  assert.equal(quick.mock.callCount(), 1)
-  assert.equal(scan.mock.callCount(), 2)
-  assert.equal(upload.mock.callCount(), 0)
-})
-
-test('unavailable preview falls back locally without converting a name-only photo to a shared cover', async t => {
-  const { p, capture, upload, scan } = setup(t, dish, {})
-  t.mock.method(media, 'previewRecipe', async () => { throw new Error('offline') })
-  p.changePhotoMode(event({ method: 'preview' }))
-  await capture()
   assert.equal(scan.mock.callCount(), 1)
-  assert.equal(p.data.subject?.name, dish.name)
-  assert.equal(p.data.supplementing, false)
-  assert.equal(await p.saveCapturePhoto(p.data.photo), '')
-  assert.equal(upload.mock.callCount(), 0)
+  assert.equal(upload.mock.callCount(), 1)
 })
 
 test('a clear plated meal supersedes the plate, but not an unrelated object or pet', async t => {
@@ -251,17 +221,13 @@ test('a clear plated meal supersedes the plate, but not an unrelated object or p
   assert.equal(p.dishSuggestions(bowl, cloud).subject, bowl)
 })
 
-test('manual cloud comparison cannot erase a clear local dish with a weaker guess', async t => {
-  const { p, capture } = setup(t, dish, {})
-  p.changePhotoMode(event({ method: 'device' }))
-  await capture()
-  t.mock.method(media, 'previewRecipe', async () => ({
+test('an exact local recipe-memory match stays primary while offering a conflicting cloud guess as first alternative', async t => {
+  const { p, capture } = setup(t, dish, {
     subject: { ...dish, name: '青椒肉丝', tentative: true, items: ['猪肉'] },
     ingredients: [{ name: '猪肉' }]
-  }))
-  await p.previewCloudDish()
+  })
+  await capture()
   assert.equal(p.data.subject.name, dish.name)
-  assert.ok(p.data.subject.alternatives.includes('青椒肉丝'))
-  assert.match(p.data.photoTiming, /保留本机建议/)
+  assert.equal(p.data.subject.alternatives[0], '青椒肉丝')
   assert.deepEqual(p.data.dishPicks.map(i => i.name), dish.items)
 })
