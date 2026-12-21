@@ -114,6 +114,14 @@ function choose(first, second) {
 
 const foodnet = require('./foodnet')
 
+function previewFridge(frame, cancelled) {
+  return require('./pantry-preview').recognize(frame, cancelled)
+}
+
+function renderSticker(frame, mask) {
+  return require('./preview-matte').render(frame, mask)
+}
+
 async function preview(frame, cancelled, inspect, rivals, previous, overview) {
   // The native frame is only valid in this callback. When FoodNet is available
   // it produces both recognition and the semantic 40x40 foreground mask in one pass.
@@ -138,24 +146,26 @@ function warmup() {
 
 function scanDish(primaryPixels, getSecondaryPixels, previewFrame, options, colorful, allowTable = !options?.focus) {
   if (!foodnet.available()) return null
-  // Live tracking also prepares a still from a sensor copy between frames.
   const inferOptions = { wasmOnly: !!options?.sensor || !!options?.wasmOnly }
   const fnA = foodnet.infer(primaryPixels, true, inferOptions)
   if (options?.cancelled?.()) return null
   const decideOpts = allowTable === false ? { ...options, focus: true } : options
   const fnFirst = fnA && foodnet.decide(fnA, null, decideOpts)
-  if (!fnFirst || fnFirst.needObjectCheck) return null
-  if (fnFirst.table) return fnFirst
-  if (fnFirst.mask && options?.onSticker) {
-    const fnMask = fnFirst.mask
+  if (fnFirst?.table) return fnFirst
+  // Register fast bright HD cutout preview BEFORE object-check return so non-food items
+  // (e.g. tumblers/cups) also show an instant <50ms cutout instead of waiting for slow fallback/cloud.
+  if (fnA?.mask && options?.onSticker && !fnFirst?.table) {
+    const fnMask = fnA.mask
     const draw = () => {
       const matte = require('../utils/frame-matte')
       const frame = previewFrame()
-      return matte.preview(frame, matte.primaryMask(fnMask, frame))
+      return require('./preview-matte').render(frame, matte.primaryMask(fnMask, frame))
     }
     draw.fast = true
+    if (!fnFirst || fnFirst.needObjectCheck) draw.early = true
     options.onSticker(draw)
   }
+  if (!fnFirst || fnFirst.needObjectCheck) return null
   if (colorful && fnFirst.tentative) return colorful
   if (!fnFirst.tentative || fnFirst.stable) {
     const out = { ...fnFirst }
@@ -181,7 +191,7 @@ function scanFridge(primaryPixels, getSecondaryPixels, previewFrame, options) {
     const draw = () => {
       const matte = require('../utils/frame-matte')
       const frame = previewFrame()
-      return matte.preview(frame, matte.primaryMask(fnMask, frame))
+      return require('./preview-matte').render(frame, matte.primaryMask(fnMask, frame))
     }
     draw.fast = true
     options.onSticker(draw)
@@ -202,7 +212,7 @@ function scanFridge(primaryPixels, getSecondaryPixels, previewFrame, options) {
 }
 
 module.exports = {
-  rank, choose, preview, sticker, scanDish, scanFridge, warmup,
+  rank, choose, preview, previewFridge, renderSticker, sticker, scanDish, scanFridge, warmup,
   maskFor: frame => { try { return require('./matte').maskFor(frame) } catch (_) { return null } },
   foodnetAvailable: () => foodnet.available(),
   inferFoodNet: foodnet.infer,

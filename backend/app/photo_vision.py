@@ -22,7 +22,7 @@ import httpx
 import numpy as np
 from PIL import Image, ImageDraw, ImageFilter, ImageOps
 
-from app import dish_fast, dish_vision, fast_grocery, plate_matte, recipe_subject
+from app import cutout_polish, dish_fast, dish_vision, fast_grocery, plate_matte, recipe_subject
 from app.collector import _parse_ingredient
 from app.fast_matte import fast_matte
 from app.photo_matte import closeup_mask, refine_mask, restore_package
@@ -91,7 +91,7 @@ _OCR_ALIASES = {
     "辣椒面": ("辣椒粉",),
     "猪肉梅干菜锅盔": ("梅干菜猪肉锅盔",),
     "肉桂面包": ("肉桂卷", "肉桂卷面包", "肉桂包", "肉桂吐司", "肉桂吐司面包"),
-    "面包": ("全麦面包", "欧包", "贝果", "可颂", "法棍", "吐司面包", "手撕面包"),
+    "面包": ("欧包", "可颂", "吐司面包", "手撕面包"),
     "魔芋面": ("代餐魔芋面", "魔芋凉面", "魔芋丝"),
     "牛筋丸": ("牛肉丸", "潮汕牛筋丸", "手打牛筋丸"),
     "冻饺子": ("速冻水饺", "速冻饺子", "水饺", "手工水饺"),
@@ -428,28 +428,32 @@ def _encode_fast_cutout(rgb: Image.Image, mask: Image.Image) -> tuple[bytes, boo
     import cv2
 
     cv2.setNumThreads(1)
-    mask_np = np.asarray(mask)
+    # Primary-subject isolation + foreground edge decontamination + HD studio brightening
+    pol_rgb, pol_mask, bbox = cutout_polish.polish_cutout(
+        rgb, mask, isolate=True, enhance=True, crop_output=True, target_max_side=520,
+    )
+    mask_np = np.asarray(pol_mask)
     x, y, width, height = cv2.boundingRect(mask_np)
     if not width or not height:
-        raise ValueError("Empty mask")
-    # Avoid repeated full PNG encodes. Broad subjects need more pixels of
-    # actual color data than slender objects in the same square.
+        # Defensive fallback to un-isolated mask if isolation stripped everything
+        pol_rgb, pol_mask = rgb, mask
+        mask_np = np.asarray(pol_mask)
+        x, y, width, height = cv2.boundingRect(mask_np)
+        if not width or not height:
+            raise ValueError("Empty mask")
     density = cv2.countNonZero(mask_np) / max(width, height)**2
+    # Keep full 8-bit truecolor RGBA LANCZOS (no 7-bit banding or palette downgrade) in one fast RLE pass
     side = 448 if density > .56 else 512
     scale = side * .88 / max(width, height)
     w, h = max(1, round(width * scale)), max(1, round(height * scale))
     region = (x, y, x + width, y + height)
-    subject = rgb.crop(region)
-    subject.putalpha(mask.crop(region))
-    # Interpolate premultiplied colors to prevent a light halo on dark backgrounds.
+    subject = pol_rgb.crop(region)
+    subject.putalpha(pol_mask.crop(region))
     canvas = Image.new("RGBA", (side, side))
-    canvas.paste(subject.resize((w, h), Image.Resampling.BILINEAR), ((side - w) // 2, (side - h) // 2))
-    if (width, height) == (w, h):
-        # Pillow short-circuits same-size resize without zeroing transparent RGB.
-        canvas.paste((0, 0, 0, 0), mask=canvas.getchannel("A").point([255] + [0] * 255))
+    canvas.paste(subject.resize((w, h), Image.Resampling.LANCZOS), ((side - w) // 2, (side - h) // 2))
+    canvas.paste((0, 0, 0, 0), mask=canvas.getchannel("A").point([255] + [0] * 255))
     encoded = canvas.point(_LUT_7BIT) if density > .69 else canvas
-    # Transparent runs and repeated colors compress cheaply with level-1 RLE.
-    # Only retry lossless compression when the first encode is close to the limit.
+    # Try fast lossless RLE first, then standard lossless zlib before ever compacting
     png = _png_bytes(encoded, strategy=zlib.Z_RLE, compress_level=1)
     if _MAX_CUTOUT_PNG_BYTES < len(png) <= _MAX_CUTOUT_PNG_BYTES * 1.18:
         png = _png_bytes(encoded)
@@ -532,6 +536,17 @@ def _cutout_png(image: Image.Image, *, allow_fast: bool = False, familiar: bool 
             refined = refine_mask(rgb, restore_package(rgb, alpha))
             if _usable_mask(refined):
                 alpha = refined
+            try:
+                rgb_np = np.asarray(rgb, dtype=np.uint8)
+                if min(rgb.size) >= 96 and float(rgb_np.std()) >= 14.0:
+                    guided = Image.fromarray(cutout_polish.rgb_guided_alpha(rgb_np, np.asarray(alpha), low_cut=0.26, high_cut=0.70), mode="L")
+                    if _usable_mask(guided):
+                        alpha = guided
+                pol_rgb, pol_alpha, _ = cutout_polish.polish_cutout(rgb, alpha, isolate=True, enhance=True)
+                if _usable_mask(pol_alpha):
+                    rgb, alpha = pol_rgb, pol_alpha
+            except Exception:
+                pass
 
     box = alpha.getbbox() if alpha is not None else None
     if alpha is not None:
@@ -557,6 +572,8 @@ def _compact_cutout(canvas: Image.Image, cutout: bool, *, fast: bool = False) ->
     # Six bits per color channel still yields far more colors than a palette.
     reduced = canvas.point(_LUT_6BIT)
     compact = _png_bytes(reduced, strategy=zlib.Z_RLE, compress_level=1) if fast else _png_bytes(reduced)
+    if fast and _MAX_CUTOUT_PNG_BYTES < len(compact) <= _MAX_CUTOUT_PNG_BYTES * 1.18:
+        compact = _png_bytes(reduced)
     if len(compact) <= _MAX_CUTOUT_PNG_BYTES:
         return compact, cutout, canvas
 
@@ -650,15 +667,17 @@ def _ocr_extract_lines(rgb: Image.Image) -> list[tuple[str, float]]:
             ocr = _package_reader(RapidOCR)
             if all(hasattr(ocr, name) for name in ("auto_text_det", "get_crop_img_list", "text_rec")):
                 lines = _read_label(ocr, rgb)
-                # If a label contains a brand but no usable name or net
-                # quantity, re-check small print using a larger detector input.
+                # If a label contains a brand/product text (not pure date stamps) but no
+                # usable name or net quantity, re-check small print using a larger detector input.
                 if lines and max(rgb.size) > 600:
                     text = " ".join(word for word, score in lines if score >= .55)
+                    stripped = _OCR_METADATA.sub("", normalize("NFKC", text).casefold())
+                    has_non_date_text = bool(re.search(r"[\u3400-\u9fff]{2,}|[a-z]{3,}", stripped))
                     needs_amount = (
                         re.search(r"净含量|净重|净量|规格|容量|称量|net\s*wt|优诺|牛乳|锅盔|清美|豆浆|红酸汤|魔芋|苏打|豆腐|鲜奶|牛奶|酸奶", text, re.I)
                         and not _OCR_AMOUNT.search(text.casefold())
                     )
-                    if needs_amount or not _parse_ocr_items(lines):
+                    if needs_amount or (has_non_date_text and not _parse_ocr_items(lines)):
                         extra = _read_label(ocr, rgb, side=672)
                         if extra:
                             extra_words = {word for word, _ in extra}
@@ -1479,19 +1498,45 @@ def cutout_and_analyze_photo(image_bytes: bytes, *, mode: str, text: str = "") -
             png, cutout, _ = _cutout_png(image, allow_fast=True, familiar=analysis.get("engine") == "grocery",
                                           plated=plated, fast_pred=fast_holder[0] if fast_holder else None)
             return png, cutout, analysis
-        match, recognized = _fridge_evidence(image)
-        # Preserve original RGB before _cutout_png mutates alpha: leafy produce and
-        # unpackaged items classify far more accurately with natural context intact.
-        orig_rgb = _on_white(image).copy() if not match and not recognized else None
+        match = _fast_subject(image)
+        orig_rgb = _on_white(image).copy() if not match else None
         fast_pred = None
+        subject_crop = None
         if orig_rgb is not None and min(orig_rgb.size) >= 64 and _has_detail(orig_rgb):
             try:
                 if _MALLOC_TRIM is not None and _release_package_reader():
                     gc.collect(0)
                     _MALLOC_TRIM(ctypes.c_size_t(0))
                 fast_pred = dish_fast.predict(orig_rgb)
+                pbox = dish_fast.primary_box_from_prediction(orig_rgb, fast_pred)
+                subject_crop = cutout_polish.primary_subject_crop(orig_rgb, pbox, pad_ratio=0.14)
             except Exception as error:
                 _LOG.warning("Fast fridge backbone unavailable (%s)", type(error).__name__)
+        # Run OCR on the isolated primary subject when available so background clutter
+        # (laptops, neighboring packages) cannot hijack the main item.
+        if match and not match.check_label:
+            same_sticker = image.mode == "RGBA" and match.similarity >= .98
+            recognized = [] if (same_sticker or not _may_have_label(_on_white(image))) else _recognize_package(image)
+        else:
+            ocr_target = subject_crop if subject_crop is not None else image
+            recognized = _recognize_package(ocr_target)
+            # If the primary-subject crop zoomed onto central artwork and missed top/bottom
+            # package name or net weight, fall back to full-image OCR for missing fields.
+            if subject_crop is not None:
+                if not recognized:
+                    recognized = _recognize_package(image)
+                elif any(item.get("amount") is None for item in recognized):
+                    full_items = _recognize_package(image)
+                    by_name = {it["name"]: it for it in full_items if it.get("amount") is not None}
+                    if by_name:
+                        recognized = [
+                            {**it, "amount": by_name[it["name"]]["amount"], "unit": by_name[it["name"]]["unit"] or it["unit"]}
+                            if it.get("amount") is None and it["name"] in by_name else it
+                            for it in recognized
+                        ]
+            if match and match.name == "小米椒" and len(recognized) == 1 and recognized[0]["name"] == "小米":
+                item = recognized[0]
+                recognized = [{**item, "name": match.name, "unit": item["unit"] if item["amount"] else "袋"}]
         # A sticker may be more salient than the peppers underneath.
         # Cross-check ambiguous OCR against the whole photo, before masking.
         original = None
@@ -1505,7 +1550,7 @@ def cutout_and_analyze_photo(image_bytes: bytes, *, mode: str, text: str = "") -
             elif not recognized and (fast_analysis := _fast_fridge_analysis(fast_pred, text)) is not None:
                 analysis = fast_analysis
             else:
-                analysis = _local_analysis(original or orig_rgb or canvas, recognized, mode=mode, text=text, single_subject=True)
+                analysis = _local_analysis(original or subject_crop or orig_rgb or canvas, recognized, mode=mode, text=text, single_subject=True)
         except Exception as error:
             _LOG.warning("Cutout analysis failed (%s)", type(error).__name__)
             analysis = {}

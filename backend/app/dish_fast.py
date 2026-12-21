@@ -149,54 +149,72 @@ def predict(rgb: Image.Image) -> FastPrediction | None:
 
 
 def _reliable_mask(mask: np.ndarray, *, plated: bool = True) -> bool:
-    if mask.shape != (56, 56) or not np.isfinite(mask).all() or mask.min() < 0 or mask.max() > 1:
+    if mask.ndim != 2 or mask.shape[0] != mask.shape[1] or mask.shape[0] not in (56, 112):
         return False
+    if not np.isfinite(mask).all() or mask.min() < 0 or mask.max() > 1:
+        return False
+    s = mask.shape[0]
+    c0, c1 = round(s * 0.30), round(s * 0.70)
     fg = float(np.mean(mask > 0.45))
-    core = float(np.mean(mask[17:39, 17:39] > 0.65))
+    core = float(np.mean(mask[c0:c1, c0:c1] > 0.65))
     uncertain = float(np.mean(mask * (1.0 - mask)))
     if plated:
         return bool(0.11 < fg < 0.93 and core > 0.68 and uncertain < 0.085)
-    return bool(0.06 < fg < 0.92 and core > 0.52 and uncertain < 0.095)
+    if not (0.05 < fg < 0.92 and uncertain < 0.095):
+        return False
+    if core > 0.52:
+        return True
+    col0, col1 = round(s * 0.36), round(s * 0.64)
+    row0, row1 = round(s * 0.18), round(s * 0.82)
+    col_core = float(np.mean(mask[row0:row1, col0:col1] > 0.65))
+    return bool(core > 0.25 and col_core > 0.46)
 
 
-def _refine_guided_mask(rgb: Image.Image, alpha_56: np.ndarray, *, use_plate_rim: bool) -> Image.Image | None:
+def _refine_guided_mask(rgb: Image.Image, alpha_low: np.ndarray, *, use_plate_rim: bool) -> Image.Image | None:
     if min(rgb.size) < 96 or max(rgb.size) > min(rgb.size) * 2.2:
         return None
     try:
         import cv2
+        from app import cutout_polish
 
         cv2.setNumThreads(1)
         if rgb.mode != "RGB":
             rgb = rgb.convert("RGB")
-        height, width = rgb.height, rgb.width
-        rgb_np = np.asarray(rgb)
-        gray = cv2.cvtColor(rgb_np, cv2.COLOR_RGB2GRAY)
-        short = min(width, height)
-        scale = min(1.0, max(240, short // 2) / short, 480 / max(width, height))
-        size = (round(width * scale), round(height * scale))
-        guide = cv2.resize(gray, size, interpolation=cv2.INTER_AREA) if size != rgb.size else gray
-        y = guide.astype(np.float32) * (1.0 / 255.0)
-        alpha = cv2.resize(alpha_56, size, interpolation=cv2.INTER_LINEAR)
-        kernel = max(5, round(min(size) / 80) * 2 + 1)
-
-        def mean(v):
-            return cv2.blur(v, (kernel, kernel))
-
-        lum, fg = mean(y), mean(alpha)
-        a = (mean(y * alpha) - lum * fg) / (mean(y * y) - lum * lum + 0.003)
-        guided = mean(a) * y + mean(fg - a * lum)
-        if size != rgb.size:
-            guided = cv2.resize(guided, (width, height), interpolation=cv2.INTER_LINEAR)
+        guided_u8 = cutout_polish.rgb_guided_alpha(rgb, alpha_low, low_cut=0.28, high_cut=0.72)
         if use_plate_rim:
             from app.plate_matte import _plate_rim
 
-            rim = _plate_rim(cv2, gray, guided)
+            gray = cv2.cvtColor(np.asarray(rgb), cv2.COLOR_RGB2GRAY)
+            rim = _plate_rim(cv2, gray, guided_u8.astype(np.float32) * (1.0 / 255.0))
             if rim is not None:
                 return Image.fromarray(rim)
-        z = np.clip((guided - 0.25) / 0.40, 0.0, 1.0)
-        return Image.fromarray(np.rint(255.0 * z * z * (3.0 - 2.0 * z)).astype(np.uint8))
+        return Image.fromarray(guided_u8, mode="L")
     except Exception as error:
         _LOG.warning("Fast matte refinement failed (%s)", type(error).__name__)
+        return None
+
+
+def primary_box_from_prediction(rgb: Image.Image, pred: FastPrediction | None) -> tuple[int, int, int, int] | None:
+    """Fast (<1ms) center-prior primary-subject bounding box in original RGB coordinates."""
+    if pred is None or not _reliable_mask(pred.alpha, plated=False):
+        return None
+    try:
+        from app import cutout_polish
+
+        s = pred.alpha.shape[0]
+        a_u8 = np.rint(np.clip(pred.alpha, 0.0, 1.0) * 255.0).astype(np.uint8)
+        _, box = cutout_polish.isolate_primary_subject(a_u8)
+        if box is None:
+            return None
+        w, h = rgb.size
+        x0, y0, x1, y1 = box
+        return (
+            max(0, round(x0 * w / s)),
+            max(0, round(y0 * h / s)),
+            min(w, round(x1 * w / s)),
+            min(h, round(y1 * h / s)),
+        )
+    except Exception:
         return None
 
 

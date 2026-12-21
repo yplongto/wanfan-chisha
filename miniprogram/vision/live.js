@@ -1,4 +1,4 @@
-// Copy reduced scene without retaining native buffer; encode only on shutter tap.
+// Copy reduced scene; encode on shutter tap.
 const matte = require('../utils/frame-matte')
 const { appearance } = require('../utils/meal-scene')
 const { recall } = require('./recipe-memory')
@@ -49,8 +49,6 @@ function overview(frame) {
   return dst
 }
 
-// Mean color per 10px cell. Averaging resists sensor noise and tiny shifts,
-// while a per-cell bound catches a subject moving against a fixed background.
 function signature(pixels) {
   const cells = new Uint8Array(16 * 16 * 3)
   let n = 0
@@ -84,20 +82,19 @@ function same(a, b) {
   return sum < a.length * 9
 }
 
-function tracking(scope, update, dish = false, predict, recipes, maskFor, classify) {
+function tracking(scope, update, dish = false, predict, recipes, maskFor, render) {
   let recent, previous, stable, busy = false, stopped = false
   let nextSample = 0, nextInfer = 0, epoch = 0, expiry
-
   const frameLimit = dish ? 448 : 640
 
   function encodeFresh(view, match) {
     const jpeg = matte.original(view, frameLimit)
     if (!jpeg) return null
     let mask = match?.mask
-    if (dish && match && !match.table && !mask && maskFor) {
-      try { mask = maskFor(view) } catch (_) { /* optional */ }
+    if (match && !match.table && !mask && maskFor) {
+      try { mask = maskFor(view) } catch (_) {}
     }
-    const sticker = match?.table ? '' : matte.preview(view, mask)
+    const sticker = match?.table ? '' : (render?.(view, mask) || matte.preview(view, mask))
     return { jpeg, sticker }
   }
 
@@ -150,15 +147,18 @@ function tracking(scope, update, dish = false, predict, recipes, maskFor, classi
     try {
       const cancelled = () => stopped || ticket !== epoch
       const learn = fn => { remember = fn }
+      const safeView = recent?.view
       const match = dish
         ? recall(pixels, { scope, recipes, onFeatures: learn }) ||
           quick.match(pixels, true) || await predict?.(frame, cancelled, previous?.name, pixels)
-        : await grocery.recognize(pixels, scope, learn, cancelled) || appearance(pixels, false)
+        : await grocery.recognize(pixels, scope, learn, cancelled) || appearance(pixels, false) ||
+          (safeView ? await predict?.(safeView, cancelled, previous?.name, pixels) : null)
       if (stopped || ticket !== epoch) return
       const confident = match?.table || match?.source === 'vegetable' ||
         (dish && match?.stable) || match?.source === 'dish' ||
+        (match?.source === 'pantry' && !match.tentative && match.kind !== '宠物') ||
         (match?.score >= .74 && match?.margin >= .09)
-      if ((!match?.name && !match?.table) || !confident || Date.now() - now > (dish ? 360 : 180)) {
+      if ((!match?.name && !match?.table) || !confident || Date.now() - now > (dish ? 360 : 220)) {
         nextInfer = now + STEADY_RECHECK_MS
         return reset()
       }
@@ -175,7 +175,7 @@ function tracking(scope, update, dish = false, predict, recipes, maskFor, classi
 
   return {
     frame(frame) { return inspect(frame).catch(reset) },
-    grabFresh(maxAgeMs = 140) {
+    grabFresh(maxAgeMs = 180) {
       const now = Date.now()
       if (stopped || !recent?.view || !recent.follows || now - recent.at > maxAgeMs) return null
       const m = stable && now - stable.at <= STALE_MS && same(stable.sample, recent.sample) ? stable : null
@@ -194,14 +194,8 @@ function tracking(scope, update, dish = false, predict, recipes, maskFor, classi
       const rendered = encodeFresh(recent.view, stable.match)
       if (!rendered?.jpeg) return null
       return {
-        at: recent.at,
-        confirmedAt: stable.at,
-        jpeg: rendered.jpeg,
-        sticker: rendered.sticker,
-        view: recent.view,
-        sample: recent.sample,
-        match: stable.match,
-        remember: stable.remember
+        at: recent.at, confirmedAt: stable.at, jpeg: rendered.jpeg, sticker: rendered.sticker,
+        view: recent.view, sample: recent.sample, match: stable.match, remember: stable.remember
       }
     },
     current() { return stable && !stopped && Date.now() - stable.at <= STALE_MS ? stable : null },

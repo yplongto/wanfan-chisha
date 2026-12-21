@@ -617,7 +617,7 @@
             <text class="subject-name">{{subject.name}}</text>
             <text class="subject-kind">{{subject.kind === '宠物' ? '动物' : subject.kind === '生活用品' ? '物品' : subject.kind}}</text>
           </view>
-          <view wx:if="{{editorTarget !== 'fridge' && subject.tentative}}" class="subject-tip subject-uncertain">识别结果不确定，请核对名称。</view>
+          <view wx:if="{{subject.tentative}}" class="subject-tip subject-uncertain">识别结果不确定，请核对名称。</view>
           <view wx:if="{{subject.tip}}" class="subject-tip">{{subject.tip}}</view>
           <view class="subject-actions">
             <button class="scan-small" bindtap="dismissSubject" disabled="{{fridgeBusy || analyzing || saving}}">忽略此结果</button>

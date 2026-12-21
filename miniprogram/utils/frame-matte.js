@@ -237,7 +237,7 @@ function item({ width: w, height: h, data }) {
   r /= perimeter
   g /= perimeter
   b /= perimeter
-  const alpha = new Uint8Array(n), queue = new Uint16Array(n)
+  const alpha = new Uint8Array(n), queue = new Uint32Array(n)
   let count = 0, edge = 0
   for (let i = 0, p = 0; i < n; i++, p += 4) {
     const distance = Math.max(Math.abs(data[p] - r), Math.abs(data[p + 1] - g), Math.abs(data[p + 2] - b))

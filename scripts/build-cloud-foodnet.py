@@ -32,34 +32,46 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 class FPNMatteHead(nn.Module):
-    """Lightweight FPN segmentation decoder on RepViT stages 0 (56x56), 1 (28x28), 2 (14x14)."""
+    """Lightweight 112x112 HD FPN segmentation decoder on RepViT stages 0 (56x56), 1 (28x28), 2 (14x14)."""
 
-    def __init__(self, c0: int = 48, c1: int = 96, c2: int = 192, mid: int = 32):
+    def __init__(self, c0: int = 48, c1: int = 96, c2: int = 192, mid: int = 32, out_res: int = 112):
         super().__init__()
+        self.out_res = out_res
         self.lat2 = nn.Sequential(nn.Conv2d(c2, mid, 1, bias=False), nn.BatchNorm2d(mid), nn.ReLU(inplace=True))
         self.lat1 = nn.Sequential(nn.Conv2d(c1, mid, 1, bias=False), nn.BatchNorm2d(mid), nn.ReLU(inplace=True))
         self.lat0 = nn.Sequential(nn.Conv2d(c0, mid, 1, bias=False), nn.BatchNorm2d(mid), nn.ReLU(inplace=True))
         self.smooth1 = nn.Sequential(nn.Conv2d(mid, mid, 3, padding=1, bias=False), nn.BatchNorm2d(mid), nn.ReLU(inplace=True))
-        self.head = nn.Sequential(
+        self.fuse = nn.Sequential(
             nn.Conv2d(mid + 2, 24, 3, padding=1, bias=False),
             nn.BatchNorm2d(24),
             nn.ReLU(inplace=True),
             nn.Conv2d(24, 16, 3, padding=1, bias=False),
             nn.BatchNorm2d(16),
             nn.ReLU(inplace=True),
-            nn.Conv2d(16, 1, 1),
         )
-        # Precomputed radial coordinates at 56x56 (registered as buffer for ONNX export)
+        if out_res == 112:
+            self.up_refine = nn.Sequential(
+                nn.Conv2d(16, 16, 3, padding=1, groups=16, bias=False),
+                nn.Conv2d(16, 16, 1, bias=False),
+                nn.BatchNorm2d(16),
+                nn.ReLU(inplace=True),
+                nn.Conv2d(16, 1, 1),
+            )
+        else:
+            self.up_refine = nn.Conv2d(16, 1, 1)
         u = (torch.arange(56, dtype=torch.float32) / 27.5 - 1.0).abs()
         gy, gx = torch.meshgrid(u, u, indexing="ij")
-        self.register_buffer("coords", torch.stack([gx, gy], dim=0).unsqueeze(0))  # [1, 2, 56, 56]
+        self.register_buffer("coords", torch.stack([gx, gy], dim=0).unsqueeze(0))
 
     def forward(self, f0: torch.Tensor, f1: torch.Tensor, f2: torch.Tensor) -> torch.Tensor:
         p2 = self.lat2(f2)
         p1 = self.smooth1(self.lat1(f1) + F.interpolate(p2, scale_factor=2.0, mode="bilinear", align_corners=False))
         p0 = self.lat0(f0) + F.interpolate(p1, scale_factor=2.0, mode="bilinear", align_corners=False)
         coords = self.coords.expand(p0.shape[0], -1, -1, -1).to(dtype=p0.dtype)
-        return self.head(torch.cat([p0, coords], dim=1))
+        feat = self.fuse(torch.cat([p0, coords], dim=1))
+        if self.out_res == 112:
+            feat = F.interpolate(feat, scale_factor=2.0, mode="bilinear", align_corners=False)
+        return self.up_refine(feat)
 
 
 class CloudFoodNet(nn.Module):
@@ -265,9 +277,10 @@ def evaluate(model: nn.Module, loader: DataLoader, device: torch.device) -> tupl
 
 
 def train_matte(model: CloudFoodNet, matte_manifest: Path, teacher_onnx: Path, device: torch.device,
-                epochs: int = 24, human_matte_manifest: Path | None = None, max_human_masks: int = 4500):
+                epochs: int = 24, human_matte_manifests: list[Path] | None = None, max_per_manifest: int = 5000):
     import onnxruntime as ort
 
+    out_res = getattr(model.matte_head, "out_res", 56)
     opts = ort.SessionOptions()
     opts.intra_op_num_threads = 3
     sess = ort.InferenceSession(str(teacher_onnx), sess_options=opts, providers=["CPUExecutionProvider"])
@@ -275,8 +288,8 @@ def train_matte(model: CloudFoodNet, matte_manifest: Path, teacher_onnx: Path, d
     mean = np.array([0.485, 0.456, 0.406], np.float32)
     std = np.array([0.229, 0.224, 0.225], np.float32)
     rows = json.loads(matte_manifest.read_text())
-    print(f"[Matte] Preparing teacher masks from {len(rows)} photos...", flush=True)
-    imgs_224, masks_56 = [], []
+    print(f"[Matte {out_res}x{out_res}] Preparing teacher masks from {len(rows)} photos...", flush=True)
+    imgs_224, masks_out = [], []
     for i, (rel, _) in enumerate(rows):
         bgr = cv2.imread(str(matte_manifest.parent / rel))
         if bgr is None:
@@ -293,36 +306,37 @@ def train_matte(model: CloudFoodNet, matte_manifest: Path, teacher_onnx: Path, d
         soft = z * z * (3.0 - 2.0 * z)
         if 0.05 < float((soft > 0.5).mean()) < 0.96:
             imgs_224.append(cv2.resize(rgb, (224, 224), interpolation=cv2.INTER_AREA))
-            masks_56.append(np.rint(cv2.resize(soft, (56, 56), interpolation=cv2.INTER_AREA) * 255.0).astype(np.uint8))
+            masks_out.append(np.rint(cv2.resize(soft, (out_res, out_res), interpolation=cv2.INTER_AREA) * 255.0).astype(np.uint8))
         if (i + 1) % 1000 == 0:
             print(f"  [Matte] Teacher masks {i + 1}/{len(rows)} (kept {len(imgs_224)})", flush=True)
 
-    if human_matte_manifest and human_matte_manifest.exists():
-        hrows = json.loads(human_matte_manifest.read_text())
-        hrng = random.Random(2026)
-        if len(hrows) > max_human_masks:
-            hrows = hrng.sample(hrows, max_human_masks)
+    for m_idx, hm in enumerate(human_matte_manifests or []):
+        if not hm or not hm.exists():
+            continue
+        hrows = json.loads(hm.read_text())
+        hrng = random.Random(2026 + m_idx)
+        if len(hrows) > max_per_manifest:
+            hrows = hrng.sample(hrows, max_per_manifest)
         h_kept = 0
         for row in hrows:
             img_rel, mask_rel = row[0], row[1]
-            img_p = Path(img_rel) if Path(img_rel).is_absolute() else human_matte_manifest.parent / img_rel
-            msk_p = Path(mask_rel) if Path(mask_rel).is_absolute() else human_matte_manifest.parent / mask_rel
+            img_p = Path(img_rel) if Path(img_rel).is_absolute() else hm.parent / img_rel
+            msk_p = Path(mask_rel) if Path(mask_rel).is_absolute() else hm.parent / mask_rel
             bgr = cv2.imread(str(img_p))
             msk = cv2.imread(str(msk_p), cv2.IMREAD_GRAYSCALE)
             if bgr is None or msk is None:
                 continue
             fg = float((msk > 127).mean())
-            if 0.04 < fg < 0.95:
+            if 0.04 < fg < 0.94:
                 imgs_224.append(cv2.resize(bgr[:, :, ::-1], (224, 224), interpolation=cv2.INTER_AREA))
-                masks_56.append(cv2.resize(msk, (56, 56), interpolation=cv2.INTER_AREA))
+                masks_out.append(cv2.resize(msk, (out_res, out_res), interpolation=cv2.INTER_AREA))
                 h_kept += 1
-        print(f"[Matte] Added {h_kept} human foreground masks from {human_matte_manifest.name}", flush=True)
+        print(f"[Matte] Added {h_kept} human foreground masks from {hm.name}", flush=True)
 
     imgs_arr = np.stack(imgs_224)
-    masks_arr = np.stack(masks_56)
-    print(f"[Matte] Training FPN matte head on {len(imgs_arr)} masks ({epochs} epochs)...", flush=True)
+    masks_arr = np.stack(masks_out)
+    print(f"[Matte] Training {out_res}x{out_res} FPN matte head on {len(imgs_arr)} masks ({epochs} epochs)...", flush=True)
 
-    # Freeze backbone + classification heads completely so classification is untouched
     for p in model.parameters():
         p.requires_grad_(False)
     for p in model.matte_head.parameters():
@@ -355,8 +369,18 @@ def train_matte(model: CloudFoodNet, matte_manifest: Path, teacher_onnx: Path, d
             opt.zero_grad(set_to_none=True)
             pred_logits = model.matte_head(f0.float(), f1.float(), f2.float())
             prob = pred_logits.sigmoid()
+            # Edge-aware boundary weight (3x weight on object outline pixels for razor-sharp boundaries!)
+            avg_by = F.avg_pool2d(by, kernel_size=5, stride=1, padding=2)
+            edge_w = 1.0 + 2.5 * (by - avg_by).abs()
+            bce = (F.binary_cross_entropy_with_logits(pred_logits, by, reduction="none") * edge_w).mean()
             dice = 1.0 - (2.0 * (prob * by).sum((2, 3)) + 1.0) / (prob.sum((2, 3)) + by.sum((2, 3)) + 1.0)
-            loss = F.binary_cross_entropy_with_logits(pred_logits, by) + dice.mean()
+            # Boundary gradient L1 loss sharpens edge transitions directly
+            gx_p = (prob[:, :, :, 1:] - prob[:, :, :, :-1]).abs()
+            gx_t = (by[:, :, :, 1:] - by[:, :, :, :-1]).abs()
+            gy_p = (prob[:, :, 1:, :] - prob[:, :, :-1, :]).abs()
+            gy_t = (by[:, :, 1:, :] - by[:, :, :-1, :]).abs()
+            grad_loss = F.l1_loss(gx_p, gx_t) + F.l1_loss(gy_p, gy_t)
+            loss = bce + dice.mean() + 0.6 * grad_loss
             loss.backward()
             opt.step()
             total_loss += loss.item()
@@ -486,7 +510,10 @@ def main():
     parser.add_argument("--aux-ratio", type=float, default=0.22, help="Auxiliary open-CLIP sampling ratio per epoch")
     parser.add_argument("--unified-clip", type=Path, help="Optional dish_unified_clip.npz for soft logit distillation")
     parser.add_argument("--matte-manifest", type=Path, help="Matte training manifest JSON")
-    parser.add_argument("--human-matte-manifest", type=Path, help="Optional human foreground mask manifest JSON [[img, mask], ...]")
+    parser.add_argument("--human-matte-manifest", type=Path, action="append", default=[],
+                        help="Optional human foreground mask manifest JSON(s) [[img, mask], ...]")
+    parser.add_argument("--matte-epochs", type=int, default=26, help="FPN matte training epochs")
+    parser.add_argument("--max-masks-per-manifest", type=int, default=5500, help="Max human masks per manifest")
     parser.add_argument("--teacher-matte", type=Path, help="u2netp_recipe_256.onnx path")
     parser.add_argument("--save", type=Path, required=True, help="Save PyTorch checkpoint (.pt)")
     parser.add_argument("--resume", type=Path, help="Optional resume checkpoint (.pt)")
@@ -494,6 +521,7 @@ def main():
     parser.add_argument("--epochs", type=int, default=7, help="Full fine-tune epochs")
     parser.add_argument("--batch-size", type=int, default=64, help="Mini-batch size")
     parser.add_argument("--workers", type=int, default=4, help="DataLoader worker processes")
+    parser.add_argument("--amp", choices=("none", "bf16", "fp16"), default="none", help="Optional MPS/CUDA autocast dtype")
     parser.add_argument("--skip-export", action="store_true", help="Skip ONNX export after training")
     parser.add_argument("--export-dir", type=Path, default=ROOT / "backend/app/data")
     args = parser.parse_args()
@@ -591,12 +619,18 @@ def main():
     model = CloudFoodNet(len(labels), pretrained=args.resume is None).to(device, memory_format=torch.channels_last)
     best_top1 = 0.0
     best_state = None
+    prev_top1 = 0.0
+    matte_uninitialized = False
     if args.resume and args.resume.exists():
         ckpt = torch.load(args.resume, map_location="cpu", weights_only=False)
-        model.load_state_dict(ckpt["state_dict"])
-        best_top1 = float(ckpt.get("dev_top1", 0.0))
+        missing, unexpected = model.load_state_dict(ckpt["state_dict"], strict=False)
+        if missing or unexpected:
+            print(f"Loaded partial state_dict from {args.resume} (missing={len(missing)}, unexpected={len(unexpected)})", flush=True)
+        matte_uninitialized = any(k.startswith("matte_head.") for k in missing)
+        prev_top1 = float(ckpt.get("dev_top1", 0.0))
+        best_top1 = prev_top1 if args.epochs <= 0 else 0.0
         best_state = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
-        print(f"Resumed from {args.resume} (prev dev_top1={best_top1*100:.2f}%)", flush=True)
+        print(f"Resumed from {args.resume} (prev dev_top1={prev_top1*100:.2f}%)", flush=True)
 
     # Stage 1: Warmup heads (1 epoch, backbone frozen)
     if not args.resume:
@@ -664,6 +698,11 @@ def main():
     total_steps = args.epochs * max(1, est_ep_size // args.batch_size)
     gstep = 0
 
+    amp_dtype = {"bf16": torch.bfloat16, "fp16": torch.float16}.get(args.amp)
+    use_amp = amp_dtype is not None and device.type in ("mps", "cuda")
+    if use_amp:
+        print(f"[AMP] Enabled {device.type} autocast ({args.amp})", flush=True)
+
     for epoch in range(args.epochs):
         t0 = time.time()
         ep_samples = sample_balanced(train_by_class, args.per_class, rng, aux_by_class=aux_by_class, aux_ratio=aux_ratio)
@@ -698,7 +737,10 @@ def main():
                 y2 = y[perm]
 
             opt.zero_grad(set_to_none=True)
-            logits, emb = model(x, with_matte=False)
+            with torch.autocast(device_type=device.type, dtype=amp_dtype, enabled=use_amp):
+                logits, emb = model(x, with_matte=False)
+            logits = logits.float()
+            emb = emb.float()
             if use_mixup:
                 loss = lam * F.cross_entropy(logits, y, label_smoothing=0.05) + \
                        (1.0 - lam) * F.cross_entropy(logits, y2, label_smoothing=0.05)
@@ -751,16 +793,22 @@ def main():
         model.load_state_dict(best_state)
         model.to(device, memory_format=torch.channels_last)
 
-    # Stage 3: Train multi-task FPN Matte Head (backbone frozen)
+    # Stage 3: Train multi-task 112x112 HD FPN Matte Head (backbone frozen)
     if args.matte_manifest and args.teacher_matte:
-        train_matte(model, args.matte_manifest, args.teacher_matte, device, epochs=24,
-                    human_matte_manifest=args.human_matte_manifest)
+        train_matte(model, args.matte_manifest, args.teacher_matte, device, epochs=args.matte_epochs,
+                    human_matte_manifests=args.human_matte_manifest, max_per_manifest=args.max_masks_per_manifest)
+        matte_uninitialized = False
         best_state = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
         torch.save({"names": labels, "state_dict": best_state, "dev_top1": best_top1}, args.save)
 
     if args.skip_export:
         print("Skipping ONNX export (--skip-export).", flush=True)
         return
+    if matte_uninitialized:
+        raise RuntimeError(
+            "Refusing to export ONNX with an uninitialized 112x112 matte head resumed from an older checkpoint; "
+            "pass --matte-manifest and --teacher-matte to train the matte head first."
+        )
 
     # Compute per-class prototypes & export ONNX
     centers, limits, gc = compute_prototypes(model, args.manifest.parent, train_by_class, device)

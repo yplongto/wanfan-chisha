@@ -550,8 +550,13 @@ def compute_teacher_cache(cloud_onnx: Path, manifest: Path, clip_pca_out: Path,
         spec.loader.exec_module(bcf)
         device = torch.device("mps")
         ckpt = torch.load(cloud_ckpt, map_location="cpu", weights_only=False)
+        if ckpt["names"] != labels:
+            raise ValueError(f"Cloud checkpoint class mismatch: {len(ckpt['names'])} vs {len(labels)}")
         cnet = bcf.CloudFoodNet(len(ckpt["names"]), pretrained=False)
-        cnet.load_state_dict(ckpt["state_dict"])
+        missing, _ = cnet.load_state_dict(ckpt["state_dict"], strict=False)
+        bad_missing = [k for k in missing if not k.startswith("matte_head.")]
+        if bad_missing:
+            raise ValueError(f"Cloud checkpoint missing teacher keys: {bad_missing[:6]}")
         cnet = cnet.to(device, memory_format=torch.channels_last).eval()
 
         print(f"[Teacher] Running CloudFoodNet MPS checkpoint on {len(rels)} photos...", flush=True)
@@ -751,7 +756,7 @@ def preload_dev_loader(base_dir: Path, dev_samples: list[tuple], res: int = 160,
 
 
 def train_device_matte(model: DeviceFoodNet, matte_manifest: Path, teacher_onnx: Path, device: torch.device,
-                       epochs: int = 24, human_matte_manifest: Path | None = None, max_human_masks: int = 4500):
+                       epochs: int = 24, human_matte_manifests: list[Path] | None = None, max_human_masks: int = 5000):
     import onnxruntime as ort
 
     opts = ort.SessionOptions()
@@ -780,26 +785,28 @@ def train_device_matte(model: DeviceFoodNet, matte_manifest: Path, teacher_onnx:
             imgs.append(cv2.resize(rgb, (160, 160), interpolation=cv2.INTER_AREA))
             masks.append(np.rint(cv2.resize(soft, (40, 40), interpolation=cv2.INTER_AREA) * 255.0).astype(np.uint8))
 
-    if human_matte_manifest and human_matte_manifest.exists():
-        hrows = json.loads(human_matte_manifest.read_text())
-        hrng = random.Random(2026)
+    for m_idx, hm in enumerate(human_matte_manifests or []):
+        if not hm or not hm.exists():
+            continue
+        hrows = json.loads(hm.read_text())
+        hrng = random.Random(2026 + m_idx)
         if len(hrows) > max_human_masks:
             hrows = hrng.sample(hrows, max_human_masks)
         h_kept = 0
         for row in hrows:
             img_rel, mask_rel = row[0], row[1]
-            img_p = Path(img_rel) if Path(img_rel).is_absolute() else human_matte_manifest.parent / img_rel
-            msk_p = Path(mask_rel) if Path(mask_rel).is_absolute() else human_matte_manifest.parent / mask_rel
+            img_p = Path(img_rel) if Path(img_rel).is_absolute() else hm.parent / img_rel
+            msk_p = Path(mask_rel) if Path(mask_rel).is_absolute() else hm.parent / mask_rel
             bgr = cv2.imread(str(img_p))
             msk = cv2.imread(str(msk_p), cv2.IMREAD_GRAYSCALE)
             if bgr is None or msk is None:
                 continue
             fg = float((msk > 127).mean())
-            if 0.04 < fg < 0.95:
+            if 0.04 < fg < 0.94:
                 imgs.append(cv2.resize(bgr[:, :, ::-1], (160, 160), interpolation=cv2.INTER_AREA))
                 masks.append(cv2.resize(msk, (40, 40), interpolation=cv2.INTER_AREA))
                 h_kept += 1
-        print(f"[Device Matte] Added {h_kept} human foreground masks from {human_matte_manifest.name}", flush=True)
+        print(f"[Device Matte] Added {h_kept} human foreground masks from {hm.name}", flush=True)
 
     imgs_arr = np.stack(imgs)
     masks_arr = np.stack(masks)
@@ -832,8 +839,11 @@ def train_device_matte(model: DeviceFoodNet, matte_manifest: Path, teacher_onnx:
             opt.zero_grad(set_to_none=True)
             pred = model.matte_head(s0.float(), s1.float(), s2.float())
             prob = pred.sigmoid()
+            avg_by = F.avg_pool2d(by, kernel_size=3, stride=1, padding=1)
+            edge_w = 1.0 + 2.0 * (by - avg_by).abs()
+            bce = (F.binary_cross_entropy_with_logits(pred, by, reduction="none") * edge_w).mean()
             dice = 1.0 - (2.0 * (prob * by).sum((2, 3)) + 1.0) / (prob.sum((2, 3)) + by.sum((2, 3)) + 1.0)
-            loss = F.binary_cross_entropy_with_logits(pred, by) + dice.mean()
+            loss = bce + dice.mean()
             loss.backward()
             opt.step()
             tot += loss.item()
@@ -1079,7 +1089,7 @@ def main():
     parser.add_argument("--teacher-cache", type=Path, required=True)
     parser.add_argument("--pca-cache", type=Path, required=True)
     parser.add_argument("--matte-manifest", type=Path)
-    parser.add_argument("--human-matte-manifest", type=Path)
+    parser.add_argument("--human-matte-manifest", type=Path, action="append", default=[])
     parser.add_argument("--teacher-matte", type=Path)
     parser.add_argument("--save", type=Path, required=True)
     parser.add_argument("--per-class", type=int, default=240)
@@ -1375,7 +1385,7 @@ def main():
     # Train Device FPN Matte Head (backbone frozen, QAT active so features match WASM!)
     if args.matte_manifest and args.teacher_matte:
         train_device_matte(model, args.matte_manifest, args.teacher_matte, device, epochs=24,
-                           human_matte_manifest=args.human_matte_manifest)
+                           human_matte_manifests=args.human_matte_manifest)
 
     args.save.parent.mkdir(parents=True, exist_ok=True)
     save_payload = {"names": labels, "state_dict": {k: v.cpu() for k, v in model.state_dict().items()}}

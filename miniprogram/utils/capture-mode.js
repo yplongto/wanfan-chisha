@@ -186,6 +186,7 @@ const captureModeControls = {
       media.resolveMediaRef(ref).then(path => {
         if (current() && path && !draft.table) {
           draft.cloudPath = path
+          draft.png = ''
           this.setData({
             localSticker: '', cloudPhoto: !!draft.cutout,
             ...(!this.data.showFrameSource ? { [fridge ? 'fridgePhoto' : 'photo']: path } : {})

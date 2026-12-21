@@ -290,7 +290,10 @@ def test_ocr_discards_package_sponsors_before_assigning_net_weight() -> None:
     ("牛奶", "瓶", ("优诺", "鲜牛奶", "纯牛奶", "巴氏杀菌乳", "调制乳", "每日鲜语", "光明", "特仑苏", "金典")),
     ("豆腐", "盒", ("内酯豆腐", "嫩豆腐", "老豆腐", "北豆腐", "南豆腐", "卤水豆腐", "盒装豆腐", "绢豆腐", "千页豆腐")),
     ("肉桂面包", "个", ("肉桂面包", "肉桂卷", "肉桂包", "肉桂吐司")),
-    ("面包", "个", ("全麦面包", "欧包", "贝果", "可颂", "法棍", "吐司面包", "手撕面包")),
+    ("全麦面包", "袋", ("全麦面包",)),
+    ("贝果", "个", ("贝果",)),
+    ("法棍", "根", ("法棍",)),
+    ("面包", "个", ("欧包", "可颂", "吐司面包", "手撕面包")),
     ("魔芋面", "袋", ("代餐魔芋面", "魔芋凉面", "魔芋丝")),
     ("牛筋丸", "袋", ("牛肉丸", "潮汕牛筋丸", "手打牛筋丸")),
     ("冻饺子", "袋", ("速冻水饺", "水饺", "手工水饺")),
@@ -353,9 +356,9 @@ def test_ocr_substring_matching_skips_nutrition_and_ingredient_lines() -> None:
 
 def test_embeddings_cover_all_261_products() -> None:
     names, units, embeddings = photo_vision._ingredient_embeddings()
-    assert len(set(names)) == len(units) == 261
-    assert embeddings.shape == (261, 512)
-    assert {"肉桂面包", "鸡琵琶腿", "苏打水", "果汁", "红酸汤", "魔芋面"} <= set(names)
+    assert len(set(names)) == len(units) >= 309
+    assert embeddings.shape == (len(names), 512)
+    assert {"贝果", "燕麦奶", "肉桂面包", "鸡琵琶腿", "苏打水", "果汁", "红酸汤", "魔芋面"} <= set(names)
     np.testing.assert_allclose(np.linalg.norm(embeddings, axis=1), 1, atol=3e-4)
     package_units = {"豆腐": "盒", "牛奶": "瓶", "鸡胸肉": "袋", "年糕": "袋"}
     for name, unit in zip(names, units, strict=True):

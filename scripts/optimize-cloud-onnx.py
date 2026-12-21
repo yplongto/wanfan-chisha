@@ -238,10 +238,13 @@ def measure(path, threads, classes, evaluation, *, fidelity=False):
     cv2.setNumThreads(1)
     before = peak_mb()
     sess = session(path, threads)
-    expected = {"image": [1, 3, 224, 224], "logits": [1, classes], "clip_emb": [1, 512], "alpha": [1, 1, 56, 56]}
+    expected = {"image": [1, 3, 224, 224], "logits": [1, classes], "clip_emb": [1, 512]}
+    valid_alpha_shapes = ([1, 1, 56, 56], [1, 1, 112, 112])
     inputs, outputs = sess.get_inputs(), sess.get_outputs()
     if ([x.name for x in inputs] != ["image"] or {x.name for x in outputs} != set(OUTPUTS)
-            or any(x.type != "tensor(float)" or x.shape != expected[x.name] for x in inputs + outputs)):
+            or any(x.type != "tensor(float)" for x in inputs + outputs)
+            or any(x.shape != expected[x.name] for x in inputs + outputs if x.name in expected)
+            or any(x.shape not in valid_alpha_shapes for x in outputs if x.name == "alpha")):
         raise ValueError("unexpected ONNX I/O names, types or shapes")
     times = []
     for i in range(-WARMUP, RUNS):
