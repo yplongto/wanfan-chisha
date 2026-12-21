@@ -884,3 +884,22 @@ def test_fast_fridge_analysis_and_1view_rank_and_lettuce_key(monkeypatch: pytest
     ImageDraw.Draw(rgb).rectangle((55, 50, 185, 190), fill=(60, 175, 70))
     mask = dish_fast.ingredient_mask_from_prediction(rgb, pred_mask)
     assert mask is not None and mask.size == (240, 240)
+
+
+@pytest.mark.parametrize(("summary", "escalate"), [
+    ({}, False), ({"top_group": "宠物"}, False),
+    ({"top_group": "菜品", "top_sim": .45, "best_nonfood_sim": .3599}, False),
+    ({"top_group": "菜品", "top_sim": .45, "best_nonfood_sim": .36}, True),
+    ({"best_nonfood_sim": .361}, True), ({"top_group": "生活用品", "top_sim": .36}, True),
+])
+def test_fast_fridge_compares_nonfood_at_margin_even_if_food_ranks_first(monkeypatch, summary, escalate):
+    pred = _make_fast_pred(["番茄炒蛋"], [.1], _basis(512, (0, 1.)))
+    monkeypatch.setattr(photo_vision, "_ingredient_embeddings", lambda: (["生菜", "青菜"], ["棵", "把"], None))
+    monkeypatch.setattr(photo_vision, "_grocery_match", lambda *a, **kw: None)
+    monkeypatch.setattr(photo_vision, "_pantry_scores", lambda _: np.array([[.375, .19]], np.float32))
+    monkeypatch.setattr(recipe_subject, "_open_vocab_summary", lambda *_: summary)
+    result = photo_vision._fast_fridge_analysis(pred, "")
+    if escalate:
+        assert result is None
+    else:
+        assert result["ingredients"][0]["name"] == "生菜"

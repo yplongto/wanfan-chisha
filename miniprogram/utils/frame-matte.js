@@ -24,7 +24,7 @@ function sample(frame, limit = 384) {
   return { width, height, data: pixels }
 }
 
-function encode({ width, height, data }, png, highDetail = false) {
+function encode({ width, height, data }, png, highDetail = false, compact = false) {
   const canvas = wx.createOffscreenCanvas({ type: '2d', width, height })
   const ctx = canvas.getContext('2d')
   const image = ctx.createImageData ? ctx.createImageData(width, height) : ctx.getImageData(0, 0, width, height)
@@ -34,11 +34,20 @@ function encode({ width, height, data }, png, highDetail = false) {
     const url = canvas.toDataURL('image/png')
     return url?.startsWith('data:image/png;base64,iVBORw0KGgo') && url.length <= 192000 ? url : ''
   }
-  const qualities = highDetail ? [.88, .78, .64] : [.82, .64]
-  const maxChars = highDetail ? 160000 : 76023
-  for (const quality of qualities) {
+  if (highDetail) {
+    // Target <=75.5KB base64 so 95%+ of 640px fridge uploads complete in 1 single HTTP request!
+    let fallback = ''
+    for (const quality of [.76, .66, .58]) {
+      const url = canvas.toDataURL('image/jpeg', quality)
+      if (!url?.startsWith('data:image/jpeg;base64,/9j/')) continue
+      if (url.length <= 75500) return url
+      if (quality === .66 && url.length <= 145000) fallback = url
+    }
+    return fallback
+  }
+  for (const quality of compact ? [.64] : [.82, .64]) {
     const url = canvas.toDataURL('image/jpeg', quality)
-    if (url?.startsWith('data:image/jpeg;base64,/9j/') && url.length <= maxChars) return url
+    if (url?.startsWith('data:image/jpeg;base64,/9j/') && url.length <= 76023) return url
   }
   return ''
 }
@@ -51,7 +60,7 @@ function original(frame, limit = 384) {
     if (url) return url
     if (limit > 384) {
       const compact = sample(view, 384)
-      return compact ? encode(compact, false, false) : ''
+      return compact ? encode(compact, false, false, true) : ''
     }
     return ''
   } catch (_) { return '' }

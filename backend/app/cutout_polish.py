@@ -204,6 +204,16 @@ def _detach_neck_appendages(binary: np.ndarray) -> np.ndarray:
     return cleaned
 
 
+def _primary_bbox(alpha: np.ndarray) -> tuple[int, int, int, int] | None:
+    import cv2
+
+    reliable = cv2.compare(alpha, 96, cv2.CMP_GE)
+    if cv2.countNonZero(reliable) < 16:
+        return None
+    x, y, width, height = cv2.boundingRect(reliable)
+    return x, y, x + width, y + height
+
+
 def isolate_primary_subject(
     alpha: Image.Image | np.ndarray,
     *,
@@ -223,7 +233,14 @@ def isolate_primary_subject(
 
     scale = min(1.0, 320.0 / max(h, w))
     sw, sh = max(24, round(w * scale)), max(24, round(h * scale))
-    work = cv2.resize(alpha_np, (sw, sh), interpolation=cv2.INTER_AREA) if (sw, sh) != (w, h) else alpha_np
+    work = alpha_np
+    if (sw, sh) != (w, h):
+        work = cv2.resize(alpha_np, (sw, sh), interpolation=cv2.INTER_AREA)
+        # A one-pixel stem averages to 85 at 3:1. Sample the local maximum
+        # for opaque pixels only, before choosing which components to keep.
+        peaks = cv2.resize(cv2.dilate(alpha_np, None), (sw, sh), interpolation=cv2.INTER_NEAREST_EXACT)
+        opaque = peaks >= 200
+        work[opaque] = peaks[opaque]
     binary = (work >= 112).astype(np.uint8)
     total_fg = int(binary.sum())
     if total_fg < max(16, int(sw * sh * 0.008)):
@@ -300,9 +317,12 @@ def isolate_primary_subject(
         if gap <= max_gap and c["mean_a"] >= 0.58 and c["area"] >= max(min_area, int(primary["area"] * 0.012)):
             keep_ids.add(c["id"])
 
-    # Only filter when we actually pruned something (avoid touching clean single-component masks)
-    if len(keep_ids) < num_labels - 1 or (binary < (work >= 112).astype(np.uint8)).any():
-        kept = np.isin(labels, list(keep_ids)).astype(np.uint8) * 255
+    # Faint disconnected shadows never received a label. Bound them even when
+    # every labeled component was retained.
+    if keep_ids:
+        selected = np.zeros(num_labels, dtype=np.uint8)
+        selected[list(keep_ids)] = 255
+        kept = selected[labels]
         dil_r = max(3, round(short_s * 0.016))
         dil_k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * dil_r + 1, 2 * dil_r + 1))
         support = cv2.dilate(kept, dil_k)
@@ -313,14 +333,9 @@ def isolate_primary_subject(
             support[(pruned_guard > 0) & (kept == 0)] = 0
         if (sw, sh) != (w, h):
             support = cv2.resize(support, (w, h), interpolation=cv2.INTER_LINEAR)
-        alpha_np = ((alpha_np.astype(np.uint16) * support.astype(np.uint16) + 127) // 255).astype(np.uint8)
+        cv2.multiply(alpha_np, support, dst=alpha_np, scale=1.0 / 255.0)
 
-    # Compute tight bbox on reliable foreground (alpha >= 96)
-    ys, xs = np.nonzero(alpha_np >= 96)
-    if xs.size < 16:
-        return alpha_np, None
-    bbox = (int(xs.min()), int(ys.min()), int(xs.max()) + 1, int(ys.max()) + 1)
-    return alpha_np, bbox
+    return alpha_np, _primary_bbox(alpha_np)
 
 
 def primary_subject_crop(
@@ -349,6 +364,129 @@ def primary_subject_crop(
     if (cx1 - cx0) * (cy1 - cy0) >= w * h * 0.92:
         return None
     return rgb.crop((cx0, cy0, cx1, cy1))
+
+
+def _smoothstep(value: np.ndarray) -> np.ndarray:
+    t = np.clip(value, 0.0, 1.0)
+    return t * t * (3.0 - 2.0 * t)
+
+
+def add_sticker_border(
+    canvas_rgba: Image.Image, *, border_ratio: float = 0.023, shadow: bool = True,
+) -> Image.Image:
+    """Add a die-cut white rim to photos. Return the original canvas for flat graphics."""
+    import cv2
+
+    cv2.setNumThreads(1)
+    rgba = np.asarray(canvas_rgba)
+    alpha = cv2.extractChannel(rgba, 3)
+    opaque = cv2.compare(alpha, 232, cv2.CMP_GE)
+    count = cv2.countNonZero(opaque)
+    if not 0.03 <= count / alpha.size <= 0.88:
+        return canvas_rgba
+    gray = cv2.cvtColor(rgba, cv2.COLOR_RGBA2GRAY)
+    _, l_std = cv2.meanStdDev(gray, mask=opaque)
+    if l_std[0, 0] < 7.0:
+        return canvas_rgba
+    # Two solid fills (e.g. a white label on a red rectangle) can have high
+    # contrast even after antialiasing, but almost no photographic texture.
+    hist = cv2.calcHist([gray], [0], opaque, [256], [0, 256]).ravel()
+    if np.partition(hist, -2)[-2:].sum() >= count * 0.95:
+        return canvas_rgba
+
+    side = min(canvas_rgba.size)
+    bw = max(6, round(side * border_ratio))
+    spread = max(5, round(side * 0.016))
+    offset = 3
+    core = (alpha >= 136).astype(np.uint8)
+    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
+    core = cv2.morphologyEx(core, cv2.MORPH_CLOSE, kernel)
+    distance = cv2.distanceTransform(1 - core, cv2.DIST_L2, 5)
+
+    # Only the edge band needs compositing. Opaque photo pixels stay byte-exact.
+    reach = bw + (spread + offset if shadow else 1)
+    edge = np.flatnonzero((alpha < 255) & (distance <= reach))
+    dist = distance.ravel()
+    white = _smoothstep((bw + 0.85 - dist[edge]) / 1.7)
+    shade = np.zeros_like(white)
+    if shadow:
+        above = edge - offset * alpha.shape[1]
+        valid = above >= 0
+        fade = np.clip(1.0 - (dist[above[valid]] - bw) / spread, 0.0, 1.0)
+        shade[valid] = 0.18 * fade * fade
+
+    # Straight-alpha source-over, from warm paper shadow to white rim to photo.
+    fg = alpha.ravel()[edge] * np.float32(1.0 / 255.0)
+    shade *= (1.0 - white) * (1.0 - fg)
+    white *= 1.0 - fg
+    opacity = fg + white + shade
+    out_alpha = np.rint(opacity * 255).astype(np.uint8)
+    inv = (out_alpha > 0) / np.maximum(opacity, 1e-6)
+    out = cv2.copyTo(rgba, alpha)
+    pixels = out.reshape(-1, 4)
+    for i, brown in enumerate((88, 58, 36)):
+        pixels[edge, i] = np.rint((fg * pixels[edge, i] + 255 * white + brown * shade) * inv)
+    pixels[edge, 3] = out_alpha
+    return Image.fromarray(out)
+
+
+def _focused_crop(
+    rgb: Image.Image, alpha: Image.Image | np.ndarray, bbox: tuple[int, int, int, int] | None,
+    *, pad_ratio: float, for_ocr: bool,
+) -> Image.Image | None:
+    """Feather the background outside an intact, slightly expanded foreground."""
+    import cv2
+
+    if bbox is None:
+        return None
+    x0, y0, x1, y1 = bbox
+    w, h = rgb.size
+    if not (0 <= x0 < x1 <= w and 0 <= y0 < y1 <= h):
+        return None
+    mask = np.asarray(alpha)
+    if mask.shape != (h, w):
+        return None
+    dx, dy = round((x1 - x0) * pad_ratio), round((y1 - y0) * pad_ratio)
+    left, top = max(0, x0 - dx), max(0, y0 - dy)
+    right, bottom = min(w, x1 + dx), min(h, y1 + dy)
+    local = mask[top:bottom, left:right]
+    normalized = local.dtype == np.bool_ or (local.dtype.kind == "f" and local.max() <= 1)
+    core = local >= (96 / 255 if normalized else 96)
+    if not core.any():
+        return None
+    cv2.setNumThreads(1)
+    pixels = np.asarray(rgb.crop((left, top, right, bottom)))
+    distance = cv2.distanceTransform((~core).astype(np.uint8), cv2.DIST_L2, 5)
+    if for_ocr:
+        # Keep text just beyond an uncertain package edge, including small print.
+        radius = min(16, max(4, round(min(x1 - x0, y1 - y0) * 0.08)))
+        fade = _smoothstep((distance - radius * 0.75) / (radius * 0.5))
+        background = np.full_like(pixels, 248)
+    else:
+        fade = _smoothstep((distance - 4.0) / 12.0)
+        # A 3 px Gaussian at quarter resolution gives a 12 px blur in the
+        # photo. Only the blurred layer is resampled, never the subject.
+        size = (max(1, round((right - left) / 4)), max(1, round((bottom - top) / 4)))
+        small = cv2.resize(pixels, size, interpolation=cv2.INTER_AREA)
+        blurred = cv2.resize(cv2.GaussianBlur(small, (0, 0), sigmaX=3.0), (right - left, bottom - top))
+        background = cv2.convertScaleAbs(blurred, alpha=0.52, beta=0.48 * 218)
+    return Image.fromarray(cv2.blendLinear(pixels, background, 1.0 - fade, fade))
+
+
+def soft_foreground_focus(
+    rgb: Image.Image, alpha: Image.Image | np.ndarray, bbox: tuple[int, int, int, int] | None,
+    *, pad_ratio: float = 0.14,
+) -> Image.Image | None:
+    """Keep the subject sharp while softening clutter for visual recognition."""
+    return _focused_crop(rgb, alpha, bbox, pad_ratio=pad_ratio, for_ocr=False)
+
+
+def masked_ocr_crop(
+    rgb: Image.Image, alpha: Image.Image | np.ndarray, bbox: tuple[int, int, int, int] | None,
+    *, pad_ratio: float = 0.14,
+) -> Image.Image | None:
+    """Suppress lettering outside the package before running OCR."""
+    return _focused_crop(rgb, alpha, bbox, pad_ratio=pad_ratio, for_ocr=True)
 
 
 def decontaminate_edges(rgb_np: np.ndarray, alpha_np: np.ndarray) -> np.ndarray:
@@ -487,13 +625,10 @@ def polish_cutout(
     alpha_img = alpha if alpha.mode == "L" else alpha.convert("L")
     alpha_np = np.asarray(alpha_img, dtype=np.uint8)
 
-    bbox = None
     if isolate:
         alpha_np, bbox = isolate_primary_subject(alpha_np, allow_close_neighbors=allow_close_neighbors)
     else:
-        ys, xs = np.nonzero(alpha_np >= 96)
-        if xs.size >= 16:
-            bbox = (int(xs.min()), int(ys.min()), int(xs.max()) + 1, int(ys.max()) + 1)
+        bbox = _primary_bbox(alpha_np)
 
     if crop_output and bbox is not None:
         w, h = rgb_img.size

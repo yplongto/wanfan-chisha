@@ -42,7 +42,6 @@ _MALLOC_TRIM = getattr(ctypes.CDLL(None), "malloc_trim", None) if sys.platform =
 _EMBEDDINGS_PATH = Path(__file__).resolve().parent / "data" / "ingredient_embeddings.npz"
 _MAX_IMAGE_PIXELS = 4_000_000
 _MAX_CUTOUT_PNG_BYTES = 220 * 1024
-_LUT_7BIT = [round(round(z * 127 / 255) * 255 / 127) for z in range(256)] * 3 + list(range(256))
 _LUT_6BIT = [round(round(z * 63 / 255) * 255 / 63) for z in range(256)] * 3 + list(range(256))
 _MODES = {"fridge": 6, "recipe": 5}
 _VISUAL_PRIOR_PENALTY = {
@@ -114,6 +113,12 @@ _OCR_ALIASES = {
     "吸管杯": ("带吸管杯",),
     "保温壶": ("保温水壶",),
     "茶壶": ("泡茶壶",),
+    "油壶": ("喷油壶", "控油壶", "玻璃油壶"),
+    "喷雾瓶": ("喷雾壶", "喷雾器"),
+    "消毒液": ("消毒水", "消毒剂"),
+    "酒精喷雾": ("75%酒精", "医用酒精", "消毒喷雾", "酒精消毒液"),
+    "鼠标": ("无线鼠标", "有线鼠标"),
+    "键盘": ("机械键盘", "无线键盘"),
     "桶装水": ("农夫山泉", "怡宝", "大桶水"),
     "矿泉水": ("饮用天然水", "饮用纯净水", "天然矿泉水", "饮用矿物质水"),
     "可乐": ("可口可乐", "百事可乐"),
@@ -135,11 +140,11 @@ _OCR_EXTRA_PRODUCTS = {
 _CONTAINER_UNITS = {
     **dict.fromkeys((
         "水杯", "保温杯", "吸管杯", "马克杯", "玻璃杯", "杯子", "热水壶", "保温壶", "茶壶", "冷水壶",
-        "保鲜盒", "收纳盒", "餐盒", "调料罐", "碗", "盘子", "厨房秤",
+        "保鲜盒", "收纳盒", "餐盒", "调料罐", "碗", "盘子", "厨房秤", "油壶", "鼠标", "键盘",
     ), "个"),
     **dict.fromkeys(("电饭煲", "空气炸锅", "咖啡机", "榨汁机"), "台"),
     "锅": "口",
-    "矿泉水瓶": "瓶",
+    **dict.fromkeys(("矿泉水瓶", "喷雾瓶", "消毒液", "酒精喷雾"), "瓶"),
 }
 _HOUSEHOLD_PRODUCTS = _CONTAINER_UNITS.keys() | {
     "砧板", "菜板", "菜刀", "筷子", "勺子", "抹布", "洗碗海绵", "保鲜膜", "锡纸", "烘焙纸",
@@ -171,7 +176,13 @@ _OCR_NOISE = re.compile(
 _OCR_PRODUCT_NAME = re.compile(
     r"[\u3400-\u9fff]{1,7}[腿翅胸排爪肚肝筋腱腩条片块丝丁馅丸饺包卷饼糕腐干皮竹汤煲粥面粉米线奶酪乳浆汁水茶咖酒醋油酱盐糖精料椒葱蒜姜菜瓜果豆菇菌笋藕薯芋蛋鱼虾蟹贝蛤蚝螺肉肠纸膜袋液膏盒罐杯壶]"
 )
-_OCR_HOUSEHOLD_SUFFIXES = tuple("盒壶杯锅碗盘袋膜纸机秤刀板布刷架桶瓶")
+_OCR_HOUSEHOLD_SUFFIXES = tuple("盒壶杯锅碗盘袋膜纸机秤刀板布刷架桶瓶") + (
+    "洗面奶", "沐浴露", "洗发水", "护手霜", "香皂", "牙膏",
+)
+_OCR_NEGATED_DISINFECTANT = re.compile(
+    r"(?:无|不含有?|未含|零|0|不|未)\s*(?:添加)?\s*(?:75\s*%\s*)?"
+    r"(?:医用酒精|酒精(?:消毒液|喷雾)?|消毒(?:液|水|剂|喷雾)?)"
+)
 _OCR_NON_HOUSEHOLD_WORD = re.compile(
     r"(?:^|[\u3400-\u9fff])(?:火锅|干锅|香锅|回锅|出锅|下锅|起锅|开锅|手机|主机|相机|生机|随机|开机|关机|待机|时机|良机)$|"
     r"^(?:每|开|拆|整|单|一|两|多|大|小|中|冷|热|冰|鲜|原|装)[瓶袋盒包杯碗桶罐盘]$|"
@@ -206,6 +217,11 @@ _OCR_AMOUNT = re.compile(rf"(?<![0-9.a-z%/-]){_OCR_AMOUNT_PATTERN}")
 _OCR_AMOUNT_LABEL = r"净含量|净重|规格|容量|net\s*wt|净量"
 _OCR_LABELED_AMOUNT_PATTERN = r"(\d+(?:\.\d+)?)\s*(千克|毫升|kg|ml|mi|m1|g|克|l|i|升|枚)(?![0-9a-z])"
 _OCR_LABELED_AMOUNT = re.compile(rf"(?:{_OCR_AMOUNT_LABEL})[\s:()]*{_OCR_LABELED_AMOUNT_PATTERN}")
+_OCR_PARTIAL_AMOUNT = re.compile(
+    rf"(?:({_OCR_AMOUNT_LABEL})[\s:()]*|(?<![0-9.a-z%/-]))"
+    r"(\d+(?:\.\d+)?)\s*([mk毫千])?(?![0-9.a-z])"
+)
+_OCR_PARTIAL_UNITS = {"m": "毫升", "毫": "毫升", "k": "千克", "千": "千克"}
 _OCR_JUICE_DETAIL = re.compile(r"\s*(?:100\s*%\s*|精选|纯)?(苹果|果汁)(?:含量)?(?:\s*[:≥]?\s*100\s*%)?\s*")
 _OCR_APPLE_AMOUNT = re.compile(r"苹果\s*(?:净重|净含量)?\s*:?\s*\d+(?:\.\d+)?\s*(?:千克|克|kg|g|斤|个|颗|袋|盒)")
 _RECIPE_DISH_TITLE = re.compile(r"[炒煎蒸炖焖烩拌][\u3400-\u9fff]+|红烧|清蒸|油炸|干锅|[汤羹煲炖焗]$")
@@ -225,6 +241,11 @@ def _find_model(filename: str) -> Path | None:
     if configured:
         folders.insert(0, Path(configured))
     return next((folder / filename for folder in folders if (folder / filename).is_file()), None)
+
+
+def _mobileclip_model() -> Path | None:
+    # The optimized graph also contains the complete vision head.
+    return _find_model("mobileclip2_s0_vision.onnx") or _find_model("mobileclip2_s0_dishes_optimized.onnx")
 
 
 def _session_options():
@@ -254,8 +275,8 @@ def _release_package_reader() -> bool:
 
 
 def _release_recipe_encoder() -> None:
-    # Burst reuse is limited to the pre-optimized graph. Drop its weights
-    # before allocating the OCR reader or the much larger segmentation buffers.
+    # Keep the optimized graph warm across label reads. Release its weights
+    # before allocating the much larger U2Net segmentation buffers.
     global _MOBILECLIP_SESSION, _MOBILECLIP_PATH
     if _MOBILECLIP_SESSION is not None and os.getenv("VISION_CACHE_MOBILECLIP") != "1":
         _MOBILECLIP_SESSION = _MOBILECLIP_PATH = None
@@ -408,12 +429,21 @@ def _usable_mask(alpha: Image.Image) -> bool:
     return 0.03 <= np.mean(np.asarray(alpha) > 128) <= 0.97
 
 
-def _cutout_canvas(image: Image.Image, size: int) -> Image.Image:
-    subject_side = round(size * 0.88)
+def _cutout_canvas(image: Image.Image, size: int, *, sticker: bool = False) -> Image.Image:
+    subject_side = round(size * (0.80 if sticker else 0.88))
     scale = subject_side / max(image.size)
     width, height = (max(1, round(length * scale)) for length in image.size)
     canvas = Image.new("RGBA", (size, size))
     canvas.paste(image.resize((width, height), Image.Resampling.LANCZOS), ((size - width) // 2, (size - height) // 2))
+    if sticker:
+        try:
+            bordered = cutout_polish.add_sticker_border(canvas, border_ratio=0.023, shadow=True)
+            if bordered is not canvas:
+                return bordered
+        except ImportError:
+            pass
+        # Flat graphics and installations without OpenCV retain the old framing.
+        return _cutout_canvas(image, size)
     canvas.paste((0, 0, 0, 0), mask=canvas.getchannel("A").point([255] + [0] * 255))
     return canvas
 
@@ -424,13 +454,37 @@ def _png_bytes(image: Image.Image, *, strategy: int = -1, compress_level: int = 
         return buffer.getvalue()
 
 
-def _encode_fast_cutout(rgb: Image.Image, mask: Image.Image) -> tuple[bytes, bool, Image.Image]:
+def _encode_generated_cutout(subject: Image.Image, side: int, *, fast: bool) -> tuple[bytes, bool, Image.Image]:
+    """Keep generated stickers in truecolor, even on high-entropy packages."""
+    while True:
+        canvas = _cutout_canvas(subject, side, sticker=True)
+        if fast:
+            png = _png_bytes(canvas, strategy=zlib.Z_RLE, compress_level=1)
+            if _MAX_CUTOUT_PNG_BYTES < len(png) <= _MAX_CUTOUT_PNG_BYTES * 1.18:
+                png = _png_bytes(canvas)
+        else:
+            png = _png_bytes(canvas)
+        if len(png) <= _MAX_CUTOUT_PNG_BYTES:
+            return png, True, canvas
+        # Resample the source, not the white rim or the shadow. Even uncompressed
+        # 224px RGBA fits the cap, so the final lossless encode is bounded.
+        if side <= 224:
+            raise ValueError("Cutout exceeds PNG size limit")
+        if not fast and side == 512:
+            side = 448
+        else:
+            side = max(224, round(side * 0.95 * math.sqrt(_MAX_CUTOUT_PNG_BYTES / len(png))))
+
+
+def _encode_fast_cutout(
+    rgb: Image.Image, mask: Image.Image, *, isolated: bool = False,
+) -> tuple[bytes, bool, Image.Image]:
     import cv2
 
     cv2.setNumThreads(1)
     # Primary-subject isolation + foreground edge decontamination + HD studio brightening
-    pol_rgb, pol_mask, bbox = cutout_polish.polish_cutout(
-        rgb, mask, isolate=True, enhance=True, crop_output=True, target_max_side=520,
+    pol_rgb, pol_mask, _ = cutout_polish.polish_cutout(
+        rgb, mask, isolate=not isolated, enhance=True, crop_output=True, target_max_side=520,
     )
     mask_np = np.asarray(pol_mask)
     x, y, width, height = cv2.boundingRect(mask_np)
@@ -442,24 +496,12 @@ def _encode_fast_cutout(rgb: Image.Image, mask: Image.Image) -> tuple[bytes, boo
         if not width or not height:
             raise ValueError("Empty mask")
     density = cv2.countNonZero(mask_np) / max(width, height)**2
-    # Keep full 8-bit truecolor RGBA LANCZOS (no 7-bit banding or palette downgrade) in one fast RLE pass
+    # Dense packages generally fit the byte budget on a smaller canvas.
     side = 448 if density > .56 else 512
-    scale = side * .88 / max(width, height)
-    w, h = max(1, round(width * scale)), max(1, round(height * scale))
     region = (x, y, x + width, y + height)
     subject = pol_rgb.crop(region)
     subject.putalpha(pol_mask.crop(region))
-    canvas = Image.new("RGBA", (side, side))
-    canvas.paste(subject.resize((w, h), Image.Resampling.LANCZOS), ((side - w) // 2, (side - h) // 2))
-    canvas.paste((0, 0, 0, 0), mask=canvas.getchannel("A").point([255] + [0] * 255))
-    encoded = canvas.point(_LUT_7BIT) if density > .69 else canvas
-    # Try fast lossless RLE first, then standard lossless zlib before ever compacting
-    png = _png_bytes(encoded, strategy=zlib.Z_RLE, compress_level=1)
-    if _MAX_CUTOUT_PNG_BYTES < len(png) <= _MAX_CUTOUT_PNG_BYTES * 1.18:
-        png = _png_bytes(encoded)
-    if len(png) <= _MAX_CUTOUT_PNG_BYTES:
-        return png, True, canvas
-    return _compact_cutout(canvas, True, fast=True)
+    return _encode_generated_cutout(subject, side, fast=True)
 
 
 def remove_background_to_png(image_bytes: bytes) -> tuple[bytes, bool]:
@@ -489,13 +531,17 @@ def _recipe_mask(rgb: Image.Image, base: Path) -> Image.Image | None:
 
 
 def _cutout_png(image: Image.Image, *, allow_fast: bool = False, familiar: bool = False,
-                plated: bool = False, fast_pred=None) -> tuple[bytes, bool, Image.Image]:
+                plated: bool = False, fast_pred=None,
+                isolated_alpha: np.ndarray | None = None) -> tuple[bytes, bool, Image.Image]:
     rgb = image if image.mode == "RGB" else image.convert("RGB")
     alpha = image.getchannel("A") if image.mode == "RGBA" else None
-    if alpha is None or alpha.getextrema() == (255, 255):
+    generated = alpha is None or alpha.getextrema() == (255, 255)
+    if generated:
         alpha = None
-        if allow_fast and fast_pred is not None:
+        if allow_fast and (fast_pred is not None or isolated_alpha is not None):
             try:
+                if isolated_alpha is not None and not plated:
+                    return _encode_fast_cutout(rgb, Image.fromarray(isolated_alpha), isolated=True)
                 mask = (dish_fast.mask_from_prediction(rgb, fast_pred) if plated
                         else dish_fast.ingredient_mask_from_prediction(rgb, fast_pred))
                 if mask is not None:
@@ -558,6 +604,8 @@ def _cutout_png(image: Image.Image, *, allow_fast: bool = False, familiar: bool 
         image = rgb.convert("RGBA")
 
     cutout = box is not None
+    if generated and cutout:
+        return _encode_generated_cutout(image, 512, fast=False)
     for size in (512, 448):
         canvas = _cutout_canvas(image, size)
         png = _png_bytes(canvas)
@@ -567,13 +615,11 @@ def _cutout_png(image: Image.Image, *, allow_fast: bool = False, familiar: bool 
     return _compact_cutout(canvas, cutout)
 
 
-def _compact_cutout(canvas: Image.Image, cutout: bool, *, fast: bool = False) -> tuple[bytes, bool, Image.Image]:
+def _compact_cutout(canvas: Image.Image, cutout: bool) -> tuple[bytes, bool, Image.Image]:
     # Preserve small print and the full alpha channel on textured packages.
     # Six bits per color channel still yields far more colors than a palette.
     reduced = canvas.point(_LUT_6BIT)
-    compact = _png_bytes(reduced, strategy=zlib.Z_RLE, compress_level=1) if fast else _png_bytes(reduced)
-    if fast and _MAX_CUTOUT_PNG_BYTES < len(compact) <= _MAX_CUTOUT_PNG_BYTES * 1.18:
-        compact = _png_bytes(reduced)
+    compact = _png_bytes(reduced)
     if len(compact) <= _MAX_CUTOUT_PNG_BYTES:
         return compact, cutout, canvas
 
@@ -586,7 +632,7 @@ def _compact_cutout(canvas: Image.Image, cutout: bool, *, fast: bool = False) ->
     palette.extend([0] * (1024 - len(palette)))
     palette[-4:] = [0, 0, 0, 0]
     indexed.putpalette(palette, rawmode="RGBA")
-    return _png_bytes(indexed, compress_level=1 if fast else 3), cutout, canvas
+    return _png_bytes(indexed), cutout, canvas
 
 
 _PANTRY_BIAS_BETA = 0.55
@@ -596,8 +642,15 @@ _PANTRY_BIAS_BETA = 0.55
 def _ingredient_embeddings_full() -> tuple[list[str], list[str], np.ndarray, np.ndarray | None]:
     with np.load(_EMBEDDINGS_PATH, allow_pickle=False) as data:
         names = data["names"].tolist()
-        units = data["units"].tolist()
+        # An explicitly blank unit means the packaging is unknown. Keep that
+        # contract when a formerly OCR-only product joins the visual catalog.
+        units = [
+            "" if _OCR_EXTRA_PRODUCTS.get(name) == "" else unit
+            for name, unit in zip(names, data["units"].tolist(), strict=True)
+        ]
         emb = data["embeddings"].astype(np.float32)
+        if emb.shape != (len(names), 512):
+            raise ValueError("Invalid ingredient embedding dimensions")
         bias = data["text_bias"].astype(np.float32) if "text_bias" in data else None
         if bias is not None and (bias.shape != (len(names),) or not np.isfinite(bias).all()):
             bias = None
@@ -631,8 +684,10 @@ def _read_label(ocr, rgb: Image.Image, *, side: int = 544) -> list[tuple[str, fl
     # Detect text at lower cost, then rectify the selected boxes on the original.
     # Bound the cost of a dense ingredients table and keep the original reading order.
     source = cv2.cvtColor(np.asarray(rgb), cv2.COLOR_RGB2BGR)
-    scale = min(1.0, side / max(rgb.size))
-    if min(rgb.size) * scale < 32:
+    short, long = sorted(rgb.size)
+    side = min(1024, max(side, math.ceil(32 * long / max(1, short))))
+    scale = min(1.0, side / long)
+    if round(short * scale) < 32:
         return []
     preview = cv2.resize(source, None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA) if scale < 1 else source
     boxes, _ = ocr.auto_text_det(preview)
@@ -652,7 +707,7 @@ def _read_label(ocr, rgb: Image.Image, *, side: int = 544) -> list[tuple[str, fl
     return [(text, float(score)) for text, score, *_ in results]
 
 
-def _ocr_extract_lines(rgb: Image.Image) -> list[tuple[str, float]]:
+def _ocr_extract_lines(rgb: Image.Image, *, allow_second_pass: bool = True) -> list[tuple[str, float]]:
     if min(rgb.size) < 30:
         return []
     with _MODEL_LOCK:
@@ -661,15 +716,14 @@ def _ocr_extract_lines(rgb: Image.Image) -> list[tuple[str, float]]:
             from rapidocr_onnxruntime import RapidOCR
 
             cv2.setNumThreads(1)
-            _release_recipe_encoder()
             if _MALLOC_TRIM is not None and dish_fast.release():
                 _MALLOC_TRIM(ctypes.c_size_t(0))
             ocr = _package_reader(RapidOCR)
             if all(hasattr(ocr, name) for name in ("auto_text_det", "get_crop_img_list", "text_rec")):
-                lines = _read_label(ocr, rgb)
+                lines = _read_label(ocr, rgb, side=480 if allow_second_pass else 544)
                 # If a label contains a brand/product text (not pure date stamps) but no
                 # usable name or net quantity, re-check small print using a larger detector input.
-                if lines and max(rgb.size) > 600:
+                if allow_second_pass and lines and max(rgb.size) > 600:
                     text = " ".join(word for word, score in lines if score >= .55)
                     stripped = _OCR_METADATA.sub("", normalize("NFKC", text).casefold())
                     has_non_date_text = bool(re.search(r"[\u3400-\u9fff]{2,}|[a-z]{3,}", stripped))
@@ -744,11 +798,27 @@ def _valid_ocr_amount(match: re.Match[str], *, labeled: bool) -> tuple[float, st
     return None
 
 
+class _PackageItems(list[PhotoIngredient]):
+    """Keep incomplete measurements local to OCR, out of the returned ingredient fields."""
+
+    def __init__(self, items: Iterable[PhotoIngredient], text: str):
+        super().__init__(items)
+        remaining = _OCR_AMOUNT.sub(" ", _OCR_LABELED_AMOUNT.sub(" ", text))
+        self.fragments = [
+            (float(m[2]), _OCR_PARTIAL_UNITS.get(m[3]))
+            for m in _OCR_PARTIAL_AMOUNT.finditer(remaining) if m[1] or m[3]
+        ]
+
+    def accepts_amount(self, amount: float, unit: str) -> bool:
+        return all(amount == value and (not hint or unit == hint) for value, hint in self.fragments)
+
+
 def _extract_ocr_amount(text: str) -> tuple[float, str] | None:
-    labeled = next((v for m in _OCR_LABELED_AMOUNT.finditer(text) if (v := _valid_ocr_amount(m, labeled=True))), None)
-    if labeled is not None:
-        return labeled
-    return next((v for m in _OCR_AMOUNT.finditer(text) if (v := _valid_ocr_amount(m, labeled=False))), None)
+    for pattern, labeled in ((_OCR_LABELED_AMOUNT, True), (_OCR_AMOUNT, False)):
+        amounts = {v for m in pattern.finditer(text) if (v := _valid_ocr_amount(m, labeled=labeled))}
+        if amounts:
+            return next(iter(amounts)) if len(amounts) == 1 else None
+    return None
 
 
 def _parse_ocr_items(lines: list[tuple[str, float]]) -> list[PhotoIngredient]:
@@ -775,8 +845,13 @@ def _parse_ocr_items(lines: list[tuple[str, float]]) -> list[PhotoIngredient]:
             line = line[:label.start()]
         quantity_lines.append(line)
         line = _OCR_LABELED_AMOUNT.sub(" / ", line)
-        line = _OCR_NOISE.sub(" ", re.split(_OCR_AMOUNT_LABEL, line, maxsplit=1)[0])
+        # Strip negated claims before the generic noise filter consumes 不含.
+        line = _OCR_NEGATED_DISINFECTANT.sub(" ", re.split(_OCR_AMOUNT_LABEL, line, maxsplit=1)[0])
+        line = _OCR_NOISE.sub(" ", line)
         line = re.sub(r"\s*nfc\s*", "nfc", line)
+        # Resolve percentage-bearing aliases before numbers split OCR words.
+        line = re.sub(r"(?<![0-9.])75\s*%\s*酒精(?:消毒液|喷雾)?", _OCR_ALIAS_NAMES["75%酒精"], line)
+        line = re.sub(r"\d+(?:\.\d+)?\s*%\s*酒精(?:消毒液|喷雾)?", " ", line)
         words.extend((word, score) for word in _OCR_WORD.findall(line))
         if label:
             words.append(("/", score))
@@ -801,14 +876,18 @@ def _parse_ocr_items(lines: list[tuple[str, float]]) -> list[PhotoIngredient]:
         if word not in names and _OCR_NON_HOUSEHOLD_WORD.search(word):
             continue
         household_suffix = word.endswith(_OCR_HOUSEHOLD_SUFFIXES)
-        keyword = word if word in names else next((
-            key for key in keywords if word.endswith(key) and (not household_suffix or names[key] in _HOUSEHOLD_PRODUCTS)
-        ), None)
+        specialty_tea = word not in names and 2 < len(word) <= 6 and word.endswith(("红茶", "绿茶")) and not _OCR_QUALIFIERS.search(word)
+        if specialty_tea:
+            keyword = None
+        else:
+            keyword = word if word in names else next((
+                key for key in keywords if word.endswith(key) and (not household_suffix or names[key] in _HOUSEHOLD_PRODUCTS)
+            ), None)
         if keyword is not None and not household_suffix and (subtypes := _OCR_GENERIC_SUBTYPES.get(names[keyword])):
             specific = next((key for key in keywords if key in word and names[key] in subtypes), None)
             if specific is not None:
                 keyword = specific
-        if keyword is None and not household_suffix and not word.endswith(("奶粉", "乳粉")):
+        if keyword is None and not specialty_tea and not household_suffix and not word.endswith(("奶粉", "乳粉", "茶粉")):
             keyword = next((key for key in keywords if key in word), None)
         unknown_household = keyword is None and household_suffix and 1 < len(word) <= 36
         if keyword is not None:
@@ -890,13 +969,14 @@ def _parse_ocr_items(lines: list[tuple[str, float]]) -> list[PhotoIngredient]:
             if detail and not (detail[1] == "苹果" and measured_apple):
                 items.pop(detail[1], None)
 
-    if len(items) == 1:
-        item = next(iter(items.values()))
+    result = _PackageItems(items.values(), text)
+    if len(result) == 1:
+        item = result[0]
         if item["name"] in _CONTAINER_UNITS or item.get("kind") == "生活用品":
-            return [item]
-        if detected_amount is not None:
+            return result
+        if detected_amount is not None and result.accepts_amount(*detected_amount):
             item.update(amount=detected_amount[0], unit=detected_amount[1])
-    return list(items.values())
+    return result
 
 
 def _vision_inputs(rgb: Image.Image, *, single_subject: bool) -> Iterable[np.ndarray]:
@@ -939,11 +1019,33 @@ def _grocery_match(views: np.ndarray, *, min_score: float = .74, min_margin: flo
     return _grocery_item(name, score)
 
 
+class _VisualIngredients(list[PhotoIngredient]):
+    """Keep the views local to this prediction for an optional subject lookup."""
+    views: np.ndarray
+
+
 def _mobileclip_ingredients(
     rgb: Image.Image, path: Path, *, single_subject: bool = False, allow_examples: bool = False,
-) -> list[PhotoIngredient]:
+) -> _VisualIngredients:
     normalized = _visual_features(rgb, path, single_subject=single_subject)
-    return _rank_ingredients(normalized, single_subject=single_subject, allow_examples=allow_examples)
+    items = _VisualIngredients(_rank_ingredients(normalized, single_subject=single_subject, allow_examples=allow_examples))
+    items.views = normalized
+    return items
+
+
+def _prefer_pet(result: dict, embedding: np.ndarray) -> None:
+    """Only replace weaker visual guesses. Typed items have confidence 1 and OCR bypasses this step."""
+    strongest = max((item["confidence"] for item in result["ingredients"]), default=0.0)
+    if strongest >= .28 or result.get("subject"):
+        return
+    try:
+        ov = recipe_subject._open_vocab_summary(embedding, set())
+        if (ov["top_group"] == "宠物" and ov["top_sim"] >= .22
+                and ov["top_gap"] >= .015 and ov["top_sim"] > strongest):
+            result["subject"] = {"name": ov["top_name"], "kind": "宠物", "source": "semantic"}
+            result["ingredients"] = []
+    except (OSError, ValueError, KeyError, IndexError) as error:
+        _LOG.warning("Pet recognition unavailable (%s)", type(error).__name__)
 
 
 def _visual_features(rgb: Image.Image, path: Path, *, single_subject: bool, recipe: bool = False,
@@ -956,18 +1058,39 @@ def _visual_features(rgb: Image.Image, path: Path, *, single_subject: bool, reci
         else:
             outputs = _run_model(source, inputs)
         features = np.concatenate(outputs, axis=0)
-        if features.ndim != 2 or (extended and features.shape[1] != 3072) or not np.isfinite(features).all():
+        # The ordinary pantry encoder must match the validated 512-d catalog.
+        # Check the complete extended tensor before taking its vision head.
+        # Real MobileCLIP graphs have fixed output contracts. Synthetic callers
+        # in the ranking unit tests may use a tiny embedding catalog, so only
+        # those non-model paths inherit the catalog width.
+        is_mobileclip_graph = (
+            getattr(source, "is_file", lambda: False)()
+            and source.name in {
+            "mobileclip2_s0_vision.onnx", "mobileclip2_s0_dishes.onnx",
+            "mobileclip2_s0_dishes_optimized.onnx",
+            }
+        )
+        width = 3072 if extended else (
+            512 if recipe or is_mobileclip_graph else _ingredient_embeddings()[2].shape[1]
+        )
+        if features.ndim != 2 or features.shape[1] != width or not np.isfinite(features).all():
             raise ValueError("Invalid MobileCLIP features")
         embedding = features[:, :512] if extended else features
         norms = np.linalg.norm(embedding, axis=1, keepdims=True)
         if not np.isfinite(norms).all() or (norms == 0).any():
             raise ValueError("Invalid MobileCLIP embeddings")
         embedding /= norms
-        return features
+        return features if recipe else embedding
 
-    if not recipe:
+    if getattr(path, "name", None) == "mobileclip2_s0_dishes_optimized.onnx":
+        return encode(path, extended=True)
+    if not recipe and getattr(path, "name", None) != "mobileclip2_s0_vision.onnx":
         return encode(path)
-    for filename in ("mobileclip2_s0_dishes_optimized.onnx", "mobileclip2_s0_dishes.onnx"):
+    # The cached recipe graph includes the same 512-dimensional vision head.
+    filenames = ("mobileclip2_s0_dishes_optimized.onnx",)
+    if recipe:
+        filenames += ("mobileclip2_s0_dishes.onnx",)
+    for filename in filenames:
         detailed = path.with_name(filename)
         if not detailed.is_file():
             continue
@@ -1161,9 +1284,10 @@ def _on_white(image: Image.Image) -> Image.Image:
     return rgb
 
 
-def _recognize_package(image: Image.Image) -> list[PhotoIngredient]:
+def _recognize_package(image: Image.Image, *, allow_second_pass: bool = True) -> list[PhotoIngredient]:
     try:
-        lines = _ocr_extract_lines(_on_white(image))
+        rgb = _on_white(image)
+        lines = _ocr_extract_lines(rgb) if allow_second_pass else _ocr_extract_lines(rgb, allow_second_pass=False)
         items = _parse_ocr_items(lines)
         if len(items) == 1:
             item = items[0]
@@ -1183,7 +1307,7 @@ def _local_analysis(image: Image.Image, recognized: list[PhotoIngredient], *, mo
     # OCR sometimes truncates 小米椒 to 小米. A red package by itself
     # is not enough evidence to change a legible millet label.
     if single_subject and len(recognized) == 1 and recognized[0]["name"] == "小米":
-        if path := _find_model("mobileclip2_s0_vision.onnx"):
+        if path := _mobileclip_model():
             try:
                 visual = _mobileclip_ingredients(_on_white(image), path, single_subject=True)
                 if visual and visual[0]["name"] == "小米椒" and visual[0]["confidence"] >= .8:
@@ -1196,7 +1320,7 @@ def _local_analysis(image: Image.Image, recognized: list[PhotoIngredient], *, mo
     rgb = _on_white(image)
     if mode == "recipe" and not _has_detail(rgb):
         return {"engine": "fallback", "ingredients": typed}
-    if (path := _find_model("mobileclip2_s0_vision.onnx")) is not None:
+    if (path := _mobileclip_model()) is not None:
         try:
             # The detector and reader are no longer needed. Avoid overlapping
             # their sessions with the largest model on small Linux containers.
@@ -1207,7 +1331,11 @@ def _local_analysis(image: Image.Image, recognized: list[PhotoIngredient], *, mo
                 predicted = _mobileclip_ingredients(rgb, path, single_subject=False, allow_examples=True)
             else:
                 predicted = _mobileclip_ingredients(rgb, path, single_subject=single_subject)
-            return {"ingredients": _merge_ingredients([*typed, *predicted], mode=mode), "engine": "mobileclip"}
+            result = {"ingredients": _merge_ingredients([*typed, *predicted], mode=mode), "engine": "mobileclip"}
+            if mode == "fridge" and not typed and isinstance(predicted, _VisualIngredients):
+                mean = predicted.views.mean(axis=0)
+                _prefer_pet(result, mean / max(float(np.linalg.norm(mean)), 1e-6))
+            return result
         except Exception as error:
             _LOG.warning("MobileCLIP photo analysis failed (%s)", type(error).__name__)
     return {"ingredients": _merge_ingredients(typed or _color_ingredients(rgb), mode=mode), "engine": "fallback"}
@@ -1291,7 +1419,6 @@ def _may_have_label(image: Image.Image) -> bool:
             from rapidocr_onnxruntime import RapidOCR
 
             cv2.setNumThreads(1)
-            _release_recipe_encoder()
             if _MALLOC_TRIM is not None and dish_fast.release():
                 _MALLOC_TRIM(ctypes.c_size_t(0))
             reader = _package_reader(RapidOCR)
@@ -1355,7 +1482,7 @@ def _recipe_analysis(image: Image.Image, text: str, *, preview: bool = False,
     if rgb is None:
         return {"engine": "fallback", "ingredients": typed}
     match = _fast_subject(image)
-    path = _find_model("mobileclip2_s0_vision.onnx")
+    path = _mobileclip_model()
     views = None
     block_guesses = False
     fast_pred = None
@@ -1463,12 +1590,13 @@ def _fast_fridge_analysis(fast_pred, text: str) -> dict | None:
         first, second = int(order[0]), int(order[1])
         s1, s2 = float(scores[first]), float(scores[second])
         gap = s1 - s2
-        if not ((s1 >= 0.255 and gap >= 0.024) or (s1 >= 0.285 and gap >= 0.015)):
+        if not ((s1 >= 0.285 and gap >= 0.032) or (s1 >= 0.320 and gap >= 0.020)):
             return None
-        # Guard against non-food/pet photos slipping into pantry food guesses
+        # Guard against non-food/pet/household bottles slipping into pantry food guesses
         if names[first] not in _HOUSEHOLD_PRODUCTS:
             ov = recipe_subject._open_vocab_summary(fast_pred.clip_emb, set(fast_pred.names))
-            if ov["top_group"] in ("宠物", "生活用品") and ov["top_sim"] >= s1 + 0.010:
+            if ((ov.get("top_group") in ("宠物", "生活用品") and ov.get("top_sim", 0.0) >= s1 - 0.015)
+                    or ov.get("best_nonfood_sim", 0.0) >= s1 - 0.015):
                 return None
         typed = _text_ingredients(text, mode="fridge") if text else []
         predicted: list[PhotoIngredient] = [
@@ -1477,7 +1605,8 @@ def _fast_fridge_analysis(fast_pred, text: str) -> dict | None:
         if s2 >= 0.22 and gap <= 0.032:
             predicted.append({"name": names[second], "amount": None, "unit": units[second], "confidence": round(s2, 3)})
         return {"ingredients": _merge_ingredients([*typed, *predicted], mode="fridge"), "engine": "mobileclip"}
-    except Exception:
+    except Exception as error:
+        _LOG.debug("Fast fridge recognition unavailable (%s)", type(error).__name__)
         return None
 
 
@@ -1501,15 +1630,17 @@ def cutout_and_analyze_photo(image_bytes: bytes, *, mode: str, text: str = "") -
         match = _fast_subject(image)
         orig_rgb = _on_white(image).copy() if not match else None
         fast_pred = None
-        subject_crop = None
-        if orig_rgb is not None and min(orig_rgb.size) >= 64 and _has_detail(orig_rgb):
+        isolated_alpha = pbox = ocr_crop = None
+        supplied_alpha = image.mode == "RGBA" and image.getchannel("A").getextrema() != (255, 255)
+        if orig_rgb is not None and not supplied_alpha and min(orig_rgb.size) >= 64 and _has_detail(orig_rgb):
             try:
                 if _MALLOC_TRIM is not None and _release_package_reader():
                     gc.collect(0)
                     _MALLOC_TRIM(ctypes.c_size_t(0))
                 fast_pred = dish_fast.predict(orig_rgb)
-                pbox = dish_fast.primary_box_from_prediction(orig_rgb, fast_pred)
-                subject_crop = cutout_polish.primary_subject_crop(orig_rgb, pbox, pad_ratio=0.14)
+                isolated_alpha, pbox = dish_fast.primary_mask_and_box(orig_rgb, fast_pred)
+                if isolated_alpha is not None:
+                    ocr_crop = cutout_polish.masked_ocr_crop(orig_rgb, isolated_alpha, pbox)
             except Exception as error:
                 _LOG.warning("Fast fridge backbone unavailable (%s)", type(error).__name__)
         # Run OCR on the isolated primary subject when available so background clutter
@@ -1518,22 +1649,20 @@ def cutout_and_analyze_photo(image_bytes: bytes, *, mode: str, text: str = "") -
             same_sticker = image.mode == "RGBA" and match.similarity >= .98
             recognized = [] if (same_sticker or not _may_have_label(_on_white(image))) else _recognize_package(image)
         else:
-            ocr_target = subject_crop if subject_crop is not None else image
-            recognized = _recognize_package(ocr_target)
-            # If the primary-subject crop zoomed onto central artwork and missed top/bottom
-            # package name or net weight, fall back to full-image OCR for missing fields.
-            if subject_crop is not None:
+            recognized = _recognize_package(ocr_crop or image)
+            # A single full-image pass can recover clipped packaging. Never
+            # attach a neighboring package's quantity to the foreground.
+            if ocr_crop is not None and (not recognized or any(it.get("amount") is None for it in recognized)):
+                full_items = _recognize_package(image, allow_second_pass=False)
                 if not recognized:
-                    recognized = _recognize_package(image)
-                elif any(item.get("amount") is None for item in recognized):
-                    full_items = _recognize_package(image)
+                    recognized = full_items
+                else:
                     by_name = {it["name"]: it for it in full_items if it.get("amount") is not None}
-                    if by_name:
-                        recognized = [
-                            {**it, "amount": by_name[it["name"]]["amount"], "unit": by_name[it["name"]]["unit"] or it["unit"]}
-                            if it.get("amount") is None and it["name"] in by_name else it
-                            for it in recognized
-                        ]
+                    for item in recognized:
+                        if item.get("amount") is None and (full := by_name.get(item["name"])):
+                            if isinstance(recognized, _PackageItems) and not recognized.accepts_amount(full["amount"], full["unit"]):
+                                continue
+                            item.update(amount=full["amount"], unit=full["unit"] or item["unit"])
             if match and match.name == "小米椒" and len(recognized) == 1 and recognized[0]["name"] == "小米":
                 item = recognized[0]
                 recognized = [{**item, "name": match.name, "unit": item["unit"] if item["amount"] else "袋"}]
@@ -1542,7 +1671,8 @@ def cutout_and_analyze_photo(image_bytes: bytes, *, mode: str, text: str = "") -
         original = None
         if len(recognized) == 1 and recognized[0]["name"] == "小米":
             original = ImageOps.pad(_on_white(image), (512, 512), color="white")
-        png, cutout, canvas = _cutout_png(image, allow_fast=True, familiar=bool(match), fast_pred=fast_pred)
+        png, cutout, canvas = _cutout_png(image, allow_fast=True, familiar=bool(match),
+                                         fast_pred=fast_pred, isolated_alpha=isolated_alpha)
         del image
         try:
             if match and not recognized:
@@ -1550,7 +1680,15 @@ def cutout_and_analyze_photo(image_bytes: bytes, *, mode: str, text: str = "") -
             elif not recognized and (fast_analysis := _fast_fridge_analysis(fast_pred, text)) is not None:
                 analysis = fast_analysis
             else:
-                analysis = _local_analysis(original or subject_crop or orig_rgb or canvas, recognized, mode=mode, text=text, single_subject=True)
+                # Only the visual fallback needs a blurred background. OCR hits
+                # and confident fast predictions need no extra image processing.
+                fg_focus = None
+                if not recognized and orig_rgb is not None and isolated_alpha is not None:
+                    fg_focus = cutout_polish.soft_foreground_focus(orig_rgb, isolated_alpha, pbox)
+                analysis = _local_analysis(original or fg_focus or orig_rgb or canvas, recognized,
+                                           mode=mode, text=text, single_subject=True)
+            if not match and not recognized and fast_pred is not None:
+                _prefer_pet(analysis, fast_pred.clip_emb)
         except Exception as error:
             _LOG.warning("Cutout analysis failed (%s)", type(error).__name__)
             analysis = {}

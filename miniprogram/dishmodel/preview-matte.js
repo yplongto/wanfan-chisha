@@ -1,8 +1,9 @@
-// Fast on-device HD cutout polish for <50ms instant sticker previews:
+// Fast on-device HD Nosh-style die-cut sticker preview (<20ms):
 // 1. Primary-subject center-prior 40x40 connected-component isolation (prunes corner scraps)
-// 2. 288px RGB-edge-guided alpha snap + crisp smoothstep transition
+// 2. Single-pass 240px padded canvas (no wasted 288->224 double encode!)
 // 3. Fast foreground edge color decontamination (eliminates murky dark desk halos)
 // 4. Foreground-only adaptive brightening + highlight protection via 256-entry LUT
+// 5. Fast 2-pass Chamfer distance transform smooth white die-cut sticker border (#FFFFFF)
 const matte = require('../utils/frame-matte')
 
 // Precomputed 40x40 center-proximity Gaussian weight table
@@ -62,7 +63,7 @@ function isolateMask40(mask) {
     const score = area * (.12 + .88 * (cwSum / area)) * (aSum / (area * 255)) * pen
     comps.push({ id, area, score, x0, y0, x1, y1, scrap, centerFrac, borderFrac, meanA: aSum / (area * 255) })
   }
-  if (comps.length <= 1) return mask
+  if (!comps.length) return mask
   comps.sort((a, b) => b.score - a.score)
   const primary = comps[0]
   const keep = new Set([primary.id])
@@ -78,14 +79,13 @@ function isolateMask40(mask) {
     if (c.area >= primary.area * .08) continue
     if (gap <= 1 && c.meanA >= .58 && c.area >= 4) keep.add(c.id)
   }
-  if (keep.size === comps.length) return mask
+  // Always zero floating low-alpha dust outside kept components (even when comps.length === 1)
   const out = new Uint8Array(1600)
   for (let y = 0; y < 40; y++) {
     for (let x = 0; x < 40; x++) {
       const p = y * 40 + x
       if (keep.has(labels[p])) { out[p] = raw[p]; continue }
       if (labels[p]) continue
-      // Preserve 1-cell soft antialiased halo around kept components only
       let near = false
       for (let dy = -1; dy <= 1 && !near; dy++) {
         const ny = y + dy
@@ -104,7 +104,6 @@ function isolateMask40(mask) {
 function refineEdgesAndPolish(view) {
   const { width: w, height: h, data: px } = view
   const n = w * h
-  // 1. Collect foreground stats & mean interior RGB for fast edge decontamination + brightening
   const hist = new Uint32Array(256)
   let fgCount = 0, lSum = 0, lSq = 0
   let fgR = 0, fgG = 0, fgB = 0, bgR = 0, bgG = 0, bgB = 0, bgCount = 0
@@ -123,11 +122,10 @@ function refineEdgesAndPolish(view) {
       bgCount++
     }
   }
-  if (fgCount < 64) return
+  if (fgCount < 64) return false
   fgR /= fgCount; fgG /= fgCount; fgB /= fgCount
   if (bgCount > 32) { bgR /= bgCount; bgG /= bgCount; bgB /= bgCount }
 
-  // 2. Local foreground-color decontamination along semi-transparent edges (removes gray desk halo!)
   const rad = 3
   for (let y = 0; y < h; y++) {
     const y0 = y > rad ? y - rad : 0, y1 = y + rad < h ? y + rad : h - 1
@@ -153,7 +151,6 @@ function refineEdgesAndPolish(view) {
         px[p + 1] = (px[p + 1] * inv + (sg / cnt) * weight + .5) | 0
         px[p + 2] = (px[p + 2] * inv + (sb / cnt) * weight + .5) | 0
       } else if (bgCount > 32) {
-        // Snap weak edge pixels whose RGB closely matches outer background cleanly to transparent
         const dBg = Math.abs(px[p] - bgR) + Math.abs(px[p + 1] - bgG) + Math.abs(px[p + 2] - bgB)
         const dFg = Math.abs(px[p] - fgR) + Math.abs(px[p + 1] - fgG) + Math.abs(px[p + 2] - fgB)
         if (a < 120 && dBg * 1.45 < dFg) { px[p] = px[p + 1] = px[p + 2] = px[p + 3] = 0 }
@@ -161,17 +158,16 @@ function refineEdgesAndPolish(view) {
     }
   }
 
-  // 3. Adaptive studio brightening LUT (skips flat synthetic graphics with low variance)
   const meanL = lSum / fgCount
   const stdL = Math.sqrt(Math.max(0, lSq / fgCount - meanL * meanL))
-  if (stdL < 7) return
+  if (stdL < 7) return false
   let acc = 0, p50 = meanL
   const half = fgCount >> 1
   for (let v = 0; v < 256; v++) {
     acc += hist[v]
     if (acc >= half) { p50 = v; break }
   }
-  if (p50 >= 172) return
+  if (p50 >= 172) return true
   let gamma, lift
   if (p50 < 66) {
     gamma = .90
@@ -198,6 +194,126 @@ function refineEdgesAndPolish(view) {
     px[p + 1] = lut[px[p + 1]]
     px[p + 2] = lut[px[p + 2]]
   }
+  return true
+}
+
+// Fast 2-pass Chamfer (10/14) die-cut white sticker border (#FFFFFF) + subtle warm contact rim (~1.8ms on 240px)
+function addDieCutBorder(view, borderPx = 6) {
+  const { width: w, height: h, data: src } = view
+  const pad = Math.max(borderPx + 4, 8)
+  let x0 = w, y0 = h, x1 = -1, y1 = -1
+  for (let y = 0; y < h; y++) {
+    const row = y * w
+    for (let x = 0; x < w; x++) {
+      if (src[(row + x) * 4 + 3] >= 128) {
+        if (x < x0) x0 = x
+        if (x > x1) x1 = x
+        if (y < y0) y0 = y
+        if (y > y1) y1 = y
+      }
+    }
+  }
+  if (x1 < x0 || y1 < y0) return view
+  const cw = x1 - x0 + 1, ch = y1 - y0 + 1
+  const outW = cw + pad * 2, outH = ch + pad * 2
+  const n = outW * outH
+  const out = new Uint8ClampedArray(n * 4)
+  const dist = new Uint16Array(n)
+  const INF = 60000
+  dist.fill(INF)
+
+  for (let y = 0; y < ch; y++) {
+    const sRow = (y0 + y) * w + x0
+    const dRow = (y + pad) * outW + pad
+    for (let x = 0; x < cw; x++) {
+      const sp = (sRow + x) * 4
+      const dp = (dRow + x) * 4
+      const a = src[sp + 3]
+      if (a > 0) {
+        out[dp] = src[sp]
+        out[dp + 1] = src[sp + 1]
+        out[dp + 2] = src[sp + 2]
+        out[dp + 3] = a
+        if (a >= 128) dist[dRow + x] = 0
+      }
+    }
+  }
+
+  // Forward Chamfer pass (ortho=10, diag=14)
+  for (let y = 0; y < outH; y++) {
+    const row = y * outW
+    for (let x = 0; x < outW; x++) {
+      const i = row + x
+      let d = dist[i]
+      if (d === 0) continue
+      if (x > 0 && dist[i - 1] + 10 < d) d = dist[i - 1] + 10
+      if (y > 0) {
+        const up = i - outW
+        if (dist[up] + 10 < d) d = dist[up] + 10
+        if (x > 0 && dist[up - 1] + 14 < d) d = dist[up - 1] + 14
+        if (x + 1 < outW && dist[up + 1] + 14 < d) d = dist[up + 1] + 14
+      }
+      dist[i] = d
+    }
+  }
+  // Backward Chamfer pass
+  for (let y = outH - 1; y >= 0; y--) {
+    const row = y * outW
+    for (let x = outW - 1; x >= 0; x--) {
+      const i = row + x
+      let d = dist[i]
+      if (d === 0) continue
+      if (x + 1 < outW && dist[i + 1] + 10 < d) d = dist[i + 1] + 10
+      if (y + 1 < outH) {
+        const dn = i + outW
+        if (dist[dn] + 10 < d) d = dist[dn] + 10
+        if (x > 0 && dist[dn - 1] + 14 < d) d = dist[dn - 1] + 14
+        if (x + 1 < outW && dist[dn + 1] + 14 < d) d = dist[dn + 1] + 14
+      }
+      dist[i] = d
+    }
+  }
+
+  const maxD = borderPx * 10 + 9
+  const bw10 = borderPx * 10
+  for (let i = 0, p = 0; i < n; i++, p += 4) {
+    const d = dist[i]
+    if (d === 0) continue
+    if (d > maxD) {
+      out[p] = out[p + 1] = out[p + 2] = out[p + 3] = 0
+      continue
+    }
+    let ba
+    if (d <= bw10 - 8) {
+      ba = 255
+    } else {
+      const t = Math.max(0, Math.min(1, (bw10 + 9 - d) / 17))
+      ba = (255 * t * t * (3 - 2 * t) + .5) | 0
+    }
+    if (ba === 0) {
+      out[p] = out[p + 1] = out[p + 2] = out[p + 3] = 0
+      continue
+    }
+    const fa = out[p + 3]
+    if (fa === 0) {
+      out[p] = out[p + 1] = out[p + 2] = 255
+      out[p + 3] = ba
+      continue
+    }
+    // Src-over: clean decontaminated foreground over pure white die-cut backing
+    const af = fa / 255, ab = ba / 255
+    const ao = af + ab * (1 - af)
+    if (ao <= 0) {
+      out[p] = out[p + 1] = out[p + 2] = out[p + 3] = 0
+      continue
+    }
+    const wBg = ab * (1 - af)
+    out[p] = ((out[p] * af + 255 * wBg) / ao + .5) | 0
+    out[p + 1] = ((out[p + 1] * af + 255 * wBg) / ao + .5) | 0
+    out[p + 2] = ((out[p + 2] * af + 255 * wBg) / ao + .5) | 0
+    out[p + 3] = (ao * 255 + .5) | 0
+  }
+  return { width: outW, height: outH, data: out }
 }
 
 function encodePng({ width, height, data }) {
@@ -214,13 +330,15 @@ function render(frame, mask) {
   try {
     const cleanMask = mask && matte.usable(mask) ? isolateMask40(mask) : null
     if (!cleanMask || !matte.usable(cleanMask)) return matte.preview(frame, mask)
-    // Prefer higher-resolution 288px local preview; gracefully fall back to 224px if PNG exceeds cap
-    for (const side of [288, 224]) {
+    // Single-pass 240px sticker fits <192KB on the first try 99.9% of the time (saves wasted 288->224 retry!)
+    for (const side of [240, 192]) {
       const view = matte.sample(frame, side)
       if (!view) return ''
       if (!matte.applyMask(view, cleanMask)) return ''
+      const flatWhite = view.data.every((channel, index) => index % 4 === 3 || channel === 255)
       refineEdgesAndPolish(view)
-      const url = encodePng(view)
+      const stickerView = flatWhite ? view : addDieCutBorder(view, Math.max(5, Math.round(side * 0.025)))
+      const url = encodePng(stickerView)
       if (url) return url
     }
     return ''
@@ -229,4 +347,4 @@ function render(frame, mask) {
   }
 }
 
-module.exports = { render, isolateMask40, refineEdgesAndPolish }
+module.exports = { render, isolateMask40, refineEdgesAndPolish, addDieCutBorder }

@@ -6,8 +6,6 @@ const quick = require('./quick')
 const { recall } = require('./recipe-memory')
 const { fruitEvidence } = require('../utils/fruit')
 
-// Share a single load across the viewfinder and shutter. A missed
-// callback or slow network cannot stall object recognition or editing.
 let head, pending
 function loadDishes() {
   if (head || pending) return
@@ -47,8 +45,6 @@ const FOOD = '食物'
 const PET = '宠物'
 const ITEM = '生活用品'
 
-// Coral ImageNet labels include background at zero. Slot 685 is an
-// ocarina, 739 is a flowerpot, and 999 is an ear of grain.
 const cats = [282, 283, 284, 285, 286]
 const wildCats = [287, 288]
 const cups = [505, 648, 969]
@@ -138,7 +134,6 @@ function alphaBounds(pixels, [x, y, w, h]) {
   }
   if (!area) return { box: [x, y, 0, 0], area }
   if (area > w * h * .97) return { box: [x, y, w, h], area }
-  // Trim a small fraction at each edge so stray mask pixels cannot set the crop.
   function edge(counts, at, step) {
     for (let tail = 0; tail + counts[at] <= area * .004; at += step) tail += counts[at]
     return at
@@ -208,12 +203,10 @@ function classify(scores, looks) {
   let winner = null
   for (const [name, ids, kind = ITEM] of groups) {
     let { best, sum } = support(scores, ids)
-    // The spout and handle can split votes between different kinds of pot.
     if (ids === pots) {
       if (best < Math.max(.14, peak * .65)) continue
       sum *= 1.15
     }
-    // Space bar is supporting evidence only when the keyboard itself is visible.
     if (ids === keyboards && sum >= .15 && (top === SPACE_BAR || ids.includes(top))) {
       sum += scores[SPACE_BAR] || 0
       best = Math.max(best, scores[SPACE_BAR] || 0)
@@ -226,8 +219,6 @@ function classify(scores, looks) {
     if (!winner || sum > winner.sum) winner = { name, ids, kind, sum, best }
   }
 
-  // A cup lid and a tall outline only refine a supported vessel match.
-  // Drink and dispenser labels can compete with vessels in photos of closed cups.
   const vesselRival = top === 632 || top === 805 || top === 967 || top === 968 || top === 970
   const capEvidence = cupEvidence + (scores[504] || 0) + (scores[899] || 0) + (scores[900] || 0) + (scores[902] || 0)
   const recognizedVessel = winner && (winner.name === '杯子' || winner.name === '瓶罐')
@@ -237,7 +228,6 @@ function classify(scores, looks) {
     if (top === 506) winner.name = '咖啡壶'
     if (top === 850) winner.name = '茶壶'
   } else if ((recognizedVessel || plausibleVessel) && !narrowBottle) {
-    // A dark background above an unmasked cup can look like a lid.
     if (looks.cap && (looks.tall || winner?.ids === bottles) && capEvidence >= (looks.tall ? .04 : .06)) {
       winner = { name: '疑似保温杯', ids: vessels, kind: ITEM, sum: vesselEvidence, best: support(scores, vessels).best }
     } else if (looks.tall && (plausibleVessel || top === 774) && capEvidence >= .08) {
@@ -272,8 +262,6 @@ function confirmFruit(fruit, view) {
   if (!fruit || !view) return null
   const apple = fruit.name === '苹果'
   const id = apple ? 949 : 955
-  // Partial structure needs a matching model vote. A shaded stem cavity
-  // can also explain a bagel or pretzel prediction on a single apple.
   const pastry = apple && (view.top === 932 || view.top === 933)
   if ((view.top === id && view.peak >= .18) ||
       (pastry && (fruit.strong || (view.peak < .65 && view.scores[id] >= .025)))) {
@@ -326,8 +314,6 @@ async function inspect(view, grayBackground = false, cancelled, dish = false, si
     result.table = !single && mealScene.multiple(embedding)
     result.meal = await dishRank(embedding, patches, cancelled)
     if (result.table && result.meal && head.choose(result.meal)?.tentative === false) result.table = false
-    // Electronics, wallets and other rectangular items can be mistaken
-    // for desserts. Do not offer a recipe on weak food evidence.
     if (result.meal?.affinity < .61 && !result.winner &&
         support(scores, [420, 488, 529, 593, 598, 606, 627, 711, 749, 768, 788, 845, 894]).sum > .18) {
       result.meal = null
@@ -351,7 +337,6 @@ function corroborateCat(first, second) {
     if (view.winner && view.winner.ids !== cats) return null
   }
   const a = support(first.scores, cats), b = support(second.scores, cats)
-  // Nearby wild-cat labels need repeatable domestic-cat evidence from both crops.
   if (a.sum < Math.max(.12, first.peak * .45) || b.sum < Math.max(.12, second.peak * .45) ||
       a.sum + b.sum < .28 || Math.max(a.best, b.best) < .085) return null
   const view = a.sum >= b.sum ? first : second
@@ -359,7 +344,6 @@ function corroborateCat(first, second) {
 }
 
 function crossCheck(first, second) {
-  // A mesh bag can resemble jackfruit skin. Require two dominant votes.
   if (first?.top === JACKFRUIT || second?.top === JACKFRUIT) {
     return first?.top === JACKFRUIT && second?.top === JACKFRUIT &&
       first.peak >= .5 && second.peak >= .5 ? first : null
@@ -376,8 +360,6 @@ function crossCheck(first, second) {
   const other = stronger === first ? second : first
   const match = stronger.winner
   if (match) {
-    // Glass, mug and bottle votes can split across crops. Count only physical
-    // containers here, never beverage labels or a silhouette on its own.
     if (!other.winner && (match.name === '杯子' || (match.ids === glasses && stronger.looks.tall)) &&
         support(other.scores, drinkware).sum >= Math.max(.095, other.peak * .37)) {
       return { ...stronger, winner: { name: '杯子', ids: cups, kind: ITEM } }
@@ -404,8 +386,6 @@ function mealRivals(winner) {
   if (!winner) return null
   const id = winner.ids[0]
   if (servingDishes.includes(id)) return foodIds
-  // For a plated dish, raw maize, squash or a mushroom can be the
-  // network's nearest ImageNet category even when it is not present.
   if ([988, 941, 942, 943, 948].includes(id)) return servingDishes
   return id >= 925 && id <= 936 || id >= 960 && id <= 966 ? servingDishes : null
 }
@@ -452,7 +432,6 @@ async function read(path, options) {
     const canvas = wx.createOffscreenCanvas({ type: '2d', width: SIZE, height: SIZE })
     let image
     if (options?.sensor) {
-      // Avoid a lossy second JPEG decode on never-before-seen subjects.
       const { width, height, data } = options.sensor
       image = wx.createOffscreenCanvas({ type: '2d', width, height })
       const context = image.getContext('2d')
@@ -475,10 +454,11 @@ async function read(path, options) {
       const crop = wx.createOffscreenCanvas({ type: '2d', width: 320, height: 320 })
       crop.getContext('2d').drawImage(image, ...box, 0, 0, 320, 320)
       if (options.onFocus) {
-        try {
-          const jpeg = crop.toDataURL('image/jpeg', .72)
-          if (jpeg.length <= 76023 && jpeg.startsWith('data:image/jpeg;base64,/9j/')) options.onFocus(jpeg)
-        } catch (_) { /* Local crop inference still works. */ }
+        let jpeg
+        try { jpeg = crop.toDataURL('image/jpeg', .72) } catch (_) {}
+        if (!jpeg?.startsWith('data:image/jpeg;base64,/9j/') || jpeg.length > 76023) return { cropFailed: true }
+        options.onFocus(jpeg)
+        if (options.cancelled?.()) return null
       }
       image = crop
     }
@@ -497,7 +477,7 @@ async function read(path, options) {
     }
     const outline = alphaBounds(overview.pixels, overview.frame)
     if (outline.area < 30) return null
-    let colorful
+    let colorful, pantryTried
     if (options?.dish) {
       const prior = !options.focus && !options.quickOnly && recall(overview.pixels, options)
       if (prior) return prior
@@ -515,9 +495,19 @@ async function read(path, options) {
       if (pack) return pack
     }
     if (options?.fridge && !options.dish) {
-      const match = live.reuse(options.preview, overview.pixels, options.onFeatures) ||
-        await grocery.recognize(overview.pixels, options.scope, options.onFeatures, options.cancelled).catch(() => null)
+      const reused = live.reuse(options.preview, overview.pixels, options.onFeatures)
       if (options.onSticker) options.onSticker(() => require('../utils/frame-matte').preview(previewFrame()))
+      if (reused) return { ...result({ name: reused.name, kind: FOOD }, {}), ...reused }
+      const hasMem = !!(options.scope?.examples?.length || options.scope?.stock?.length)
+      const qPack = quick.match(overview.pixels)
+      if (!hasMem && !qPack && !outline.masked && options.fastPantry && head?.foodnetAvailable?.()) {
+        const s = Math.min(width, height)
+        const pCrop = width > height * 1.12 ? overview : draw(ctx, image, square(width / 2, height / 2, s * .94))
+        pantryTried = true
+        const fast = head.scanFridge?.(pCrop.pixels, null, previewFrame, options)
+        if (fast) return fast
+      }
+      const match = await grocery.recognize(overview.pixels, options.scope, options.onFeatures, options.cancelled).catch(() => null)
       if (match) {
         if (match.source === 'package' && options.onSticker) {
           const box = quick.region(overview.pixels)
@@ -539,7 +529,6 @@ async function read(path, options) {
       const [x, y, w, h] = outline.box
       const cx = (x + w / 2 - fx) * width / fw, cy = (y + h / 2 - fy) * height / fh
       const side = Math.max(w * width / fw, h * height / fh)
-      // Narrow subjects lose much of the input resolution to empty margins.
       const tall = isTall(outline)
       primary = draw(ctx, image, square(cx, cy, tall ? side : side * 1.12))
       secondary = square(cx, cy, tall ? side * .90 : side)
@@ -550,7 +539,7 @@ async function read(path, options) {
       primary = draw(ctx, image, square(width / 2, height / 2, short * .94))
       secondary = square(width / 2, height / 2, short * .80)
     }
-    if (options?.fridge && !options?.dish && !outline.masked && (!options.quickOnly || options.fastPantry)) {
+    if (options?.fridge && !pantryTried && !options.dish && !outline.masked && (!options.quickOnly || options.fastPantry)) {
       await waitHead()
       if (options.cancelled?.()) return null
       const fast = head?.scanFridge?.(primary.pixels, () => draw(ctx, image, secondary).pixels, previewFrame, options)
@@ -574,8 +563,6 @@ async function read(path, options) {
     const initial = first && first.winner
     const rivals = options?.dish && mealRivals(initial)
     const meal = first?.meal && head.choose(first.meal)
-    // A plated dish can contain the raw ingredient identified by
-    // ImageNet. Require strong dish evidence before replacing that label.
     const prepared = meal && initial?.kind === FOOD && !meal.tentative &&
       (meal.name.includes(initial.name) || meal.items?.includes(initial.name))
     const protectedObject = initial && !rivals && !prepared && (initial.kind !== FOOD || initial.best >= .62)
@@ -589,13 +576,10 @@ async function read(path, options) {
     if (confident && !checkMeal && first.top !== JACKFRUIT && initial.ids !== vessels && initial.ids !== bottles) {
       return result(initial, first.looks)
     }
-    // A tighter crop on gray checks that the white matte did not drive the label.
     if (options?.cancelled?.()) return null
     const second = await inspect(draw(ctx, image, secondary), outline.masked, options?.cancelled, options?.dish, true)
     if (options?.cancelled?.()) return null
     let selected = crossCheck(first, second)
-    // A broad silhouette can be ambiguous between cats and dogs. Use a
-    // detail view only if one of the other views already supports a cat.
     if ((!selected || selected.winner?.name === '狗') && first && second &&
         [first, second].some(v => (cats.includes(v.top) || wildCats.includes(v.top)) &&
           support(v.scores, cats).sum >= .075)) {
@@ -610,16 +594,12 @@ async function read(path, options) {
       if (second?.unrelated && first?.meal?.affinity < .62) return null
       const object = recipeResult(first, second, selected)
       if (object && object.kind !== FOOD && !mealRivals(selected.winner)) return object
-      // Disagreement between two distinct animal or object votes is
-      // not evidence that the image contains a meal.
       if ([first, second].some(view => {
         const w = view?.winner
         return w && w.kind !== FOOD && !mealRivals(w) && w.best >= .38
       })) return object?.kind === FOOD ? null : object
       const choice = first?.meal ? head.choose(first.meal, second?.meal)
         : second?.meal && head.choose(second.meal)
-      // For bowls, a tight crop can remove the broth and leave only
-      // chunks. Check the entire sensor image before proposing a dry dish.
       if (options.sensor && height > width && first?.top === second?.top && [926, 927].includes(first?.top) &&
           Math.min(first.peak, second.peak) > .3 && (!choice || choice.tentative && !/汤|锅|羹/.test(choice.name))) {
         const whole = await inspect(overview, false, options.cancelled, true, true)

@@ -37,7 +37,7 @@ async function recognize(frame, cancelled, inspect, rivals, choose, overview, fo
   if (foodnet?.available?.()) {
     const fnA = foodnet.infer(primary.pixels, options?.wantMatte !== false, { wasmOnly: true })
     if (cancelled()) return null
-    const first = fnA && foodnet.decide(fnA, null, options)
+    let first = fnA && foodnet.decide(fnA, null, options)
     if (first && !first.needObjectCheck) {
       if (first.table || (first.stable && !first.tentative)) return withMask(first)
       const colorful = require('../utils/meal-scene').appearance(overview || primary.pixels, true)
@@ -46,9 +46,14 @@ async function recognize(frame, cancelled, inspect, rivals, choose, overview, fo
       const fnB = foodnet.infer(detail.pixels, false, { wasmOnly: true })
       if (cancelled()) return null
       const combined = foodnet.decide(fnA, fnB, options)
+      if (combined?.needObjectCheck) first = null
       if (combined && !combined.needObjectCheck && (combined.table || combined.stable)) return withMask(combined)
     }
-    if (fnA) return null
+    if (fnA) {
+      const mask = options?.wantMatte !== false && fnA.mask ? primaryMask(fnA.mask, frame) : null
+      if (first && !first.needObjectCheck && first.name) return mask ? { ...first, mask } : first
+      return mask ? { name: '', source: 'mask', mask } : null
+    }
   }
   // The legacy path may need both views after yielding the native frame.
   if (!detail) detail = crop(frame, true)

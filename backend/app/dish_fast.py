@@ -160,18 +160,23 @@ def _reliable_mask(mask: np.ndarray, *, plated: bool = True) -> bool:
     uncertain = float(np.mean(mask * (1.0 - mask)))
     if plated:
         return bool(0.11 < fg < 0.93 and core > 0.68 and uncertain < 0.085)
-    if not (0.05 < fg < 0.92 and uncertain < 0.095):
+    if not (0.03 < fg < 0.94 and uncertain < 0.115):
         return False
-    if core > 0.52:
+    if core > 0.35:
         return True
-    col0, col1 = round(s * 0.36), round(s * 0.64)
-    row0, row1 = round(s * 0.18), round(s * 0.82)
-    col_core = float(np.mean(mask[row0:row1, col0:col1] > 0.65))
-    return bool(core > 0.25 and col_core > 0.46)
+    if float(np.percentile(mask, 95)) < 0.80:
+        return False
+    col_core = float(np.mean(mask[round(s * 0.18):round(s * 0.82), round(s * 0.36):round(s * 0.64)] > 0.65))
+    row_core = float(np.mean(mask[round(s * 0.36):round(s * 0.64), round(s * 0.18):round(s * 0.82)] > 0.65))
+    return bool(max(col_core, row_core) > 0.32 or (core > 0.18 and fg > 0.06))
+
+
+def _can_refine_mask(rgb: Image.Image) -> bool:
+    return min(rgb.size) >= 96 and max(rgb.size) <= min(rgb.size) * 2.2
 
 
 def _refine_guided_mask(rgb: Image.Image, alpha_low: np.ndarray, *, use_plate_rim: bool) -> Image.Image | None:
-    if min(rgb.size) < 96 or max(rgb.size) > min(rgb.size) * 2.2:
+    if not _can_refine_mask(rgb):
         return None
     try:
         import cv2
@@ -194,28 +199,26 @@ def _refine_guided_mask(rgb: Image.Image, alpha_low: np.ndarray, *, use_plate_ri
         return None
 
 
-def primary_box_from_prediction(rgb: Image.Image, pred: FastPrediction | None) -> tuple[int, int, int, int] | None:
-    """Fast (<1ms) center-prior primary-subject bounding box in original RGB coordinates."""
-    if pred is None or not _reliable_mask(pred.alpha, plated=False):
-        return None
+def primary_mask_and_box(
+    rgb: Image.Image, pred: FastPrediction | None,
+) -> tuple[np.ndarray | None, tuple[int, int, int, int] | None]:
+    """Refine once at photo resolution for OCR, visual focus and cutout."""
+    if not _can_refine_mask(rgb) or pred is None or not _reliable_mask(pred.alpha, plated=False):
+        return None, None
     try:
         from app import cutout_polish
 
-        s = pred.alpha.shape[0]
-        a_u8 = np.rint(np.clip(pred.alpha, 0.0, 1.0) * 255.0).astype(np.uint8)
-        _, box = cutout_polish.isolate_primary_subject(a_u8)
-        if box is None:
-            return None
-        w, h = rgb.size
-        x0, y0, x1, y1 = box
-        return (
-            max(0, round(x0 * w / s)),
-            max(0, round(y0 * h / s)),
-            min(w, round(x1 * w / s)),
-            min(h, round(y1 * h / s)),
-        )
-    except Exception:
-        return None
+        guided = cutout_polish.rgb_guided_alpha(rgb, pred.alpha)
+        alpha, box = cutout_polish.isolate_primary_subject(guided)
+        return (alpha, box) if box is not None else (None, None)
+    except Exception as error:
+        _LOG.warning("Primary subject refinement failed (%s)", type(error).__name__)
+        return None, None
+
+
+def primary_box_from_prediction(rgb: Image.Image, pred: FastPrediction | None) -> tuple[int, int, int, int] | None:
+    """Return the primary subject's tight box in original RGB coordinates."""
+    return primary_mask_and_box(rgb, pred)[1]
 
 
 def mask_from_prediction(rgb: Image.Image, pred: FastPrediction | None) -> Image.Image | None:

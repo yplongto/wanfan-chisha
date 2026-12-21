@@ -126,7 +126,7 @@ async function preview(frame, cancelled, inspect, rivals, previous, overview) {
   // The native frame is only valid in this callback. When FoodNet is available
   // it produces both recognition and the semantic 40x40 foreground mask in one pass.
   if (foodnet.available()) {
-    return require('./viewfinder').recognize(frame, cancelled, inspect, rivals, choose, overview, foodnet, { wantMatte: Boolean(previous) })
+    return require('./viewfinder').recognize(frame, cancelled, inspect, rivals, choose, overview, foodnet, { wantMatte: true })
   }
   let mask
   if (previous && !cancelled()) {
@@ -194,19 +194,19 @@ function scanFridge(primaryPixels, getSecondaryPixels, previewFrame, options) {
       return require('./preview-matte').render(frame, matte.primaryMask(fnMask, frame))
     }
     draw.fast = true
+    draw.early = true
     options.onSticker(draw)
   }
   const first = foodnet.decidePantry(fnA, null, options)
-  if (first && (!first.tentative || first.kind !== '食物')) {
-    const out = { ...first }
-    delete out.mask
-    return out
+  // A fast scan is final for this photo, including a miss.
+  let choice = first
+  if (!options?.fastPantry && getSecondaryPixels && (!first || (first.tentative && first.kind === '食物'))) {
+    const fnB = foodnet.infer(getSecondaryPixels(), false, inferOptions)
+    if (options?.cancelled?.()) return null
+    choice = foodnet.decidePantry(fnA, fnB, options) || first
   }
-  const fnB = getSecondaryPixels ? foodnet.infer(getSecondaryPixels(), false, inferOptions) : null
-  if (options?.cancelled?.()) return null
-  const both = foodnet.decidePantry(fnA, fnB, options) || first
-  if (!both) return null
-  const out = { ...both }
+  if (!choice) return null
+  const out = { ...choice }
   delete out.mask
   return out
 }

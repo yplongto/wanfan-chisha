@@ -69,7 +69,8 @@ function region(width, height, focus) {
   const cx = (x - w / 2) / scale + width / 2
   const cy = (y - h / 2) / scale + height / 2
   if (cx < 0 || cy < 0 || cx > width || cy > height) return null
-  const side = Math.min(width, height) * .45
+  const ratio = focus.tight ? .28 : .45
+  const side = Math.min(width, height) * ratio
   const start = (at, size) => Math.max(0, Math.min(size - side, at - side / 2))
   return [start(cx, width), start(cy, height), side, side]
 }

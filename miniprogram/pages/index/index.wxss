@@ -526,12 +526,41 @@
 }
 .capture-reticle {
   position: absolute;
-  top: 13%;
+  top: 12%;
   right: 12%;
-  bottom: 13%;
+  bottom: 18%;
   left: 12%;
   border: 4rpx dashed rgba(255, 250, 239, .85);
   border-radius: 44rpx;
+}
+.camera-zoom-bar {
+  position: absolute;
+  left: 50%;
+  bottom: 20rpx;
+  transform: translateX(-50%);
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  gap: 10rpx;
+  padding: 6rpx 10rpx;
+  border-radius: 999rpx;
+  background: rgba(44, 28, 18, .54);
+}
+.camera-zoom-pill {
+  min-width: 62rpx;
+  height: 48rpx;
+  line-height: 48rpx;
+  padding: 0 14rpx;
+  border-radius: 999rpx;
+  text-align: center;
+  color: rgba(255, 250, 243, .92);
+  font-size: 24rpx;
+  font-weight: 600;
+}
+.camera-zoom-active {
+  background: #fffaf3;
+  color: #4b2510;
+  font-weight: 700;
 }
 .capture-camera-hint { color: #745c4d; font-size: 25rpx; font-weight: 400; text-align: center; }
 .quick-name-slot { display: flex; align-items: center; justify-content: center; height: 68rpx; }
@@ -572,7 +601,7 @@
   display: block;
   width: 100%;
   height: 100%;
-  filter: drop-shadow(0 6rpx 10rpx rgba(75,37,16,.16));
+  filter: drop-shadow(0 12rpx 22rpx rgba(75, 42, 18, .20)) drop-shadow(0 3rpx 6rpx rgba(75, 42, 18, .12));
 }
 .capture-photo-bar { margin: 12rpx 0 20rpx; flex-wrap: wrap; }
 .capture-photo-metrics { display: block; text-align: center; font-size: 22rpx; color: #736358; margin: 8rpx 0; }

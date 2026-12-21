@@ -341,9 +341,9 @@ async function uploadPhoto(photo, maxSize, deadline, { removeBg = true, current,
   const { ref, mime: outMime, data_base64: outData, cutout, engine, ingredients, single_subject, subject } = result || {}
   if (!isMediaRef(ref) || !isUserMediaRef(ref)) throw new Error('服务未返回有效的照片引用。')
   if (typeof cutout === 'boolean') onCutout?.(cutout)
-  if (engine || Array.isArray(ingredients) || (analyzeMode === 'recipe' && subject)) {
+  if (engine || Array.isArray(ingredients) || (analysis.analyze_mode && subject)) {
     onAnalysis?.({ engine, ingredients, ...(typeof single_subject === 'boolean' ? { single_subject } : {}),
-      ...(analyzeMode === 'recipe' && subject ? { subject } : {}) })
+      ...(analysis.analyze_mode && subject ? { subject } : {}) })
   }
   // When only an ID is returned, fetch its cutout instead of caching the source JPEG.
   if ((outData || !removeBg) && !pending.has(ref) && !getCachedPath(ref)) {

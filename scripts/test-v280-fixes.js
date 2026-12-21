@@ -155,14 +155,14 @@ test('scanLocalPhoto commits fast onSticker immediately, respects showFrameSourc
   assert.equal(p.data.fridgeCandidates.length, 0)
 })
 
-test('real dishvocab/vocab-weights.js packs all 582 open-vocab and 309 pantry prototypes consistently', () => {
+test('real dishvocab/vocab-weights.js packs all 582 open-vocab and at least 309 pantry prototypes consistently', () => {
   const raw = require('../miniprogram/dishvocab/vocab-weights')
   assert.equal(raw.v, 3)
   assert.equal(raw.dim, 512)
   assert.equal(raw.vNames.length, 582)
   assert.equal(raw.vGroups.length, 582)
-  assert.equal(raw.pNames.length, 309)
-  assert.equal(raw.pUnits.length, 309)
+  assert.ok(raw.pNames.length >= 309)
+  assert.equal(raw.pUnits.length, raw.pNames.length)
   for (const item of ['贝果', '法棍', '全麦面包', '蒜香面包', '燕麦奶', '生菜', '吐司']) {
     assert.ok(raw.pNames.includes(item), `pNames missing ${item}`)
   }

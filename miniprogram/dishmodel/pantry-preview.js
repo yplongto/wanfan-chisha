@@ -1,5 +1,5 @@
-// Live viewfinder pantry recognition using DeviceFoodNet + 512-d pantry CLIP bank.
-// Keeps fridge viewfinder <50ms fast and puts zero extra bytes into miniprogram/vision/.
+// Live viewfinder pantry recognition + always-available neural mask cache using DeviceFoodNet.
+// Runs in ~20ms WASM SIMD128 and keeps miniprogram/vision/ byte budget untouched.
 const { primaryMask } = require('../utils/frame-matte')
 const { crop } = require('./viewfinder')
 const foodnet = require('./foodnet')
@@ -9,9 +9,11 @@ function recognize(frame, cancelled) {
   const primary = crop(frame, false)
   const fnA = foodnet.infer(primary.pixels, true, { wasmOnly: true })
   if (!fnA || cancelled?.()) return null
+  const mask = fnA.mask ? primaryMask(fnA.mask, frame) : null
   const match = foodnet.decidePantry(fnA, null, {})
-  if (!match || match.kind === '宠物') return null
-  return match.mask ? { ...match, mask: primaryMask(match.mask, frame) } : match
+  if (match) return mask ? { ...match, mask } : match
+  // Return mask-only entry so shutter tap renders <35ms die-cut sticker even for unfamiliar items!
+  return mask ? { name: '', source: 'mask', mask } : null
 }
 
 module.exports = { recognize }

@@ -5,7 +5,7 @@ const media = require('./media-sync')
 const review = require('./photo-review')
 
 const captureModeData = {
-  tablePhoto: false, focusReady: false, framePhoto: false, showFrameSource: false, cloudPhoto: false, captureTime: 0,
+  tablePhoto: false, focusReady: false, focusTight: false, framePhoto: false, photoEncoding: false, showFrameSource: false, cloudPhoto: false, captureTime: 0,
   supplementing: false, localPhoto: false, hasOriginal: false, localSticker: '', photoTiming: '', photoBreakdown: '', fridgeAlternatives: [],
   manualFoods: ['鸡蛋', '番茄', '土豆', '红薯', '青菜']
 }
@@ -135,6 +135,7 @@ function fridgeResults(result, text, singleSubject) {
 const captureModeControls = {
   showOriginal() {
     const draft = this.captureDraft
+    if (this.data.photoEncoding) return
     const path = draft?.path || draft?.saved
     if (draft?.frame) {
       const fridge = this.data.editorTarget === 'fridge'
@@ -161,18 +162,19 @@ const captureModeControls = {
     const fridge = this.data.editorTarget === 'fridge'
     const scope = this.fridgeScope
     const current = () => this.captureDraft === draft && (!fridge || this.fridgeScope === scope)
-    const onCutout = cutout => { draft.cutout = cutout }
+    const onCutout = cutout => { if (current()) draft.cutout = cutout }
     // Keep results on this draft: the same media ID can be analyzed with different text.
     const unpackaged = fridge && draft.preview?.match?.source === 'vegetable'
     const options = { removeBg: true, current, onCutout, dishCover: !fridge, unpackaged }
     if (fridge && draft.fridgeScan) {
       options.analyzeMode = 'fridge'
       options.analyzeText = draft.fridgeScan.text
-      options.onAnalysis = analysis => { draft.analysis = analysis }
+      options.onAnalysis = analysis => { if (current()) draft.analysis = analysis }
     } else if (!fridge && draft.recipeScan) {
       options.analyzeMode = 'recipe'
       options.analyzeText = draft.recipeScan.text
       options.onAnalysis = analysis => {
+        if (!current()) return
         draft.analysis = analysis
         draft.analysisText = options.analyzeText
       }
@@ -195,6 +197,7 @@ const captureModeControls = {
       }).catch(() => {})
       return ref
     }).catch(error => {
+      if (!current()) return ''
       draft.upload = null
       draft.failed = true
       throw error
@@ -203,8 +206,12 @@ const captureModeControls = {
   },
 
   // Stop automatic suggestions, but let the same upload finish for preview and persistence.
-  keepFridgeEdits() {
+  keepFridgeEdits({ manual = true } = {}) {
     const draft = this.captureDraft
+    if (manual && draft && this.data.editorTarget === 'fridge') {
+      draft.manual = true
+      if (draft.photoEncoding) this.setData({ photoTiming: '' })
+    }
     if (!draft?.fridgeScan) {
       // An offline suggestion may still be shown, but it must not be
       // inserted into the save list after the user has started typing.
@@ -245,6 +252,16 @@ const captureModeControls = {
       // The local scan is already in flight. Never run it a second time.
     }
     if (!current()) return
+    if (!scan.manual && result?.subject?.kind === '宠物') {
+      draft.fridgeScan = draft.remember = null
+      this.stopPhotoScan()
+      this.setData({
+        processingPhoto: false, localPhoto: false, fridgeCandidates: [], fridgeAlternatives: [],
+        subject: { ...result.subject, tip: '看起来是动物，已跳过食材推荐。' },
+        photoTiming: '云端识别 · ' + photoDuration(scan.started)
+      }, () => this.markFirstResult?.(draft))
+      return
+    }
     const rows = fridgeResults(result, scan.text, Boolean(draft.analysis) || draft.cutout !== false)
     // A previously confirmed label wins over guesses. Keep a conflicting
     // cloud match available without silently adding a second item.
@@ -411,10 +428,14 @@ const captureModeControls = {
 
   // Cloud suggestions are optional. Editing, saving and retaking are
   // independent of the request and invalidate its result.
-  stopDishAnalysis() {
+  stopDishAnalysis({ manual = true } = {}) {
     this.dishAnalysis = null
     const draft = this.captureDraft
     if (draft) draft.tap = null
+    if (manual && draft && this.data.editorTarget !== 'fridge') {
+      draft.manual = true
+      if (draft.photoEncoding) this.setData({ photoTiming: '' })
+    }
     if (this.data.editorTarget !== 'fridge' && (draft?.recipeScan || this.photoScan)) {
       const photoTiming = draft?.recipeScan?.localTiming || ''
       if (draft) draft.recipeScan = null
