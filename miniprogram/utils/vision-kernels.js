@@ -33,16 +33,29 @@ function warmup() {
 }
 
 function convolve(model, layer, x, y, side, channels, index) {
-  if (!kernel) return false
+  if (!kernel || !model?.byteLength || model.byteLength > kernel.weights.length || layer?.length !== 6) return false
+  const [offset, zero, bias, count, stride, scale] = layer
+  if (![offset, zero, bias, count, stride, side, channels, index].every(Number.isInteger) ||
+      offset < 0 || zero < 0 || zero > 255 || bias < 0 || bias % 4 || count <= 0 ||
+      !Number.isFinite(scale) || scale <= 0 || index < 0 || index > 27 ||
+      side <= 0 || channels <= 0 || (stride !== 1 && stride !== 2) || side % stride) return false
+  const spatial = index === 0 || (index % 2 === 1 && index !== 27)
+  if (spatial ? count > 512 || (index === 0 ? channels !== 3 : channels === 3 || count !== channels)
+    : stride !== 1 || channels % 8) return false
+  const filterSize = spatial ? (index === 0 ? 27 : 9) : channels
+  if (offset + filterSize * count > model.byteLength || bias + 4 * count > model.byteLength ||
+      x?.length !== side * side * channels || x.length > kernel.x.length ||
+      y?.length !== (side / stride) ** 2 * count || y.length > kernel.y.length) return false
   try {
     const { f, weights } = kernel
     if (kernel.source !== model) {
-      weights.set(new Uint8Array(model))
+      const bytes = new Uint8Array(model)
+      if (bytes.length !== model.byteLength) return false
+      weights.set(bytes)
       kernel.source = model
     }
-    const [offset, zero, bias, count, stride, scale] = layer
     kernel.x.set(x)
-    if (index === 0 || (index % 2 === 1 && index !== 27)) {
+    if (spatial) {
       f.spatial(side, channels, count, offset, zero, bias, scale, stride)
     } else {
       f.point(side * side, channels, count, offset, zero, bias, scale, index === 27)
@@ -84,14 +97,17 @@ function project(x, width, weights, rows) {
 
 // Single-call MobileOne-S0 INT8 + FPN Matte + Linear Heads in WASM SIMD128.
 // A typed array only checks the end of WASM memory, not the end of a C buffer.
-function fitsFoodNet(net) {
+function fitsFoodNet(net, wantMatte = true) {
   const { layers, w, b, s, matte } = net
   if (!layers.length || layers.length > 64 || w.length > 1200000 ||
       b.length > 10240 || s.length > 10240) return false
   if (matte && (matte.w.length < 9504 || matte.w.length > 16384 ||
-      matte.sb.length < 145 || matte.sb.length > 256)) return false
+      matte.sb.length < 145 || matte.sb.length > 256 || matte.tapScales?.length !== 3 ||
+      !matte.tapScales.every(Number.isFinite))) return false
+  if (matte && wantMatte && layers.length <= 40) return false
   let side = 160, channels = 3
-  for (const layer of layers) {
+  for (let l = 0; l < layers.length; l++) {
+    const layer = layers[l]
     if (layer.length !== 6) return false
     for (let j = 0; j < 6; j++) if (!Number.isInteger(layer[j])) return false
     const [kind, input, output, stride, wo, bo] = layer
@@ -102,6 +118,10 @@ function fitsFoodNet(net) {
     if (kind === 1 && (output !== input || input % 8)) return false
     if (kind === 2 && (stride !== 1 || input % 8)) return false
     side /= stride
+    // fn_run copies these exact feature maps into persistent FPN buffers.
+    if (matte && wantMatte && ((l === 4 && (side !== 40 || output !== 48)) ||
+        (l === 20 && (side !== 20 || output !== 128)) ||
+        (l === 40 && (side !== 10 || output !== 256)))) return false
     const count = kind === 0 ? 27 * output : kind === 1 ? 9 * input : input * output
     if (side * side * output > 80 * 80 * 48 || wo + count > w.length ||
         bo + output > b.length || bo + output > s.length) return false
@@ -123,17 +143,20 @@ function loadFoodNet(net) {
       (net.clip && !fitsHead(net.clip, dim, net.clip.b.length, 128))) return false
   const mem = f.memory.buffer
   if (kernel.fnLoaded !== net) {
-    if (!fitsFoodNet(net)) return false
+    // A classifier can run without a matte head even if its graph lacks FPN taps.
+    const matte = net.matte && fitsFoodNet(net) ? net.matte : null
+    if (!matte && !fitsFoodNet(net, false)) return false
     kernel.fnLoaded = null
     new Int8Array(mem, f.fn_w(), net.w.length).set(net.w)
     new Int32Array(mem, f.fn_bi(), net.b.length).set(net.b)
     new Float32Array(mem, f.fn_sc(), net.s.length).set(net.s)
     const meta = new Int32Array(mem, f.fn_meta(), net.layers.length * 6)
     for (let i = 0; i < net.layers.length; i++) meta.set(net.layers[i], i * 6)
-    if (net.matte) {
-      new Int8Array(mem, f.fn_mw(), net.matte.w.length).set(net.matte.w)
-      new Float32Array(mem, f.fn_msb(), net.matte.sb.length).set(net.matte.sb)
+    if (matte) {
+      new Int8Array(mem, f.fn_mw(), matte.w.length).set(matte.w)
+      new Float32Array(mem, f.fn_msb(), matte.sb.length).set(matte.sb)
     }
+    kernel.fnMatte = matte
     kernel.layerCount = net.layers.length
     kernel.gapDim = dim
     kernel.fnLoaded = net
@@ -161,7 +184,7 @@ function loadFoodNet(net) {
 function foodnetRun(rgba, net, wantMatte = true) {
   if (!kernel || !net || rgba?.length !== 160 * 160 * 4) return null
   try {
-    if (!loadFoodNet(net)) return null
+    if (!loadFoodNet(net) || (wantMatte && net.matte && kernel.fnMatte !== net.matte)) return null
     const { f } = kernel
     const mem = f.memory.buffer
     new Uint8Array(mem, f.fn_rgba(), rgba.length).set(rgba)
@@ -246,6 +269,10 @@ function uploadVocab(f, voc) {
   return { voc, gap, hidden, clip, labels, classes, pantry }
 }
 
+function vocabActive() {
+  return Boolean(kernel && kernel.vocab && !kernel.unsupported)
+}
+
 function prepareVocab(voc) {
   if (!voc?.mlp1 || !voc.mlp2 || failed) return false
   if (!kernel) {
@@ -321,4 +348,4 @@ function vocabDotPantry(vec, voc) {
 }
 
 module.exports = { warmup, convolve, project, prepareFoodNet, foodnetReady, foodnetRun,
-  prepareVocab, vocabProject512, vocabDotAll, vocabDotPantry, active: () => !!kernel }
+  prepareVocab, vocabActive, vocabProject512, vocabDotAll, vocabDotPantry, active: () => !!kernel }

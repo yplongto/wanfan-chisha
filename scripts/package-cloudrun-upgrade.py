@@ -6,6 +6,7 @@ import argparse
 import hashlib
 import io
 import subprocess
+import sys
 from pathlib import Path
 from zipfile import ZipFile, ZipInfo
 
@@ -13,7 +14,21 @@ ROOT = Path(__file__).resolve().parents[1]
 DOCKERFILE = "deploy/Dockerfile"
 
 
-def package(destination: Path) -> None:
+def package(destination: Path, *, allow_dirty: bool = True) -> None:
+    dirty = subprocess.check_output(
+        ["git", "status", "--porcelain", "backend/app", "backend/scripts", "backend/pyproject.toml", DOCKERFILE],
+        cwd=ROOT,
+        text=True,
+    ).strip()
+    if dirty:
+        msg = (
+            "Working tree has uncommitted/untracked changes under backend/ or deploy/Dockerfile.\n"
+            "This script packages `git archive HEAD` only — commit new/edited files first (or pass --allow-dirty)!\n"
+            + dirty
+        )
+        if not allow_dirty:
+            raise SystemExit("ERROR: " + msg)
+        print("WARNING: " + msg, file=sys.stderr)
     source = subprocess.check_output([
         "git", "archive", "--format=zip", "HEAD", "backend/app", "backend/scripts", "backend/pyproject.toml", DOCKERFILE,
     ], cwd=ROOT)
@@ -51,4 +66,6 @@ def package(destination: Path) -> None:
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("destination", type=Path)
-    package(parser.parse_args().destination)
+    parser.add_argument("--allow-dirty", action="store_true", help="Allow packaging HEAD while backend/ or Dockerfile has uncommitted changes.")
+    parsed = parser.parse_args()
+    package(parsed.destination, allow_dirty=parsed.allow_dirty)

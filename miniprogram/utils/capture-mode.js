@@ -15,14 +15,17 @@ function photoDuration(started) {
   return ms < 100 ? Math.max(0, ms) + ' 毫秒' : (ms / 1000).toFixed(1) + ' 秒'
 }
 
-function candidates(items) {
+function candidates(items, rawByName) {
   const rows = new Map()
   for (const raw of Array.isArray(items) ? items.slice(0, 40) : []) {
     const [item] = normalizeIngredients([typeof raw === 'string' ? { name: raw } : raw])
     if (!item || raw.kind === '宠物') continue
     if (raw.kind === '生活用品') item.name = item.name.replace(/^疑似/, '') || item.name
     const category = review.category(item.name, raw.category || raw.kind)
-    if (!rows.has(item.name) || item.amount) rows.set(item.name, { ...item, category, rowId: rows.size + '-' + item.name })
+    if (!rows.has(item.name) || item.amount) {
+      rows.set(item.name, { ...item, category, rowId: rows.size + '-' + item.name })
+      rawByName?.set(item.name, raw)
+    }
   }
   return [...rows.values()]
 }
@@ -59,11 +62,11 @@ function dishAlternative(name) {
 function recipeSubject(raw, local = false) {
   const name = recipeName(raw?.name)
   if (!name || !['食物', '生活用品', '宠物'].includes(raw.kind)) return null
-  if (!(local && !raw.source) && !['dish', 'semantic', 'package'].includes(raw.source)) return null
-  // Typed recipe titles can contain utensil words or end in 盒、锅、盘; reject vessels/household nouns on semantic food subjects.
+  if (!(local && !raw.source) && !['dish', 'semantic', 'package', 'openai_vision'].includes(raw.source)) return null
+  // Typed recipe titles can contain utensil words or end in 盒、锅、盘; reject vessels/household nouns on semantic/vision food subjects.
   if (raw.kind === '食物' && raw.source !== 'dish' && !dishAlternative(name)) return null
   const subject = { name, kind: raw.kind, source: raw.source || 'semantic', tentative: raw.tentative === true }
-  if (local && typeof raw.tip === 'string') subject.tip = raw.tip
+  if (typeof raw.tip === 'string' && raw.tip.trim()) subject.tip = raw.tip.trim().slice(0, 60)
   if (raw.kind === '食物') {
     if (Array.isArray(raw.items)) subject.items = raw.items.slice(0, 40).map(recipeName).filter(foodName)
     if (Array.isArray(raw.alternatives)) subject.alternatives = [...new Set(raw.alternatives.slice(0, 10).map(recipeName))]
@@ -92,6 +95,20 @@ const packageNames = {
   苹果: '苹果汁', 果汁: '苹果汁', 馒头: '南瓜馒头', 芹菜: '芹菜碎'
 }
 
+function reliableClip(result, first, second) {
+  const decision = first?.decision ?? result.decision
+  if (typeof decision === 'boolean') return decision
+  if (['accept', 'accepted', 'confident', 'reliable', 'strong', 'high'].includes(decision)) return true
+  if (['reject', 'rejected', 'review', 'tentative', 'uncertain', 'weak', 'low', 'fallback', 'abstain'].includes(decision)) return false
+  const calibrated = first?.confidence_calibrated ?? result.confidence_calibrated
+  if (typeof calibrated === 'boolean') return calibrated
+  if (Number.isFinite(calibrated)) return calibrated >= .74
+  // Raw MobileCLIP scores are cosine similarities. Compare only the displayed visual candidates.
+  const score = first?.confidence
+  return Number.isFinite(score) && score >= .235 &&
+    (!second || score >= .26 || score - second.confidence >= .015 - Number.EPSILON)
+}
+
 function fridgeResults(result, text, singleSubject) {
   let items = result?.ingredients || result?.items
   if (result?.engine === 'ocr' && Array.isArray(items)) {
@@ -114,11 +131,12 @@ function fridgeResults(result, text, singleSubject) {
       })
     }
   }
-  const visual = ['grocery', 'mobileclip', 'fallback'].includes(result?.engine)
+  const visual = ['grocery', 'mobileclip', 'fastnet', 'fallback', 'openai_vision'].includes(result?.engine)
   // The server may echo manually entered items. Never let a stale echo
   // survive as a second, independently savable candidate after a retry.
   const typed = new Set(text ? readFridgeText(text).map(item => item.name) : [])
-  let rows = candidates(items).filter(row => !typed.has(row.name) || !(visual || result?.engine === 'ocr'))
+  const rawByName = result?.engine === 'mobileclip' ? new Map() : null
+  let rows = candidates(items, rawByName).filter(row => !typed.has(row.name) || !(visual || result?.engine === 'ocr'))
   if (result?.engine === 'ocr') {
     // One drink can be named twice by the brand panel and ingredient list.
     // Preserve separately measured products in a multi-item picture.
@@ -126,10 +144,10 @@ function fridgeResults(result, text, singleSubject) {
     rows = rows.filter(row => row.amount || !(names.has('苹果汁') && ['苹果', '果汁'].includes(row.name)) &&
       !(names.has('鲜牛乳') && row.name === '巴氏杀菌牛乳'))
   }
-  if (!visual || !(result.single_subject ?? singleSubject)) {
-    return { fridgeCandidates: rows, fridgeAlternatives: [] }
-  }
-  return { fridgeCandidates: rows.slice(0, 1), fridgeAlternatives: rows.slice(1) }
+  const weakVisual = result?.engine === 'fallback' || (rawByName &&
+    !reliableClip(result, rawByName.get(rows[0]?.name), rawByName.get(rows[1]?.name)))
+  const split = visual && result.engine !== 'openai_vision' && (result.single_subject ?? singleSubject)
+  return { weakVisual, fridgeCandidates: split ? rows.slice(0, 1) : rows, fridgeAlternatives: split ? rows.slice(1) : [] }
 }
 
 const captureModeControls = {
@@ -187,6 +205,7 @@ const captureModeControls = {
       this.setData({ [fridge ? 'fridgePhotoRef' : 'photoRef']: ref })
       media.resolveMediaRef(ref).then(path => {
         if (current() && path && !draft.table) {
+          if (draft.cutout !== true && (this.data.localSticker || draft.png)) return
           draft.cloudPath = path
           draft.png = ''
           this.setData({
@@ -252,22 +271,31 @@ const captureModeControls = {
       // The local scan is already in flight. Never run it a second time.
     }
     if (!current()) return
+    const shown = keepLocal => {
+      if (draft !== this.captureDraft) return
+      this.markFirstResult?.(draft)
+      if (!draft.cloudShown && !keepLocal) {
+        draft.cloudShown = Date.now()
+        this.showPhotoTimes?.(draft)
+      }
+    }
     if (!scan.manual && result?.subject?.kind === '宠物') {
       draft.fridgeScan = draft.remember = null
       this.stopPhotoScan()
+      const cloudTip = typeof result.subject.tip === 'string' && result.subject.tip.trim()
+        ? result.subject.tip.trim().slice(0, 60)
+        : '看起来是动物，已跳过食材推荐。'
       this.setData({
         processingPhoto: false, localPhoto: false, fridgeCandidates: [], fridgeAlternatives: [],
-        subject: { ...result.subject, tip: '看起来是动物，已跳过食材推荐。' },
+        subject: { ...result.subject, tip: cloudTip },
         photoTiming: '云端识别 · ' + photoDuration(scan.started)
-      }, () => this.markFirstResult?.(draft))
+      }, () => shown(false))
       return
     }
-    const rows = fridgeResults(result, scan.text, Boolean(draft.analysis) || draft.cutout !== false)
+    const { weakVisual, ...rows } = fridgeResults(result, scan.text, Boolean(draft.analysis) || draft.cutout !== false)
     // A previously confirmed label wins over guesses. Keep a conflicting
     // cloud match available without silently adding a second item.
     const cloudRow = rows.fridgeCandidates[0]
-    const weakVisual = result?.engine === 'fallback' || (result?.engine === 'mobileclip' &&
-      !result.ingredients?.some?.(item => item?.confidence >= .74 && item?.confidence < 1))
     const shortName = result?.engine === 'ocr' && packageNames[cloudRow?.name]
     const cloudTiming = '云端识别 · ' + photoDuration(scan.started) + '，请核对物品'
     if (this.photoScan && rows.fridgeCandidates.length === 1 &&
@@ -289,16 +317,22 @@ const captureModeControls = {
         ? { ...localRow, amount: cloudRow.amount, unit: cloudRow.unit }
         : localRow]
       rows.fridgeAlternatives = [cloudRow, ...rows.fridgeAlternatives.filter(row => row.name !== localRow.name)]
+    } else if (localRow && rows.fridgeCandidates.length === 1 && localRow.name !== cloudRow.name &&
+        !rows.fridgeAlternatives.some(row => row.name === localRow.name)) {
+      rows.fridgeAlternatives.push(localRow)
     }
     if (rows.fridgeCandidates.length) {
       draft.fridgeScan = null
       this.stopPhotoScan()
       const single = rows.fridgeCandidates.length === 1 && rows.fridgeCandidates[0]
-      const subject = single?.category === '生活用品' ? { ...single, kind: single.category } : null
+      const cloudTip = !keepLocal && typeof result?.tip === 'string' && result.tip.trim() ? result.tip.trim().slice(0, 60) : ''
+      const subject = single?.category === '生活用品'
+        ? { ...single, kind: single.category, ...(cloudTip ? { tip: cloudTip } : {}) }
+        : null
       this.setData({
         ...rows, subject, localPhoto: Boolean(keepLocal), processingPhoto: false,
-        photoTiming: keepLocal ? scan.localTiming + '，也可点选云端候选' : cloudTiming
-      }, () => this.markFirstResult?.(draft))
+        photoTiming: keepLocal ? scan.localTiming + '，也可点选云端候选' : (cloudTip ? `${cloudTiming} · ${cloudTip}` : cloudTiming)
+      }, () => shown(keepLocal))
       return
     }
     scan.cloudDone = true
@@ -330,6 +364,7 @@ const captureModeControls = {
       cloud.name.includes(local.name) || (local.name === '螃蟹' && cloud.name.length > 2 && cloud.name.endsWith('蟹')))
     const useCloud = cloud && !keepSpecific && (
       !local ||
+      cloud.source === 'openai_vision' && !cloud.tentative ||
       refinement ||
       (local.tentative && (!cloud.tentative || local.source === 'semantic')) ||
       (vessel && cloud.kind === '食物' && !cloud.tentative && Array.isArray(cloud.items)) ||
@@ -355,7 +390,9 @@ const captureModeControls = {
       dishPicks.push(row)
     }
     if (localPhoto) this.suggestedIngredients(local).forEach(add)
-    if (!result?.subject || (cloud?.kind === '食物' && !(localPhoto && cloud.tentative && cloud.name !== local.name))) {
+    const allowCloudRows = !result?.subject ||
+      (cloud?.kind === '食物' && !(localPhoto && cloud.tentative && cloud.name !== local.name))
+    if (allowCloudRows) {
       const tofu = local?.items?.includes('豆腐') && result?.engine === 'mobileclip'
       for (const row of recipeRows(result, this.data.draft)) {
         if (!tofu || !['豆腐干', '豆干', '冻豆腐'].includes(row.name)) add({ ...row, source: '云端识别' })
@@ -448,20 +485,21 @@ const captureModeControls = {
   async previewCloudDish(event, checkScene = false) {
     const session = this.captureDraft
     const d = this.data
-    if ((!session?.nameOnly && !session?.table) || !session.path || !d.editor || !d.backendConfigured || d.editorTarget === 'fridge' ||
+    if ((!session?.nameOnly && !session?.table) || !d.editor || !d.backendConfigured || d.editorTarget === 'fridge' ||
         d.editingDishId || d.saving || d.processingPhoto || this.dishAnalysis || this.photoScan) return
-    if (session.table && !session.focusPath) return
+    const sourcePath = session.focusPath || session.path || session.saved
+    if (!sourcePath || (session.table && !session.focusPath)) return
     const request = this.dishAnalysis = {}
     const current = () => request === this.dishAnalysis && session === this.captureDraft && this.data.editor
     const focus = session.focus
     this.setData({ supplementing: true, editorMessage: '' })
     try {
       if (checkScene) {
-        await this.scanLocalPhoto(session.path)
+        await this.scanLocalPhoto(sourcePath)
         if (!current() || session.table) return
       }
       const started = Date.now()
-      const result = session.previewResult || await media.previewRecipe(session.focusPath || session.path, current)
+      const result = session.previewResult || await media.previewRecipe(sourcePath, current)
       if (!current()) return
       if (!session.previewResult) session.previewTiming = photoDuration(started)
       session.previewResult = result
@@ -485,7 +523,7 @@ const captureModeControls = {
     } catch (_) {
       if (current()) {
         this.setData({ editorMessage: '云端快识暂不可用，仍可使用本机识别。' })
-        if (!checkScene && !d.subject && !session.table) await this.scanLocalPhoto(session.path)
+        if (!checkScene && !d.subject && !session.table) await this.scanLocalPhoto(sourcePath)
       }
     } finally {
       if (current()) this.stopDishAnalysis()

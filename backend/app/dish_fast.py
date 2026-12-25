@@ -3,7 +3,7 @@
 Single CPU ONNX pass (~11 ms Mac 3-thread / ~25 ms Linux 1-thread) produces:
   - Unified logits across all supervised Chinese dishes (no two-tier gate)
   - 512-d L2-normalized embedding distilled to MobileCLIP2-S0 CLIP space
-  - 56x56 semantic foreground dish/plate segmentation mask
+  - 56/112/224 px semantic foreground dish/plate segmentation mask
 """
 from __future__ import annotations
 
@@ -35,7 +35,7 @@ class FastPrediction:
     names: list[str]
     logits: np.ndarray        # [C] float32
     clip_emb: np.ndarray      # [512] float32 unit-norm
-    alpha: np.ndarray         # [56, 56] float32 in [0, 1]
+    alpha: np.ndarray         # square FPN output, float32 in [0, 1]
     centers: np.ndarray | None
     limits: np.ndarray | None
     global_center: np.ndarray | None
@@ -148,10 +148,14 @@ def predict(rgb: Image.Image) -> FastPrediction | None:
                           centers=centers, limits=limits, global_center=global_center)
 
 
-def _reliable_mask(mask: np.ndarray, *, plated: bool = True) -> bool:
-    if mask.ndim != 2 or mask.shape[0] != mask.shape[1] or mask.shape[0] not in (56, 112):
+def _valid_mask(mask: np.ndarray) -> bool:
+    if mask.ndim != 2 or mask.shape[0] != mask.shape[1] or mask.shape[0] not in (56, 112, 224):
         return False
-    if not np.isfinite(mask).all() or mask.min() < 0 or mask.max() > 1:
+    return bool(np.isfinite(mask).all() and mask.min() >= 0 and mask.max() <= 1)
+
+
+def _reliable_mask(mask: np.ndarray, *, plated: bool = True) -> bool:
+    if not _valid_mask(mask):
         return False
     s = mask.shape[0]
     c0, c1 = round(s * 0.30), round(s * 0.70)

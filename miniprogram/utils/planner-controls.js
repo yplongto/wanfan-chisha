@@ -1,6 +1,7 @@
 const { generatePlan, swapPlanDish } = require('./meal-planner')
 const { money, readCents } = require('./shopping')
 const rooms = require('./room-client')
+const api = require('./backend-client')
 const {
   MEAT_CHOICES,
   BUDGET_CHOICES,
@@ -240,7 +241,30 @@ const plannerControls = {
 
   async planForMenu(overrides, emptyMessage) {
     if (!this.requireMenuEditor()) return
+    const { planSaving, roomBusy, saving, deletingDish } = this.data
+    if (this.planPending || planSaving || roomBusy || saving || deletingDish) return
     const room = this.currentMenuRoom()
+    const targetDate = this.data.menuDate
+    const targetRoomCode = room?.code || ''
+    const targetFridgeRoomCode = this.data.room?.code || ''
+    const targetStorageKey = this.storageKey || ''
+    const targetSignedIn = Boolean(this.data.signedIn)
+    const resolveFridgeScope = () => (
+      this.data.room ? 'room' : (typeof this.usesCloudFridge === 'function' && this.usesCloudFridge() ? 'personal_cloud' : 'local')
+    )
+    const fridgeScope = resolveFridgeScope()
+    const reqId = (this.planRequestId = (this.planRequestId || 0) + 1)
+    this.planPending = reqId
+    const isCurrent = () =>
+      !this.unloaded &&
+      this.planRequestId === reqId &&
+      (this.storageKey || '') === targetStorageKey &&
+      Boolean(this.data.signedIn) === targetSignedIn &&
+      this.data.menuDate === targetDate &&
+      (this.currentMenuRoom()?.code || '') === targetRoomCode &&
+      (this.data.room?.code || '') === targetFridgeRoomCode &&
+      resolveFridgeScope() === fridgeScope &&
+      (!overrides.fridgeMenu || !this.data.fridgeStatus || this.data.fridgeStatus === 'ready')
     const dishes = this.activeMenuDishes()
     const kept = dishes.filter(dish => dish.pinned === true || (room
       ? dish.authorId !== room.selfId || !dish.planned
@@ -257,19 +281,60 @@ const plannerControls = {
       previousTitles: overrides.fridgeMenu ? currentPlanned : [...currentPlanned, ...recent],
       recent
     }
-    const picked = generatePlan(options)[0]?.dishes
-    const saved = await this.applyMenuPlan(picked, emptyMessage)
-    if (saved) {
-      this.recentRecommended = [...recent, ...picked.map(d => d.title)].slice(-30)
+    const eligibleFridge = typeof this.fridgePlanItems === 'function'
+      ? this.fridgePlanItems()
+      : (this.data.fridgeItems || []).filter(item => item && item.status !== 'review' && item.category !== '生活用品')
+    let picked = null
+    let headline = ''
+    try {
+      if (api.isConfigured()) {
+        const hasLoading = typeof wx !== 'undefined' && typeof wx.showLoading === 'function'
+        if (hasLoading) wx.showLoading({ title: overrides.fridgeMenu ? 'AI 盘冰箱中…' : 'AI 挑菜中…', mask: true })
+        try {
+          const res = await api.photoRequest(api.agentPlan({
+            mode: overrides.fridgeMenu ? 'fridge' : 'normal',
+            room_code: targetRoomCode || undefined,
+            fridge_room_code: fridgeScope === 'room' ? (this.data.room?.code || undefined) : undefined,
+            fridge_scope: fridgeScope,
+            date: targetDate,
+            servings: options.servings,
+            meat_ratio: options.meatRatio,
+            budget: options.budget || undefined,
+            taste_avoid_text: String(options.tasteAvoidText || '').slice(0, 300),
+            avoid_keywords: (options.avoidKeywords || []).slice(0, 30),
+            fridge_items: eligibleFridge.slice(0, 80).map(i => ({ name: i.name, amount: i.amount ?? null, unit: i.unit || '', storedDate: i.storedDate || '', remark: i.remark || '' })),
+            favorite_recipes: (this.data.recipeLibrary || []).map(r => r.title).filter(Boolean).slice(0, 120),
+            kept_titles: (options.excludedTitles || []).slice(0, 50),
+            recent_titles: (options.previousTitles || []).slice(0, 60)
+          }), 16000)
+          if (!isCurrent()) return
+          if (res?.engine === 'openai_agent' && Array.isArray(res.dishes) && res.dishes.length) {
+            picked = res.dishes
+            headline = res.headline || ''
+          }
+        } catch (_) {
+          // Fallback smoothly to deterministic local planner
+        } finally {
+          if (hasLoading && this.planRequestId === reqId && typeof wx.hideLoading === 'function') wx.hideLoading()
+        }
+      }
+      if (!isCurrent()) return
+      if (!picked) picked = generatePlan(options)[0]?.dishes
+      const saved = await this.applyMenuPlan(picked, emptyMessage, headline)
+      if (saved) {
+        this.recentRecommended = [...recent, ...picked.map(d => d.title)].slice(-30)
+      }
+      return saved
+    } finally {
+      if (this.planPending === reqId) this.planPending = null
     }
-    return saved
   },
 
   usePlanDay() {
     return this.applyMenuPlan(this.data.activePlanDay?.dishes)
   },
 
-  async applyMenuPlan(choices, emptyMessage = '没有符合当前设置的菜品。') {
+  async applyMenuPlan(choices, emptyMessage = '没有符合当前设置的菜品。', successTitle = '菜单已更新') {
     if (!this.requireMenuEditor()) return
     const { tab, planSaving, roomBusy, saving, deletingDish } = this.data
     if (planSaving || roomBusy || saving || deletingDish) return
@@ -297,7 +362,8 @@ const plannerControls = {
       if (tab !== 'menu' && this.data.tab === tab) {
         this.switchTab({ currentTarget: { dataset: { tab: 'menu' } } })
       }
-      wx.showToast({ title: '菜单已更新', icon: 'success' })
+      const toastTitle = successTitle || '菜单已更新'
+      wx.showToast({ title: toastTitle, icon: toastTitle.length > 7 ? 'none' : 'success' })
       return true
     } catch (error) {
       wx.showToast({ title: error.message || '本次排菜未保存，请重试。', icon: 'none' })

@@ -8,11 +8,13 @@ import math
 import re
 import secrets
 import sqlite3
-from collections.abc import Callable, Iterator
+import time
+from collections.abc import Callable, Iterable, Iterator
 from contextlib import closing, contextmanager
 from datetime import date, datetime, timedelta, timezone
 from typing import Any
 
+from app import openai_agent
 from app.db_sync import schedule_sync
 from app.ingredient_icons import load_ingredient_icon_b64, match_ingredient_media_ref
 from app.photo_vision import cutout_and_analyze_photo, remove_background_to_png
@@ -28,14 +30,16 @@ _MAX_MEDIA_BASE64_LENGTH = 4 * ((_MAX_MEDIA_BYTES + 2) // 3)
 _MAX_INLINE_CUTOUT_BYTES = 460 * 1024
 _REMOVE_BG_UNSET = -1  # The legacy chunk column is NOT NULL. A final analysis request can supply the default.
 _MEDIA_PREFIX = "collab-media://"
-_MEDIA_ID_PATTERN = re.compile(r"(?:ing_[a-z0-9_]{1,32}|m_[a-f0-9]{16,32})")
+_MEDIA_ID_PATTERN = re.compile(r"(?:ing_[a-z0-9_]{1,32}|m_[a-f0-9]{16,32}|mt_[a-f0-9]{16,32})")
+_TEMP_MEDIA_TTL_SECONDS = 30 * 60
 _MEDIA_TYPES = ("image/jpeg", "image/png", "image/webp")
 _PHASES = ("prep", "active_fry", "parallel_cook", "wait", "marinate")
 _JS_WHITESPACE = "\x09\x0a\x0b\x0c\x0d\x20\xa0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a\u2028\u2029\u202f\u205f\u3000\ufeff"
 _DAY_PATTERN = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}")
 _WRITE_ACTIONS = (
-    "create", "createMenu", "renameMenu", "deleteMenu", "deleteAccount", "join", "changeFridge", "add", "update", "setPinned", "applyPlan", "remove",
-    "addRecipe", "updateRecipe", "removeRecipe", "setMemberPermission",
+    "create", "createMenu", "renameMenu", "deleteMenu", "deleteAccount", "join", "changeFridge", "batchFridge",
+    "add", "addBatch", "update", "setPinned", "applyPlan", "remove",
+    "addRecipe", "addRecipeBatch", "updateRecipe", "removeRecipe", "setMemberPermission",
 )
 _LOG = logging.getLogger(__name__)
 
@@ -250,6 +254,12 @@ def _clean_fridge_items(value: Any, *, require_date: bool) -> list[Json]:
         stored_date = item.get("storedDate")
         if require_date or (stored_date is not None and stored_date != ""):
             ingredient["storedDate"] = _check_day(stored_date)
+        if item.get("category") == "生活用品":
+            ingredient["category"] = "生活用品"
+        if item.get("kind") == "生活用品":
+            ingredient["kind"] = "生活用品"
+        if item.get("status") == "review":
+            ingredient["status"] = "review"
         items.append(ingredient)
     return items
 
@@ -389,10 +399,40 @@ class _Rooms:
                 return code, room
         raise RoomError("ROOM_CREATE_FAILED", "暂时无法打开账号菜单，请重试。")
 
+    def _authorize_media_refs(self, entries: Iterable[Json]) -> None:
+        media_ids: set[str] = set()
+        for entry in entries:
+            if not isinstance(entry, dict):
+                continue
+            photo = _clean_photo(entry.get("photo"))
+            if photo.startswith(f"{_MEDIA_PREFIX}mt_"):
+                raise RoomError("MEDIA_FORBIDDEN", "临时识图照片不能保存为永久封面。")
+            if photo.startswith(f"{_MEDIA_PREFIX}m_"):
+                media_ids.add(photo[len(_MEDIA_PREFIX):])
+        if not media_ids:
+            return
+        if not self.db.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'collab_media'").fetchone():
+            return
+        readable_refs: set[str] | None = None
+        for media_id in media_ids:
+            row = self.db.execute("SELECT owner_id FROM collab_media WHERE media_id = ?", (media_id,)).fetchone()
+            if row is None:
+                continue
+            owner_id = row[0]
+            if not self.openid or owner_id == self.openid:
+                continue
+            if self.db.execute("SELECT 1 FROM collab_media_owners WHERE media_id = ? AND openid = ?", (media_id, self.openid)).fetchone():
+                continue
+            if readable_refs is None:
+                readable_refs = _collect_member_readable_refs(self.db, self.openid)
+            if f"{_MEDIA_PREFIX}{media_id}" not in readable_refs:
+                raise RoomError("MEDIA_FORBIDDEN", "无权引用该照片。")
+
     def _create(self, event: Json, *, independent: bool) -> Json:
         member = self._new_member(event.get("hostName"))
         name = _clean_text(event.get("name"), 36, "菜单名称", f"{member['name']}的菜单")
         recipes = _clean_menu_dishes(event.get("recipes"), member, recipes=True)
+        self._authorize_media_refs(recipes)
         fridge_name = _clean_text(event.get("fridgeName"), 36, "冰箱名称")
         recipes_name = _clean_text(event.get("recipesName"), 36, "拿手菜单名称")
         room = {"name": name, "fridgeName": fridge_name, "recipesName": recipes_name, "members": [member], "dishes": [], "recipes": recipes, "revision": 1}
@@ -401,6 +441,8 @@ class _Rooms:
             if not isinstance(value, dict):
                 raise _invalid("无法读取账号菜单。")
             day_menus = {_check_day(day): _clean_menu_dishes(dishes, member) for day, dishes in value.items()}
+            for day_list in day_menus.values():
+                self._authorize_media_refs(day_list)
             code, existing = self._account_slot()
             if existing:
                 return self._public_room(code, existing, existing["members"][0])
@@ -411,6 +453,7 @@ class _Rooms:
             room.update(accountMenu=True, dayMenus={}, independent=True)
         else:
             room["dishes"] = _clean_menu_dishes(event.get("dishes"), member)
+            self._authorize_media_refs(room["dishes"])
         for _ in range(4):
             code = "".join(secrets.choice(_ALPHABET) for _ in range(8))
             if self._room(code) is None:
@@ -541,6 +584,20 @@ class _Rooms:
                 self._save_room(code, room)
             if len(entries) < 5:
                 self.db.execute("DELETE FROM collab_fridges WHERE fridge_key = ?", (_fridge_key("personal", self.openid),))
+                tables = {row[0] for row in self.db.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
+                user_hash = hashlib.sha256(f"openai-user:{(self.openid or 'anonymous').strip()}".encode("utf-8")).hexdigest()[:16]
+                if "collab_media_temp" in tables:
+                    self.db.execute("DELETE FROM collab_media_temp WHERE owner_id = ?", (self.openid,))
+                if "collab_media_chunks" in tables:
+                    self.db.execute("DELETE FROM collab_media_chunks WHERE openid = ?", (self.openid,))
+                if "collab_media_uploads" in tables:
+                    self.db.execute("DELETE FROM collab_media_uploads WHERE openid = ?", (self.openid,))
+                if "agent_applied_actions" in tables:
+                    self.db.execute("DELETE FROM agent_applied_actions WHERE openid_hash = ?", (user_hash,))
+                if "openai_response_cache" in tables:
+                    cols = {row[1] for row in self.db.execute("PRAGMA table_info(openai_response_cache)")}
+                    if "openid_hash" in cols:
+                        self.db.execute("DELETE FROM openai_response_cache WHERE openid_hash = ?", (user_hash,))
                 return
         # The caller commits the completed batches before asking the user to retry.
         raise RoomError("DELETE_PENDING", "还有共享资料需要清除，请再试一次。")
@@ -578,8 +635,40 @@ class _Rooms:
         snapshot = self._fridge(key)
         if snapshot["revision"] or not _has_personal_seed(event):
             return snapshot
-        items = [_with_fridge_photo(item) for item in _clean_fridge_items(event["seed"], require_date=False)]
+        cleaned_seed = _clean_fridge_items(event["seed"], require_date=False)
+        self._authorize_media_refs(cleaned_seed)
+        items = [_with_fridge_photo(item) for item in cleaned_seed]
         return self._save_fridge(key, list({item["name"]: item for item in items}.values()), 1)
+
+    def _batch_fridge(self, event: Json) -> Json:
+        """Atomically apply combined added + removed names to a fridge inside one transaction."""
+        key = self._resolve_fridge(event.get("code"), require_edit=True)
+        raw_added = event.get("added") or []
+        raw_removed = event.get("removed") or []
+        if not isinstance(raw_added, list) or not isinstance(raw_removed, list):
+            raise _invalid("请提供有效的冰箱批量更新参数。")
+        added = _clean_fridge_items(raw_added, require_date=True) if raw_added else []
+        self._authorize_media_refs(added)
+        removed = [_clean_text(name, 36, "食材名") for name in raw_removed[:_MAX_FRIDGE_ITEMS]]
+        removed = [name for name in removed if name]
+        if not added and not removed:
+            raise _invalid("请填写要放入或移除的食材。")
+        current = self._fridge(key)
+        by_name = {item["name"]: item for item in current["items"]}
+        for item in added:
+            known = by_name.get(item["name"], {})
+            stored = known if item["amount"] is None and known.get("amount") else item
+            remark = item.get("remark") or known.get("remark")
+            by_name[item["name"]] = _with_fridge_photo({
+                **stored, "storedDate": item["storedDate"], "photo": item.get("photo", known.get("photo")),
+                **({"remark": remark} if remark else {}),
+            })
+        for name in removed:
+            by_name.pop(name, None)
+        if len(by_name) > _MAX_FRIDGE_ITEMS:
+            raise RoomError("FRIDGE_FULL", "冰箱最多记录 80 种食材，移除一项后再添加。")
+        items = list(by_name.values())
+        return current if items == current["items"] else self._save_fridge(key, items, current["revision"] + 1)
 
     def _change_fridge(self, event: Json) -> Json:
         key = self._resolve_fridge(event.get("code"), require_edit=True)
@@ -603,6 +692,7 @@ class _Rooms:
                 raise _invalid("请填写原食材名。")
             raw_item = updated.get("item")
             item = _clean_fridge_items([raw_item], require_date=True)[0]
+            self._authorize_media_refs([item])
             items = current["items"].copy()
             index = next((index for index, existing in enumerate(items) if existing["name"] == original_name), None)
             if index is None:
@@ -616,6 +706,7 @@ class _Rooms:
         else:
             adding = "added" in event
             added = _clean_fridge_items(event["added"], require_date=True) if adding else []
+            self._authorize_media_refs(added)
             removed = "" if adding else _clean_text(event["removed"], 36, "食材名")
             if not added and not removed:
                 raise _invalid("请填写要放入或移除的食材。")
@@ -653,6 +744,7 @@ class _Rooms:
     def _add(self, code: str, event: Json, *, recipes: bool = False) -> Json:
         def change(dishes: list[Json], member: Json) -> list[Json] | None:
             dish = _clean_dish(event.get("dish"), generate_id=True)
+            self._authorize_media_refs([dish])
             existing = next((item for item in dishes if item["id"] == dish["id"]), None)
             if existing:
                 if existing["authorId"] == member["id"] and _same_dish(existing, dish):
@@ -663,10 +755,38 @@ class _Rooms:
 
         return self._change_dishes(code, event.get("date"), change, recipes=recipes)
 
+    def _add_batch(self, code: str, event: Json, *, recipes: bool = False) -> Json:
+        """Atomically append multiple dishes/recipes inside one transaction (all-or-nothing)."""
+        def change(dishes: list[Json], member: Json) -> list[Json] | None:
+            raw_list = _clean_list(event.get("dishes"), 10, "菜品列表")
+            if not raw_list:
+                raise _invalid("没有可添加的菜品。")
+            cleaned = [_clean_dish(item, generate_id=True) for item in raw_list]
+            self._authorize_media_refs(cleaned)
+            if len({d["id"] for d in cleaned}) != len(cleaned):
+                raise _invalid("批量添加中含有重复的菜品编号。")
+            next_dishes = list(dishes)
+            by_id = {item["id"]: item for item in next_dishes}
+            changed = False
+            for dish in cleaned:
+                existing = by_id.get(dish["id"])
+                if existing:
+                    if existing["authorId"] == member["id"] and _same_dish(existing, dish):
+                        continue
+                    raise RoomError("DISH_EXISTS", "已有相同编号的菜品，请重新添加。")
+                next_dishes.append(_new_dish(dish, member))
+                by_id[dish["id"]] = next_dishes[-1]
+                changed = True
+            _check_menu_size(len(next_dishes), recipes=recipes)
+            return next_dishes if changed else None
+
+        return self._change_dishes(code, event.get("date"), change, recipes=recipes)
+
     def _update(self, code: str, event: Json, *, recipes: bool = False) -> Json:
         def change(dishes: list[Json], member: Json) -> list[Json] | None:
             raw_dish = event.get("dish")
             dish = _clean_dish(raw_dish)
+            self._authorize_media_refs([dish])
             existing = next((item for item in dishes if item["id"] == dish["id"]), None)
             if existing is None:
                 raise RoomError("DISH_MISSING", "这道菜已被移除，请关闭编辑。")
@@ -711,6 +831,7 @@ class _Rooms:
     def _apply_plan(self, code: str, event: Json) -> Json:
         def change(dishes: list[Json], member: Json) -> list[Json] | None:
             planned = [{**_clean_dish(dish), "planned": True} for dish in _clean_list(event.get("dishes"), 8, "排菜结果")]
+            self._authorize_media_refs(planned)
             if not planned or len({dish["id"] for dish in planned}) != len(planned):
                 raise _invalid("排菜结果为空或菜品编号重复，请重新排菜。")
             kept = [dish for dish in dishes if dish.get("pinned") is True or dish["authorId"] != member["id"] or not dish.get("planned")]
@@ -758,6 +879,8 @@ class _Rooms:
                 return self._get_fridge(event)
             case "changeFridge":
                 return self._change_fridge(event)
+            case "batchFridge":
+                return self._batch_fridge(event)
 
         code = _check_code(event.get("code"))
         match action:
@@ -779,6 +902,8 @@ class _Rooms:
                 return None
             case "add" | "addRecipe":
                 return self._add(code, event, recipes=action == "addRecipe")
+            case "addBatch" | "addRecipeBatch":
+                return self._add_batch(code, event, recipes=action == "addRecipeBatch")
             case "update" | "updateRecipe":
                 return self._update(code, event, recipes=action == "updateRecipe")
             case "setPinned":
@@ -792,6 +917,15 @@ class _Rooms:
 
 
 @contextmanager
+def _ephemeral_media_transaction(db_path: str) -> Iterator[sqlite3.Connection]:
+    """Local transaction for short-lived ephemeral vision media that must NOT trigger COS sync."""
+    with closing(sqlite3.connect(db_path, timeout=5.0)) as db:
+        db.execute("PRAGMA busy_timeout = 5000")
+        with db:
+            yield db
+
+
+@contextmanager
 def _collab_transaction(db_path: str) -> Iterator[sqlite3.Connection]:
     with closing(sqlite3.connect(db_path)) as db:
         with db:
@@ -800,22 +934,77 @@ def _collab_transaction(db_path: str) -> Iterator[sqlite3.Connection]:
             schedule_sync(db_path)
 
 
-def handle_collab_action(db_path: str, openid: str, payload: dict) -> dict:
+def _ensure_agent_idempotency_table(db: sqlite3.Connection) -> None:
+    db.execute(
+        """CREATE TABLE IF NOT EXISTS agent_applied_actions (
+               openid_hash TEXT NOT NULL,
+               action_id TEXT NOT NULL,
+               scope_key TEXT NOT NULL DEFAULT '',
+               response_json TEXT NOT NULL,
+               created_at TEXT NOT NULL,
+               PRIMARY KEY (openid_hash, action_id)
+           )"""
+    )
+    cols = {row[1] for row in db.execute("PRAGMA table_info(agent_applied_actions)")}
+    if "scope_key" not in cols:
+        db.execute("ALTER TABLE agent_applied_actions ADD COLUMN scope_key TEXT NOT NULL DEFAULT ''")
+
+
+def handle_collab_action(
+    db_path: str,
+    openid: str,
+    payload: dict,
+    *,
+    idempotency: tuple[str, str, str] | None = None,
+    response_builder: Callable[[dict], dict] | None = None,
+) -> dict:
     try:
         if not openid:
             raise RoomError("AUTH_REQUIRED", "请打开微信小程序后重试。")
         if not isinstance(payload, dict):
             raise _invalid("无法读取菜单操作。")
         action = payload.get("action")
-        writing = action in _WRITE_ACTIONS or (action == "getFridge" and _has_personal_seed(payload))
+        writing = action in _WRITE_ACTIONS or (action == "getFridge" and _has_personal_seed(payload)) or idempotency is not None
         with _collab_transaction(db_path) as db:
             db.execute("PRAGMA busy_timeout = 5000")
             db.execute("PRAGMA journal_mode = WAL").fetchone()
             db.execute("CREATE TABLE IF NOT EXISTS collab_rooms (code TEXT PRIMARY KEY, payload TEXT NOT NULL, updated_at TEXT NOT NULL)")
             db.execute("CREATE TABLE IF NOT EXISTS collab_fridges (fridge_key TEXT PRIMARY KEY, payload TEXT NOT NULL, updated_at TEXT NOT NULL)")
+            if idempotency is not None:
+                _ensure_agent_idempotency_table(db)
             db.execute("BEGIN IMMEDIATE" if writing else "BEGIN")
             try:
-                return {"room": _Rooms(db, openid).handle(payload)}
+                if idempotency is not None:
+                    user_hash, action_id, scope_key = idempotency
+                    row = db.execute(
+                        "SELECT scope_key, response_json FROM agent_applied_actions WHERE openid_hash = ? AND action_id = ?",
+                        (user_hash, action_id),
+                    ).fetchone()
+                    if row is not None:
+                        stored_scope = str(row[0] or "")
+                        if stored_scope and stored_scope != scope_key:
+                            raise RoomError("ACTION_CONFLICT", "该操作编号已被用于其他目标或内容，请重新生成确认卡片。")
+                        parsed = json.loads(row[1])
+                        if isinstance(parsed, dict):
+                            return {"__idempotent_replay__": {**parsed, "idempotent_replay": True}}
+                room_result = _Rooms(db, openid).handle(payload)
+                out: dict[str, Any] = {"room": room_result}
+                if idempotency is not None:
+                    user_hash, action_id, scope_key = idempotency
+                    built = response_builder(out) if response_builder is not None else out
+                    compact = {k: v for k, v in built.items() if k not in {"room", "fridge"}}
+                    now = datetime.now(timezone(timedelta(hours=8)))
+                    cutoff = (now - timedelta(days=14)).isoformat(timespec="seconds")
+                    db.execute(
+                        """INSERT OR IGNORE INTO agent_applied_actions (openid_hash, action_id, scope_key, response_json, created_at)
+                           VALUES (?, ?, ?, ?, ?)""",
+                        (user_hash, action_id, scope_key, json.dumps(compact, ensure_ascii=False), now.isoformat(timespec="seconds")),
+                    )
+                    db.execute(
+                        "DELETE FROM agent_applied_actions WHERE rowid IN (SELECT rowid FROM agent_applied_actions WHERE created_at < ? LIMIT 100)",
+                        (cutoff,),
+                    )
+                return out
             except RoomError as error:
                 if error.code != "DELETE_PENDING":
                     raise
@@ -842,6 +1031,18 @@ def _ensure_media_table(db: sqlite3.Connection) -> None:
            )"""
     )
     db.execute(
+        """CREATE TABLE IF NOT EXISTS collab_media_temp (
+               media_id TEXT PRIMARY KEY,
+               mime TEXT NOT NULL,
+               data_base64 TEXT NOT NULL,
+               size_bytes INTEGER NOT NULL,
+               owner_id TEXT NOT NULL,
+               expires_at REAL NOT NULL,
+               created_at TEXT NOT NULL
+           )"""
+    )
+    db.execute("CREATE INDEX IF NOT EXISTS idx_collab_media_temp_expires ON collab_media_temp (expires_at)")
+    db.execute(
         """CREATE TABLE IF NOT EXISTS collab_media_owners (
                media_id TEXT NOT NULL,
                openid TEXT NOT NULL,
@@ -858,6 +1059,7 @@ def _ensure_media_table(db: sqlite3.Connection) -> None:
                chunk_data TEXT NOT NULL,
                created_at TEXT NOT NULL,
                remove_bg INTEGER NOT NULL DEFAULT 0,
+               ephemeral INTEGER NOT NULL DEFAULT 0,
                PRIMARY KEY (openid, upload_id, chunk_index)
            )"""
     )
@@ -871,6 +1073,7 @@ def _ensure_media_table(db: sqlite3.Connection) -> None:
                created_at TEXT NOT NULL,
                cutout INTEGER,
                analysis TEXT,
+               ephemeral INTEGER NOT NULL DEFAULT 0,
                PRIMARY KEY (openid, upload_id)
            )"""
     )
@@ -902,16 +1105,29 @@ def decode_collab_image(mime: Any, encoded: Any) -> bytes:
     return data
 
 
-def _prepare_media(mime: str, encoded: Any, remove_bg: bool | None, mode: str | None, text: str) -> tuple[str, bytes, bool | None, Json]:
+def _prepare_media(
+    mime: str,
+    encoded: Any,
+    remove_bg: bool | None,
+    mode: str | None,
+    text: str,
+    *,
+    db_path: str | None = None,
+    openid: str = "",
+    validate_original: bool = True,
+) -> tuple[str, bytes, bool | None, Json]:
     data = decode_collab_image(mime, encoded)
-    if mode:
-        png, cutout, analysis = cutout_and_analyze_photo(data, mode=mode, text=text)
-        if remove_bg is False:
-            return mime, data, None, analysis
-        return "image/png", png, cutout, analysis
-    if remove_bg:
-        png, cutout = remove_background_to_png(data)
-        return "image/png", png, cutout, {}
+    with openai_agent.image_decode_errors():
+        if mode:
+            png, cutout, analysis = cutout_and_analyze_photo(data, mode=mode, text=text, db_path=db_path, openid=openid)
+            if remove_bg is False:
+                return mime, data, None, analysis
+            return "image/png", png, cutout, analysis
+        if remove_bg:
+            png, cutout = remove_background_to_png(data)
+            return "image/png", png, cutout, {}
+    if validate_original:
+        openai_agent.validate_image_bytes(data)
     return mime, data, None, {}
 
 
@@ -924,10 +1140,23 @@ def _media_upload_result(media_id: str, mime: str, size: int, cutout: int | None
     return result
 
 
-def _save_media(db: sqlite3.Connection, openid: str, mime: str, data: bytes, cutout: bool | None) -> Json:
-    media_id = f"m_{hashlib.sha256(data).hexdigest()[:20]}"
+def _save_media(db: sqlite3.Connection, openid: str, mime: str, data: bytes, cutout: bool | None, *, ephemeral: bool = False) -> Json:
     size = len(data)
     encoded = base64.b64encode(data).decode("ascii")
+    if ephemeral:
+        now_ts = time.time()
+        media_id = f"mt_{hashlib.sha256(f'{openid}:{now_ts}:{secrets.token_hex(6)}'.encode() + data[:256]).hexdigest()[:20]}"
+        db.execute(
+            """INSERT INTO collab_media_temp (media_id, mime, data_base64, size_bytes, owner_id, expires_at, created_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?)""",
+            (media_id, mime, encoded, size, openid, now_ts + _TEMP_MEDIA_TTL_SECONDS, datetime.now(timezone.utc).isoformat()),
+        )
+        db.execute(
+            "DELETE FROM collab_media_temp WHERE media_id IN (SELECT media_id FROM collab_media_temp WHERE expires_at < ? LIMIT 50)",
+            (now_ts,),
+        )
+        return _media_upload_result(media_id, mime, size, cutout, encoded)
+    media_id = f"m_{hashlib.sha256(data).hexdigest()[:20]}"
     db.execute(
         """INSERT INTO collab_media (media_id, mime, data_base64, size_bytes, owner_id, created_at)
            VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(media_id) DO NOTHING""",
@@ -945,10 +1174,14 @@ def _completed_media_upload(db: sqlite3.Connection, upload: tuple[str, str], mod
         db.execute("ALTER TABLE collab_media_uploads ADD COLUMN cutout INTEGER")
     if "analysis" not in columns:
         db.execute("ALTER TABLE collab_media_uploads ADD COLUMN analysis TEXT")
+    if "ephemeral" not in columns:
+        db.execute("ALTER TABLE collab_media_uploads ADD COLUMN ephemeral INTEGER NOT NULL DEFAULT 0")
     row = db.execute(
         """SELECT u.media_id, u.mime, u.size_bytes, u.cutout,
-                  CASE WHEN u.cutout IS NOT NULL AND u.size_bytes <= ? THEN m.data_base64 END, u.analysis
-           FROM collab_media_uploads u LEFT JOIN collab_media m ON m.media_id = u.media_id
+                  CASE WHEN u.cutout IS NOT NULL AND u.size_bytes <= ? THEN COALESCE(m.data_base64, t.data_base64) END, u.analysis
+           FROM collab_media_uploads u
+           LEFT JOIN collab_media m ON m.media_id = u.media_id
+           LEFT JOIN collab_media_temp t ON t.media_id = u.media_id
            WHERE u.openid = ? AND u.upload_id = ?""",
         (_MAX_INLINE_CUTOUT_BYTES, *upload),
     ).fetchone()
@@ -961,10 +1194,23 @@ def _completed_media_upload(db: sqlite3.Connection, upload: tuple[str, str], mod
             result.update(engine=analysis["engine"], ingredients=analysis["ingredients"])
             if "subject" in analysis:
                 result["subject"] = analysis["subject"]
+            if "tip" in analysis:
+                result["tip"] = analysis["tip"]
     return result
 
 
-def _upload_media_chunk(db_path: str, openid: str, mime: str, payload: Json, remove_bg: bool | None, mode: str | None, text: str) -> Json:
+def _upload_media_chunk(
+    db_path: str,
+    openid: str,
+    mime: str,
+    payload: Json,
+    remove_bg: bool | None,
+    mode: str | None,
+    text: str,
+    *,
+    ephemeral: bool = False,
+    validate_original: bool = True,
+) -> Json:
     upload_id = payload.get("upload_id")
     if not isinstance(upload_id, str) or not re.fullmatch(r"[A-Za-z0-9_-]{8,64}", upload_id):
         raise ValueError("图片分片上传编号无效。")
@@ -979,35 +1225,43 @@ def _upload_media_chunk(db_path: str, openid: str, mime: str, payload: Json, rem
         raise ValueError("图片分片必须是有效的 Base64，且长度不能超过 80000。")
 
     upload = (openid, upload_id)
-    with _collab_transaction(db_path) as db:
+    tx_ctx = _ephemeral_media_transaction if ephemeral else _collab_transaction
+    with tx_ctx(db_path) as db:
         _ensure_media_table(db)
         db.execute("BEGIN IMMEDIATE")
         # Check and migrate under the same write lock so upgrades can accept concurrent uploads.
-        if not any(column[1] == "remove_bg" for column in db.execute("PRAGMA table_info(collab_media_chunks)")):
+        chunk_cols = {column[1] for column in db.execute("PRAGMA table_info(collab_media_chunks)")}
+        if "remove_bg" not in chunk_cols:
             db.execute("ALTER TABLE collab_media_chunks ADD COLUMN remove_bg INTEGER NOT NULL DEFAULT 0")
+        if "ephemeral" not in chunk_cols:
+            db.execute("ALTER TABLE collab_media_chunks ADD COLUMN ephemeral INTEGER NOT NULL DEFAULT 0")
         now = datetime.now(timezone.utc)
         cutoff = (now - timedelta(minutes=30)).isoformat()
-        db.execute("DELETE FROM collab_media_chunks WHERE created_at < ?", (cutoff,))
-        db.execute("DELETE FROM collab_media_uploads WHERE created_at < ?", (cutoff,))
         completed = _completed_media_upload(db, upload, mode)
         if completed is not None:
             return completed
         existing = db.execute(
-            "SELECT total_chunks, mime, MAX(remove_bg) FROM collab_media_chunks WHERE openid = ? AND upload_id = ? GROUP BY total_chunks, mime", upload,
+            "SELECT total_chunks, mime, MAX(remove_bg), MAX(ephemeral) FROM collab_media_chunks WHERE openid = ? AND upload_id = ? GROUP BY total_chunks, mime", upload,
         ).fetchone()
         if existing is not None:
             previous = None if existing[2] == _REMOVE_BG_UNSET else bool(existing[2])
             expected = previous if previous is not None or mode else False
-            if existing[:2] != (total_chunks, mime) or (remove_bg is not None and expected is not None and remove_bg != expected):
-                raise ValueError("同一次上传的图片分片总数、格式和抠图设置必须一致。")
+            if (
+                existing[:2] != (total_chunks, mime)
+                or bool(existing[3]) != bool(ephemeral)
+                or (remove_bg is not None and expected is not None and remove_bg != expected)
+            ):
+                raise ValueError("同一次上传的图片分片总数、格式、抠图和临时标记必须一致。")
             if remove_bg is None:
                 remove_bg = previous
+        db.execute("DELETE FROM collab_media_chunks WHERE created_at < ?", (cutoff,))
+        db.execute("DELETE FROM collab_media_uploads WHERE created_at < ?", (cutoff,))
         setting = _REMOVE_BG_UNSET if remove_bg is None else int(remove_bg)
         db.execute(
-            """INSERT INTO collab_media_chunks (openid, upload_id, chunk_index, total_chunks, mime, chunk_data, created_at, remove_bg)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-               ON CONFLICT(openid, upload_id, chunk_index) DO UPDATE SET chunk_data = excluded.chunk_data, remove_bg = excluded.remove_bg""",
-            (*upload, chunk_index, total_chunks, mime, encoded, now.isoformat(), setting),
+            """INSERT INTO collab_media_chunks (openid, upload_id, chunk_index, total_chunks, mime, chunk_data, created_at, remove_bg, ephemeral)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+               ON CONFLICT(openid, upload_id, chunk_index) DO UPDATE SET chunk_data = excluded.chunk_data, remove_bg = excluded.remove_bg, ephemeral = excluded.ephemeral""",
+            (*upload, chunk_index, total_chunks, mime, encoded, now.isoformat(), setting, int(ephemeral)),
         )
         received = db.execute("SELECT COUNT(*) FROM collab_media_chunks WHERE openid = ? AND upload_id = ?", upload).fetchone()[0]
         if received < total_chunks:
@@ -1019,30 +1273,39 @@ def _upload_media_chunk(db_path: str, openid: str, mime: str, payload: Json, rem
         assembled = "".join(chunk for (chunk,) in chunks)
         db.execute("DELETE FROM collab_media_chunks WHERE openid = ? AND upload_id = ?", upload)
     # Run image decoding and background removal outside the SQLite write lock so concurrent menu/fridge edits stay fast.
-    mime, data, cutout, analysis = _prepare_media(mime, assembled, remove_bg, mode, text)
-    with _collab_transaction(db_path) as db:
+    mime, data, cutout, analysis = _prepare_media(
+        mime, assembled, remove_bg, mode, text, db_path=db_path, openid=openid, validate_original=validate_original,
+    )
+    with tx_ctx(db_path) as db:
         _ensure_media_table(db)
         db.execute("BEGIN IMMEDIATE")
         completed = _completed_media_upload(db, upload, mode)
         if completed is not None:
             return completed
-        saved = _save_media(db, openid, mime, data, cutout)
+        saved = _save_media(db, openid, mime, data, cutout, ephemeral=ephemeral)
         # Keep the result only on the uploader's expiring receipt, never on the shared media.
         db.execute(
-            """INSERT OR IGNORE INTO collab_media_uploads (openid, upload_id, media_id, mime, size_bytes, created_at, cutout, analysis)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
-            (*upload, saved["media_id"], mime, saved["size_bytes"], now.isoformat(), cutout, _json({"mode": mode, **analysis}) if analysis else None),
+            """INSERT OR IGNORE INTO collab_media_uploads (openid, upload_id, media_id, mime, size_bytes, created_at, cutout, analysis, ephemeral)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            (*upload, saved["media_id"], mime, saved["size_bytes"], now.isoformat(), cutout, _json({"mode": mode, **analysis}) if analysis else None, int(ephemeral)),
         )
         return {**saved, **analysis}
 
 
-def upload_collab_media(db_path: str, openid: str, payload: dict, *, analyze_mode: str | None = None, analyze_text: str = "") -> dict:
+def upload_collab_media(
+    db_path: str, openid: str, payload: dict, *, analyze_mode: str | None = None, analyze_text: str = "",
+    validate_original: bool = False,
+) -> dict:
+    """HTTP uploads validate raw originals too. Internal storage-only callers retain header validation."""
     if not isinstance(payload, dict):
         raise ValueError("请提供图片上传数据。")
     mime = payload.get("mime")
     remove_bg = payload.get("remove_bg")
     if "remove_bg" in payload and not isinstance(remove_bg, bool):
         raise ValueError("抠图设置必须为布尔值。")
+    ephemeral = bool(payload.get("ephemeral") is True)
+    if "ephemeral" in payload and not isinstance(payload.get("ephemeral"), bool):
+        raise ValueError("临时图片标记必须为布尔值。")
     analyze_mode = payload.get("analyze_mode", analyze_mode)
     analyze_text = payload.get("analyze_text", analyze_text)
     if ("analyze_mode" in payload or analyze_mode is not None) and analyze_mode not in ("fridge", "recipe"):
@@ -1052,22 +1315,32 @@ def upload_collab_media(db_path: str, openid: str, payload: dict, *, analyze_mod
     if "upload_id" in payload:
         if mime not in _MEDIA_TYPES:
             raise ValueError("请选择 JPEG、PNG 或 WebP 图片。")
-        return _upload_media_chunk(db_path, openid, mime, payload, remove_bg, analyze_mode, analyze_text)
-    mime, data, cutout, analysis = _prepare_media(mime, payload.get("data_base64"), remove_bg, analyze_mode, analyze_text)
+        return _upload_media_chunk(
+            db_path, openid, mime, payload, remove_bg, analyze_mode, analyze_text,
+            ephemeral=ephemeral, validate_original=validate_original,
+        )
+    mime, data, cutout, analysis = _prepare_media(
+        mime, payload.get("data_base64"), remove_bg, analyze_mode, analyze_text,
+        db_path=db_path, openid=openid, validate_original=validate_original,
+    )
+    if ephemeral:
+        # Ephemeral uploads are short-lived vision inputs; avoid triggering COS sync on temp media alone.
+        with closing(sqlite3.connect(db_path, timeout=5.0)) as db:
+            db.execute("PRAGMA busy_timeout = 5000")
+            with db:
+                _ensure_media_table(db)
+                return {**_save_media(db, openid, mime, data, cutout, ephemeral=True), **analysis}
     with _collab_transaction(db_path) as db:
         _ensure_media_table(db)
         return {**_save_media(db, openid, mime, data, cutout), **analysis}
 
 
-def _can_read_user_media(db: sqlite3.Connection, openid: str, owner_id: str, media_id: str, ref: str) -> bool:
-    if not openid or owner_id == openid:
-        return True
-    if db.execute("SELECT 1 FROM collab_media_owners WHERE media_id = ? AND openid = ?", (media_id, openid)).fetchone():
-        return True
+def _collect_member_readable_refs(db: sqlite3.Connection, openid: str) -> set[str]:
+    refs: set[str] = set()
     identity = hashlib.sha256(f"dinner-member:{openid}".encode()).hexdigest()
     has_rooms = db.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'collab_rooms'").fetchone()
     if not has_rooms:
-        return False
+        return refs
     has_fridges = bool(db.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'collab_fridges'").fetchone())
     room_rows = db.execute("SELECT code, payload FROM collab_rooms WHERE payload LIKE ?", (f"%{identity}%",)).fetchall()
     member_room_codes: list[str] = []
@@ -1085,13 +1358,11 @@ def _can_read_user_media(db: sqlite3.Connection, openid: str, owner_id: str, med
         day_menus = room.get("dayMenus")
         if isinstance(day_menus, dict):
             collections.extend(day_menus.values())
-        if any(
-            isinstance(item, dict) and item.get("photo") == ref
-            for entries in collections
-            if isinstance(entries, list)
-            for item in entries
-        ):
-            return True
+        for entries in collections:
+            if isinstance(entries, list):
+                for item in entries:
+                    if isinstance(item, dict) and isinstance(item.get("photo"), str):
+                        refs.add(item["photo"])
         member_room_codes.append(code)
     if has_fridges:
         for code in member_room_codes:
@@ -1103,9 +1374,19 @@ def _can_read_user_media(db: sqlite3.Connection, openid: str, owner_id: str, med
             except json.JSONDecodeError:
                 continue
             items = fridge.get("items") if isinstance(fridge, dict) else None
-            if isinstance(items, list) and any(isinstance(item, dict) and item.get("photo") == ref for item in items):
-                return True
-    return False
+            if isinstance(items, list):
+                for item in items:
+                    if isinstance(item, dict) and isinstance(item.get("photo"), str):
+                        refs.add(item["photo"])
+    return refs
+
+
+def _can_read_user_media(db: sqlite3.Connection, openid: str, owner_id: str, media_id: str, ref: str) -> bool:
+    if not openid or owner_id == openid:
+        return True
+    if db.execute("SELECT 1 FROM collab_media_owners WHERE media_id = ? AND openid = ?", (media_id, openid)).fetchone():
+        return True
+    return ref in _collect_member_readable_refs(db, openid)
 
 
 def get_collab_media(db_path: str, media_id: str, openid: str | None = None) -> dict | None:
@@ -1114,8 +1395,25 @@ def get_collab_media(db_path: str, media_id: str, openid: str | None = None) -> 
     ref = f"{_MEDIA_PREFIX}{media_id}"
     if media_id.startswith("ing_"):
         media = load_ingredient_icon_b64(media_id.removeprefix("ing_"))
+    elif media_id.startswith("mt_"):
+        with closing(sqlite3.connect(db_path, timeout=5.0)) as db:
+            db.execute("PRAGMA busy_timeout = 5000")
+            _ensure_media_table(db)
+            row = db.execute(
+                "SELECT mime, data_base64, owner_id, expires_at FROM collab_media_temp WHERE media_id = ?",
+                (media_id,),
+            ).fetchone()
+            if row is None:
+                return None
+            mime, data_base64, owner_id, expires_at = row
+            if float(expires_at) <= time.time():
+                return None
+            if openid is not None and openid and owner_id != openid:
+                return None
+            media = (mime, data_base64)
     else:
-        with closing(sqlite3.connect(db_path)) as db:
+        with closing(sqlite3.connect(db_path, timeout=5.0)) as db:
+            db.execute("PRAGMA busy_timeout = 5000")
             _ensure_media_table(db)
             row = db.execute("SELECT mime, data_base64, owner_id FROM collab_media WHERE media_id = ?", (media_id,)).fetchone()
             if row is None:

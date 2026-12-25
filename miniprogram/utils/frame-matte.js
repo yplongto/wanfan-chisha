@@ -1,6 +1,6 @@
 // Copy from the native frame before yielding. Only the tracker owns the
 // reduced view and the two data URLs. None of them is written to disk here.
-function sample(frame, limit = 384) {
+function sample(frame, limit = 384, bilinear = false) {
   const { width: w, height: h, data } = frame || {}
   const side = Math.max(w, h)
   if (!Number.isInteger(limit) || limit < 64 || limit > 640 || !Number.isInteger(w) || !Number.isInteger(h) || Math.min(w, h) < Math.max(64, side * .4) ||
@@ -11,7 +11,27 @@ function sample(frame, limit = 384) {
   const width = Math.round(w / step), height = Math.round(h / step)
   const pixels = new Uint8ClampedArray(width * height * 4)
   if (step === 1) pixels.set(src)
-  else for (let y = 0, p = 0; y < height; y++) {
+  else if (bilinear) {
+    const cols = new Uint16Array(width), weights = new Float32Array(width)
+    for (let x = 0; x < width; x++) {
+      const sx = (x + .5) * w / width - .5
+      cols[x] = Math.min(w - 2, sx | 0)
+      weights[x] = sx - cols[x]
+    }
+    for (let y = 0, p = 0; y < height; y++) {
+      const sy = (y + .5) * h / height - .5, row = Math.min(h - 2, sy | 0)
+      const fy = sy - row
+      for (let x = 0; x < width; x++) {
+        const i = (row * w + cols[x]) * 4, j = i + w * 4, fx = weights[x]
+        for (let c = 0; c < 3; c++) {
+          const a = src[i + c] * (1 - fx) + src[i + c + 4] * fx
+          const b = src[j + c] * (1 - fx) + src[j + c + 4] * fx
+          pixels[p++] = (a + (b - a) * fy + .5) | 0
+        }
+        pixels[p++] = 255
+      }
+    }
+  } else for (let y = 0, p = 0; y < height; y++) {
     const row = Math.floor((y + .5) * h / height) * w
     for (let x = 0; x < width; x++) {
       const i = (row + Math.floor((x + .5) * w / width)) * 4
@@ -22,6 +42,10 @@ function sample(frame, limit = 384) {
     }
   }
   return { width, height, data: pixels }
+}
+
+function sampleBilinear(frame, limit = 240) {
+  return sample(frame, limit, true)
 }
 
 function encode({ width, height, data }, png, highDetail = false, compact = false) {
@@ -161,7 +185,7 @@ function plate({ width: w, height: h, data: pixels }, mask) {
   return true
 }
 
-function usable(mask) {
+function usable(mask, centerSupport) {
   mask = mask?.alpha || mask
   if (mask?.length !== 1600) return false
   let area = 0, center = 0, centerMid = 0, midSolid = 0, clear = 0, solid = 0, uncertain = 0, diff = 0
@@ -175,8 +199,11 @@ function usable(mask) {
       if (x >= 10 && x < 30 && y >= 10 && y < 30) {
         if (v >= 180) midSolid++
         if (x >= 14 && x < 26 && y >= 14 && y < 26) {
-          if (v > 192) center++
-          if (v > 128) centerMid++
+          // A closed interior hole can cover the whole center. All other
+          // confidence, area and variation checks still use the network data.
+          const support = centerSupport ? centerSupport[p] : v
+          if (support > 192) center++
+          if (support > 128) centerMid++
         }
       }
       if (x < 39) diff += Math.abs(v - mask[p + 1])
@@ -188,48 +215,54 @@ function usable(mask) {
     uncertain < 680 && diff < 100000
 }
 
-function applyMask({ width, height, data: pixels }, mask) {
-  if (!usable(mask)) return false
+// Interpolate probabilities without thresholding or touching source RGBA.
+// Callers validate either the raw network mask or the isolated subject.
+function applyMaskSoft({ width, height }, mask) {
+  if ((mask?.alpha || mask)?.length !== 1600) return null
   const [left, top, mw, mh] = maskBox(mask, width, height)
+  if (!(mw > 0 && mh > 0) || !Number.isFinite(mw + mh + left + top)) return null
   mask = mask.alpha || mask
   const sxScale = 40 / mw, syScale = 40 / mh
-  let transparent = 0, solid = 0
-  for (let y = 0, p = 3; y < height; y++) {
+  const soft = new Uint8Array(width * height)
+  const start = Math.max(0, Math.ceil(left - .5)), end = Math.min(width, Math.ceil(left + mw - .5))
+  const cols = new Uint8Array(width), weights = new Float32Array(width)
+  for (let x = start; x < end; x++) {
+    const sx = Math.max(0, Math.min(39, (x + .5 - left) * sxScale - .5))
+    cols[x] = Math.min(38, sx | 0)
+    weights[x] = sx - cols[x]
+  }
+  const row = new Float32Array(40)
+  for (let y = 0; y < height; y++) {
     const py = y + .5
-    if (py < top || py >= top + mh) {
-      for (let x = 0; x < width; x++, p += 4) pixels[p] = 0
-      transparent += width
-      continue
-    }
+    if (py < top || py >= top + mh) continue
     const sy = Math.max(0, Math.min(39, (py - top) * syScale - .5))
-    const row = sy | 0, next = row < 39 ? row + 1 : 39, fy = sy - row
-    const r0 = row * 40, r1 = next * 40
-    for (let x = 0; x < width; x++, p += 4) {
-      const px = x + .5
-      if (px < left || px >= left + mw) {
-        pixels[p] = 0
-        transparent++
-        continue
-      }
-      const sx = Math.max(0, Math.min(39, (px - left) * sxScale - .5))
-      const col = sx | 0, right = col < 39 ? col + 1 : 39, fx = sx - col
-      const a = mask[r0 + col] * (1 - fx) + mask[r0 + right] * fx
-      const b = mask[r1 + col] * (1 - fx) + mask[r1 + right] * fx
-      const v = a + fy * (b - a)
-      let alpha
-      if (v <= 76) alpha = 0
-      else if (v >= 180) alpha = pixels[p]
-      else {
-        const t = (v - 76) * (1 / 104)
-        alpha = (pixels[p] * t * t * (3 - 2 * t) + .5) | 0
-      }
-      pixels[p] = alpha
-      if (alpha === 0) transparent++
-      else if (alpha > 192) solid++
+    const r0 = (sy | 0) * 40, r1 = Math.min(1560, r0 + 40), fy = sy - (sy | 0)
+    for (let k = 0; k < 40; k++) row[k] = mask[r0 + k] * (1 - fy) + mask[r1 + k] * fy
+    for (let x = start, i = y * width + start; x < end; x++, i++) {
+      const k = cols[x]
+      soft[i] = (row[k] + (row[k + 1] - row[k]) * weights[x] + .5) | 0
     }
   }
-  const n = width * height
-  return transparent >= n * .01 && solid >= n * .04
+  return soft
+}
+
+function applyMask(view, mask) {
+  if (!usable(mask)) return false
+  const soft = applyMaskSoft(view, mask)
+  if (!soft) return false
+  const pixels = view.data
+  let transparent = 0, solid = 0
+  for (let i = 0, p = 3; i < soft.length; i++, p += 4) {
+    const v = soft[i]
+    if (v <= 76) pixels[p] = 0
+    else if (v < 180) {
+      const t = (v - 76) / 104
+      pixels[p] = (pixels[p] * t * t * (3 - 2 * t) + .5) | 0
+    }
+    if (!pixels[p]) transparent++
+    else if (pixels[p] > 192) solid++
+  }
+  return transparent >= soft.length * .01 && solid >= soft.length * .04
 }
 
 // A single item on a plain counter may not have a dish mask. Keep the
@@ -285,8 +318,20 @@ function item({ width: w, height: h, data }) {
   return true
 }
 
+// live.makeSticker synchronously retries preview(frame, rawMask) on an empty
+// render. Suppress only that pair for this turn, without mutating cached masks.
+const rejected = new WeakMap()
+function rejectPreview(frame, mask) {
+  if (frame && typeof frame === 'object' && mask) {
+    rejected.set(frame, mask)
+    Promise.resolve().then(() => rejected.delete(frame))
+  }
+  return ''
+}
+
 function preview(frame, mask) {
   try {
+    if (mask && rejected.get(frame) === mask) return ''
     const view = sample(frame, 224)
     if (!view) return ''
     const valid = usable(mask) ? mask : null
@@ -301,4 +346,5 @@ function stickerTask(previewFrame, mask, cached, fallback) {
   return draw
 }
 
-module.exports = { sample, original, preview, stickerTask, usable, applyMask, primarySide, primaryMask }
+module.exports = { sample, sampleBilinear, original, preview, stickerTask, usable, applyMask, applyMaskSoft,
+  primarySide, primaryMask, rejectPreview }

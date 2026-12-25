@@ -1,0 +1,6 @@
+name = "wanfan-openai-relay"
+main = "worker.js"
+compatibility_date = "2026-01-01"
+# Use smart placement so Worker execution stays close to OpenAI's US/supported edge.
+[placement]
+mode = "smart"

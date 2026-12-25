@@ -166,16 +166,168 @@ test('photo-review categorizes oil dispenser, spray bottle, disinfectant, straw 
   }
 })
 
-test('Chamfer border seeds alpha 128 and preserves a narrow alpha 129 foreground', () => {
+test('a thin foreground composites continuously over white on both sides of alpha 128', () => {
   const w = 20, h = 20, data = new Uint8ClampedArray(w * h * 4)
   for (let y = 2; y < 18; y++) {
     const p = (y * w + 10) * 4
-    data[p] = 20; data[p + 1] = 80; data[p + 2] = 160; data[p + 3] = 129
+    data.set([20, 80, 160, 128 + y - 10], p)
   }
   const out = previewMatte.addDieCutBorder({ width: w, height: h, data }, 3)
   const center = ((out.height >> 1) * out.width + (out.width >> 1)) * 4
-  assert.equal(out.data[center + 3], 129)
-  assert.equal(out.data[center - 4], 255)
+  for (let delta = -8; delta < 8; delta++) {
+    const p = center + delta * out.width * 4
+    const expected = [20, 80, 160].map(c => Math.round(255 + (c - 255) * (128 + delta) / 255))
+    assert.deepEqual([...out.data.slice(p, p + 4)], [...expected, 255])
+  }
+  assert.deepEqual([...out.data.slice(center - 4, center)], [255, 255, 255, 255])
+})
+
+function rect40(a, x, y, width, height, value = 245) {
+  for (let row = y; row < y + height; row++) a.fill(value, row * 40 + x, row * 40 + x + width)
+  return a
+}
+
+function rgbFrame(color, width = 240, height = width) {
+  const data = new Uint8ClampedArray(width * height * 4)
+  for (let y = 0, i = 0; y < height; y++) for (let x = 0; x < width; x++, i += 4) {
+    data.set(color(x, y), i)
+    data[i + 3] = 255
+  }
+  return { width, height, data }
+}
+
+function readCanvas(t) {
+  let result
+  const previous = global.wx
+  global.wx = { createOffscreenCanvas: ({ width, height }) => ({
+    getContext: () => ({
+      createImageData: () => ({ data: new Uint8ClampedArray(width * height * 4) }),
+      putImageData: image => { result = { width, height, data: image.data } }
+    }),
+    toDataURL: () => sticker
+  }) }
+  t.after(() => { if (previous) global.wx = previous; else delete global.wx })
+  return () => result
+}
+
+test('a trusted mid-distance oil dispenser survives isolation without reintroducing the corner', t => {
+  const read = readCanvas(t)
+  const raw = rect40(rect40(new Uint8Array(1600), 16, 14, 8, 12), 0, 0, 9, 13)
+  const before = raw.slice()
+  const mask = matte.primaryMask(raw, { width: 240, height: 360 })
+  const clean = previewMatte.isolateMask40(mask)
+  assert.ok(matte.usable(mask))
+  assert.equal(clean.alpha.filter(a => a > 128).length, 96)
+  assert.equal(matte.usable(clean), false)
+  const retry = t.mock.method(matte, 'preview', () => 'raw mask fallback')
+  const image = rgbFrame((x, y) => x < 75 && y < 140 ? [255, 0, 0] : [40, 125, 90], 240, 360)
+  assert.equal(previewMatte.render(image, mask), sticker)
+  assert.equal(retry.mock.callCount(), 0)
+  const out = read()
+  assert.ok(out.width < 70 && out.height < 90)
+  assert.equal(out.data[(Math.floor(out.height / 2) * out.width + Math.floor(out.width / 2)) * 4 + 3], 255)
+  assert.deepEqual(raw, before)
+})
+
+test('an invalid isolated subject stays rejected through the live raw-mask retry', async t => {
+  const read = readCanvas(t)
+  const raw = rect40(rect40(new Uint8Array(1600), 16, 16, 8, 8), 0, 0, 9, 13)
+  const image = rgbFrame(() => [125, 86, 70])
+  assert.ok(matte.usable(raw))
+  assert.equal(previewMatte.render(image, raw), '')
+  assert.equal(matte.preview(image, raw), '')
+  assert.equal(read(), undefined)
+  await Promise.resolve()
+  assert.equal(matte.preview(image, raw), sticker, 'an independent legacy preview still works')
+})
+
+test('toast gets its enclosed center back while genuine background holes and open channels survive', t => {
+  const read = readCanvas(t)
+  const raw = rect40(rect40(new Uint8Array(1600), 5, 5, 30, 30), 13, 13, 14, 14, 8)
+  const before = raw.slice()
+  for (const realHole of [false, true]) {
+    const image = rgbFrame((x, y) => x < 30 || x >= 210 || y < 30 || y >= 210 ||
+      (realHole && x >= 78 && x < 162 && y >= 78 && y < 162) ? [30, 24, 25] : [245, 210, 148])
+    assert.equal(previewMatte.render(image, raw), sticker)
+    const { width, height, data } = read()
+    const p = ((height >> 1) * width + (width >> 1)) * 4
+    assert.equal(data[p + 3], realHole ? 0 : 255)
+    if (!realHole) assert.ok(data[p + 2] < 200, 'center is toast, not white backing')
+    assert.deepEqual(raw, before)
+  }
+  const open = rect40(raw.slice(), 20, 0, 1, 14, 0)
+  assert.equal(previewMatte.fillInteriorHoles40(open)[820], 8)
+  const tooBig = rect40(raw.slice(), 12, 12, 15, 15, 0)
+  assert.equal(previewMatte.fillInteriorHoles40(tooBig)[820], 0)
+})
+
+test('a one-cell neck sheds peripheral clutter without separating a centered pair', () => {
+  for (const bridge of [92, 135, 240]) {
+    const raw = rect40(rect40(new Uint8Array(1600), 13, 6, 14, 28), 32, 12, 8, 18)
+    rect40(raw, 27, 19, 5, 1, bridge)
+    const clean = previewMatte.isolateMask40(raw)
+    assert.equal(clean[20 * 40 + 20], 245)
+    assert.equal(clean[20 * 40 + 35], 0)
+    assert.equal(clean[19 * 40 + 31], 0)
+  }
+  const pair = rect40(rect40(new Uint8Array(1600), 6, 10, 13, 20), 21, 10, 13, 20)
+  rect40(pair, 19, 20, 2, 1)
+  const clean = previewMatte.isolateMask40(pair)
+  assert.equal(clean[20 * 40 + 10], 245)
+  assert.equal(clean[20 * 40 + 29], 245)
+})
+
+test('hysteresis follows pale sprayer rods and preserves details across one empty cell', () => {
+  const raw = rect40(new Uint8Array(1600), 13, 10, 14, 22)
+  rect40(raw, 19, 5, 1, 5, 76)
+  rect40(raw, 19, 5, 9, 1, 90)
+  rect40(raw, 28, 15, 2, 4, 210)
+  rect40(raw, 3, 32, 4, 2, 90)
+  const clean = previewMatte.isolateMask40(raw)
+  assert.ok(clean[5 * 40 + 27] >= 150)
+  assert.equal(clean[16 * 40 + 29], 210)
+  assert.equal(clean[32 * 40 + 4], 0)
+})
+
+test('240px RGB guidance shifts the alpha transition to the actual edge and respects crop margins', () => {
+  const raw = rect40(new Uint8Array(1600), 10, 10, 20, 20, 255)
+  const image = rgbFrame(x => x < 59 ? [20, 22, 24] : [245, 232, 211])
+  const soft = matte.applyMaskSoft(image, raw)
+  const p = 120 * 240 + 59
+  assert.ok(soft[p] > 80 && soft[p] < 128)
+  assert.equal(image.data[p * 4 + 3], 255)
+  assert.ok(previewMatte.guideEdges(image, soft))
+  assert.ok(image.data[p * 4 + 3] > 160)
+  assert.ok(image.data[(p - 1) * 4 + 3] < 12)
+  const stripe = rect40(new Uint8Array(1600), 10, 0, 20, 40)
+  const cropped = matte.applyMaskSoft(image, { alpha: stripe, crop: [0, .25, 1, .5] })
+  assert.equal(cropped[59 * 240 + 120], 0)
+  assert.equal(cropped[60 * 240 + 120], 245)
+})
+
+test('preview downsampling averages a 2x2 checker and copies small frames unchanged', () => {
+  const big = rgbFrame((x, y) => (x + y) % 2 ? [0, 0, 0] : [255, 255, 255], 480)
+  const small = matte.sampleBilinear(big, 240)
+  assert.deepEqual([...small.data.slice(0, 4)], [128, 128, 128, 255])
+  const copy = matte.sampleBilinear(small, 240)
+  assert.notEqual(copy.data, small.data)
+  assert.deepEqual(copy.data, small.data)
+})
+
+test('die-cut closes tiny pinholes, keeps a pure white rim and casts a soft warm offset shadow', () => {
+  const image = rgbFrame(() => [100, 62, 43], 48)
+  image.data[(24 * 48 + 24) * 4 + 3] = 0
+  const out = previewMatte.addDieCutBorder(image, 6)
+  const pad = (out.width - 48) / 2
+  const at = (x, y) => [...out.data.slice(4 * (y * out.width + x), 4 * (y * out.width + x) + 4)]
+  assert.deepEqual(at(pad + 24, pad + 24), [100, 62, 43, 255])
+  const x = pad + 20
+  assert.deepEqual(at(x, pad - 4), [255, 255, 255, 255])
+  const bottom = at(x, pad + 47 + 8)
+  assert.deepEqual(bottom.slice(0, 3), [84, 56, 35])
+  assert.ok(bottom[3] > at(x, pad - 8)[3] && bottom[3] < 70)
+  assert.ok(at(x, pad + 47 + 10)[3] < bottom[3])
+  assert.deepEqual(at(x, out.height - 1), [0, 0, 0, 0])
 })
 
 test('a zoom settling window bypasses cached live frames and uses native takePhoto', t => {
@@ -423,4 +575,62 @@ test('DeviceFoodNet v6 packs 330+ pantry prototypes (incl. R14 items) and refitt
   for (const item of ['油壶', '喷雾瓶', '酒精喷雾', '消毒液', '鼠标', '键盘']) {
     assert.ok(rawVocab.pNames.includes(item), `missing R14 pantry item: ${item}`)
   }
+})
+
+test('Round-2: edited fridge candidate survives chooseDishArea -> commitCrop without wiping', async t => {
+  const { p, queries } = camera(t, 'fridge', true)
+  const upload = t.mock.method(media, 'preparePhotoForSync', async (path, _, opts) => {
+    if (path === jpeg) opts.onAnalysis({ engine: 'mobileclip', ingredients: [{ name: '苹果', amount: 1, unit: '个' }] })
+    opts.onCutout(true)
+    return ref
+  })
+  t.mock.method(media, 'resolveMediaRef', async () => 'cutout.png')
+  t.mock.method(review, 'subject', async (_, opts) => {
+    if (opts.focus) opts.onFocus(crop)
+    return null
+  })
+  await p.captureImage(({ success }) => success(jpeg))
+  p.editFridgeCandidate({ currentTarget: { dataset: { index: 0, field: 'name' } }, detail: { value: '青苹果' } })
+  p.editFridgeCandidate({ currentTarget: { dataset: { index: 0, field: 'amount' } }, detail: { value: '3' } })
+  p.chooseDishArea()
+  assert.equal(p.data.fridgeCandidates.length, 1)
+  assert.equal(p.data.fridgeCandidates[0].name, '青苹果')
+  p.focusDish(point)
+  queries.shift()(rect)
+  await flush()
+  assert.equal(p.data.fridgeCandidates.length, 1)
+  assert.equal(p.data.fridgeCandidates[0].name, '青苹果')
+  assert.equal(p.data.fridgeCandidates[0].amount, '3')
+  assert.equal(upload.mock.calls.length, 2)
+})
+
+test('Round-2: rapid zoom keeps last applied zoom when trailing setZoom fails', t => {
+  const { p } = camera(t, 'recipes')
+  p.data.cameraMaxZoom = 4
+  p.data.cameraZoom = 1
+  const callbacks = []
+  global.wx.createCameraContext = () => ({
+    setZoom(opts) { callbacks.push(opts) }
+  })
+  p.applyCameraZoom(2)
+  p.applyCameraZoom(3)
+  callbacks[0].success({ zoom: 2 })
+  callbacks[1].fail()
+  assert.equal(p.data.cameraZoom, 2)
+  assert.equal(p.zoomPending, false)
+})
+
+test('Round-2: hysteresis weak channel never seals an open background cavity in fillInteriorHoles40', () => {
+  const raw = new Uint8Array(1600)
+  for (let y = 5; y < 35; y++) {
+    for (let x = 5; x < 35; x++) raw[y * 40 + x] = 255
+  }
+  for (let y = 14; y < 26; y++) {
+    for (let x = 14; x < 26; x++) raw[y * 40 + x] = 0
+  }
+  // 1-cell open channel upward with weak alpha=90
+  for (let y = 5; y < 14; y++) raw[y * 40 + 20] = 90
+  const iso = previewMatte.isolateMask40(raw)
+  const filled = previewMatte.fillInteriorHoles40(iso.slice(), null, null, raw)
+  assert.equal(filled[20 * 40 + 20], 0, 'open background cavity must remain transparent')
 })

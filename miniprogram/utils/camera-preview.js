@@ -43,15 +43,41 @@ const cameraPreview = {
     if (!Number.isFinite(zoom)) return
     const ctx = wx.createCameraContext?.()
     if (!ctx?.setZoom) return
+    const prevZoom = Number(this.data.cameraZoom || 1)
+    const wasPending = Boolean(this.zoomPending)
+    if (!wasPending) this.lastAppliedZoom = null
     const version = this.zoomVersion = (this.zoomVersion || 0) + 1
+    if (this.zoomTimer != null) clearTimeout(this.zoomTimer)
+    // An earlier request can move the lens even if its callback is superseded.
+    this.zoomChanged = zoom !== prevZoom || (wasPending && this.zoomChanged)
     this.zoomPending = true
     this.zoomSettledAt = Date.now()
-    const settle = actual => {
-      if (version !== this.zoomVersion || !this.zoomPending) return
-      this.zoomPending = false
-      this.zoomSettledAt = Date.now()
-      if (Number.isFinite(actual)) this.setData({ cameraZoom: Math.min(maxZ, Math.max(1, actual)) })
+    if (this.zoomChanged && this.data.cameraHint) {
+      this.setData({ cameraHint: '' })
     }
+    const settle = actual => {
+      const validActual = Number.isFinite(actual) ? Math.min(maxZ, Math.max(1, actual)) : null
+      if (validActual != null) this.lastAppliedZoom = validActual
+      if (version !== this.zoomVersion || !this.zoomPending) return
+      if (this.zoomTimer != null) {
+        clearTimeout(this.zoomTimer)
+        this.zoomTimer = null
+      }
+      this.zoomPending = false
+      const settledAt = Date.now()
+      this.zoomSettledAt = settledAt
+      const nextZoom = validActual != null ? validActual : (this.lastAppliedZoom ?? prevZoom)
+      this.lastAppliedZoom = null
+      if (validActual != null || nextZoom !== Number(this.data.cameraZoom || 1)) {
+        this.setData({ cameraZoom: nextZoom })
+      }
+      if (this.frameWatch && (this.zoomChanged || nextZoom !== prevZoom)) {
+        this.stopCameraPreview({ keepPinch: true })
+        this.zoomSettledAt = settledAt
+        this.onCameraReady()
+      }
+    }
+    this.zoomTimer = setTimeout(() => settle(), 1200)
     try {
       ctx.setZoom({ zoom, success: res => settle(Number(res?.zoom ?? zoom)), fail: () => settle() })
     } catch (_) { settle() }
@@ -138,8 +164,12 @@ const cameraPreview = {
     } catch (_) { fail() }
   },
 
-  stopCameraPreview() {
-    this._pinch = null
+  stopCameraPreview({ keepPinch = false } = {}) {
+    if (!keepPinch) this._pinch = null
+    if (this.zoomTimer != null) {
+      clearTimeout(this.zoomTimer)
+      this.zoomTimer = null
+    }
     this.zoomPending = false
     const watch = this.frameWatch
     this.frameWatch = null

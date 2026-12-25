@@ -261,7 +261,7 @@ class Store:
             self._conn.execute("PRAGMA journal_mode=WAL;")
             self._conn.execute("PRAGMA synchronous=NORMAL;")
             self._conn.execute("PRAGMA foreign_keys=ON;")
-            for pragma in ("temp_store=MEMORY", "cache_size=-16000", "mmap_size=134217728"):
+            for pragma in ("temp_store=MEMORY", "cache_size=-8000", "mmap_size=33554432"):
                 try:
                     self._conn.execute(f"PRAGMA {pragma};").fetchall()
                 except sqlite3.DatabaseError:
@@ -561,6 +561,8 @@ class Store:
                 cached = self._conn.execute(f"DELETE FROM {table} WHERE openid = ?", (openid,)).rowcount
                 if cached:
                     counts[table] = cached
+            from app import openai_agent as _oa
+            _oa.purge_user_data_on_conn(self._conn, openid)
             menus = self._conn.execute(
                 """
                 SELECT id, owner_openid FROM collab_menus

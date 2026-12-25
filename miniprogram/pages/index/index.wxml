@@ -28,6 +28,7 @@
 
 <view class="page-content {{tab === 'welcome' || tab === 'survey' ? 'onboarding-page' : tab === 'settings' ? 'settings-page' : tab === 'fridge' ? 'fridge-page' : tab === 'compare' ? 'shopping-page' : tab === 'recipes' ? 'recipes-page' : tab === 'share' ? 'share-page' : 'menu-page'}}" style="{{tab === 'welcome' || tab === 'survey' ? 'min-height: calc(100vh - ' + (statusHeight + navHeight) + 'px);' : ''}}">
   <view wx:if="{{tab === 'menu' || tab === 'fridge' || tab === 'recipes'}}" class="top-settings-row">
+    <button class="home-agent-link" bindtap="openAgentPage">✨ AI 厨师</button>
     <button class="home-settings-link" data-tab="settings" bindtap="switchTab">设置</button>
   </view>
 
@@ -580,7 +581,12 @@
         <block wx:if="{{editorMode === 'camera'}}">
           <block wx:if="{{localSticker || (editorTarget === 'fridge' ? fridgePhoto || fridgePhotoRef : photo || photoRef)}}">
             <view class="capture-photo-frame {{(editorTarget === 'fridge' && !editingFridgeName) || dishPicks.length ? 'capture-fridge-preview' : ''}}">
-              <image wx:if="{{localSticker || (editorTarget === 'fridge' ? fridgePhoto : photo)}}" class="capture-photo-preview" mode="aspectFit" src="{{localSticker || (editorTarget === 'fridge' ? fridgePhoto : photo)}}" data-capture="{{captureTime}}" data-layer="{{localSticker ? 'local' : cloudPhoto ? 'cloud' : 'original'}}" bindload="onPhotoLoaded" binderror="onStickerError" bindtap="focusDish" />
+              <image wx:if="{{localSticker || (editorTarget === 'fridge' ? fridgePhoto : photo)}}"
+                class="capture-photo-preview {{!localSticker && cloudPhoto && !showFrameSource && !tablePhoto ? 'capture-photo-preview-baked' : (showFrameSource || tablePhoto || (!localSticker && !cloudPhoto) ? 'capture-photo-preview-raw' : '')}}"
+                style="{{localSticker && !showFrameSource && !tablePhoto ? '' : 'filter: none'}}"
+                mode="aspectFit" src="{{localSticker || (editorTarget === 'fridge' ? fridgePhoto : photo)}}" data-capture="{{captureTime}}"
+                data-layer="{{showFrameSource || tablePhoto ? 'original' : localSticker ? 'local' : cloudPhoto ? 'cloud' : 'original'}}"
+                bindload="onPhotoLoaded" binderror="onStickerError" bindtap="focusDish" />
               <text wx:else class="capture-camera-hint">{{processingPhoto ? '正在加载照片…' : '照片暂无法预览'}}</text>
             </view>
             <text wx:if="{{editorTarget === 'fridge' && fridgeBusy && hasOriginal && !fridgePhotoRef}}" class="capture-photo-info" aria-role="status">正在保存照片…</text>

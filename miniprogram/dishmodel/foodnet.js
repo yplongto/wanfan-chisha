@@ -263,18 +263,21 @@ function promote128(voc, p1, gap) {
     voc.uSim >= bestKnown + (confident ? 0.038 : 0.014)
 }
 
-// Full-space cosine thresholds follow backend/app/recipe_subject.py.
+// Full-space cosine thresholds follow backend/app/recipe_subject.py,
+// calibrated on internal training pools for INT8 512-d embeddings.
 function promote512(voc, p1, gap, inDistOk) {
   const strong = voc.protoSim >= voc.p50 && p1 >= 0.80 && gap >= 1.8 && voc.sTextSim >= voc.uSim - 0.018
   const confident = inDistOk && p1 >= 0.62 && gap >= 1.45
   const uRaw = voc.uRawSim ?? voc.uSim
-  const uRawFloor = voc.debiased ? 0.200 : 0
-  return !strong && voc.uSim >= (confident ? 0.248 : 0.235) &&
+  const uRawFloor = voc.debiased ? 0.198 : 0
+  const uFloor = confident ? 0.248 : (inDistOk ? 0.235 : 0.228)
+  const kMargin = confident ? 0.024 : (inDistOk ? 0.006 : 0.004)
+  return !strong && voc.uSim >= uFloor &&
     uRaw >= uRawFloor &&
-    uRaw >= voc.bestNonFoodSim + 0.008 &&
-    voc.uSim > voc.sTextSim + (confident ? 0.024 : 0.015) &&
-    voc.uSim >= voc.bestKSim + (confident ? 0.024 : 0.006) &&
-    (voc.uSim - (voc.u2Sim ?? -2) >= 0.005 || voc.uSim >= 0.275)
+    uRaw >= voc.bestNonFoodSim + 0.012 &&
+    voc.uSim > voc.sTextSim + (confident ? 0.024 : 0.014) &&
+    voc.uSim >= voc.bestKSim + kMargin &&
+    (voc.uSim - (voc.u2Sim ?? -2) >= 0.004 || voc.uSim >= 0.265)
 }
 
 function avgVec(a, b) {
@@ -315,12 +318,13 @@ function decide(first, second, options) {
       ? Math.max(voc.bestRawKSim, voc.bestRawUSim ?? -2) : voc.bestDishSim
     const dishMargin = rawBestDish - voc.bestNonFoodSim
     const nonFood = full
-      ? (voc.affinity != null && voc.affinity < 0.26) || dishMargin < -0.015 ||
-        (voc.topGroup !== '菜品' && voc.topSim >= 0.22 && voc.topGap >= 0.020)
+      ? (voc.affinity != null && voc.affinity < 0.30) || dishMargin < -0.010 ||
+        (voc.topGroup !== '菜品' && voc.topSim >= 0.20 && voc.topGap >= 0.012) ||
+        (!inDistOk && voc.topGroup !== '菜品' && dishMargin < 0.005)
       : (voc.topGroup !== '菜品' && voc.topSim >= 0.16 && voc.topSim >= voc.bestDishSim - 0.005) ||
         (voc.bestNonFoodSim >= 0.135 && dishMargin < 0.165) ||
         (voc.bestNonFoodSim >= 0.225 && dishMargin < 0.24)
-    const weakOod = full ? p1 < 0.42 && !inDistOk && rawBestDish < 0.22
+    const weakOod = full ? !inDistOk && rawBestDish < 0.215 && (p1 < 0.72 || dishMargin < 0.022)
       : p1 < 0.42 && voc.protoSim < voc.p15 - 0.08 && voc.bestDishSim < 0.16
     if (nonFood || weakOod) {
       return { needObjectCheck: true, mask: first.mask }
@@ -337,7 +341,7 @@ function decide(first, second, options) {
         tip: '按开放菜品外观推测，请核对菜名。'
       }
     }
-    if (full && voc.affinity != null && voc.affinity < 0.40 && !inDistOk && p1 < 0.55) {
+    if (full && voc.affinity != null && voc.affinity < 0.44 && !inDistOk && p1 < 0.75) {
       return { needObjectCheck: true, mask: first.mask }
     }
   }

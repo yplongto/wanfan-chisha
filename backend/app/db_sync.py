@@ -24,6 +24,7 @@ import httpx
 
 _LOG = logging.getLogger(__name__)
 _DEBOUNCE_SECONDS = 1.5
+_MAX_DEBOUNCE_LAG_SECONDS = 10.0
 _IO_TIMEOUT = 10.0
 _RETRY_DELAYS = (2.0, 15.0, 15.0)
 _SQLITE_HEADER = b"SQLite format 3\x00"
@@ -151,7 +152,11 @@ def _has_local_data(db_path: Path) -> bool:
         tables = db.execute("""
             SELECT name FROM sqlite_schema
             WHERE type = 'table' AND substr(name, 1, 7) <> 'sqlite_'
-              AND name NOT IN ('cache_versions', 'llm_cache', 'location_weather_cache')
+              AND name NOT IN (
+                  'cache_versions', 'llm_cache', 'location_weather_cache',
+                  'openai_response_cache', 'openai_usage_ledger', 'agent_applied_actions',
+                  'collab_media_temp'
+              )
         """)
         for (table,) in tables:
             quoted = table.replace('"', '""')
@@ -202,7 +207,24 @@ def _snapshot(db_path: Path) -> bytes:
     with _temporary_db(db_path) as temp_path:
         with closing(_read_only(db_path)) as source, closing(sqlite3.connect(temp_path)) as dest:
             source.backup(dest, pages=256, progress=check_deadline, sleep=0.05)
-        return gzip.compress(temp_path.read_bytes(), compresslevel=6)
+            # Ephemeral Agent vision photos/chunks must never be baked into COS snapshots.
+            dest.execute("PRAGMA secure_delete = ON")
+            tables = {row[0] for row in dest.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
+            if "collab_media_temp" in tables:
+                dest.execute("DELETE FROM collab_media_temp")
+            if "collab_media_chunks" in tables:
+                cols = {row[1] for row in dest.execute("PRAGMA table_info(collab_media_chunks)")}
+                if "ephemeral" in cols:
+                    dest.execute("DELETE FROM collab_media_chunks WHERE ephemeral = 1")
+            if "collab_media_uploads" in tables:
+                cols = {row[1] for row in dest.execute("PRAGMA table_info(collab_media_uploads)")}
+                if "ephemeral" in cols:
+                    dest.execute("DELETE FROM collab_media_uploads WHERE ephemeral = 1")
+            dest.commit()
+        buf = io.BytesIO()
+        with temp_path.open("rb") as src_file, gzip.GzipFile(fileobj=buf, mode="wb", compresslevel=1) as gz:
+            shutil.copyfileobj(src_file, gz, length=65536)
+        return buf.getvalue()
 
 
 def _preserve_before_upgrade(config: _Config, release: str, snapshot: bytes) -> None:
@@ -233,8 +255,11 @@ class _DatabaseSync:
         self._upgrade = os.getenv("CLOUDRUN_SNAPSHOT_GUARD", "").strip()
         self._first_request_lock = threading.Lock()
         self._restored_hash: bytes | None = None
+        self._expected_remote_hash: bytes | None = None
+        self._last_attempted_upload_hash: bytes | None = None
         self._copy_verified = False
         self._pending_path: Path | None = None
+        self._first_pending_at: float | None = None
         self._due_at: float | None = None
         self._retry_count = 0
         self._running = False
@@ -275,6 +300,7 @@ class _DatabaseSync:
                 _preserve_before_upgrade(self.config, self._upgrade, compressed)
                 self._copy_verified = True
                 self._restored_hash = hashlib.sha256(compressed).digest()
+                self._expected_remote_hash = self._restored_hash
                 state = "restored"
             elif _has_local_data(path):
                 state = "local_data"
@@ -336,9 +362,12 @@ class _DatabaseSync:
         with self._condition:
             if path != self._restore_path or self._restore_state not in {"local_data", "restored", "empty_confirmed"}:
                 return
+            now = time.monotonic()
+            if self._first_pending_at is None:
+                self._first_pending_at = now
             self._pending_path = path
             self._retry_count = 0
-            self._due_at = time.monotonic() + _DEBOUNCE_SECONDS
+            self._due_at = min(now + _DEBOUNCE_SECONDS, self._first_pending_at + _MAX_DEBOUNCE_LAG_SECONDS)
             self._start_worker()
             self._condition.notify_all()
 
@@ -356,9 +385,33 @@ class _DatabaseSync:
                     self._condition.notify_all()
                     return
                 self._pending_path = None
+                self._first_pending_at = None
+                expected_hash = self._expected_remote_hash if (self._upgrade and self._sync_count == 0) else None
+                last_attempted_hash = self._last_attempted_upload_hash
 
             try:
-                _upload(self.config, _snapshot(db_path))
+                blob = _snapshot(db_path)
+                blob_hash = hashlib.sha256(blob).digest()
+                if expected_hash is not None:
+                    remote = _download(self.config)
+                    remote_hash = hashlib.sha256(remote).digest() if remote else None
+                    del remote
+                    allowed_hashes = {h for h in (expected_hash, last_attempted_hash) if h is not None}
+                    if remote_hash is None or remote_hash not in allowed_hashes:
+                        with self._condition:
+                            self._restore_state = "blocked"
+                            self._last_error = "cloud snapshot changed before first upload"
+                            # Retain _pending_path (with _due_at=None) so flush() returns False
+                            # and callers/health checks see unsynced blocked state.
+                            self._pending_path = db_path
+                            self._due_at = None
+                            self._running = False
+                            self._condition.notify_all()
+                        _LOG.warning("SQLite snapshot upload aborted: cloud snapshot changed before first upload")
+                        return
+                with self._condition:
+                    self._last_attempted_upload_hash = blob_hash
+                _upload(self.config, blob)
             except Exception as error:
                 with self._condition:
                     # A write during the upload already queued a fresh snapshot with its own retries.
@@ -374,6 +427,8 @@ class _DatabaseSync:
             else:
                 with self._condition:
                     self._sync_count += 1
+                    self._expected_remote_hash = None
+                    self._last_attempted_upload_hash = None
                     self._last_sync_at = datetime.now(timezone.utc).isoformat()
                     self._last_error = None
 

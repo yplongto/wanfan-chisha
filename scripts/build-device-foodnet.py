@@ -847,11 +847,14 @@ def compute_teacher_cache(cloud_onnx: Path, manifest: Path, clip_pca_out: Path,
 def foodnet_distillation_loss(logits: torch.Tensor, emb: torch.Tensor, y: torch.Tensor,
                               teacher_logits: torch.Tensor, teacher_clip: torch.Tensor,
                               has_cls: torch.Tensor, has_clip: torch.Tensor,
-                              temperature: float) -> torch.Tensor:
+                              temperature: float, *,
+                              dish_protos: torch.Tensor | None = None,
+                              pantry_protos: torch.Tensor | None = None) -> torch.Tensor:
     """Compute masked supervised/KD loss without ever reducing an empty mask.
 
     Auxiliary open-CLIP rows have ``y < 0`` and ``has_cls == 0``.  They only
-    contribute global CLIP cosine distillation, so they cannot corrupt the 203
+    contribute global CLIP cosine + frozen text-prototype ranking KL distillation,
+    so they sharpen unfamiliar dishes & fridge produce without corrupting the 203
     supervised classes through cross entropy or teacher logits.
     """
     supervised = (y >= 0) & (has_cls > 0.5)
@@ -860,7 +863,7 @@ def foodnet_distillation_loss(logits: torch.Tensor, emb: torch.Tensor, y: torch.
     terms = []
     weights = []
     cos_w = 2.8 if emb.shape[-1] == 512 else 2.2
-    aux_w = 3.2 if emb.shape[-1] == 512 else 2.4
+    aux_w = 3.4 if emb.shape[-1] == 512 else 2.4
     if supervised.any():
         ce = F.cross_entropy(logits[supervised], y[supervised], label_smoothing=0.04)
         if supervised_clip.any():
@@ -882,14 +885,21 @@ def foodnet_distillation_loss(logits: torch.Tensor, emb: torch.Tensor, y: torch.
     if not terms:
         return logits.sum() * 0.0
     total = sum(term * weight for term, weight in zip(terms, weights)) / torch.stack(weights).sum()
-    # Batch contrastive alignment sharpens 512-d open-vocab & non-food separation cleanly
+    # Batch contrastive + frozen text-prototype ranking KL sharply boosts open-vocab dishes & fridge produce
     valid_clip = has_clip > 0.5
-    if emb.shape[-1] == 512 and int(valid_clip.sum().item()) >= 8:
+    if emb.shape[-1] == 512 and int(valid_clip.sum().item()) >= 4:
         ev = emb[valid_clip]
         tv = teacher_clip[valid_clip]
-        sim_mat = (ev @ tv.T) * 10.0
-        target_idx = torch.arange(len(ev), device=ev.device)
-        total = total + 0.22 * F.cross_entropy(sim_mat, target_idx, label_smoothing=0.10)
+        if dish_protos is not None:
+            pt_d = F.softmax((tv @ dish_protos.T) * 22.0, dim=-1)
+            total = total + 0.48 * F.kl_div(F.log_softmax((ev @ dish_protos.T) * 22.0, dim=-1), pt_d, reduction="batchmean")
+        if pantry_protos is not None:
+            pt_p = F.softmax((tv @ pantry_protos.T) * 22.0, dim=-1)
+            total = total + 0.62 * F.kl_div(F.log_softmax((ev @ pantry_protos.T) * 22.0, dim=-1), pt_p, reduction="batchmean")
+        if len(ev) >= 8:
+            sim_mat = (ev @ tv.T) * 10.0
+            target_idx = torch.arange(len(ev), device=ev.device)
+            total = total + 0.24 * F.cross_entropy(sim_mat, target_idx, label_smoothing=0.10)
     return total
 
 
@@ -943,7 +953,7 @@ def device_cutout(rgb: np.ndarray, mask: np.ndarray, side: int = 160) -> np.ndar
         mask = cv2.resize(mask, (rgb.shape[1], rgb.shape[0]), interpolation=cv2.INTER_NEAREST)
     fg = (mask > 127).astype(np.uint8)
     area = cv2.countNonZero(fg)
-    if not 0.05 <= area / fg.size <= 0.72:
+    if not 0.03 <= area / fg.size <= 0.76:
         return None
     if not _covers_center(fg):
         return None
@@ -951,7 +961,7 @@ def device_cutout(rgb: np.ndarray, mask: np.ndarray, side: int = 160) -> np.ndar
     main = 1 + int(stats[1:, cv2.CC_STAT_AREA].argmax())
     x, y, w, h, count = map(int, stats[main])
     subject = components[y:y + h, x:x + w] == main
-    if count < 0.85 * area or not _covers_center(subject):
+    if count < 0.80 * area:
         return None
     alpha = mask[y:y + h, x:x + w].astype(np.float32) * subject
     layer = np.empty((h, w, 4), dtype=np.float32)
@@ -1050,7 +1060,7 @@ def train_device_matte(model: DeviceFoodNet, matte_manifest: Path, teacher_onnx:
             if bgr is None or msk is None:
                 continue
             fg = float((msk > 127).mean())
-            if 0.04 < fg < 0.94:
+            if 0.025 < fg < 0.94:
                 add_pair(bgr[:, :, ::-1], msk)
                 h_kept += 1
         print(f"[Device Matte] Added {h_kept} human foreground masks from {hm.name}", flush=True)
@@ -1085,10 +1095,16 @@ def train_device_matte(model: DeviceFoodNet, matte_manifest: Path, teacher_onnx:
             pred = model.matte_head(s0.float(), s1.float(), s2.float())
             prob = pred.sigmoid()
             avg_by = F.avg_pool2d(by, kernel_size=3, stride=1, padding=1)
-            edge_w = 1.0 + 2.0 * (by - avg_by).abs()
+            # Edge focus + solid-interior hole guard (prevents punching holes inside white toast/bowls!)
+            edge_w = 1.0 + 2.2 * (by - avg_by).abs() + 0.65 * ((by > 0.85).float() * (1.0 - prob.detach()))
             bce = (F.binary_cross_entropy_with_logits(pred, by, reduction="none") * edge_w).mean()
             dice = 1.0 - (2.0 * (prob * by).sum((2, 3)) + 1.0) / (prob.sum((2, 3)) + by.sum((2, 3)) + 1.0)
-            loss = bce + dice.mean()
+            gx_p = (prob[:, :, :, 1:] - prob[:, :, :, :-1]).abs()
+            gx_t = (by[:, :, :, 1:] - by[:, :, :, :-1]).abs()
+            gy_p = (prob[:, :, 1:, :] - prob[:, :, :-1, :]).abs()
+            gy_t = (by[:, :, 1:, :] - by[:, :, :-1, :]).abs()
+            grad_loss = F.l1_loss(gx_p, gx_t) + F.l1_loss(gy_p, gy_t)
+            loss = bce + dice.mean() + 0.50 * grad_loss
             loss_value = loss.item()
             if not math.isfinite(loss_value):
                 raise FloatingPointError("Non-finite device matte loss")
@@ -1310,7 +1326,16 @@ def export_miniprogram(model: DeviceFoodNet, labels: list[str], pca_npz: Path,
             vocab_payload["pS"] = base64.b64encode(np.ascontiguousarray(p_s, dtype="<f4").tobytes()).decode("ascii")
             if "text_bias" in ing.files:
                 raw_pb = ing["text_bias"].astype(np.float32)
-                p_med = float(np.median(raw_pb))
+                household = {
+                    "水杯", "保温杯", "吸管杯", "马克杯", "玻璃杯", "杯子", "热水壶", "保温壶", "茶壶", "冷水壶",
+                    "油壶", "喷雾瓶", "消毒液", "酒精喷雾", "鼠标", "键盘",
+                    "保鲜盒", "收纳盒", "餐盒", "调料罐", "碗", "盘子", "厨房秤", "电饭煲", "空气炸锅", "咖啡机",
+                    "榨汁机", "锅", "矿泉水瓶", "砧板", "菜板", "菜刀", "筷子", "勺子", "抹布", "洗碗海绵",
+                    "保鲜膜", "锡纸", "烘焙纸", "厨房纸", "抽纸", "垃圾袋", "密封袋", "一次性手套", "湿巾",
+                    "洗洁精", "洗碗块", "洗衣液", "洗发水", "沐浴露", "洗手液", "护肤品", "面膜", "牙膏", "药品", "冰袋",
+                }
+                food_mask = np.array([n not in household for n in p_names], dtype=bool)
+                p_med = float(np.median(raw_pb[food_mask])) if food_mask.any() else float(np.median(raw_pb))
                 vocab_payload["pB"] = base64.b64encode(np.ascontiguousarray(raw_pb - p_med, dtype="<f4").tobytes()).decode("ascii")
                 vocab_payload["pDebiasBeta"] = float(pantry_debias_beta)
             print(f"[Device Export] Packed {len(p_names)} pantry 512-d prototypes into vocab-weights.js", flush=True)
@@ -1341,6 +1366,7 @@ def main():
     parser.add_argument("--pca-cache", type=Path, required=True)
     parser.add_argument("--matte-manifest", type=Path)
     parser.add_argument("--human-matte-manifest", type=Path, action="append", default=[])
+    parser.add_argument("--matte-epochs", type=int, default=26, help="Device FPN matte training epochs")
     parser.add_argument("--max-masks-per-manifest", type=int, default=30000, help="Max human masks per manifest")
     parser.add_argument("--clutter-prob", type=float, default=0.38, help="Clutter synthesis probability per clean mask")
     parser.add_argument("--teacher-matte", type=Path)
@@ -1472,6 +1498,17 @@ def main():
     calibration = random.Random(2026).sample(pool, min(5 * 128, len(pool)))
     cal_loader = preload_eval_loader(args.manifest.parent, calibration, "Calibration")
 
+    # Frozen text prototype banks for 512-d open-vocab dish + pantry ranking-geometry KL distillation
+    dish_protos = pantry_protos = None
+    if args.clip_dim == 512:
+        if args.recipe_subjects and args.recipe_subjects.exists():
+            with np.load(args.recipe_subjects, allow_pickle=False) as rs:
+                dish_protos = torch.from_numpy(rs["vectors"].astype(np.float32)).to(device)
+        if args.ingredient_embeddings and args.ingredient_embeddings.exists():
+            with np.load(args.ingredient_embeddings, allow_pickle=False) as ie:
+                pantry_protos = torch.from_numpy(ie["embeddings"].astype(np.float32)).to(device)
+        print(f"[Proto-KL] Device 512-d text-prototype KL enabled (dish={0 if dish_protos is None else len(dish_protos)}, pantry={0 if pantry_protos is None else len(pantry_protos)})", flush=True)
+
     # Phase 1: Train single-branch 43-conv+BN MobileOne-S0 (folds exactly to 43 Conv2d).
     if not resume_path:
         train_model = DeviceFoodNetTrain(len(labels), clip_dim=args.clip_dim, pretrained=True)
@@ -1481,6 +1518,11 @@ def main():
     elif best_top1 is None:
         best_top1, _ = evaluate(train_model, dev_loader, device)
         print(f"[Resume] Legacy checkpoint without best_top1, measured {best_top1:.4f}", flush=True)
+    if resume_path and args.epochs > 0:
+        # Select the best epoch of this fine-tune run so new aux data & Prototype-KL
+        # updates are never silently rolled back to the older checkpoint.
+        print(f"[Resume] Fine-tuning {args.epochs} epochs from prev best_top1={best_top1*100:.2f}%", flush=True)
+        best_top1 = 0.0
     base_bb_lr = 5.5e-4 if resume_path else 1.6e-3
     base_cls_lr = 1.2e-3 if resume_path else 3.5e-3
     base_clip_lr = 3.5e-3
@@ -1524,7 +1566,10 @@ def main():
             )
             opt.zero_grad(set_to_none=True)
             logits, emb = train_model(x, with_matte=False)
-            loss = foodnet_distillation_loss(logits, emb, y, tl, tc, has_cls, has_clip, T)
+            loss = foodnet_distillation_loss(
+                logits, emb, y, tl, tc, has_cls, has_clip, T,
+                dish_protos=dish_protos, pantry_protos=pantry_protos,
+            )
             loss.backward()
             torch.nn.utils.clip_grad_norm_(train_model.parameters(), 2.0)
             opt.step()
@@ -1607,7 +1652,10 @@ def main():
             )
             qopt.zero_grad(set_to_none=True)
             logits, emb = model(x, with_matte=False)
-            loss = foodnet_distillation_loss(logits, emb, y, tl, tc, has_cls, has_clip, T)
+            loss = foodnet_distillation_loss(
+                logits, emb, y, tl, tc, has_cls, has_clip, T,
+                dish_protos=dish_protos, pantry_protos=pantry_protos,
+            )
             loss.backward()
             torch.nn.utils.clip_grad_norm_(model.parameters(), 2.0)
             qopt.step()
@@ -1639,7 +1687,7 @@ def main():
 
     # Train Device FPN Matte Head (backbone frozen, QAT active so features match WASM!)
     if args.matte_manifest and args.teacher_matte:
-        train_device_matte(model, args.matte_manifest, args.teacher_matte, device, epochs=24,
+        train_device_matte(model, args.matte_manifest, args.teacher_matte, device, epochs=args.matte_epochs,
                            human_matte_manifests=args.human_matte_manifest,
                            max_human_masks=args.max_masks_per_manifest, clutter_prob=args.clutter_prob)
 

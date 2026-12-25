@@ -14,10 +14,11 @@ const { shoppingControlsData, shoppingControls } = require('../../utils/shopping
 const { menuShareData, menuShareControls } = require('../../utils/menu-poster')
 const { onboardingData, onboardingControls, surveyFromLocal } = require('../../utils/onboarding')
 const { fullstackData, fullstackControls } = require('../../utils/fullstack-controls')
+const { getSessionEpoch, bumpSessionEpoch, applyAgentDeltaQueue } = require('../../utils/agent-delta')
 const { searchRecipes, getIngredientInfo } = require('../../utils/planner-recipes')
 const { cameraPreview } = require('../../utils/camera-preview')
 
-const BUILD_LABEL = 'v2.9.0'
+const BUILD_LABEL = 'v3.0.0-agent'
 const DISH_SEARCH_QUICK_TERMS = ['红烧', '番茄', '鸡', '牛肉', '豆腐', '汤']
 
 function searchRecommendRecipes(rawQuery) {
@@ -143,6 +144,14 @@ const emptyQuote = () => ({ provider: '', goods: '', fee: '', url: '' })
 
 async function readSubject(path, options) {
   try { return await review.subject(path, options) } catch (_) { return null }
+}
+
+function fridgeSubject(page, subject) {
+  if (subject?.kind !== '食物') return subject
+  const choices = new Set(Array.isArray(subject.alternatives) ? subject.alternatives.filter(Boolean) : [])
+  choices.delete(subject.name)
+  if (choices.size < 2) page.localFoodAlternatives(subject.name).forEach(name => choices.add(name))
+  return choices.size ? { ...subject, alternatives: [...choices].slice(0, 2) } : subject
 }
 
 function toast(title) {
@@ -348,6 +357,8 @@ Page({
     if ((Array.isArray(stored?.dishes) && !stored.dayMenus) || isUntouchedLegacyDemo(stored)) this.saveLocal({})
     this.skippedIngredients = new Set()
     this.active = false
+    this.unloaded = false
+    this.fullstackReleased = false
     this.roomVersion = 0
     this.offers = []
     this.livePending = false
@@ -398,9 +409,83 @@ Page({
     this.active = true
     this.startPolling()
     if (this.data.editor) return this.onCameraReady()
+    this.applyPendingAgentDelta()
     this.refreshCalendar()
     if (this.data.room || this.data.pendingRoomCode) this.retryRoom()
     this.refreshFridge()
+  },
+
+  openAgentPage() {
+    const fridgeScope = this.data.room ? 'room' : (this.usesCloudFridge() ? 'personal_cloud' : 'local')
+    const menuRoom = this.currentMenuRoom()
+    const eligibleFridge = typeof this.fridgePlanItems === 'function'
+      ? this.fridgePlanItems()
+      : (this.data.fridgeItems || []).filter(item => item && item.status !== 'review' && item.category !== '生活用品')
+    const allLocalFridge = Array.isArray(this.local?.fridgeItems) && !this.usesCloudFridge()
+      ? this.local.fridgeItems
+      : (this.data.fridgeItems || [])
+    const ctx = {
+      storageKey: this.storageKey || '',
+      sessionEpoch: getSessionEpoch(),
+      fridgeScope,
+      roomCode: this.data.room?.code || '',
+      menuRoomCode: menuRoom?.code || '',
+      menuRoomAccountMenu: Boolean(menuRoom?.accountMenu),
+      todayKey: this.data.todayKey || '',
+      menuDate: this.data.menuDate || '',
+      menuName: menuRoom ? menuRoom.name : (this.data.personalName || this.data.displayMenuName || '我的菜单'),
+      area: this.data.area || '',
+      planOptions: this.data.planOptions || {},
+      fridgeItems: eligibleFridge,
+      localFridgeNames: allLocalFridge.map(item => String(item?.name || '').trim()).filter(Boolean),
+      dishes: this.activeMenuDishes() || [],
+      recipes: this.data.recipeLibrary || []
+    }
+    let storedOk = false
+    try {
+      wx.setStorageSync('wanfan_agent_ctx', ctx)
+      storedOk = true
+    } catch (_) {
+      try { wx.removeStorageSync('wanfan_agent_ctx') } catch (_) {}
+    }
+    wx.navigateTo({
+      url: '/agent/index',
+      success: res => {
+        if (res?.eventChannel?.emit) res.eventChannel.emit('agentContext', ctx)
+      },
+      fail: () => {
+        if (!storedOk) toast('存储空间不足，暂时无法打开 AI 厨师。')
+      }
+    })
+  },
+
+  applyPendingAgentDelta() {
+    let queue
+    try {
+      queue = wx.getStorageSync('wanfan_agent_delta')
+      if (!Array.isArray(queue) || !queue.length) return
+    } catch (_) {
+      return
+    }
+    const { remaining, dishesChanged, fridgeChanged, errorMessage } = applyAgentDeltaQueue(queue, {
+      storageKey: this.storageKey || '',
+      sessionEpoch: getSessionEpoch(),
+      menuDate: this.data.menuDate || '',
+      todayKey: this.data.todayKey || '',
+      local: this.local,
+      saveLocal: changes => this.saveLocal(changes)
+    })
+    try {
+      if (remaining.length) wx.setStorageSync('wanfan_agent_delta', remaining)
+      else wx.removeStorageSync('wanfan_agent_delta')
+    } catch (_) {}
+    if (errorMessage) toast(errorMessage)
+    if (fridgeChanged && !this.usesCloudFridge()) {
+      this.setData(this.fridgeDateData(this.data.todayKey, this.local.fridgeItems))
+      this.applyDishes(this.activeMenuDishes())
+      return
+    }
+    if (dishesChanged) this.applyDishes(this.activeMenuDishes())
   },
 
   onHide() {
@@ -413,6 +498,9 @@ Page({
   },
 
   onUnload() {
+    this.unloaded = true
+    this.planRequestId = (this.planRequestId || 0) + 1
+    this.planPending = null
     this.sharePhotos = null
     this.releaseCapture()
     this.active = false
@@ -549,8 +637,10 @@ Page({
       if (view !== this.dishPhotoView) return
       const dishes = items.slice(0, menu.length)
       this.setData({ dishes, recipeLibrary: items.slice(menu.length), collabCoverPhoto: dishes.find(item => item.photo)?.photo || '' })
-      const photo = mediaSync.getCachedPath(this.data.photoRef)
-      if (photo) this.setData({ photo })
+      if (!this.data.tablePhoto && !this.data.showFrameSource && !this.captureDraft) {
+        const photo = mediaSync.getCachedPath(this.data.photoRef)
+        if (photo) this.setData({ photo })
+      }
     })
     const displayed = hydrated.slice(0, menu.length)
     const coverDish = displayed.find(item => item && item.photo)
@@ -725,6 +815,9 @@ Page({
       return false
     }
     this.roomVersion += 1
+    this.planRequestId = (this.planRequestId || 0) + 1
+    this.planPending = null
+    try { wx.removeStorageSync('wanfan_agent_ctx') } catch (_) {}
     this.stopPolling()
     this.skippedIngredients.clear()
     this.currentQuoteSignature = null
@@ -778,6 +871,17 @@ Page({
     try {
       if (cloudReady || !cloudMode) await rooms.deleteAccount()
       wx.removeStorageSync(STORAGE)
+      try {
+        wx.removeStorageSync('wanfan_agent_ctx')
+        const pendingDelta = wx.getStorageSync('wanfan_agent_delta')
+        if (Array.isArray(pendingDelta)) {
+          const keptDelta = pendingDelta.filter(item => item && item.storageKey && item.storageKey !== STORAGE)
+          if (keptDelta.length) wx.setStorageSync('wanfan_agent_delta', keptDelta)
+          else wx.removeStorageSync('wanfan_agent_delta')
+        }
+      } catch (_) {}
+      // Always advance in-memory + persistent epoch AFTER freeing agent storage keys.
+      bumpSessionEpoch()
       shared.forget()
       if (avatarPath) wx.getFileSystemManager?.()?.removeSavedFile({ filePath: avatarPath })
       if (this.changeSession(false)) toast('账号已删除')
@@ -1171,7 +1275,7 @@ Page({
     const raw = precomputed ? snapshot.match : {}
     const match = raw.name && !raw.table ? { ...raw, kind: raw.kind || '食物' } : null
     if (match) delete match.mask
-    const subject = fridge ? match : recipeSubject(match, true)
+    const subject = fridge ? fridgeSubject(this, match) : recipeSubject(match, true)
     const cloudSync = Boolean(this.data.backendConfigured && !raw.table)
     const photoEncoding = typeof snapshot.deferredEncode === 'function'
     const path = photoEncoding ? '' : snapshot.jpeg
@@ -1306,14 +1410,16 @@ Page({
     if (draft.previewShown) parts.push('抠图显示 ' + (draft.previewShown - draft.started) + ' ms')
     if (draft.cloudShown) parts.push('云端结果 ' + (draft.cloudShown - draft.started) + ' ms')
     if (parts.length) {
-      const engine = require('../../utils/vision-kernels').active() ? 'SIMD 可用' : 'JS 兼容模式'
+      const kernels = require('../../utils/vision-kernels')
+      const engine = !kernels.active() ? 'JS 兼容模式' : kernels.vocabActive() ? 'SIMD 可用' : '词表 JS 回退'
       this.setData({ photoBreakdown: parts.concat(engine).join(' · ') })
     }
   },
 
   onPhotoLoaded(event) {
     const draft = this.captureDraft
-    if (!draft || !this.data.editor || event.currentTarget.dataset.capture !== this.data.captureTime) return
+    if (!draft || !this.data.editor || this.data.showFrameSource || this.data.tablePhoto ||
+        event.currentTarget.dataset.capture !== this.data.captureTime) return
     const local = !!this.data.localSticker
     if (event.currentTarget.dataset.layer !== (local ? 'local' : draft.cutout && draft.ref ? 'cloud' : 'original')) return
     if (local && !draft.stickerShown) draft.stickerShown = Date.now()
@@ -1327,14 +1433,17 @@ Page({
     const fridge = this.data.editorTarget === 'fridge'
     const source = draft?.path || draft?.saved
     if (!source || this.data.photoEncoding || this.data.saving || this.data.fridgeBusy || (fridge ? this.data.editingFridgeName : this.data.editingDishId)) return
+    const keepManual = fridge && Boolean(draft.manual || this.photoScan?.manual || this.data.fridgeText.trim())
     this.stopDishAnalysis({ manual: false })
     this.stopPhotoScan()
     draft.table = true
+    draft.manual = keepManual
     draft.remember = draft.dishMatch = null
     if (fridge) draft.fridgeScan = null
     this.setData({
       tablePhoto: true, [fridge ? 'fridgePhoto' : 'photo']: source, localSticker: '', showFrameSource: false,
-      focusReady: false, subject: null, dishPicks: [], ...(fridge ? { fridgeCandidates: [], fridgeAlternatives: [] } : {}),
+      focusReady: false, subject: null, dishPicks: [],
+      ...(fridge && !keepManual ? { fridgeCandidates: [], fridgeAlternatives: [] } : {}),
       photoTiming: fridge ? '点照片里想识别的主体，自动放大抠图' : '点照片里想识别的那一道', photoBreakdown: ''
     })
   },
@@ -1362,13 +1471,18 @@ Page({
 
   commitCrop(crop) {
     const fridge = this.data.editorTarget === 'fridge'
+    const manual = fridge && Boolean(this.captureDraft?.manual || this.photoScan?.manual || this.data.fridgeText.trim())
     const started = Math.max(Date.now(), this.data.captureTime + 1)
-    this.releaseCapture({ nextPath: crop })
-    this.captureDraft = { path: crop, started, ready: started, table: false }
+    this.releaseCapture({ nextPath: crop, keepCandidates: manual })
+    this.captureDraft = { path: crop, started, ready: started, table: false, manual }
     this.setData({
       captureTime: started, hasOriginal: true, previewChecked: false, editorMessage: '', fridgeMessage: '',
       ...(fridge ? { fridgePhoto: crop, fridgePhotoRef: '' } : { photo: crop, photoRef: '' })
     })
+    if (manual) {
+      if (this.data.backendConfigured) return this.cutoutCapture(crop).catch(() => {})
+      return
+    }
     if (this.data.backendConfigured) return this.processCapture(crop)
     return this.scanLocalPhoto(crop, null, true)
   },
@@ -1462,13 +1576,15 @@ Page({
         return this.setData({ focusReady: false, photoTiming: '选区图片生成失败或过大，请重新点选或重拍' })
       }
       if (draft && !fridge && result?.table) {
+        if (draft.analysis?.subject || draft.analysis?.ingredients?.length ||
+            (concurrent?.cloudDone && (this.data.subject || this.data.cloudPhoto))) return
         draft.table = true
         draft.remember = draft.dishMatch = null
-        this.setData({ tablePhoto: true, photo: draft.path, localSticker: '', processingPhoto: false,
+        this.setData({ tablePhoto: true, photo: draft.path || draft.saved, localSticker: '', processingPhoto: false,
           subject: null, dishPicks: [], photoTiming: '拍到了多道菜，点照片里想识别的那一道' })
         return
       }
-      const prediction = fridge ? result : recipeSubject(result, true)
+      const prediction = fridge ? fridgeSubject(this, result) : recipeSubject(result, true)
       if (typeof prediction?.name !== 'string' || !prediction.name.trim()) {
         // Decouple local cutout preview from classification: even unfamiliar or non-food items
         // immediately show the fast on-device bright cutout instead of waiting seconds for cloud.
@@ -1499,13 +1615,13 @@ Page({
       const timing = (focus ? '所选区域' : source) + ' · ' + photoDuration(started)
       if (concurrent) {
         concurrent.localTiming = timing
-        if (fridge && ['confirmed', 'stock', 'grocery', 'package'].includes(subject.source)) {
+        if (fridge && (['confirmed', 'stock', 'grocery', 'package'].includes(subject.source) ||
+            (subject.source === 'pantry' && !subject.tentative))) {
           concurrent.localChoice = rows[0]
           concurrent.confirmed = subject.source === 'confirmed'
         }
         if (concurrent.cloudChoice) return
       }
-      const alternatives = fridge && subject.kind === '食物' ? this.localFoodAlternatives(subject.name) : []
       const dishPicks = !fridge && subject.kind === '食物' ? this.suggestedIngredients(subject) : []
       if (draft && !fridge) {
         draft.dishMatch = subject
@@ -1524,7 +1640,7 @@ Page({
         ...(!allowSticker ? { localSticker: '' } : localSticker ? { localSticker } : {}),
         photoTiming: concurrent && !concurrent.cloudDone
           ? timing + (fridge ? '，可先编辑 · 云端识别中…' : '，可先编辑 · 云端抠图和识别中…') : timing,
-        subject: alternatives.length ? { ...subject, alternatives } : subject,
+        subject,
         ...(commitFridge ? { fridgeCandidates: rows } : {}),
         dishPicks
       }, () => {

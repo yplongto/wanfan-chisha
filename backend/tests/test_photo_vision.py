@@ -25,6 +25,7 @@ _LOCAL_MODELS = Path(__file__).resolve().parents[1] / "models"
 def disable_external_vision(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("VISION_API_KEY", raising=False)
     monkeypatch.delenv("LLM_API_KEY", raising=False)
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
     monkeypatch.delenv("VISION_CACHE_MOBILECLIP", raising=False)
     monkeypatch.delenv("VISION_CPU_THREADS", raising=False)
     monkeypatch.setattr(photo_vision, "_U2NET_SESSION", None)
@@ -1289,3 +1290,188 @@ def test_pepper_vote_needs_both_views_and_food_colors_in_center(monkeypatch):
     assert photo_vision._pepper_stir_fry(image, -views, previous) is previous
     draw.rectangle((20, 20, 140, 140), fill="white")
     assert photo_vision._pepper_stir_fry(image, views, previous) is previous
+
+
+def _vision_scene(side=400):
+    pixels = np.full((side, side, 3), 240, np.uint8)
+    pixels[side // 8:-side // 8, side // 8:-side // 8] = np.random.default_rng(7).integers(
+        65, 220, size=(side * 3 // 4, side * 3 // 4, 3), dtype=np.uint8,
+    )
+    return Image.fromarray(pixels)
+
+
+def _vision_prediction(alpha):
+    return photo_vision.dish_fast.FastPrediction(
+        names=["番茄炒蛋", "红烧肉", "炒饭"], logits=np.array([2.2, 1.4, 1.0], np.float32),
+        clip_emb=np.eye(1, 512, dtype=np.float32)[0], alpha=alpha,
+        centers=None, limits=None, global_center=None,
+    )
+
+
+def test_hd_sticker_keeps_tightly_cropped_rectangular_package(monkeypatch):
+    rgb = _vision_scene(640)
+    alpha = np.zeros((640, 640), np.uint8)
+    alpha[80:560, 80:560] = 255
+    tight = Image.fromarray(alpha[78:562, 78:562])
+    assert not photo_vision._usable_mask(tight)
+    assert photo_vision._usable_cropped_mask(tight)
+    assert photo_vision._usable_cropped_mask(Image.new("L", (200, 300), 255))
+    assert not photo_vision._usable_cropped_mask(Image.new("L", (200, 300)))
+    assert not photo_vision._usable_cropped_mask(Image.new("F", (200, 300), float("nan")))
+    monkeypatch.setattr(photo_vision, "_cutout_png", lambda *a, **kw: pytest.fail("discarded HD sticker"))
+    png, applied = photo_vision._box_guided_hd_cutout(
+        b"", [125, 125, 875, 875], mode="fridge", precomputed=(rgb, alpha),
+    )
+    sticker = Image.open(BytesIO(png))
+    assert applied and sticker.width >= 256 and len(png) <= photo_vision._MAX_HD_STICKER_PNG_BYTES
+    assert np.count_nonzero(np.all(np.asarray(sticker) == 255, axis=2)) > 1000
+
+
+def test_subject_box_detaches_connected_background_with_soft_falloff():
+    alpha = np.zeros((400, 400), np.uint8)
+    alpha[100:300, 80:220] = 255
+    alpha[140:260, 215:395] = 255
+    guided = photo_vision._apply_subject_box_guidance(alpha, _vision_scene(), [200, 250, 550, 750], "fridge")
+    assert np.all(guided[100:300, 80:220] == 255)
+    assert not guided[:, 260:].any()
+    assert np.any((guided[200, 220:260] > 0) & (guided[200, 220:260] < 255))
+
+
+def test_semantic_box_sees_off_center_subject_before_isolation(monkeypatch):
+    alpha = np.zeros((112, 112), np.float32)
+    alpha[30:85, 37:90] = 1
+    alpha[8:26, 4:24] = 1
+    pred = _vision_prediction(alpha)
+    calls = []
+    monkeypatch.setattr(photo_vision.dish_fast, "predict", lambda rgb: calls.append(rgb.size) or pred)
+    rgb = _vision_scene()
+    raw, saved = photo_vision._full_context_raw_alpha(rgb, mode="fridge")
+    assert saved is pred and raw[60, 50] > 200 and raw[200, 200] > 200
+    guided = photo_vision._apply_subject_box_guidance(raw, rgb, [35, 70, 215, 235], "fridge")
+    assert guided[60, 50] > 200 and not guided[150:, :].any()
+    assert calls == [rgb.size]
+
+
+@pytest.mark.parametrize("local_hit", [False, True])
+def test_missed_box_retries_only_local_fpn_and_never_restores_global_clutter(monkeypatch, local_hit):
+    raw = np.zeros((400, 400), np.uint8)
+    raw[150:360, 150:360] = 255
+    alpha = np.zeros((224, 224), np.float32)
+    if local_hit:
+        alpha[60:164, 60:164] = 1
+        assert photo_vision.dish_fast._reliable_mask(alpha)
+    calls = []
+    monkeypatch.setattr(photo_vision.dish_fast, "predict", lambda im: calls.append(im.size) or _vision_prediction(alpha))
+    out = photo_vision._apply_subject_box_guidance(raw, _vision_scene(), [100, 100, 300, 300], "fridge")
+    assert calls == [(152, 152)]
+    assert out is None or not out[150:, :].any()
+    if local_hit:
+        assert out[80, 80] > 200
+
+
+def test_nosh_white_rim_follows_entire_one_pixel_straw():
+    rgba = np.zeros((400, 400, 4), np.uint8)
+    rgba[190:340, 100:300, :3] = np.asarray(_vision_scene())[190:340, 100:300]
+    rgba[190:340, 100:300, 3] = 255
+    rgba[30:190, 199, 3] = 176
+    sticker = photo_vision.cutout_polish.add_nosh_pro_sticker(Image.fromarray(rgba), shadow=False)
+    assert np.all(np.asarray(sticker)[30:190, 204] == 255)
+
+
+def test_isolation_repairs_opaque_interior_and_keeps_thin_stem_and_attached_part():
+    alpha = np.zeros((960, 960), np.uint8)
+    alpha[300:700, 300:700] = 255
+    alpha[465:535, 455:545] = 0
+    alpha[40:300, 479] = 199
+    alpha[420:580, 710:810] = 246
+    cleaned, box = photo_vision.cutout_polish.isolate_primary_subject(alpha)
+    assert box == (300, 40, 810, 700)
+    assert np.all(cleaned[465:535, 455:545] >= 245)
+    assert np.all(cleaned[40:300, 479] == 199)
+    assert cleaned[500, 760] == 246
+
+
+def test_isolation_preserves_real_openings_and_exterior_notches():
+    cup = Image.new("L", (320, 320))
+    draw = ImageDraw.Draw(cup)
+    draw.rectangle((70, 45, 220, 275), 255)
+    draw.ellipse((195, 90, 275, 185), 255)
+    draw.ellipse((228, 106, 260, 168), 0)
+    draw.rectangle((125, 45, 145, 95), 0)
+    cleaned, _ = photo_vision.cutout_polish.isolate_primary_subject(cup)
+    assert cleaned[135, 245] == cleaned[80, 135] == 0
+    bagel = Image.new("L", (320, 320))
+    draw = ImageDraw.Draw(bagel)
+    draw.ellipse((40, 40, 280, 280), 255)
+    draw.ellipse((135, 135, 185, 185), 0)
+    assert photo_vision.cutout_polish.isolate_primary_subject(bagel)[0][160, 160] == 0
+
+
+def test_polish_downsampling_does_not_mix_hidden_background_colors():
+    alpha = np.zeros((400, 400), np.uint8)
+    alpha[40:360, 40:360] = 255
+    alpha[40:190, 40:175] = 0
+    def resize(hidden):
+        rgb = np.full((400, 400, 3), hidden, np.uint8)
+        rgb[alpha > 0] = (245, 200, 170)
+        image, mask, _ = photo_vision.cutout_polish.polish_cutout(
+            Image.fromarray(rgb), Image.fromarray(alpha), isolate=False, enhance=False,
+            crop_output=True, target_max_side=100,
+        )
+        return np.asarray(image)[np.asarray(mask) > 0]
+    np.testing.assert_array_equal(resize(0), resize(255))
+
+
+@pytest.mark.parametrize("mode", ["recipe", "fridge"])
+def test_openai_failure_reuses_one_backbone_and_one_isolation(monkeypatch, mode):
+    alpha = np.zeros((112, 112), np.float32)
+    alpha[14:98, 14:98] = 1
+    pred = _vision_prediction(alpha)
+    calls = []
+    isolate = photo_vision.cutout_polish.isolate_primary_subject
+    monkeypatch.setattr(photo_vision.openai_agent, "is_vision_enabled", lambda: True)
+    monkeypatch.setattr(photo_vision.openai_agent, "analyze_photo_vision", lambda *a, **kw: None)
+    monkeypatch.setattr(photo_vision, "_dish_suggestion", lambda *_: None)
+    monkeypatch.setattr(photo_vision, "_fast_subject", lambda *_: None)
+    monkeypatch.setattr(photo_vision.dish_fast, "predict", lambda _: calls.append("predict") or pred)
+    monkeypatch.setattr(photo_vision.cutout_polish, "isolate_primary_subject",
+                        lambda *a, **kw: calls.append("isolate") or isolate(*a, **kw))
+    monkeypatch.setattr(photo_vision.recipe_subject, "evaluate_fast", lambda p: {
+        "name": p.names[0], "kind": "食物", "source": "semantic", "items": [],
+    })
+    monkeypatch.setattr(photo_vision, "_may_have_label", lambda _: False)
+    monkeypatch.setattr(photo_vision, "_fast_fridge_analysis", lambda p, text: {
+        "engine": "fastnet", "ingredients": [photo_vision._grocery_item("香蕉", .35)],
+    })
+    monkeypatch.setattr(photo_vision, "_recognize_package", lambda *a, **kw: pytest.fail("unexpected OCR"))
+    _, applied, result = photo_vision.cutout_and_analyze_photo(image_bytes(_vision_scene()), mode=mode, db_path="mock")
+    assert applied and result["engine"] == "fastnet"
+    assert calls == ["predict", "isolate"]
+
+
+@pytest.mark.parametrize(("name", "label", "expected"), [
+    ("香蕉", False, "fastnet"), ("香蕉", True, "ocr"), ("牛奶", False, "ocr"),
+])
+def test_fridge_fast_path_only_skips_ocr_for_unprinted_unpacked_subjects(monkeypatch, name, label, expected):
+    alpha = np.zeros((112, 112), np.float32)
+    alpha[18:94, 18:94] = 1
+    pred = _vision_prediction(alpha)
+    calls = []
+    monkeypatch.setattr(photo_vision, "_fast_subject", lambda *_: None)
+    monkeypatch.setattr(photo_vision.dish_fast, "predict", lambda _: calls.append("predict") or pred)
+    monkeypatch.setattr(photo_vision, "_grocery_match", lambda *a, **kw: None)
+    monkeypatch.setattr(photo_vision, "_ingredient_embeddings", lambda: ([name, "苹果"], ["个", "个"], None))
+    monkeypatch.setattr(photo_vision, "_pantry_scores", lambda _: np.array([[.34, .24]]))
+    monkeypatch.setattr(photo_vision.recipe_subject, "_open_vocab_summary", lambda *_: {})
+    monkeypatch.setattr(photo_vision, "_may_have_label", lambda _: label)
+    monkeypatch.setattr(photo_vision, "_mobileclip_ingredients", lambda *a, **kw: pytest.fail("unexpected CLIP"))
+    def read(im, **kwargs):
+        calls.append("ocr")
+        assert im.width < 400
+        return [{"name": "牛奶", "amount": 250, "unit": "毫升", "confidence": .99}]
+    monkeypatch.setattr(photo_vision, "_recognize_package", read)
+    _, _, result = photo_vision.cutout_and_analyze_photo(image_bytes(_vision_scene()), mode="fridge")
+    assert result["engine"] == expected
+    item, = result["ingredients"]
+    assert (item["name"], item["confidence"]) == (("香蕉", .34) if expected == "fastnet" else ("牛奶", .99))
+    assert calls == (["predict"] if expected == "fastnet" else ["predict", "ocr"])

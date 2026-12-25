@@ -2,7 +2,7 @@ const api = require('./backend-client')
 
 const prefix = 'collab-media://'
 const isDefaultIconRef = ref => /^collab-media:\/\/ing_/i.test(ref)
-const isUserMediaRef = ref => /^collab-media:\/\/m_/i.test(ref)
+const isUserMediaRef = ref => /^collab-media:\/\/m(?:t)?_/i.test(ref)
 const cached = new Map()
 const pending = new Map()
 const keywords = Object.entries({
@@ -109,7 +109,7 @@ const keywords = Object.entries({
 }).flatMap(([slug, words]) => words.split(' ').map(word => [word, slug]))
   .sort(([a], [b]) => b.length - a.length)
 
-const isMediaRef = v => typeof v === 'string' && /^collab-media:\/\/(?:m_[a-f0-9]{16,32}|ing_[a-z0-9_]{1,32})$/.test(v)
+const isMediaRef = v => typeof v === 'string' && /^collab-media:\/\/(?:m(?:t)?_[a-f0-9]{16,32}|ing_[a-z0-9_]{1,32})$/.test(v)
 const matchIngredientMediaRef = name => prefix + 'ing_' + (keywords.find(([word]) => String(name).includes(word))?.[1] || 'default')
 const cachePath = (ref, ext) => `${wx.env.USER_DATA_PATH}/${ref.startsWith(prefix + 'ing_') ? 'cm3d_' : 'cm_'}${ref.slice(prefix.length)}.${ext}`
 const singleLimit = 76000
@@ -255,7 +255,7 @@ function compressPhoto(src, options, ms) {
   })
 }
 
-async function uploadPhoto(photo, maxSize, deadline, { removeBg = true, current, onCutout, analyzeMode, analyzeText = '', onAnalysis, dishCover, unpackaged }) {
+async function uploadPhoto(photo, maxSize, deadline, { removeBg = true, ephemeral = false, current, onCutout, analyzeMode, analyzeText = '', onAnalysis, dishCover, unpackaged }) {
   const uploadMedia = payload => {
     if (current && !current()) throw new Error('已取消上传')
     const left = deadline - Date.now()
@@ -319,7 +319,7 @@ async function uploadPhoto(photo, maxSize, deadline, { removeBg = true, current,
   const mime = detectMime(data_base64)
   if (!mime) throw new Error('请选择 JPEG、PNG 或 WebP 图片。')
   if (byteSize(data_base64) > maxSize) throw new Error('图片过大，请换一张较小的照片。')
-  const media = { mime, remove_bg: removeBg }
+  const media = { mime, remove_bg: removeBg, ...(ephemeral ? { ephemeral: true } : {}) }
   const analysis = ['fridge', 'recipe'].includes(analyzeMode)
     ? { analyze_mode: analyzeMode, analyze_text: analyzeText.trim().slice(0, 500) } : {}
   let result
@@ -338,15 +338,22 @@ async function uploadPhoto(photo, maxSize, deadline, { removeBg = true, current,
     }
     result = await sendChunk(last)
   }
-  const { ref, mime: outMime, data_base64: outData, cutout, engine, ingredients, single_subject, subject } = result || {}
+  const { ref, mime: outMime, data_base64: outData, cutout, engine, ingredients, single_subject, subject, tip } = result || {}
   if (!isMediaRef(ref) || !isUserMediaRef(ref)) throw new Error('服务未返回有效的照片引用。')
   if (typeof cutout === 'boolean') onCutout?.(cutout)
   if (engine || Array.isArray(ingredients) || (analysis.analyze_mode && subject)) {
-    onAnalysis?.({ engine, ingredients, ...(typeof single_subject === 'boolean' ? { single_subject } : {}),
-      ...(analysis.analyze_mode && subject ? { subject } : {}) })
+    const cleanTip = typeof tip === 'string' && tip.trim() ? tip.trim().slice(0, 60) : ''
+    onAnalysis?.({
+      engine,
+      ingredients,
+      ...(typeof single_subject === 'boolean' ? { single_subject } : {}),
+      ...(analysis.analyze_mode && subject ? { subject } : {}),
+      ...(cleanTip ? { tip: cleanTip } : {})
+    })
   }
   // When only an ID is returned, fetch its cutout instead of caching the source JPEG.
-  if ((outData || !removeBg) && !pending.has(ref) && !getCachedPath(ref)) {
+  // Skip persistent disk cache for short-lived ephemeral vision uploads.
+  if (!ephemeral && (outData || !removeBg) && !pending.has(ref) && !getCachedPath(ref)) {
     pending.set(ref, cachePhoto(ref, outData || data_base64, outData ? outMime : mime, removeBg)
       .catch(() => '').finally(() => pending.delete(ref)))
   }
@@ -410,8 +417,8 @@ async function resolveMediaRef(ref) {
   const path = getCachedPath(ref)
   if (path || !isMediaRef(ref) || !api.isConfigured()) return path
   if (!pending.has(ref)) {
-    pending.set(ref, api.getCollabMedia(ref.slice(prefix.length)).then(({ data_base64, mime }) =>
-      cachePhoto(ref, data_base64, mime)).finally(() => pending.delete(ref)))
+    pending.set(ref, api.getCollabMedia(ref.slice(prefix.length)).then(({ data_base64, mime, cutout }) =>
+      cachePhoto(ref, data_base64, mime, cutout !== false && (cutout === true || mime === 'image/png'))).finally(() => pending.delete(ref)))
   }
   return pending.get(ref)
 }

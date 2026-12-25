@@ -214,7 +214,7 @@ function evaluatePantry(gap) {
     }
   }
   const margin = s1 - s2
-  if (s1 < 0.232 || (s1 < 0.262 && margin < 0.015)) return null
+  if (s1 < 0.215 || (s1 < 0.242 && margin < 0.007)) return null
   const name = voc.pNames[b1]
   const isHousehold = PANTRY_HOUSEHOLD.has(name)
   const alts = [b2 >= 0 ? voc.pNames[b2] : '', b3 >= 0 ? voc.pNames[b3] : '']

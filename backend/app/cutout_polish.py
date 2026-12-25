@@ -214,6 +214,49 @@ def _primary_bbox(alpha: np.ndarray) -> tuple[int, int, int, int] | None:
     return x, y, x + width, y + height
 
 
+def fill_enclosed_holes(alpha: np.ndarray) -> None:
+    """Repair interior matte dropouts in place, leaving open slots and thin rims intact."""
+    import cv2
+
+    # Label everything below the opaque core together. Even a diagonal path
+    # through translucent pixels to the exterior disqualifies a hole.
+    weak = cv2.compare(alpha, 216, cv2.CMP_LT)
+    n, labels, stats, _ = cv2.connectedComponentsWithStats(weak, connectivity=8)
+    if n <= 1:
+        return
+    x, y, width, height, area = stats.T
+    solid = int(area[0])
+    candidates = np.flatnonzero(
+        (area <= solid * .08) & (x > 0) & (y > 0)
+        & (x + width < alpha.shape[1]) & (y + height < alpha.shape[0])
+    )
+    if not len(candidates):
+        return
+    # A handle has a thin outer wall. A bagel has a round opening in a
+    # similarly round body. Neither is evidence for an opaque label.
+    sx, sy, sw, sh = map(int, stats[0, :4])
+    for cid in candidates:
+        if cid == 0:
+            continue
+        left, top, w, h, size = map(int, stats[cid])
+        thickness = max(2, round(min(w, h) * .55))
+        if min(left - sx, top - sy, sx + sw - left - w, sy + sh - top - h) < thickness:
+            continue
+        if (size >= solid * .004 and .66 < size / (w * h) < .89
+                and min(w, h) >= max(w, h) * .68 and (solid + size) < sw * sh * .90):
+            continue
+        region = np.s_[top:top + h, left:left + w]
+        hole = labels[region] == cid
+        if np.min(alpha[region], where=hole, initial=255) >= 96:
+            continue
+        # A rectangular bounding box alone can overestimate the thickness
+        # of a curved handle. Require opaque support on all four sides.
+        rim = weak[top - thickness:top + h + thickness, left - thickness:left + w + thickness]
+        if cv2.countNonZero(rim) - size > (rim.size - size) * .05:
+            continue
+        alpha[region][hole] = 255
+
+
 def isolate_primary_subject(
     alpha: Image.Image | np.ndarray,
     *,
@@ -236,11 +279,11 @@ def isolate_primary_subject(
     work = alpha_np
     if (sw, sh) != (w, h):
         work = cv2.resize(alpha_np, (sw, sh), interpolation=cv2.INTER_AREA)
-        # A one-pixel stem averages to 85 at 3:1. Sample the local maximum
-        # for opaque pixels only, before choosing which components to keep.
+        # A one-pixel stem averages to 66 at 3:1. Blend peak support in
+        # continuously so adjacent opacities receive comparable support.
         peaks = cv2.resize(cv2.dilate(alpha_np, None), (sw, sh), interpolation=cv2.INTER_NEAREST_EXACT)
-        opaque = peaks >= 200
-        work[opaque] = peaks[opaque]
+        weight = _smoothstep((peaks.astype(np.float32) - 112) / 80)
+        work = np.maximum(work, np.rint(peaks * weight).astype(np.uint8))
     binary = (work >= 112).astype(np.uint8)
     total_fg = int(binary.sum())
     if total_fg < max(16, int(sw * sh * 0.008)):
@@ -264,20 +307,22 @@ def isolate_primary_subject(
     border_mask[:, -b_pad:] = True
 
     comps = []
-    min_area = max(8, int(sw * sh * 0.0012))
+    min_area = max(8, int(sw * sh * 0.0004))
     for cid in range(1, num_labels):
         area = int(stats[cid, cv2.CC_STAT_AREA])
         if area < min_area:
             continue
-        comp = labels == cid
-        mean_cw = float(cw[comp].mean())
-        mean_a = float(work[comp].mean()) / 255.0
-        center_frac = float(comp[cy0:cy1, cx0:cx1].sum()) / max(1, area)
-        border_frac = float(comp[border_mask].sum()) / max(1, area)
+        x, y, bw, bh = map(int, stats[cid, :4])
+        region = np.s_[y:y + bh, x:x + bw]
+        comp = labels[region] == cid
+        mean_cw = float(cw[region][comp].mean())
+        mean_a = float(work[region][comp].mean()) / 255.0
+        center_frac = float(np.count_nonzero(labels[max(y, cy0):min(y + bh, cy1),
+                                                   max(x, cx0):min(x + bw, cx1)] == cid)) / area
+        border_frac = float(comp[border_mask[region]].sum()) / area
         is_border_scrap = border_frac > 0.02 and center_frac < 0.14
         border_pen = 0.06 if is_border_scrap else (0.45 if border_frac > 0.08 and center_frac < 0.30 else 1.0)
         score = area * (0.12 + 0.88 * mean_cw) * mean_a * border_pen
-        x, y, bw, bh = map(int, stats[cid, :4])
         comps.append({
             "id": cid, "area": area, "score": score, "box": (x, y, x + bw, y + bh),
             "center_frac": center_frac, "border_frac": border_frac,
@@ -295,6 +340,7 @@ def isolate_primary_subject(
     short_s = min(sw, sh)
     max_gap = short_s * (0.08 if allow_close_neighbors else 0.025)
     pair_gap = short_s * 0.06
+    distance = None
     for c in comps[1:]:
         if c["is_border_scrap"]:
             continue
@@ -311,6 +357,17 @@ def isolate_primary_subject(
         if centered_multipack:
             keep_ids.add(c["id"])
             continue
+        # Measure the gap between actual pixels, not just overlapping boxes.
+        # Keep detached parts along the body, but never a diagonal corner scrap.
+        aligned = min(x1, px1) > max(x0, px0) or min(y1, py1) > max(y0, py0)
+        if (aligned and gap <= short_s * .05 and c["mean_a"] >= .78
+                and c["border_frac"] <= .01 and c["area"] <= primary["area"] * .35):
+            if distance is None:
+                distance = cv2.distanceTransform((labels != primary["id"]).astype(np.uint8), cv2.DIST_L2, 3)
+            part = np.s_[y0:y1, x0:x1]
+            if distance[part][labels[part] == c["id"]].min() <= short_s * .05 + 1:
+                keep_ids.add(c["id"])
+                continue
         # Prune large disconnected off-center background objects (e.g. neighboring mug/egg/corner bread)
         if not allow_close_neighbors and c["area"] >= primary["area"] * 0.08:
             continue
@@ -335,6 +392,7 @@ def isolate_primary_subject(
             support = cv2.resize(support, (w, h), interpolation=cv2.INTER_LINEAR)
         cv2.multiply(alpha_np, support, dst=alpha_np, scale=1.0 / 255.0)
 
+    fill_enclosed_holes(alpha_np)
     return alpha_np, _primary_bbox(alpha_np)
 
 
@@ -641,8 +699,11 @@ def polish_cutout(
         if target_max_side and max(rgb_img.size) > target_max_side:
             scale = target_max_side / max(rgb_img.size)
             ns = (max(1, round(rgb_img.width * scale)), max(1, round(rgb_img.height * scale)))
-            rgb_img = rgb_img.resize(ns, Image.Resampling.LANCZOS)
-            alpha_img = alpha_img.resize(ns, Image.Resampling.LANCZOS)
+            rgb_img.putalpha(alpha_img)
+            # Pillow RGBa stores premultiplied channels. Resample color and
+            # coverage together before converting back to straight alpha.
+            resized = rgb_img.convert("RGBa").resize(ns, Image.Resampling.LANCZOS).convert("RGBA")
+            rgb_img, alpha_img = resized.convert("RGB"), resized.getchannel("A")
         rgb_np = np.asarray(rgb_img, dtype=np.uint8)
         alpha_np = np.asarray(alpha_img, dtype=np.uint8)
     else:
@@ -653,3 +714,71 @@ def polish_cutout(
         polished_rgb = enhance_subject_lighting(polished_rgb, alpha_np)
 
     return Image.fromarray(polished_rgb, mode="RGB"), Image.fromarray(alpha_np, mode="L"), bbox
+
+
+def add_nosh_pro_sticker(
+    canvas_rgba: Image.Image, *, border_ratio: float = 0.030, shadow: bool = True,
+) -> Image.Image:
+    """Render an HD Nosh-style die-cut sticker: smooth pure-white rim + dual-layer warm 3D shadow."""
+    import cv2
+
+    cv2.setNumThreads(1)
+    rgba = np.asarray(canvas_rgba)
+    alpha = cv2.extractChannel(rgba, 3)
+    opaque = cv2.compare(alpha, 224, cv2.CMP_GE)
+    count = cv2.countNonZero(opaque)
+    if not 0.02 <= count / alpha.size <= 0.88:
+        return canvas_rgba
+    gray = cv2.cvtColor(rgba, cv2.COLOR_RGBA2GRAY)
+    _, l_std = cv2.meanStdDev(gray, mask=opaque)
+    if l_std[0, 0] < 7.0:
+        return canvas_rgba
+    hist = cv2.calcHist([gray], [0], opaque, [256], [0, 256]).ravel()
+    if np.partition(hist, -2)[-2:].sum() >= count * 0.95:
+        return canvas_rgba
+
+    h, w = alpha.shape
+    side = min(w, h)
+    bw = max(9, round(side * border_ratio))
+
+    # Smooth the outer silhouette slightly so the die-cut rim flows smoothly without ragged notches
+    core = (alpha >= 132).astype(np.uint8)
+    close_r = max(3, round(side * 0.008))
+    close_k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * close_r + 1, 2 * close_r + 1))
+    core = cv2.morphologyEx(core, cv2.MORPH_CLOSE, close_k)
+    core_smooth = cv2.GaussianBlur(core.astype(np.float32), (0, 0), max(1.2, side * 0.003))
+    core_bin = ((core_smooth >= 0.45) | (alpha >= 176)).astype(np.uint8)
+    distance = cv2.distanceTransform(1 - core_bin, cv2.DIST_L2, 5)
+
+    # Anti-aliased solid pure-white die-cut sticker mask
+    white_mask = _smoothstep((bw + 0.95 - distance) / 1.9).astype(np.float32)
+
+    # Dual-layer warm floating paper shadow (tight contact shadow + soft ambient 3D drop shadow)
+    shade = np.zeros((h, w), dtype=np.float32)
+    if shadow:
+        def _shifted_blur(src: np.ndarray, dx: int, dy: int, sigma: float) -> np.ndarray:
+            mat = np.float32([[1.0, 0.0, float(dx)], [0.0, 1.0, float(dy)]])
+            shifted = cv2.warpAffine(src, mat, (w, h), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT, borderValue=0.0)
+            return cv2.GaussianBlur(shifted, (0, 0), sigmaX=sigma, sigmaY=sigma)
+
+        contact = _shifted_blur(white_mask, max(1, round(side * 0.002)), max(3, round(side * 0.006)), max(2.8, side * 0.009))
+        ambient = _shifted_blur(white_mask, max(2, round(side * 0.005)), max(7, round(side * 0.016)), max(8.0, side * 0.026))
+        shade = np.clip(0.15 * contact + 0.25 * ambient, 0.0, 0.38)
+
+    # Porter-Duff source-over: warm shadow -> pure white rim -> crisp foreground photo
+    fg_a = alpha.astype(np.float32) * np.float32(1.0 / 255.0)
+    # Tighten outer halo of foreground slightly onto the pure-white backing so no dark fringe bleeds
+    fg_clean = np.where(fg_a >= 0.92, 1.0, np.where(fg_a <= 0.06, 0.0, fg_a)).astype(np.float32)
+    w_eff = white_mask * (1.0 - fg_clean)
+    s_eff = shade * (1.0 - white_mask) * (1.0 - fg_clean)
+    out_a = np.clip(fg_clean + w_eff + s_eff, 0.0, 1.0)
+    inv_a = np.where(out_a > 1e-4, 1.0 / np.maximum(out_a, 1e-4), 0.0)
+
+    out = np.zeros((h, w, 4), dtype=np.uint8)
+    rgb_f = rgba[:, :, :3].astype(np.float32)
+    shadow_rgb = (84.0, 56.0, 35.0)
+    for c in range(3):
+        comp = (fg_clean * rgb_f[:, :, c] + 255.0 * w_eff + shadow_rgb[c] * s_eff) * inv_a
+        out[:, :, c] = np.clip(np.rint(comp), 0, 255).astype(np.uint8)
+    out[:, :, 3] = np.clip(np.rint(out_a * 255.0), 0, 255).astype(np.uint8)
+    return Image.fromarray(out, mode="RGBA")

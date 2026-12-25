@@ -1300,7 +1300,7 @@ def swap_dish(req: SwapDishRequest, store: Store | None = None, openid: str = "d
 
 
 def build_timeline(req: TimelineRequest, store: Store | None = None) -> OrchestratedTimelineResponse:
-    by_id = {r.id: r for r in get_all_recipes(store)}
+    by_id = {r.id: r for r in _recipe_catalog(store)}
     selected = [by_id[rid] for rid in req.recipe_ids if rid in by_id]
     return _build_timeline(req, selected)
 

@@ -301,8 +301,12 @@ const fridgeControls = {
     this.setData({ fridgeStoredDate: date, fridgeDateLabel: this.fridgeDateLabel(date, todayKey) })
   },
 
+  fridgePlanItems() {
+    return (this.data.fridgeItems || []).filter(item => item.status !== 'review' && fridgeCategory(item) !== '生活用品')
+  },
+
   fridgePlanInputs() {
-    const food = this.data.fridgeItems.filter(item => item.status !== 'review' && fridgeCategory(item) !== '生活用品')
+    const food = this.fridgePlanItems()
     return {
       fridgeNames: food.map(item => item.name),
       priorityFridgeNames: food.filter(item => item.status === 'priority').map(item => item.name)

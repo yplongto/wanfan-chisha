@@ -683,7 +683,7 @@ test('default, legacy and intentionally same-name menus have one stable switcher
   assert.equal(catalog.mainRoom.code, main.code)
   assert.deepEqual(catalog.extraRooms, [legacy, extra, joined, oldShared])
   const template = name => readFileSync(join(__dirname, '../miniprogram/pages/index', name + '.wxml'), 'utf8')
-  assert.equal(page.data.buildLabel, 'v2.9.0')
+  assert.equal(page.data.buildLabel, 'v3.0.0-agent')
   assert.match(template('index'), /wx:for="{{extraRooms}}"/)
   assert.doesNotMatch(template('index'), /wx:for="{{savedRooms}}"/)
   assert.match(template('index'), /mainRoom.memberCount > 1/)

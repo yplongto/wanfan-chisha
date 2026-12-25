@@ -10,7 +10,9 @@
 .brand { flex: 1; min-width: 0; text-align: center; font-size: 38.5rpx; line-height: 1.2; color: var(--ink); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 
 .page-content { max-width: 900rpx; margin: 0 auto; padding: 0 0 220rpx; padding-bottom: calc(220rpx + env(safe-area-inset-bottom)); background: var(--page-bg); }
-.top-settings-row { display: flex; justify-content: flex-end; padding: 8rpx 42rpx 4rpx; }
+.top-settings-row { display: flex; justify-content: flex-end; align-items: center; gap: 16rpx; padding: 8rpx 42rpx 4rpx; }
+.home-agent-link { margin: 0; padding: 8rpx 22rpx; line-height: 1.3; font-size: 24rpx; font-weight: 600; color: #B45B22; background: #FFF6EA; border: 1rpx solid rgba(241, 124, 56, 0.35); border-radius: 999rpx; }
+.home-agent-link::after { border: none; }
 .home-settings-link { display: inline-flex; align-items: center; justify-content: flex-end; min-height: 48rpx; padding: 2rpx 0; color: var(--ink); font-size: 38.5rpx; line-height: 1.1; }
 
 /* 7日日历条（Figma 799:2954 / 799:3019） */
@@ -603,6 +605,7 @@
   height: 100%;
   filter: drop-shadow(0 12rpx 22rpx rgba(75, 42, 18, .20)) drop-shadow(0 3rpx 6rpx rgba(75, 42, 18, .12));
 }
+.capture-photo-preview-baked, .capture-photo-preview-raw { filter: none; }
 .capture-photo-bar { margin: 12rpx 0 20rpx; flex-wrap: wrap; }
 .capture-photo-metrics { display: block; text-align: center; font-size: 22rpx; color: #736358; margin: 8rpx 0; }
 .capture-photo-info { display: block; text-align: center; color: #795e4d; font-size: 24rpx; margin: 12rpx 0; }

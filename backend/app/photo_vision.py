@@ -10,8 +10,10 @@ import os
 import re
 import sys
 import threading
+import time
 import zlib
 from collections.abc import Callable, Iterable
+from concurrent.futures import ThreadPoolExecutor
 from functools import lru_cache
 from io import BytesIO
 from pathlib import Path
@@ -22,7 +24,7 @@ import httpx
 import numpy as np
 from PIL import Image, ImageDraw, ImageFilter, ImageOps
 
-from app import cutout_polish, dish_fast, dish_vision, fast_grocery, plate_matte, recipe_subject
+from app import cutout_polish, dish_fast, dish_vision, fast_grocery, openai_agent, plate_matte, recipe_subject
 from app.collector import _parse_ingredient
 from app.fast_matte import fast_matte
 from app.photo_matte import closeup_mask, refine_mask, restore_package
@@ -33,6 +35,8 @@ from app.store import infer_fridge_defaults
 _LOG = logging.getLogger(__name__)
 # Serialize the whole local pipeline so waiting requests do not retain decoded images.
 _MODEL_LOCK = threading.RLock()
+_OPENAI_VISION_POOL = ThreadPoolExecutor(max_workers=2, thread_name_prefix="openai-vision")
+_OPENAI_VISION_ADMISSION = threading.BoundedSemaphore(2)
 _U2NET_SESSION = None
 _U2NET_PATH: Path | None = None
 _MOBILECLIP_SESSION = None
@@ -42,6 +46,7 @@ _MALLOC_TRIM = getattr(ctypes.CDLL(None), "malloc_trim", None) if sys.platform =
 _EMBEDDINGS_PATH = Path(__file__).resolve().parent / "data" / "ingredient_embeddings.npz"
 _MAX_IMAGE_PIXELS = 4_000_000
 _MAX_CUTOUT_PNG_BYTES = 220 * 1024
+_MAX_HD_STICKER_PNG_BYTES = 360 * 1024
 _LUT_6BIT = [round(round(z * 63 / 255) * 255 / 63) for z in range(256)] * 3 + list(range(256))
 _MODES = {"fridge": 6, "recipe": 5}
 _VISUAL_PRIOR_PENALTY = {
@@ -367,6 +372,9 @@ def _run_model(path: Path, inputs: Iterable[np.ndarray], *,
                 _MALLOC_TRIM(ctypes.c_size_t(0))
 
 
+_REAL_RUN_MODEL = _run_model
+
+
 def _read_image(image_bytes: bytes) -> Image.Image:
     # Avoid decoding full-resolution images while an ONNX session is allocating inference buffers.
     with _MODEL_LOCK:
@@ -427,6 +435,16 @@ def _border_mask(rgb: Image.Image) -> Image.Image:
 
 def _usable_mask(alpha: Image.Image) -> bool:
     return 0.03 <= np.mean(np.asarray(alpha) > 128) <= 0.97
+
+
+def _usable_cropped_mask(mask: Image.Image | np.ndarray) -> bool:
+    """Tight crops can be entirely foreground, including rectangular packages."""
+    pixels = np.asarray(mask)
+    return bool(
+        pixels.ndim == 2 and min(pixels.shape) >= 2 and pixels.dtype.kind in "uif"
+        and np.isfinite(pixels).all() and pixels.min() >= 0 and pixels.max() <= 255
+        and np.count_nonzero(pixels >= 96) >= 16
+    )
 
 
 def _cutout_canvas(image: Image.Image, size: int, *, sticker: bool = False) -> Image.Image:
@@ -540,7 +558,7 @@ def _cutout_png(image: Image.Image, *, allow_fast: bool = False, familiar: bool 
         alpha = None
         if allow_fast and (fast_pred is not None or isolated_alpha is not None):
             try:
-                if isolated_alpha is not None and not plated:
+                if isolated_alpha is not None:
                     return _encode_fast_cutout(rgb, Image.fromarray(isolated_alpha), isolated=True)
                 mask = (dish_fast.mask_from_prediction(rgb, fast_pred) if plated
                         else dish_fast.ingredient_mask_from_prediction(rgb, fast_pred))
@@ -1048,6 +1066,29 @@ def _prefer_pet(result: dict, embedding: np.ndarray) -> None:
         _LOG.warning("Pet recognition unavailable (%s)", type(error).__name__)
 
 
+def _clear_fridge_view(output: np.ndarray, *, extended: bool) -> bool:
+    """Stop after view 1 in single-subject fridge mode when pantry score is already unambiguous."""
+    try:
+        vec = output[:, :512] if extended else output
+        if vec.ndim != 2 or vec.shape[0] != 1:
+            return False
+        _, _, emb = _ingredient_embeddings()
+        if vec.shape[1] != emb.shape[1]:
+            return False
+        norm = float(np.linalg.norm(vec))
+        if not np.isfinite(norm) or norm <= 1e-6:
+            return False
+        unit_vec = (vec / norm).astype(np.float32)
+        scores = _pantry_scores(unit_vec)[0]
+        if len(scores) < 2:
+            return False
+        top2 = np.partition(scores, -2)[-2:]
+        s1, s2 = float(top2[1]), float(top2[0])
+        return bool((s1 >= 0.285 and s1 - s2 >= 0.025) or s1 >= 0.33)
+    except Exception:
+        return False
+
+
 def _visual_features(rgb: Image.Image, path: Path, *, single_subject: bool, recipe: bool = False,
                      preview: bool = False) -> np.ndarray:
     def encode(source: Path, *, extended: bool = False) -> np.ndarray:
@@ -1055,6 +1096,8 @@ def _visual_features(rgb: Image.Image, path: Path, *, single_subject: bool, reci
         if recipe:
             enough = (lambda x: recipe_subject.clear_dish(x, preview=True)) if preview else recipe_subject.clear_dish
             outputs = _run_model(source, inputs, enough=enough)
+        elif single_subject and _run_model is _REAL_RUN_MODEL:
+            outputs = _run_model(source, inputs, enough=lambda x: _clear_fridge_view(x, extended=extended))
         else:
             outputs = _run_model(source, inputs)
         features = np.concatenate(outputs, axis=0)
@@ -1475,7 +1518,7 @@ def _pepper_stir_fry(rgb, views, subject):
 
 
 def _recipe_analysis(image: Image.Image, text: str, *, preview: bool = False,
-                     fast_out: list | None = None) -> dict:
+                     fast_out: list | None = None, fast_pred=None) -> dict:
     """Only use local models here. This path also runs during a cover upload."""
     typed = _text_ingredients(text, mode="recipe") if text else []
     rgb = _subject_rgb(image)
@@ -1485,20 +1528,20 @@ def _recipe_analysis(image: Image.Image, text: str, *, preview: bool = False,
     path = _mobileclip_model()
     views = None
     block_guesses = False
-    fast_pred = None
     # Fast end-to-end RepViT-M0.9 path (~11ms Mac / ~25ms Linux): handles confident
     # in-distribution dishes immediately without loading 45MB MobileCLIP2-S0,
     # and passes logits + semantic mask forward when MobileCLIP2 ensemble or cutout runs.
     has_detail = not match and min(rgb.size) >= 64 and _has_detail(rgb)
     if has_detail and (path is None or path.is_file()):
         try:
-            if _MALLOC_TRIM is not None:
-                evicted = _release_package_reader()
-                evicted = _release_u2net_session() or evicted
-                if evicted:
-                    gc.collect(0)
-                    _MALLOC_TRIM(ctypes.c_size_t(0))
-            fast_pred = dish_fast.predict(rgb)
+            if fast_pred is None:
+                if _MALLOC_TRIM is not None:
+                    evicted = _release_package_reader()
+                    evicted = _release_u2net_session() or evicted
+                    if evicted:
+                        gc.collect(0)
+                        _MALLOC_TRIM(ctypes.c_size_t(0))
+                fast_pred = dish_fast.predict(rgb)
             if fast_out is not None and fast_pred is not None:
                 fast_out.append(fast_pred)
             fast_subject = recipe_subject.evaluate_fast(fast_pred) if fast_pred is not None else None
@@ -1569,6 +1612,23 @@ def preview_recipe(image_bytes: bytes) -> dict:
         return _dish_suggestion(image, "") or _recipe_analysis(image, "", preview=True)
 
 
+_PACKAGED_UNITS = frozenset({"瓶", "盒", "袋", "包", "罐", "桶", "听", "支", "管", "抽", "杯"})
+_PACKAGED_ITEM_RE = re.compile(
+    r"奶|乳|汁|茶|酒|酱|醋|饮|水|可乐|雪碧|苏打|咖啡|喷雾|消毒|洗洁|洗衣|洗发|沐浴|洗手|牙膏|纸巾|湿巾|"
+    r"吐司|面包|豆腐|零食|饼干|薯片|罐头|芝士|黄油|奶油|鸡精|盐|糖|淀粉|调料|火锅底料|面条|挂面|速冻|汤圆|饺子"
+)
+
+
+def _is_packaged_fridge_item(name: str, unit: str = "") -> bool:
+    if name in _CONTAINER_UNITS:
+        return False
+    if unit in _PACKAGED_UNITS:
+        return True
+    if infer_fridge_defaults(name)[1] in _PACKAGED_UNITS:
+        return True
+    return bool(_PACKAGED_ITEM_RE.search(name))
+
+
 def _fast_fridge_analysis(fast_pred, text: str) -> dict | None:
     """Fast-path produce/pantry recognition using CloudFoodNet's 512-d CLIP embedding (~0.2ms).
 
@@ -1582,7 +1642,7 @@ def _fast_fridge_analysis(fast_pred, text: str) -> dict | None:
         names, units, _ = _ingredient_embeddings()
         if (gmatch := _grocery_match(vec, min_score=0.78, min_margin=0.06)) is not None:
             typed = _text_ingredients(text, mode="fridge") if text else []
-            return {"ingredients": _merge_ingredients([*typed, gmatch], mode="fridge"), "engine": "mobileclip"}
+            return {"ingredients": _merge_ingredients([*typed, gmatch], mode="fridge"), "engine": "fastnet"}
         scores = _pantry_scores(vec)[0]
         order = np.argsort(-scores, kind="stable")
         if len(order) < 2:
@@ -1604,48 +1664,371 @@ def _fast_fridge_analysis(fast_pred, text: str) -> dict | None:
         ]
         if s2 >= 0.22 and gap <= 0.032:
             predicted.append({"name": names[second], "amount": None, "unit": units[second], "confidence": round(s2, 3)})
-        return {"ingredients": _merge_ingredients([*typed, *predicted], mode="fridge"), "engine": "mobileclip"}
+        return {"ingredients": _merge_ingredients([*typed, *predicted], mode="fridge"), "engine": "fastnet"}
     except Exception as error:
         _LOG.debug("Fast fridge recognition unavailable (%s)", type(error).__name__)
         return None
 
 
-def cutout_and_analyze_photo(image_bytes: bytes, *, mode: str, text: str = "") -> tuple[bytes, bool, dict]:
+def _merge_openai_vision_result(raw: dict, *, mode: str, text: str) -> dict:
+    typed = _text_ingredients(text, mode=mode) if text else []
+    merged = _merge_ingredients([*(raw.get("ingredients") or []), *typed], mode=mode)
+    result: dict = {"engine": "openai_vision", "ingredients": merged}
+    if "subject" in raw and isinstance(raw["subject"], dict):
+        result["subject"] = raw["subject"]
+    elif raw.get("tip") and len(merged) == 1:
+        # Surface warm Nosh-style AI tip on single-subject fridge cards without duplicating items
+        result["tip"] = raw["tip"]
+    return result
+
+
+def _adaptive_sticker_start_side(subject: Image.Image, default_side: int = 640) -> int:
+    """Pick an initial sticker side that fits <=360 KiB in a single render+encode pass on dense textures."""
+    thumb = subject.resize((96, 96), Image.Resampling.BILINEAR)
+    arr = np.asarray(thumb, dtype=np.int16)
+    alpha = arr[..., 3] > 32
+    fill = float(alpha.mean())
+    if fill < 0.82 or min(subject.size) < .70 * max(subject.size):
+        return default_side
+    rgb = arr[..., :3]
+    dx = np.abs(np.diff(rgb, axis=1)).mean(axis=2)
+    dy = np.abs(np.diff(rgb, axis=0)).mean(axis=2)
+    edge_energy = float(dx[alpha[:, 1:]].mean() if alpha[:, 1:].any() else 0.0) + float(dy[alpha[1:, :]].mean() if alpha[1:, :].any() else 0.0)
+    # Dense high-frequency textures (busy dishes / printed bags with large fill) blow past 360 KiB at 640px
+    # and force a second full polish+PNG pass (~114ms). Starting at 512px encodes cleanly in one pass (~53ms).
+    if edge_energy > 36.0:
+        return min(default_side, 512)
+    return default_side
+
+
+def _encode_nosh_pro_sticker(subject: Image.Image, *, start_side: int = 640) -> tuple[bytes, bool]:
+    """Render an HD Nosh Pro sticker (pure-white die-cut rim + 3D warm shadow) within 360 KiB."""
+    side = _adaptive_sticker_start_side(subject, start_side)
+    while True:
+        subject_side = round(side * 0.78)
+        scale = subject_side / max(subject.size)
+        width, height = (max(1, round(length * scale)) for length in subject.size)
+        canvas = Image.new("RGBA", (side, side))
+        canvas.paste(subject.resize((width, height), Image.Resampling.LANCZOS), ((side - width) // 2, (side - height) // 2))
+        try:
+            canvas = cutout_polish.add_nosh_pro_sticker(canvas, border_ratio=0.030, shadow=True)
+        except ImportError:
+            pass
+        png = _png_bytes(canvas, compress_level=4)
+        if len(png) <= _MAX_HD_STICKER_PNG_BYTES:
+            return png, True
+        if side <= 256:
+            return png, True
+        side = max(256, round(side * 0.92 * math.sqrt(_MAX_HD_STICKER_PNG_BYTES / len(png))))
+
+
+def _raw_fpn_alpha(rgb: Image.Image, pred: dish_fast.FastPrediction | None, mode: str) -> np.ndarray | None:
+    """No center prior or fitted plate ellipse before the semantic box arrives."""
+    if pred is None or not dish_fast._valid_mask(pred.alpha):
+        return None
+    mask = pred.alpha
+    if mask.max() < .65 or np.mean(mask > .45) > .97 or np.mean(mask * (1 - mask)) > .115:
+        return None
+    guided = cutout_polish.rgb_guided_alpha(rgb, mask)
+    if np.count_nonzero(guided >= 96) < 16 or np.mean(guided > 128) > .97:
+        return None
+    return guided
+
+
+def _full_context_raw_alpha(
+    rgb: Image.Image, mode: str,
+) -> tuple[np.ndarray | None, dish_fast.FastPrediction | None]:
+    """Keep every plausible foreground component until we know the user's subject."""
+    fast_pred = None
+    if min(rgb.size) >= 64 and _has_detail(rgb):
+        try:
+            if _MALLOC_TRIM is not None:
+                evicted = _release_package_reader()
+                evicted = _release_u2net_session() or evicted
+                if evicted:
+                    gc.collect(0)
+                    _MALLOC_TRIM(ctypes.c_size_t(0))
+            fast_pred = dish_fast.predict(rgb)
+            raw = _raw_fpn_alpha(rgb, fast_pred, mode)
+            if raw is not None:
+                return raw, fast_pred
+        except Exception as error:
+            _LOG.warning("Full-context FPN matte unavailable (%s)", type(error).__name__)
+
+    u2_path = _find_model("u2netp.onnx")
+    alpha_img: Image.Image | None = None
+    if u2_path is not None:
+        try:
+            if mode == "recipe":
+                alpha_img = _recipe_mask(rgb, u2_path)
+            if alpha_img is None:
+                alpha_img = _model_mask(rgb, u2_path)
+        except Exception as error:
+            _LOG.warning("Full-context U2NetP unavailable (%s)", type(error).__name__)
+    if alpha_img is None or not _usable_mask(alpha_img):
+        alpha_img = _border_mask(rgb)
+        if not _usable_mask(alpha_img):
+            return None, fast_pred
+    refined = refine_mask(rgb, restore_package(rgb, alpha_img))
+    if _usable_mask(refined):
+        alpha_img = refined
+    rgb_np = np.asarray(rgb, dtype=np.uint8)
+    alpha_np = np.asarray(alpha_img, dtype=np.uint8)
+    if min(rgb.size) >= 96 and float(rgb_np.std()) >= 12.0:
+        guided = cutout_polish.rgb_guided_alpha(rgb_np, alpha_np, max_work=448, low_cut=0.26, high_cut=0.70)
+        if _usable_mask(Image.fromarray(guided, mode="L")):
+            alpha_np = guided
+    return alpha_np, fast_pred
+
+
+def _pixel_box(rgb: Image.Image, box: list[int]) -> tuple[int, int, int, int]:
+    return tuple(round(v * side / 1000) for v, side in zip(box, rgb.size * 2))
+
+
+def _apply_subject_box_guidance(
+    raw_alpha: np.ndarray | None, rgb: Image.Image, subject_box: list[int], mode: str,
+) -> np.ndarray | None:
+    """Score real foreground pixels, then detach clutter even within a single component."""
+    import cv2
+
+    w, h = rgb.size
+    x0, y0, x1, y1 = _pixel_box(rgb, subject_box)
+    bw, bh = x1 - x0, y1 - y0
+    if min(bw, bh) < 2:
+        return None
+    inside = np.s_[y0:y1, x0:x1]
+
+    def evidence(alpha):
+        if alpha is None:
+            return 0., 1.
+        core = alpha >= 96
+        hits = np.count_nonzero(core[inside])
+        return hits / (bw * bh), 1 - hits / max(1, np.count_nonzero(core))
+
+    coverage, spill = evidence(raw_alpha)
+    if coverage < .22:
+        # Retry only the FPN. Never recursively run the whole matte stack.
+        px, py = round(.45 * bw), round(.45 * bh)
+        left, top = max(0, x0 - px), max(0, y0 - py)
+        right, bottom = min(w, x1 + px), min(h, y1 + py)
+        if (left, top, right, bottom) != (0, 0, w, h):
+            try:
+                crop = rgb.crop((left, top, right, bottom))
+                model_input = crop
+                if min(crop.size) < 48:
+                    model_input = crop.resize((224, 224), Image.Resampling.BILINEAR)
+                if _MALLOC_TRIM is not None and _release_u2net_session():
+                    _MALLOC_TRIM(ctypes.c_size_t(0))
+                local = _raw_fpn_alpha(crop, dish_fast.predict(model_input), mode)
+                if local is not None:
+                    candidate = np.zeros((h, w), np.uint8)
+                    candidate[top:bottom, left:right] = local
+                    local_coverage, local_spill = evidence(candidate)
+                    if local_coverage * (1 - local_spill) > coverage * (1 - spill):
+                        raw_alpha, coverage, spill = candidate, local_coverage, local_spill
+            except Exception as error:
+                _LOG.warning("Local subject FPN unavailable (%s)", type(error).__name__)
+
+    if raw_alpha is None or coverage * bw * bh < 16:
+        return None
+    gated = raw_alpha.copy()
+    if spill > 0 or np.count_nonzero(raw_alpha) > np.count_nonzero(raw_alpha[inside]):
+        px, py = round(.12 * bw), round(.12 * bh)
+        outside = np.ones((h, w), np.uint8)
+        outside[max(0, y0 - py):y1 + py, max(0, x0 - px):x1 + px] = 0
+        distance = cv2.distanceTransform(outside, cv2.DIST_L2, 5)
+        falloff = max(2., min(bw, bh) * .12)
+        envelope = cutout_polish._smoothstep(1 - distance / falloff)
+        gated = np.rint(gated * envelope).astype(np.uint8)
+
+    # Select by overlap with the requested subject, never by image center.
+    n, labels, stats, _ = cv2.connectedComponentsWithStats((gated >= 96).astype(np.uint8), connectivity=8)
+    hits = np.bincount(labels[inside].ravel(), minlength=n)
+    keep = (hits >= 4) & (hits >= .15 * stats[:, cv2.CC_STAT_AREA])
+    keep[0] = False
+    if not keep.any():
+        return None
+    if not keep[1:].all():
+        support = cv2.dilate(keep[labels].astype(np.uint8), np.ones((7, 7), np.uint8))
+        gated[(support == 0) | ((labels > 0) & ~keep[labels])] = 0
+    cutout_polish.fill_enclosed_holes(gated)
+    return gated
+
+
+def _box_guided_hd_cutout(
+    image_bytes: bytes,
+    subject_box: list[int] | None,
+    *,
+    mode: str,
+    precomputed: tuple[Image.Image, np.ndarray | None] | None = None,
+) -> tuple[bytes, bool]:
+    """Render the requested subject in original coordinates, including distant subjects."""
     with _MODEL_LOCK:
-        image = _read_image(image_bytes)
-        text = text[:2000].strip()
+        if precomputed is not None:
+            rgb, raw = precomputed
+        else:
+            image = _read_image(image_bytes)
+            if image.mode == "RGBA" and image.getchannel("A").getextrema() != (255, 255):
+                png, cutout, _ = _cutout_png(image, allow_fast=True, plated=(mode == "recipe"))
+                return png, cutout
+            rgb = _on_white(image)
+            raw, _ = _full_context_raw_alpha(rgb, mode)
+
+        box = openai_agent._clean_subject_box(subject_box)
+        if box:
+            alpha = _apply_subject_box_guidance(raw, rgb, box, mode)
+        elif raw is not None:
+            alpha, _ = cutout_polish.isolate_primary_subject(raw)
+        else:
+            alpha = None
+        # A tiny object can cover far less than 3% of the *full* image.
+        if alpha is not None and (box or _usable_mask(Image.fromarray(alpha))):
+            polished, mask, bbox = cutout_polish.polish_cutout(
+                rgb, Image.fromarray(alpha), isolate=False, enhance=True, crop_output=True, target_max_side=600,
+            )
+            if bbox is not None and _usable_cropped_mask(mask):
+                polished.putalpha(mask)
+                return _encode_nosh_pro_sticker(polished, start_side=640)
+
+        # If both predictions missed, keep any last-resort segmentation
+        # inside the semantic crop. Never restore an unrelated central object.
+        if box:
+            region = _pixel_box(rgb, box)
+            if region[2] > region[0] and region[3] > region[1]:
+                rgb = rgb.crop(region)
+        png, cutout, _ = _cutout_png(rgb, allow_fast=True, plated=(mode == "recipe"))
+        return png, cutout
+
+
+def cutout_and_analyze_photo(
+    image_bytes: bytes,
+    *,
+    mode: str,
+    text: str = "",
+    db_path: str | None = None,
+    openid: str = "",
+) -> tuple[bytes, bool, dict]:
+    text = text[:2000].strip()
+    decoded_image: Image.Image | None = None
+    precomputed: tuple[Image.Image, np.ndarray | None, Any] | None = None
+    can_use_openai = (
+        mode in _MODES
+        and openai_agent.is_vision_enabled()
+        and (bool(db_path) or openai_agent._TEST_SYNC_TRANSPORT is not None)
+    )
+    if can_use_openai and _OPENAI_VISION_ADMISSION.acquire(blocking=False):
+        admitted = True
+        try:
+            # Validate format & 4 MP pixel limit BEFORE dispatching a paid OpenAI request!
+            with _MODEL_LOCK:
+                decoded_image = _read_image(image_bytes)
+                supplied_alpha = decoded_image.mode == "RGBA" and decoded_image.getchannel("A").getextrema() != (255, 255)
+                orig_rgb = None if supplied_alpha else _on_white(decoded_image).copy()
+            vision_deadline = time.monotonic() + 10.5
+
+            def _run_openai_vision() -> dict | None:
+                try:
+                    return openai_agent.analyze_photo_vision(
+                        image_bytes,
+                        mode=mode,  # type: ignore[arg-type]
+                        text=text,
+                        db_path=db_path,
+                        openid=openid,
+                        timeout_s=10.5,
+                        deadline=vision_deadline,
+                    )
+                finally:
+                    _OPENAI_VISION_ADMISSION.release()
+
+            # Ownership of admission token transfers to the worker task once submitted.
+            future = _OPENAI_VISION_POOL.submit(_run_openai_vision)
+            admitted = False
+            if orig_rgb is not None:
+                with _MODEL_LOCK:
+                    raw_alpha, pre_fast = _full_context_raw_alpha(orig_rgb, mode)
+                    precomputed = (orig_rgb, raw_alpha, pre_fast)
+            wait_s = max(0.25, vision_deadline - time.monotonic() + 0.5)
+            try:
+                ai_result = future.result(timeout=wait_s)
+            except Exception as error:
+                if future.cancel():
+                    _OPENAI_VISION_ADMISSION.release()
+                _LOG.warning("OpenAI vision failed, falling back to local pipeline (%s)", type(error).__name__)
+                ai_result = None
+            if ai_result is not None:
+                subject_box = ai_result.get("subject_box")
+                png, cutout = _box_guided_hd_cutout(
+                    image_bytes,
+                    subject_box,
+                    mode=mode,
+                    precomputed=None if (supplied_alpha or precomputed is None) else (precomputed[0], precomputed[1]),
+                )
+                return png, cutout, _merge_openai_vision_result(ai_result, mode=mode, text=text)
+        finally:
+            if admitted:
+                _OPENAI_VISION_ADMISSION.release()
+
+    with _MODEL_LOCK:
+        image = decoded_image if decoded_image is not None else _read_image(image_bytes)
         if mode == "recipe":
             # _cutout_png can mutate the RGB image. Rank the original first.
             fast_holder: list = []
+            pre_fast_pred = precomputed[2] if precomputed is not None else None
             try:
-                analysis = _dish_suggestion(image, text) or _recipe_analysis(image, text, fast_out=fast_holder)
+                analysis = _dish_suggestion(image, text) or _recipe_analysis(
+                    image, text, fast_out=fast_holder, fast_pred=pre_fast_pred,
+                )
             except Exception as error:
                 _LOG.warning("Recipe analysis failed (%s)", type(error).__name__)
                 analysis = {}
             subject = analysis.get("subject") or {}
             plated = subject.get("kind") == "食物" and subject.get("source") in ("dish", "semantic")
+            fallback_alpha = None
+            if precomputed is not None and precomputed[1] is not None:
+                fallback_alpha, _ = cutout_polish.isolate_primary_subject(precomputed[1])
             png, cutout, _ = _cutout_png(image, allow_fast=True, familiar=analysis.get("engine") == "grocery",
-                                          plated=plated, fast_pred=fast_holder[0] if fast_holder else None)
+                                          plated=plated, fast_pred=fast_holder[0] if fast_holder else pre_fast_pred,
+                                          isolated_alpha=fallback_alpha)
             return png, cutout, analysis
         match = _fast_subject(image)
-        orig_rgb = _on_white(image).copy() if not match else None
-        fast_pred = None
+        orig_rgb = precomputed[0] if (precomputed is not None and not match) else (_on_white(image).copy() if not match else None)
+        fast_pred = precomputed[2] if (precomputed is not None and not match) else None
+        raw_alpha = precomputed[1] if (precomputed is not None and not match) else None
         isolated_alpha = pbox = ocr_crop = None
         supplied_alpha = image.mode == "RGBA" and image.getchannel("A").getextrema() != (255, 255)
         if orig_rgb is not None and not supplied_alpha and min(orig_rgb.size) >= 64 and _has_detail(orig_rgb):
             try:
-                if _MALLOC_TRIM is not None and _release_package_reader():
-                    gc.collect(0)
-                    _MALLOC_TRIM(ctypes.c_size_t(0))
-                fast_pred = dish_fast.predict(orig_rgb)
-                isolated_alpha, pbox = dish_fast.primary_mask_and_box(orig_rgb, fast_pred)
+                if fast_pred is None:
+                    if _MALLOC_TRIM is not None and _release_package_reader():
+                        gc.collect(0)
+                        _MALLOC_TRIM(ctypes.c_size_t(0))
+                    fast_pred = dish_fast.predict(orig_rgb)
+                if raw_alpha is None:
+                    isolated_alpha, pbox = dish_fast.primary_mask_and_box(orig_rgb, fast_pred)
+                else:
+                    isolated_alpha, pbox = cutout_polish.isolate_primary_subject(raw_alpha)
                 if isolated_alpha is not None:
                     ocr_crop = cutout_polish.masked_ocr_crop(orig_rgb, isolated_alpha, pbox)
             except Exception as error:
                 _LOG.warning("Fast fridge backbone unavailable (%s)", type(error).__name__)
+        # Short-circuit expensive RapidOCR + MobileCLIP2 on unambiguous unpacked produce/vessels
+        # that pass the lightweight label check, preserving full OCR for packaged items & text labels.
+        fast_analysis = None
+        skip_ocr = False
+        if not match and fast_pred is not None:
+            fast_analysis = _fast_fridge_analysis(fast_pred, text)
+            if fast_analysis is not None:
+                fast_items = fast_analysis.get("ingredients") or []
+                unpacked = bool(fast_items) and all(
+                    not _is_packaged_fridge_item(it["name"], it.get("unit", "")) for it in fast_items
+                )
+                if unpacked and not _may_have_label(ocr_crop or orig_rgb or _on_white(image)):
+                    skip_ocr = True
         # Run OCR on the isolated primary subject when available so background clutter
         # (laptops, neighboring packages) cannot hijack the main item.
-        if match and not match.check_label:
+        if skip_ocr:
+            recognized = []
+        elif match and not match.check_label:
             same_sticker = image.mode == "RGBA" and match.similarity >= .98
             recognized = [] if (same_sticker or not _may_have_label(_on_white(image))) else _recognize_package(image)
         else:
@@ -1677,7 +2060,7 @@ def cutout_and_analyze_photo(image_bytes: bytes, *, mode: str, text: str = "") -
         try:
             if match and not recognized:
                 analysis = _matched_analysis(match, text)
-            elif not recognized and (fast_analysis := _fast_fridge_analysis(fast_pred, text)) is not None:
+            elif not recognized and fast_analysis is not None:
                 analysis = fast_analysis
             else:
                 # Only the visual fallback needs a blurred background. OCR hits
@@ -1695,7 +2078,16 @@ def cutout_and_analyze_photo(image_bytes: bytes, *, mode: str, text: str = "") -
         return png, cutout, analysis
 
 
-def analyze_food_photo(image_bytes: bytes, *, mode: str = "fridge", text: str = "", allow_external: bool = True) -> dict:
+def analyze_food_photo(
+    image_bytes: bytes,
+    *,
+    mode: str = "fridge",
+    text: str = "",
+    allow_external: bool = True,
+    allow_openai: bool = False,
+    db_path: str | None = None,
+    openid: str = "",
+) -> dict:
     if mode not in _MODES:
         raise ValueError("识图模式必须为 fridge 或 recipe。")
     text = text[:2000].strip()
@@ -1709,6 +2101,27 @@ def analyze_food_photo(image_bytes: bytes, *, mode: str = "fridge", text: str = 
         inner_transparent = inner.histogram()[0] / max(1, inner.width * inner.height)
         single_subject = total_transparent >= 0.28 or inner_transparent >= 0.08
     rgb = _on_white(image)
+    if (
+        allow_openai
+        and openai_agent.is_vision_enabled()
+        and (bool(db_path) or openai_agent._TEST_SYNC_TRANSPORT is not None)
+        and _OPENAI_VISION_ADMISSION.acquire(blocking=False)
+    ):
+        try:
+            ai_result = openai_agent.analyze_photo_vision(
+                image_bytes,
+                mode=mode,  # type: ignore[arg-type]
+                text=text,
+                db_path=db_path,
+                openid=openid,
+                timeout_s=9.0,
+            )
+            if ai_result is not None:
+                return _merge_openai_vision_result(ai_result, mode=mode, text=text)
+        except Exception as error:
+            _LOG.warning("OpenAI photo analysis failed, falling back to local pipeline (%s)", type(error).__name__)
+        finally:
+            _OPENAI_VISION_ADMISSION.release()
     if mode == "recipe":
         with _MODEL_LOCK:
             if suggestion := _dish_suggestion(image, text):

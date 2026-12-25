@@ -173,7 +173,9 @@ function send(target, { path, method = 'GET', query, data, timeout = 15000 }) {
 }
 
 function request(options = {}) {
-  return send(getTransportTarget(typeof options.path === 'string' && options.path.startsWith(API + '/collab/')), options)
+  const pinned = typeof options.path === 'string' &&
+    (options.path.startsWith(API + '/collab/') || options.path.startsWith(API + '/agent/'))
+  return send(getTransportTarget(pinned), options)
 }
 
 function readCount(value) {
@@ -263,5 +265,12 @@ module.exports = {
   previewRecipe: data => photoRequest(post('/collab/analyze-photo/recipe-preview', data, 9000), 9000),
   analyzeCollabPhoto: payload => post('/collab/analyze-photo', payload, 20000),
   uploadCollabMedia: (data, ms = 20000) => photoRequest(post('/collab/media', data, ms), ms),
-  getCollabMedia: mediaId => get(`/collab/media/${encodeURIComponent(mediaId)}`)
+  getCollabMedia: mediaId => get(`/collab/media/${encodeURIComponent(mediaId)}`),
+  agentStatus: () => get('/agent/status'),
+  agentPlan: payload => post('/agent/plan', payload, 25000),
+  agentParseFridge: payload => post('/agent/parse-fridge', payload, 20000),
+  agentImportRecipe: payload => post('/agent/import-recipe', payload, 25000),
+  agentScanFridgeBatch: payload => post('/agent/scan-fridge-batch', payload, 25000),
+  agentChat: payload => post('/agent/chat', payload, 25000),
+  agentApplyAction: payload => post('/agent/apply-action', payload, 15000)
 }

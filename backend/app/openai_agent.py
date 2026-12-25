@@ -1,0 +1,2401 @@
+"""OpenAI official API gateway, budget guard, cache, and structured multimodal tasks.
+
+Scoped exclusively to the `sueyp_agent` branch:
+- Talks ONLY to the user-configured OpenAI endpoint (`OPENAI_BASE_URL`, default
+  `https://api.openai.com/v1`, or a developer-owned HTTPS relay forwarding to OpenAI).
+- Reads credentials strictly from environment variables (`OPENAI_API_KEY`, optional
+  `OPENAI_RELAY_TOKEN`); never logs, persists, or returns secrets or raw `openid`s.
+- Enforces a persistent SQLite monthly USD soft circuit breaker, per-user daily
+  call quota, SHA-256 response cache, bounded response size, and automatic fallback.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import base64
+import hashlib
+import ipaddress
+import json
+import logging
+import math
+import os
+import re
+import socket
+import sqlite3
+import threading
+import time
+import weakref
+from concurrent.futures import Future
+from contextlib import closing, contextmanager
+from copy import deepcopy
+from dataclasses import dataclass
+from datetime import date, datetime, timedelta, timezone
+from io import BytesIO
+from typing import Any, Iterator, Literal
+from urllib.parse import urlparse
+
+import httpx
+from PIL import Image, ImageOps
+
+from app.db_sync import schedule_sync
+
+_LOG = logging.getLogger(__name__)
+_CHINA_TZ = timezone(timedelta(hours=8))
+_MAX_RESPONSE_BYTES = 2 * 1024 * 1024
+_MAX_IMAGE_PIXELS = 4_000_000
+_STALE_RESERVATION_SECONDS = 180
+_DB_LOCK = threading.Lock()
+_HTTP_POOL_LOCK = threading.Lock()
+_SYNC_CLIENTS: dict[str | None, httpx.Client] = {}
+_ASYNC_CLIENTS: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, dict[str | None, httpx.AsyncClient]] = weakref.WeakKeyDictionary()
+_OPENAI_ASYNC_SEMS: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Semaphore] = weakref.WeakKeyDictionary()
+_OPENAI_SYNC_SEM = threading.BoundedSemaphore(4)
+_OPENAI_VISION_SEM = threading.BoundedSemaphore(2)
+_INFLIGHT_VISION_LOCK = threading.Lock()
+_INFLIGHT_VISION: dict[tuple[str | None, str], Future[dict[str, Any] | None]] = {}
+_IMAGE_PREPROCESS_SEM = threading.BoundedSemaphore(2)
+_INITIALIZED_DBS: set[tuple[str, int, int]] = set()
+_DEFAULT_CACHE_TTL_SECONDS = 24 * 3600
+_MAX_CACHE_ROWS = 250
+
+# Pricing in USD per 1,000,000 tokens (input, cached_input, output).
+_MODEL_PRICING_PER_1M: dict[str, tuple[float, float, float]] = {
+    "gpt-6-luna": (0.10, 0.01, 0.50),
+    "gpt-6.2-sol": (2.00, 0.10, 10.00),
+    "gpt-6-sol": (2.00, 0.10, 10.00),
+    "gpt-6.3-astra": (8.00, 0.40, 40.00),
+    "gpt-5.4-nano": (0.10, 0.01, 0.40),
+    "gpt-5.4-mini": (0.40, 0.04, 1.60),
+    "gpt-5.4": (2.00, 0.20, 10.00),
+    "gpt-4.1-nano": (0.10, 0.025, 0.40),
+    "gpt-4.1-mini": (0.40, 0.10, 1.60),
+    "gpt-4.1": (2.00, 0.50, 8.00),
+    "gpt-4o-mini": (0.15, 0.075, 0.60),
+    "gpt-4o": (2.50, 1.25, 10.00),
+}
+_DEFAULT_PRICING_PER_1M: tuple[float, float, float] = (2.00, 0.50, 8.00)
+
+_AVOID_SYNONYMS: dict[str, tuple[str, ...]] = {
+    "辣": ("辣", "辣椒", "小米辣", "小米椒", "干椒", "朝天椒", "泡椒", "剁椒", "麻辣", "香辣", "酸辣", "水煮", "藤椒", "青椒", "尖椒", "线椒"),
+    "海鲜": ("虾", "蟹", "鱼", "贝", "生蚝", "牡蛎", "扇贝", "蛤", "花甲", "鱿鱼", "章鱼", "墨鱼", "海参", "海鲜", "带鱼", "鲈鱼", "三文鱼", "海带", "紫菜"),
+    "内脏": ("猪肝", "鸡肝", "鸭肝", "鹅肝", "猪肚", "牛肚", "毛肚", "肥肠", "大肠", "猪腰", "腰花", "鸭肠", "鸡胗", "鸭胗", "鸭血", "猪血", "百叶", "内脏"),
+    "香菜": ("香菜", "芫荽"),
+    "葱": ("葱", "小葱", "大葱", "葱花", "香葱", "洋葱"),
+    "姜": ("姜", "生姜", "老姜", "嫩姜", "姜片", "姜丝", "姜末"),
+    "蒜": ("蒜", "大蒜", "蒜末", "蒜片", "蒜蓉", "蒜瓣", "蒜苗", "蒜薹"),
+    "花生": ("花生", "花生米", "花生碎", "花生酱", "花生油", "宫保"),
+    "坚果": ("坚果", "花生", "核桃", "腰果", "杏仁", "巴旦木", "松子", "开心果", "榛子", "芝麻"),
+    "牛奶": ("牛奶", "鲜牛奶", "纯牛奶", "淡奶油", "奶油", "黄油", "芝士", "奶酪", "炼乳", "酸奶"),
+    "鸡蛋": ("鸡蛋", "鸭蛋", "鹅蛋", "鹌鹑蛋", "皮蛋", "咸蛋", "松花蛋", "变蛋", "卤蛋", "茶叶蛋", "蛋液", "蛋黄", "蛋清", "鸡蛋白", "蛋白液", "滑蛋", "炒蛋", "蒸蛋", "煎蛋", "荷包蛋", "蛋饼", "蛋花"),
+    "香菇": ("香菇", "花菇", "冬菇"),
+    "蘑菇": ("蘑菇", "香菇", "口蘑", "金针菇", "平菇", "杏鲍菇", "白玉菇", "蟹味菇", "菌菇"),
+    "胡萝卜": ("胡萝卜", "红萝卜"),
+    "芹菜": ("芹菜", "西芹", "香芹"),
+    "羊肉": ("羊肉", "羊排", "羊腿", "羊腩", "羊蝎子"),
+    "牛肉": ("牛肉", "牛腩", "肥牛", "牛排", "牛腱", "牛里脊", "牛肋条", "牛筋"),
+    "猪肉": ("猪肉", "五花肉", "排骨", "里脊", "猪蹄", "腊肉", "培根", "火腿", "午餐肉", "猪脚", "腊肠", "肉末", "肉丝", "肉片"),
+    "鸡肉": ("鸡肉", "鸡腿", "鸡翅", "鸡胸", "鸡爪", "乌鸡", "仔鸡", "鸡胗"),
+    "鸭肉": ("鸭肉", "鸭腿", "鸭血", "老鸭", "烤鸭"),
+}
+_COMPOUND_AVOID_SPLITS: dict[str, tuple[str, ...]] = {
+    "葱姜蒜": ("葱", "姜", "蒜"),
+    "葱蒜": ("葱", "蒜"),
+    "葱姜": ("葱", "姜"),
+    "姜蒜": ("姜", "蒜"),
+    "鱼虾": ("鱼", "虾"),
+    "虾蟹": ("虾", "蟹"),
+    "牛羊": ("牛肉", "羊肉"),
+    "猪牛": ("猪肉", "牛肉"),
+}
+_ALL_VEG_FORBIDDEN: tuple[str, ...] = (
+    "猪肉", "五花肉", "排骨", "里脊", "猪蹄", "腊肉", "培根", "火腿", "午餐肉", "猪脚", "腊肠", "肉末", "肉丝", "肉片", "红烧肉", "回锅肉", "小炒肉", "糖醋排骨",
+    "牛肉", "牛腩", "肥牛", "牛排", "牛腱", "羊肉", "羊排", "羊腩", "猪油", "牛油", "肉汤", "骨汤", "骨头汤",
+    "鸡肉", "鸡腿", "鸡翅", "鸡胸", "鸡爪", "鸡汤", "老母鸡", "鸭肉", "鸭腿", "鸭血", "鸭汤", "鹅",
+    "鸡蛋", "鸭蛋", "鹅蛋", "鹌鹑蛋", "皮蛋", "咸蛋", "松花蛋", "变蛋", "卤蛋", "茶叶蛋", "虎皮蛋", "水煮蛋", "鸡蛋羹",
+    "蛋液", "蛋黄", "蛋清", "鸡蛋白", "蛋白液", "滑蛋", "炒蛋", "蒸蛋", "煎蛋", "荷包蛋", "蛋饼", "蛋花", "蛋炒",
+    "牛奶", "鲜奶", "鲜牛奶", "纯牛奶", "酸奶", "奶酪", "芝士", "黄油", "奶油", "淡奶油", "炼乳",
+    "虾", "蟹", "鱼", "贝", "生蚝", "扇贝", "蛤", "花甲", "鱿鱼", "海鲜", "内脏", "猪肝", "肥肠", "毛肚",
+)
+_PLANT_FALSE_POSITIVE_RE = re.compile(r"植物蛋白|大豆蛋白|蛋黄果|鸡蛋果")
+
+# Optional test hook transports (sync and async).
+_TEST_SYNC_TRANSPORT: httpx.BaseTransport | None = None
+_TEST_ASYNC_TRANSPORT: httpx.AsyncBaseTransport | None = None
+
+
+class OpenAIQuotaError(RuntimeError):
+    """Raised when the monthly budget or per-user daily call limit is reached."""
+
+    def __init__(self, code: Literal["budget_exhausted", "daily_limit_reached"], message: str):
+        super().__init__(message)
+        self.code = code
+
+
+class OpenAIConfigError(RuntimeError):
+    """Raised when OpenAI is disabled, unconfigured, or has an invalid base URL."""
+
+
+@dataclass(frozen=True)
+class OpenAIAgentConfig:
+    enabled: bool
+    vision_parallel: bool
+    api_key: str
+    base_url: str
+    relay_token: str
+    model_main: str
+    model_vision: str
+    model_fast: str
+    monthly_budget_usd: float
+    daily_user_limit: int
+    timeout_seconds: float
+
+    @property
+    def configured(self) -> bool:
+        return self.enabled and bool(self.api_key)
+
+    @property
+    def vision_enabled(self) -> bool:
+        return self.configured and self.vision_parallel
+
+    @property
+    def relay_mode(self) -> Literal["official", "custom_relay"]:
+        parsed = urlparse(self.base_url)
+        return "official" if (parsed.hostname or "").lower() == "api.openai.com" else "custom_relay"
+
+
+def _parse_bool(value: str | None, default: bool) -> bool:
+    if value is None or not value.strip():
+        return default
+    return value.strip().lower() not in {"0", "false", "no", "off"}
+
+
+def _parse_float(value: str | None, default: float, *, minimum: float, maximum: float) -> float:
+    if value is None or not value.strip():
+        return default
+    try:
+        parsed = float(value.strip())
+    except ValueError:
+        return default
+    if not math.isfinite(parsed):
+        return default
+    return max(minimum, min(maximum, parsed))
+
+
+def _parse_int(value: str | None, default: int, *, minimum: int, maximum: int) -> int:
+    if value is None or not value.strip():
+        return default
+    try:
+        parsed = int(value.strip())
+    except ValueError:
+        return default
+    return max(minimum, min(maximum, parsed))
+
+
+def _is_unsafe_ip(address: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+    if isinstance(address, ipaddress.IPv6Address):
+        if address.is_site_local or address.scope_id is not None:
+            return True
+        address = address.ipv4_mapped or address
+    return not address.is_global or address.is_reserved or address.is_multicast
+
+
+def _validate_base_url(raw: str) -> str:
+    url = (raw or "https://api.openai.com/v1").strip().rstrip("/")
+    if any(ch.isspace() or ord(ch) < 32 or ch in "\\?#" for ch in url):
+        raise OpenAIConfigError("OPENAI_BASE_URL 包含非法字符。")
+    parsed = urlparse(url)
+    host = (parsed.hostname or "").lower()
+    if parsed.username or parsed.password or not host:
+        raise OpenAIConfigError("OPENAI_BASE_URL 必须为合法的 HTTPS 地址（本地调试允许 127.0.0.1/localhost）。")
+    if parsed.scheme == "http" and host in {"127.0.0.1", "localhost", "::1"}:
+        return url
+    if parsed.scheme != "https":
+        raise OpenAIConfigError("OPENAI_BASE_URL 必须为合法的 HTTPS 地址（本地调试允许 127.0.0.1/localhost）。")
+    if host.rstrip(".") == "localhost":
+        raise OpenAIConfigError("OPENAI_BASE_URL HTTPS 仅允许公网地址。")
+    try:
+        literal_ip = ipaddress.ip_address(host)
+    except ValueError:
+        return url
+    if _is_unsafe_ip(literal_ip):
+        raise OpenAIConfigError("OPENAI_BASE_URL 不允许指向内网、回环或保留 IP 地址。")
+    return url
+
+
+def _verify_public_egress(target_url: str) -> None:
+    """Verify non-loopback custom relay hostnames resolve exclusively to public IPs before opening a live socket."""
+    parsed = urlparse(target_url)
+    host = (parsed.hostname or "").strip().lower()
+    if not host or host in {"api.openai.com", "127.0.0.1", "localhost", "::1"}:
+        return
+    try:
+        literal = ipaddress.ip_address(host)
+        if _is_unsafe_ip(literal):
+            raise OpenAIConfigError("OPENAI_BASE_URL 解析为非公网地址，已拦截。")
+        return
+    except ValueError:
+        pass
+    port = parsed.port or (443 if parsed.scheme == "https" else 80)
+    try:
+        records = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+    except OSError as exc:
+        raise OpenAIConfigError("无法解析 OPENAI_BASE_URL 主机名。") from exc
+    if not records:
+        raise OpenAIConfigError("无法解析 OPENAI_BASE_URL 主机名。")
+    for rec in records:
+        addr = ipaddress.ip_address(rec[4][0])
+        if _is_unsafe_ip(addr):
+            raise OpenAIConfigError("OPENAI_BASE_URL 解析包含内网或保留 IP，已拦截。")
+
+
+def load_config() -> OpenAIAgentConfig:
+    api_key = os.getenv("OPENAI_API_KEY", "").strip()
+    base_url_raw = os.getenv("OPENAI_BASE_URL", "https://api.openai.com/v1").strip() or "https://api.openai.com/v1"
+    try:
+        base_url = _validate_base_url(base_url_raw)
+    except OpenAIConfigError:
+        base_url = "https://api.openai.com/v1"
+        api_key = ""
+    return OpenAIAgentConfig(
+        enabled=_parse_bool(os.getenv("OPENAI_ENABLED"), True),
+        vision_parallel=_parse_bool(os.getenv("OPENAI_VISION_PARALLEL"), True),
+        api_key=api_key,
+        base_url=base_url,
+        relay_token=os.getenv("OPENAI_RELAY_TOKEN", "").strip(),
+        model_main=os.getenv("OPENAI_MODEL_MAIN", "gpt-4.1-mini").strip() or "gpt-4.1-mini",
+        model_vision=os.getenv("OPENAI_MODEL_VISION", "").strip() or (os.getenv("OPENAI_MODEL_MAIN", "gpt-4.1-mini").strip() or "gpt-4.1-mini"),
+        model_fast=os.getenv("OPENAI_MODEL_FAST", "gpt-4o-mini").strip() or "gpt-4o-mini",
+        monthly_budget_usd=_parse_float(os.getenv("OPENAI_MONTHLY_BUDGET_USD"), 35.0, minimum=0.0, maximum=40.0),
+        daily_user_limit=_parse_int(os.getenv("OPENAI_DAILY_USER_LIMIT"), 60, minimum=1, maximum=10000),
+        timeout_seconds=_parse_float(os.getenv("OPENAI_TIMEOUT_SECONDS"), 18.0, minimum=3.0, maximum=60.0),
+    )
+
+
+def is_configured() -> bool:
+    return load_config().configured
+
+
+def is_vision_enabled() -> bool:
+    return load_config().vision_enabled
+
+
+def _is_reasoning_model(model: str) -> bool:
+    lower = model.strip().lower()
+    return lower.startswith(("gpt-5", "gpt-6", "o1", "o3", "o4"))
+
+
+def estimate_cost_usd(model: str, prompt_tokens: int, completion_tokens: int, cached_tokens: int = 0) -> float:
+    lower = model.strip().lower()
+    rates = _DEFAULT_PRICING_PER_1M
+    for prefix, pricing in sorted(_MODEL_PRICING_PER_1M.items(), key=lambda pair: -len(pair[0])):
+        if lower == prefix or lower.startswith(prefix + "-"):
+            rates = pricing
+            break
+    in_rate, cached_rate, out_rate = rates
+    cached = max(0, min(int(cached_tokens), int(prompt_tokens)))
+    uncached = max(0, int(prompt_tokens) - cached)
+    out = max(0, int(completion_tokens))
+    return round((uncached * in_rate + cached * cached_rate + out * out_rate) / 1_000_000.0, 6)
+
+
+def _hash_openid(openid: str) -> str:
+    clean = (openid or "anonymous").strip()
+    return hashlib.sha256(f"openai-user:{clean}".encode("utf-8")).hexdigest()[:16]
+
+
+def _now_china() -> datetime:
+    return datetime.now(_CHINA_TZ)
+
+
+def _db_file_key(db_path: str) -> tuple[str, int, int]:
+    try:
+        st = os.stat(db_path)
+        return (db_path, st.st_dev, st.st_ino)
+    except OSError:
+        return (db_path, 0, 0)
+
+
+def _ensure_tables(db_path: str) -> None:
+    key = _db_file_key(db_path)
+    if key[2] != 0 and key in _INITIALIZED_DBS:
+        return
+    with _DB_LOCK:
+        key = _db_file_key(db_path)
+        if key[2] != 0 and key in _INITIALIZED_DBS:
+            return
+        with closing(sqlite3.connect(db_path, timeout=5.0)) as db:
+            db.execute("PRAGMA busy_timeout = 5000")
+            db.execute(
+                """CREATE TABLE IF NOT EXISTS openai_usage_ledger (
+                       id INTEGER PRIMARY KEY AUTOINCREMENT,
+                       month_key TEXT NOT NULL,
+                       day_key TEXT NOT NULL,
+                       openid_hash TEXT NOT NULL,
+                       task TEXT NOT NULL,
+                       model TEXT NOT NULL,
+                       prompt_tokens INTEGER NOT NULL DEFAULT 0,
+                       completion_tokens INTEGER NOT NULL DEFAULT 0,
+                       cached_tokens INTEGER NOT NULL DEFAULT 0,
+                       estimated_usd REAL NOT NULL DEFAULT 0.0,
+                       reserved_usd REAL NOT NULL DEFAULT 0.0,
+                       status TEXT NOT NULL DEFAULT 'settled',
+                       latency_ms REAL NOT NULL DEFAULT 0.0,
+                       created_at TEXT NOT NULL
+                   )"""
+            )
+            cols = {row[1] for row in db.execute("PRAGMA table_info(openai_usage_ledger)")}
+            if "reserved_usd" not in cols:
+                db.execute("ALTER TABLE openai_usage_ledger ADD COLUMN reserved_usd REAL NOT NULL DEFAULT 0.0")
+            if "status" not in cols:
+                db.execute("ALTER TABLE openai_usage_ledger ADD COLUMN status TEXT NOT NULL DEFAULT 'settled'")
+            db.execute("CREATE INDEX IF NOT EXISTS idx_openai_usage_month ON openai_usage_ledger (month_key)")
+            db.execute("CREATE INDEX IF NOT EXISTS idx_openai_usage_day_user ON openai_usage_ledger (day_key, openid_hash)")
+            db.execute("CREATE INDEX IF NOT EXISTS idx_openai_usage_pending ON openai_usage_ledger (status, created_at)")
+            db.execute(
+                """CREATE TABLE IF NOT EXISTS openai_response_cache (
+                       cache_key TEXT PRIMARY KEY,
+                       task TEXT NOT NULL,
+                       openid_hash TEXT NOT NULL DEFAULT '',
+                       payload_json TEXT NOT NULL,
+                       expires_at REAL NOT NULL,
+                       created_at TEXT NOT NULL
+                   )"""
+            )
+            cache_cols = {row[1] for row in db.execute("PRAGMA table_info(openai_response_cache)")}
+            if "openid_hash" not in cache_cols:
+                db.execute("ALTER TABLE openai_response_cache ADD COLUMN openid_hash TEXT NOT NULL DEFAULT ''")
+            db.execute("CREATE INDEX IF NOT EXISTS idx_openai_cache_expires ON openai_response_cache (expires_at)")
+            db.execute("CREATE INDEX IF NOT EXISTS idx_openai_cache_user ON openai_response_cache (openid_hash)")
+            db.commit()
+        new_key = _db_file_key(db_path)
+        if new_key[2] != 0:
+            _INITIALIZED_DBS.add(new_key)
+
+
+def _expire_stale_reservations(db: sqlite3.Connection, now: datetime) -> None:
+    cutoff = (now - timedelta(seconds=_STALE_RESERVATION_SECONDS)).isoformat(timespec="seconds")
+    db.execute(
+        """UPDATE openai_usage_ledger
+           SET status = 'timeout', estimated_usd = MAX(estimated_usd, reserved_usd), reserved_usd = 0.0
+           WHERE status = 'pending' AND created_at < ?""",
+        (cutoff,),
+    )
+
+
+def _usage_summary(db_path: str | None, openid: str = "") -> dict[str, Any]:
+    now = _now_china()
+    month_key = now.strftime("%Y-%m")
+    day_key = now.strftime("%Y-%m-%d")
+    if not db_path:
+        return {
+            "month_key": month_key,
+            "day_key": day_key,
+            "monthly_spent_usd": 0.0,
+            "monthly_calls": 0,
+            "monthly_tokens": 0,
+            "user_daily_calls": 0,
+        }
+    _ensure_tables(db_path)
+    user_hash = _hash_openid(openid)
+    with closing(sqlite3.connect(db_path, timeout=5.0)) as db:
+        row = db.execute(
+            """SELECT COALESCE(SUM(CASE WHEN status = 'pending' THEN reserved_usd ELSE estimated_usd END), 0.0),
+                      COUNT(*),
+                      COALESCE(SUM(prompt_tokens + completion_tokens), 0)
+               FROM openai_usage_ledger
+               WHERE month_key = ? AND status IN ('settled', 'pending', 'timeout')""",
+            (month_key,),
+        ).fetchone()
+        daily = db.execute(
+            """SELECT COUNT(*) FROM openai_usage_ledger
+               WHERE day_key = ? AND openid_hash = ? AND status IN ('settled', 'pending', 'timeout')""",
+            (day_key, user_hash),
+        ).fetchone()
+    return {
+        "month_key": month_key,
+        "day_key": day_key,
+        "monthly_spent_usd": round(float(row[0] or 0.0), 4),
+        "monthly_calls": int(row[1] or 0),
+        "monthly_tokens": int(row[2] or 0),
+        "user_daily_calls": int(daily[0] or 0),
+    }
+
+
+def _estimate_messages_tokens(messages: list[dict[str, Any]]) -> int:
+    total_chars = 0
+    image_count = 0
+    for msg in messages:
+        content = msg.get("content")
+        if isinstance(content, str):
+            total_chars += len(content)
+        elif isinstance(content, list):
+            for part in content:
+                if isinstance(part, dict):
+                    if part.get("type") == "text":
+                        total_chars += len(str(part.get("text") or ""))
+                    elif part.get("type") == "image_url":
+                        image_count += 1
+    return max(120, total_chars // 2 + image_count * 765)
+
+
+def check_quota(db_path: str | None, openid: str = "", config: OpenAIAgentConfig | None = None) -> None:
+    cfg = config or load_config()
+    if not cfg.configured:
+        raise OpenAIConfigError("OpenAI API 尚未配置或已关闭。")
+    summary = _usage_summary(db_path, openid)
+    if cfg.monthly_budget_usd <= 0 or summary["monthly_spent_usd"] >= cfg.monthly_budget_usd:
+        raise OpenAIQuotaError("budget_exhausted", "本月 OpenAI 预算已达安全上限，已自动切换至本地引擎。")
+    if summary["user_daily_calls"] >= cfg.daily_user_limit:
+        raise OpenAIQuotaError("daily_limit_reached", "今日 AI 调用次数已达上限，已自动切换至本地引擎。")
+
+
+def reserve_quota(
+    db_path: str | None,
+    openid: str,
+    *,
+    task: str,
+    model: str,
+    max_tokens: int,
+    messages: list[dict[str, Any]],
+    config: OpenAIAgentConfig | None = None,
+) -> int | None:
+    """Atomically check & reserve monthly USD budget and per-user daily quota under BEGIN IMMEDIATE."""
+    cfg = config or load_config()
+    if not cfg.configured:
+        raise OpenAIConfigError("OpenAI API 尚未配置或已关闭。")
+    if cfg.monthly_budget_usd <= 0:
+        raise OpenAIQuotaError("budget_exhausted", "本月 OpenAI 预算已达安全上限，已自动切换至本地引擎。")
+    if not db_path:
+        if _TEST_SYNC_TRANSPORT is not None or _TEST_ASYNC_TRANSPORT is not None:
+            return None
+        raise RuntimeError("Budget ledger db_path is required; refusing untracked paid OpenAI call")
+    prompt_est = _estimate_messages_tokens(messages)
+    reserved_usd = max(0.0001, estimate_cost_usd(model, prompt_est, max(64, int(max_tokens)), 0))
+    now = _now_china()
+    month_key = now.strftime("%Y-%m")
+    day_key = now.strftime("%Y-%m-%d")
+    user_hash = _hash_openid(openid)
+    try:
+        _ensure_tables(db_path)
+        with _DB_LOCK, closing(sqlite3.connect(db_path, timeout=5.0, isolation_level=None)) as db:
+            db.execute("PRAGMA busy_timeout = 5000")
+            db.execute("BEGIN IMMEDIATE")
+            try:
+                _expire_stale_reservations(db, now)
+                spent_row = db.execute(
+                    """SELECT COALESCE(SUM(CASE WHEN status = 'pending' THEN reserved_usd ELSE estimated_usd END), 0.0)
+                       FROM openai_usage_ledger
+                       WHERE month_key = ? AND status IN ('settled', 'pending', 'timeout')""",
+                    (month_key,),
+                ).fetchone()
+                spent_or_reserved = float(spent_row[0] or 0.0)
+                if spent_or_reserved >= cfg.monthly_budget_usd or spent_or_reserved + reserved_usd > cfg.monthly_budget_usd:
+                    db.execute("ROLLBACK")
+                    raise OpenAIQuotaError("budget_exhausted", "本月 OpenAI 预算已达安全上限，已自动切换至本地引擎。")
+                daily_row = db.execute(
+                    """SELECT COUNT(*) FROM openai_usage_ledger
+                       WHERE day_key = ? AND openid_hash = ? AND status IN ('settled', 'pending', 'timeout')""",
+                    (day_key, user_hash),
+                ).fetchone()
+                if int(daily_row[0] or 0) >= cfg.daily_user_limit:
+                    db.execute("ROLLBACK")
+                    raise OpenAIQuotaError("daily_limit_reached", "今日 AI 调用次数已达上限，已自动切换至本地引擎。")
+                cur = db.execute(
+                    """INSERT INTO openai_usage_ledger
+                       (month_key, day_key, openid_hash, task, model, prompt_tokens, completion_tokens, cached_tokens,
+                        estimated_usd, reserved_usd, status, latency_ms, created_at)
+                       VALUES (?, ?, ?, ?, ?, 0, 0, 0, 0.0, ?, 'pending', 0.0, ?)""",
+                    (month_key, day_key, user_hash, task[:40], model[:60], reserved_usd, now.isoformat(timespec="seconds")),
+                )
+                row_id = int(cur.lastrowid or 0)
+                db.execute("COMMIT")
+                return row_id
+            except BaseException:
+                if db.in_transaction:
+                    db.execute("ROLLBACK")
+                raise
+    except (OpenAIQuotaError, OpenAIConfigError):
+        raise
+    except sqlite3.Error as error:
+        _LOG.warning("Budget ledger reservation failed (%s)", type(error).__name__)
+        raise RuntimeError("Budget ledger unavailable; refusing paid OpenAI call") from error
+
+
+def settle_quota(
+    db_path: str | None,
+    reservation_id: int | None,
+    *,
+    openid: str,
+    task: str,
+    model: str,
+    prompt_tokens: int,
+    completion_tokens: int,
+    cached_tokens: int,
+    latency_ms: float,
+) -> float:
+    cost = estimate_cost_usd(model, prompt_tokens, completion_tokens, cached_tokens)
+    if not db_path:
+        return cost
+    if not reservation_id:
+        return record_usage(
+            db_path,
+            openid=openid,
+            task=task,
+            model=model,
+            prompt_tokens=prompt_tokens,
+            completion_tokens=completion_tokens,
+            cached_tokens=cached_tokens,
+            latency_ms=latency_ms,
+        )
+    try:
+        _ensure_tables(db_path)
+        with _DB_LOCK, closing(sqlite3.connect(db_path, timeout=5.0)) as db:
+            db.execute("PRAGMA busy_timeout = 5000")
+            db.execute(
+                """UPDATE openai_usage_ledger
+                   SET prompt_tokens = ?, completion_tokens = ?, cached_tokens = ?,
+                       estimated_usd = ?, reserved_usd = 0.0, status = 'settled', latency_ms = ?
+                   WHERE id = ?""",
+                (
+                    max(0, int(prompt_tokens)),
+                    max(0, int(completion_tokens)),
+                    max(0, int(cached_tokens)),
+                    cost,
+                    round(float(latency_ms), 2),
+                    reservation_id,
+                ),
+            )
+            db.commit()
+        schedule_sync(db_path)
+    except sqlite3.Error as error:
+        _LOG.warning("Failed to settle OpenAI usage ledger (%s)", type(error).__name__)
+    return cost
+
+
+def release_quota(
+    db_path: str | None,
+    reservation_id: int | None,
+    *,
+    billable_timeout: bool,
+    latency_ms: float,
+) -> None:
+    if not db_path or not reservation_id:
+        return
+    try:
+        _ensure_tables(db_path)
+        with _DB_LOCK, closing(sqlite3.connect(db_path, timeout=5.0)) as db:
+            db.execute("PRAGMA busy_timeout = 5000")
+            if billable_timeout:
+                db.execute(
+                    """UPDATE openai_usage_ledger
+                       SET status = 'timeout', estimated_usd = reserved_usd, reserved_usd = 0.0, latency_ms = ?
+                       WHERE id = ? AND status = 'pending'""",
+                    (round(float(latency_ms), 2), reservation_id),
+                )
+            else:
+                db.execute("DELETE FROM openai_usage_ledger WHERE id = ? AND status = 'pending'", (reservation_id,))
+            db.commit()
+        if billable_timeout:
+            schedule_sync(db_path)
+    except sqlite3.Error as error:
+        _LOG.warning("Failed to release OpenAI usage reservation (%s)", type(error).__name__)
+
+
+def record_usage(
+    db_path: str | None,
+    *,
+    openid: str,
+    task: str,
+    model: str,
+    prompt_tokens: int,
+    completion_tokens: int,
+    cached_tokens: int,
+    latency_ms: float,
+) -> float:
+    cost = estimate_cost_usd(model, prompt_tokens, completion_tokens, cached_tokens)
+    if not db_path:
+        return cost
+    try:
+        _ensure_tables(db_path)
+        now = _now_china()
+        with _DB_LOCK, closing(sqlite3.connect(db_path, timeout=5.0)) as db:
+            db.execute("PRAGMA busy_timeout = 5000")
+            db.execute(
+                """INSERT INTO openai_usage_ledger
+                   (month_key, day_key, openid_hash, task, model, prompt_tokens, completion_tokens, cached_tokens,
+                    estimated_usd, reserved_usd, status, latency_ms, created_at)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0.0, 'settled', ?, ?)""",
+                (
+                    now.strftime("%Y-%m"),
+                    now.strftime("%Y-%m-%d"),
+                    _hash_openid(openid),
+                    task[:40],
+                    model[:60],
+                    max(0, int(prompt_tokens)),
+                    max(0, int(completion_tokens)),
+                    max(0, int(cached_tokens)),
+                    cost,
+                    round(float(latency_ms), 2),
+                    now.isoformat(timespec="seconds"),
+                ),
+            )
+            db.commit()
+        schedule_sync(db_path)
+    except sqlite3.Error as error:
+        _LOG.warning("Failed to persist OpenAI usage ledger (%s)", type(error).__name__)
+    return cost
+
+
+def _cache_get(db_path: str | None, cache_key: str) -> dict[str, Any] | None:
+    if not db_path:
+        return None
+    try:
+        _ensure_tables(db_path)
+        now = time.time()
+        with closing(sqlite3.connect(db_path, timeout=5.0)) as db:
+            row = db.execute(
+                "SELECT payload_json, expires_at FROM openai_response_cache WHERE cache_key = ?",
+                (cache_key,),
+            ).fetchone()
+        if row is None:
+            return None
+        if float(row[1]) <= now:
+            return None
+        data = json.loads(row[0])
+        return data if isinstance(data, dict) else None
+    except (sqlite3.Error, ValueError):
+        return None
+
+
+def _cache_set(
+    db_path: str | None,
+    cache_key: str,
+    task: str,
+    payload: dict[str, Any],
+    *,
+    openid: str = "",
+    ttl_seconds: int = _DEFAULT_CACHE_TTL_SECONDS,
+) -> None:
+    if not db_path:
+        return
+    try:
+        _ensure_tables(db_path)
+        now_ts = time.time()
+        now_iso = _now_china().isoformat(timespec="seconds")
+        user_hash = _hash_openid(openid)
+        with _DB_LOCK, closing(sqlite3.connect(db_path, timeout=5.0)) as db:
+            db.execute("PRAGMA busy_timeout = 5000")
+            db.execute(
+                """INSERT INTO openai_response_cache (cache_key, task, openid_hash, payload_json, expires_at, created_at)
+                   VALUES (?, ?, ?, ?, ?, ?)
+                   ON CONFLICT(cache_key) DO UPDATE SET openid_hash = excluded.openid_hash, payload_json = excluded.payload_json, expires_at = excluded.expires_at""",
+                (cache_key, task[:40], user_hash, json.dumps(payload, ensure_ascii=False), now_ts + ttl_seconds, now_iso),
+            )
+            # Keep cache table bounded opportunistically without full-table churn.
+            db.execute(
+                "DELETE FROM openai_response_cache WHERE cache_key IN (SELECT cache_key FROM openai_response_cache WHERE expires_at < ? LIMIT 100)",
+                (now_ts,),
+            )
+            db.execute(
+                """DELETE FROM openai_response_cache
+                   WHERE cache_key IN (
+                       SELECT cache_key FROM openai_response_cache
+                       ORDER BY expires_at DESC LIMIT -1 OFFSET ?
+                   )""",
+                (_MAX_CACHE_ROWS,),
+            )
+            db.commit()
+    except (sqlite3.Error, TypeError, ValueError) as error:
+        _LOG.warning("Failed to save OpenAI response cache (%s)", type(error).__name__)
+
+
+def purge_user_data_on_conn(db: sqlite3.Connection, openid: str) -> None:
+    """Clear user-scoped Agent caches, temp media/chunks, and applied-action history on an existing connection."""
+    if not openid:
+        return
+    user_hash = _hash_openid(openid)
+    tables = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
+    if "openai_response_cache" in tables:
+        cols = {row[1] for row in db.execute("PRAGMA table_info(openai_response_cache)")}
+        if "openid_hash" in cols:
+            db.execute("DELETE FROM openai_response_cache WHERE openid_hash = ?", (user_hash,))
+    if "agent_applied_actions" in tables:
+        db.execute("DELETE FROM agent_applied_actions WHERE openid_hash = ?", (user_hash,))
+    if "collab_media_temp" in tables:
+        db.execute("DELETE FROM collab_media_temp WHERE owner_id = ?", (openid,))
+    if "collab_media_chunks" in tables:
+        db.execute("DELETE FROM collab_media_chunks WHERE openid = ?", (openid,))
+    if "collab_media_uploads" in tables:
+        db.execute("DELETE FROM collab_media_uploads WHERE openid = ?", (openid,))
+
+
+def purge_user_data(db_path: str | None, openid: str) -> None:
+    """Clear user-scoped Agent caches and applied-action history while keeping anonymized billing ledger intact."""
+    if not db_path or not openid:
+        return
+    try:
+        with _DB_LOCK, closing(sqlite3.connect(db_path, timeout=5.0)) as db:
+            db.execute("PRAGMA busy_timeout = 5000")
+            purge_user_data_on_conn(db, openid)
+            db.commit()
+    except sqlite3.Error as error:
+        _LOG.warning("Failed to purge user OpenAI/Agent data (%s)", type(error).__name__)
+
+
+def get_status(db_path: str | None, openid: str = "") -> dict[str, Any]:
+    cfg = load_config()
+    summary = _usage_summary(db_path, openid)
+    remaining_usd = round(max(0.0, cfg.monthly_budget_usd - summary["monthly_spent_usd"]), 4)
+    budget_ok = cfg.configured and remaining_usd > 0 and summary["user_daily_calls"] < cfg.daily_user_limit
+    return {
+        "enabled": cfg.enabled,
+        "configured": cfg.configured,
+        "vision_parallel": cfg.vision_enabled,
+        "relay_mode": cfg.relay_mode,
+        "models": {
+            "main": cfg.model_main,
+            "vision": cfg.model_vision,
+            "fast": cfg.model_fast,
+        },
+        "month": summary["month_key"],
+        "monthly_budget_usd": cfg.monthly_budget_usd,
+        "monthly_spent_usd": summary["monthly_spent_usd"],
+        "remaining_usd": remaining_usd,
+        "monthly_calls": summary["monthly_calls"],
+        "monthly_tokens": summary["monthly_tokens"],
+        "user_daily_calls": summary["user_daily_calls"],
+        "user_daily_limit": cfg.daily_user_limit,
+        "ready": budget_ok,
+    }
+
+
+def _strip_json_fence(raw: str) -> str:
+    text = (raw or "").strip()
+    if text.startswith("```"):
+        text = re.sub(r"^```(?:json)?\s*", "", text)
+        text = re.sub(r"\s*```$", "", text)
+    return text.strip()
+
+
+def _build_headers(cfg: OpenAIAgentConfig) -> dict[str, str]:
+    headers = {
+        "Authorization": f"Bearer {cfg.api_key}",
+        "Content-Type": "application/json",
+        "Accept-Encoding": "identity",
+    }
+    if cfg.relay_token and cfg.relay_mode == "custom_relay":
+        headers["X-Relay-Token"] = cfg.relay_token
+    return headers
+
+
+def _build_chat_payload(
+    *,
+    model: str,
+    messages: list[dict[str, Any]],
+    max_tokens: int,
+    temperature: float = 0.25,
+    json_schema: dict[str, Any] | None = None,
+    schema_name: str = "structured_response",
+    json_object: bool = False,
+    tools: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    payload: dict[str, Any] = {"model": model, "messages": messages}
+    if _is_reasoning_model(model):
+        payload["max_completion_tokens"] = max_tokens
+    else:
+        payload["max_tokens"] = max_tokens
+        payload["temperature"] = temperature
+    if json_schema is not None:
+        payload["response_format"] = {
+            "type": "json_schema",
+            "json_schema": {
+                "name": schema_name,
+                "strict": True,
+                "schema": json_schema,
+            },
+        }
+    elif json_object:
+        payload["response_format"] = {"type": "json_object"}
+    if tools:
+        payload["tools"] = tools
+        payload["tool_choice"] = "auto"
+    return payload
+
+
+def _safe_nonneg_int(val: Any) -> int:
+    # Token counts must be JSON integers that fit the SQLite ledger (bool is an int subclass).
+    return val if type(val) is int and 0 < val < 2**63 else 0
+
+
+def _extract_usage(data: dict[str, Any]) -> tuple[int, int, int]:
+    usage = data.get("usage")
+    if not isinstance(usage, dict):
+        return 0, 0, 0
+    prompt = _safe_nonneg_int(usage.get("prompt_tokens"))
+    completion = _safe_nonneg_int(usage.get("completion_tokens"))
+    details = usage.get("prompt_tokens_details")
+    cached = _safe_nonneg_int(details.get("cached_tokens")) if isinstance(details, dict) else 0
+    return prompt, completion, cached if cached <= prompt else 0
+
+
+def _parse_limited_json(raw_bytes: bytes) -> dict[str, Any]:
+    if len(raw_bytes) > _MAX_RESPONSE_BYTES:
+        raise ValueError("OpenAI response exceeded byte limit")
+    data = json.loads(raw_bytes)
+    if not isinstance(data, dict) or not data.get("choices"):
+        raise ValueError("Invalid OpenAI chat completion response")
+    return data
+
+
+def _resolve_env_proxy(target_url: str) -> str | None:
+    """Resolve HTTP(S) proxy from env without triggering httpx's unbracketed `::1` NO_PROXY bug."""
+    parsed = urlparse(target_url)
+    host = (parsed.hostname or "").strip().lower()
+    if not host or host in {"localhost", "127.0.0.1", "::1"}:
+        return None
+    no_proxy = ",".join(filter(None, (os.getenv("NO_PROXY"), os.getenv("no_proxy"))))
+    for raw_entry in no_proxy.split(","):
+        entry = raw_entry.strip().lower()
+        if not entry:
+            continue
+        if entry == "*" or host == entry.lstrip(".") or (entry.startswith(".") and host.endswith(entry)):
+            return None
+    scheme = parsed.scheme.lower()
+    candidates = (
+        ("HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy")
+        if scheme == "https"
+        else ("HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy")
+    )
+    for key in candidates:
+        val = (os.getenv(key) or "").strip()
+        if val and urlparse(val).scheme in {"http", "https"}:
+            return val
+    return None
+
+
+def _chat_url(cfg: OpenAIAgentConfig) -> str:
+    url = cfg.base_url.rstrip("/")
+    return url if url.endswith("/chat/completions") else f"{url}/chat/completions"
+
+
+def _get_sync_client(proxy_url: str | None) -> httpx.Client:
+    with _HTTP_POOL_LOCK:
+        client = _SYNC_CLIENTS.get(proxy_url)
+        if client is None or client.is_closed:
+            kwargs: dict[str, Any] = {
+                "follow_redirects": False,
+                "trust_env": False,
+                "limits": httpx.Limits(max_connections=8, max_keepalive_connections=4, keepalive_expiry=30.0),
+            }
+            if proxy_url:
+                kwargs["proxy"] = proxy_url
+            client = httpx.Client(**kwargs)
+            _SYNC_CLIENTS[proxy_url] = client
+        return client
+
+
+def _get_async_client(proxy_url: str | None) -> httpx.AsyncClient:
+    loop = asyncio.get_running_loop()
+    with _HTTP_POOL_LOCK:
+        for stale_loop in [lp for lp in list(_ASYNC_CLIENTS.keys()) if lp.is_closed()]:
+            _ASYNC_CLIENTS.pop(stale_loop, None)
+        per_loop = _ASYNC_CLIENTS.get(loop)
+        if per_loop is None:
+            per_loop = {}
+            _ASYNC_CLIENTS[loop] = per_loop
+        client = per_loop.get(proxy_url)
+        if client is None or client.is_closed:
+            kwargs: dict[str, Any] = {
+                "follow_redirects": False,
+                "trust_env": False,
+                "limits": httpx.Limits(max_connections=8, max_keepalive_connections=4, keepalive_expiry=30.0),
+            }
+            if proxy_url:
+                kwargs["proxy"] = proxy_url
+            client = httpx.AsyncClient(**kwargs)
+            per_loop[proxy_url] = client
+        return client
+
+
+def _get_async_semaphore() -> asyncio.Semaphore:
+    loop = asyncio.get_running_loop()
+    with _HTTP_POOL_LOCK:
+        for stale_loop in [lp for lp in list(_OPENAI_ASYNC_SEMS.keys()) if lp.is_closed()]:
+            _OPENAI_ASYNC_SEMS.pop(stale_loop, None)
+        sem = _OPENAI_ASYNC_SEMS.get(loop)
+        if sem is None:
+            sem = asyncio.Semaphore(4)
+            _OPENAI_ASYNC_SEMS[loop] = sem
+        return sem
+
+
+def close_http_clients() -> None:
+    with _HTTP_POOL_LOCK:
+        clients = list(_SYNC_CLIENTS.values())
+        _SYNC_CLIENTS.clear()
+    for client in clients:
+        try:
+            client.close()
+        except Exception:
+            pass
+
+
+async def aclose_http_clients() -> None:
+    close_http_clients()
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        loop = None
+    with _HTTP_POOL_LOCK:
+        if loop is not None:
+            per_loop = _ASYNC_CLIENTS.pop(loop, None) or {}
+            aclients = list(per_loop.values())
+            _OPENAI_ASYNC_SEMS.pop(loop, None)
+        else:
+            aclients = [c for per_loop in list(_ASYNC_CLIENTS.values()) for c in per_loop.values()]
+            _ASYNC_CLIENTS.clear()
+            _OPENAI_ASYNC_SEMS.clear()
+    for client in aclients:
+        try:
+            await client.aclose()
+        except Exception:
+            pass
+
+
+def _read_stream_sync(resp: httpx.Response, deadline: float) -> bytes:
+    encoding = resp.headers.get("content-encoding", "identity").strip().lower()
+    if encoding not in {"", "identity", "gzip", "deflate"}:
+        raise ValueError("Unexpected OpenAI response content encoding")
+    cl = resp.headers.get("content-length")
+    if cl is not None:
+        try:
+            if int(cl) > _MAX_RESPONSE_BYTES:
+                raise ValueError("OpenAI response exceeded byte limit")
+        except ValueError as err:
+            if "exceeded byte limit" in str(err):
+                raise
+    body = bytearray()
+    for chunk in resp.iter_bytes():
+        if time.monotonic() >= deadline:
+            raise httpx.TimeoutException("OpenAI response deadline exceeded")
+        if len(body) + len(chunk) > _MAX_RESPONSE_BYTES:
+            raise ValueError("OpenAI response exceeded byte limit")
+        body.extend(chunk)
+    return bytes(body)
+
+
+async def _read_stream_async(resp: httpx.Response, deadline: float) -> bytes:
+    encoding = resp.headers.get("content-encoding", "identity").strip().lower()
+    if encoding not in {"", "identity", "gzip", "deflate"}:
+        raise ValueError("Unexpected OpenAI response content encoding")
+    cl = resp.headers.get("content-length")
+    if cl is not None:
+        try:
+            if int(cl) > _MAX_RESPONSE_BYTES:
+                raise ValueError("OpenAI response exceeded byte limit")
+        except ValueError as err:
+            if "exceeded byte limit" in str(err):
+                raise
+    body = bytearray()
+    async for chunk in resp.aiter_bytes():
+        if time.monotonic() >= deadline:
+            raise httpx.TimeoutException("OpenAI response deadline exceeded")
+        if len(body) + len(chunk) > _MAX_RESPONSE_BYTES:
+            raise ValueError("OpenAI response exceeded byte limit")
+        body.extend(chunk)
+    return bytes(body)
+
+
+def _url_origin(url: str) -> tuple[str, str, int | None]:
+    parsed = urlparse(url)
+    return (parsed.scheme.lower(), (parsed.hostname or "").lower(), parsed.port)
+
+
+def _apply_cfg_overrides(
+    cfg: OpenAIAgentConfig,
+    *,
+    base_url_override: str | None = None,
+    api_key_override: str | None = None,
+) -> OpenAIAgentConfig:
+    if not base_url_override and not api_key_override:
+        return cfg
+    base_url = _validate_base_url(base_url_override) if base_url_override else cfg.base_url
+    api_key = api_key_override.strip() if api_key_override and api_key_override.strip() else cfg.api_key
+    # Never leak Relay A's X-Relay-Token to a different custom host B.
+    relay_token = cfg.relay_token if _url_origin(base_url) == _url_origin(cfg.base_url) else ""
+    return OpenAIAgentConfig(
+        enabled=cfg.enabled,
+        vision_parallel=cfg.vision_parallel,
+        api_key=api_key,
+        base_url=base_url,
+        relay_token=relay_token,
+        model_main=cfg.model_main,
+        model_vision=cfg.model_vision,
+        model_fast=cfg.model_fast,
+        monthly_budget_usd=cfg.monthly_budget_usd,
+        daily_user_limit=cfg.daily_user_limit,
+        timeout_seconds=cfg.timeout_seconds,
+    )
+
+
+def _usage_or_estimate(data: dict[str, Any], messages: list[dict[str, Any]], raw_bytes: bytes) -> tuple[int, int, int]:
+    prompt_t, comp_t, cached_t = _extract_usage(data)
+    if prompt_t <= 0:
+        prompt_t = _estimate_messages_tokens(messages)
+    if comp_t <= 0:
+        output_bytes = 0
+        choices = data.get("choices")
+        for choice in choices if isinstance(choices, list) else ():
+            message = choice.get("message") if isinstance(choice, dict) else None
+            if not isinstance(message, dict):
+                continue
+            content = message.get("content")
+            if isinstance(content, str):
+                output_bytes += len(content.encode("utf-8", errors="replace"))
+            if message.get("tool_calls"):
+                output_bytes += len(json.dumps(message["tool_calls"], ensure_ascii=False).encode("utf-8", errors="replace"))
+        comp_t = max(64, (output_bytes or len(raw_bytes)) // 3)
+    return prompt_t, comp_t, cached_t
+
+
+def call_chat_sync(
+    *,
+    messages: list[dict[str, Any]],
+    task: str,
+    model: str | None = None,
+    max_tokens: int = 800,
+    temperature: float = 0.25,
+    json_schema: dict[str, Any] | None = None,
+    schema_name: str = "structured_response",
+    json_object: bool = False,
+    tools: list[dict[str, Any]] | None = None,
+    db_path: str | None = None,
+    openid: str = "",
+    timeout_s: float | None = None,
+    deadline: float | None = None,
+    base_url_override: str | None = None,
+    api_key_override: str | None = None,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Synchronous OpenAI Chat Completions call with atomic budget reservation, keep-alive pooling, and streaming cap."""
+    cfg = _apply_cfg_overrides(
+        load_config(), base_url_override=base_url_override, api_key_override=api_key_override,
+    )
+    chosen_model = model or cfg.model_main
+    timeout = min(cfg.timeout_seconds, timeout_s) if timeout_s is not None else cfg.timeout_seconds
+    url = _chat_url(cfg)
+    proxy_url = None if _TEST_SYNC_TRANSPORT is not None else _resolve_env_proxy(url)
+    if _TEST_SYNC_TRANSPORT is None and not proxy_url:
+        _verify_public_egress(url)
+
+    t0 = time.perf_counter()
+    call_deadline = min(deadline, time.monotonic() + timeout) if deadline is not None else (time.monotonic() + timeout)
+    if call_deadline - time.monotonic() <= 0.15:
+        raise RuntimeError("OpenAI call deadline already exceeded")
+
+    use_test_client = _TEST_SYNC_TRANSPORT is not None
+    client = (
+        httpx.Client(timeout=timeout, follow_redirects=False, trust_env=False, transport=_TEST_SYNC_TRANSPORT)
+        if use_test_client
+        else _get_sync_client(proxy_url)
+    )
+    reservation_id = reserve_quota(
+        db_path, openid, task=task, model=chosen_model, max_tokens=max_tokens, messages=messages, config=cfg,
+    )
+    headers = _build_headers(cfg)
+    payload = _build_chat_payload(
+        model=chosen_model,
+        messages=messages,
+        max_tokens=max_tokens,
+        temperature=temperature,
+        json_schema=json_schema,
+        schema_name=schema_name,
+        json_object=json_object,
+        tools=tools,
+    )
+
+    last_error: Exception | None = None
+    billable_failure = False
+    got_200 = False
+    settled = False
+    if not _OPENAI_SYNC_SEM.acquire(timeout=max(0.1, min(3.0, call_deadline - time.monotonic()))):
+        if use_test_client:
+            client.close()
+        release_quota(db_path, reservation_id, billable_timeout=False, latency_ms=(time.perf_counter() - t0) * 1000.0)
+        raise RuntimeError("OpenAI concurrency limit reached")
+    try:
+        for attempt in range(2):
+            remaining = call_deadline - time.monotonic()
+            if remaining <= 0.15:
+                last_error = httpx.TimeoutException("OpenAI call deadline exceeded")
+                break
+            sent_request = False
+            try:
+                sent_request = True
+                with client.stream("POST", url, headers=headers, json=payload, timeout=remaining) as resp:
+                    if resp.status_code == 400 and json_schema is not None and attempt == 0:
+                        err_bytes = _read_stream_sync(resp, call_deadline)
+                        if b"response_format" in err_bytes.lower():
+                            payload["response_format"] = {"type": "json_object"}
+                            continue
+                        resp.raise_for_status()
+                    if resp.status_code in (429, 500, 502, 503, 504) and attempt == 0 and (call_deadline - time.monotonic()) > 1.0:
+                        time.sleep(0.35)
+                        continue
+                    resp.raise_for_status()
+                    got_200 = True
+                    raw = _read_stream_sync(resp, call_deadline)
+                data = _parse_limited_json(raw)
+                latency_ms = (time.perf_counter() - t0) * 1000.0
+                prompt_t, comp_t, cached_t = _usage_or_estimate(data, messages, raw)
+                cost = settle_quota(
+                    db_path,
+                    reservation_id,
+                    openid=openid,
+                    task=task,
+                    model=chosen_model,
+                    prompt_tokens=prompt_t,
+                    completion_tokens=comp_t,
+                    cached_tokens=cached_t,
+                    latency_ms=latency_ms,
+                )
+                settled = True
+                meta = {
+                    "model": chosen_model,
+                    "latency_ms": round(latency_ms, 1),
+                    "prompt_tokens": prompt_t,
+                    "completion_tokens": comp_t,
+                    "cached_tokens": cached_t,
+                    "estimated_usd": cost,
+                }
+                return data, meta
+            except (httpx.HTTPError, ValueError) as exc:
+                last_error = exc
+                if got_200:
+                    break
+                if isinstance(exc, (httpx.ReadTimeout, httpx.WriteTimeout, httpx.ReadError, httpx.RemoteProtocolError)):
+                    # Request may already have been billed upstream; do not retry blindly.
+                    billable_failure = True
+                    break
+                if isinstance(exc, (httpx.ConnectError, httpx.ConnectTimeout)):
+                    if attempt == 0 and (call_deadline - time.monotonic()) > 1.0:
+                        continue
+                    break
+                if isinstance(exc, httpx.TimeoutException) and sent_request and not isinstance(exc, httpx.PoolTimeout):
+                    billable_failure = True
+                break
+    finally:
+        _OPENAI_SYNC_SEM.release()
+        if use_test_client:
+            client.close()
+        if not settled:
+            release_quota(
+                db_path, reservation_id, billable_timeout=billable_failure or got_200, latency_ms=(time.perf_counter() - t0) * 1000.0,
+            )
+    raise RuntimeError(f"OpenAI request failed ({type(last_error).__name__ if last_error else 'unknown'})") from last_error
+
+
+async def call_chat_async(
+    *,
+    messages: list[dict[str, Any]],
+    task: str,
+    model: str | None = None,
+    max_tokens: int = 1000,
+    temperature: float = 0.25,
+    json_schema: dict[str, Any] | None = None,
+    schema_name: str = "structured_response",
+    json_object: bool = False,
+    tools: list[dict[str, Any]] | None = None,
+    db_path: str | None = None,
+    openid: str = "",
+    timeout_s: float | None = None,
+    deadline: float | None = None,
+    base_url_override: str | None = None,
+    api_key_override: str | None = None,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Asynchronous OpenAI Chat Completions call (non-blocking SQLite, keep-alive pooling, bounded concurrency)."""
+    cfg = _apply_cfg_overrides(
+        load_config(), base_url_override=base_url_override, api_key_override=api_key_override,
+    )
+    chosen_model = model or cfg.model_main
+    timeout = min(cfg.timeout_seconds, timeout_s) if timeout_s is not None else cfg.timeout_seconds
+    url = _chat_url(cfg)
+    proxy_url = None if _TEST_ASYNC_TRANSPORT is not None else _resolve_env_proxy(url)
+    if _TEST_ASYNC_TRANSPORT is None and not proxy_url:
+        await asyncio.to_thread(_verify_public_egress, url)
+
+    t0 = time.perf_counter()
+    call_deadline = min(deadline, time.monotonic() + timeout) if deadline is not None else (time.monotonic() + timeout)
+    if call_deadline - time.monotonic() <= 0.15:
+        raise RuntimeError("OpenAI async deadline already exceeded")
+
+    reserve_lock = threading.Lock()
+    reserve_cancelled = False
+    reserved_holder: list[int | None] = [None]
+
+    def _reserve_guarded() -> int | None:
+        with reserve_lock:
+            if reserve_cancelled:
+                return None
+        res_id = reserve_quota(
+            db_path,
+            openid,
+            task=task,
+            model=chosen_model,
+            max_tokens=max_tokens,
+            messages=messages,
+            config=cfg,
+        )
+        with reserve_lock:
+            if reserve_cancelled:
+                need_release = res_id
+            else:
+                reserved_holder[0] = res_id
+                need_release = None
+        if need_release:
+            release_quota(db_path, need_release, billable_timeout=False, latency_ms=(time.perf_counter() - t0) * 1000.0)
+            return None
+        return res_id
+
+    use_test_client = _TEST_ASYNC_TRANSPORT is not None
+    client = (
+        httpx.AsyncClient(timeout=timeout, follow_redirects=False, trust_env=False, transport=_TEST_ASYNC_TRANSPORT)
+        if use_test_client
+        else _get_async_client(proxy_url)
+    )
+    try:
+        reservation_id = await asyncio.to_thread(_reserve_guarded)
+    except asyncio.CancelledError:
+        if use_test_client:
+            await client.aclose()
+        with reserve_lock:
+            reserve_cancelled = True
+            orphan_id = reserved_holder[0]
+            reserved_holder[0] = None
+        if orphan_id:
+            release_quota(db_path, orphan_id, billable_timeout=False, latency_ms=(time.perf_counter() - t0) * 1000.0)
+        raise
+    except Exception:
+        if use_test_client:
+            await client.aclose()
+        raise
+    headers = _build_headers(cfg)
+    payload = _build_chat_payload(
+        model=chosen_model,
+        messages=messages,
+        max_tokens=max_tokens,
+        temperature=temperature,
+        json_schema=json_schema,
+        schema_name=schema_name,
+        json_object=json_object,
+        tools=tools,
+    )
+
+    last_error: Exception | None = None
+    billable_failure = False
+    got_200 = False
+    sent_upstream = False
+    settled = False
+    was_cancelled = False
+    sem = _get_async_semaphore()
+    acquired = False
+    try:
+        try:
+            await asyncio.wait_for(sem.acquire(), timeout=max(0.1, min(3.0, call_deadline - time.monotonic())))
+            acquired = True
+        except TimeoutError as exc:
+            raise RuntimeError("OpenAI async concurrency limit reached") from exc
+        for attempt in range(2):
+            remaining = call_deadline - time.monotonic()
+            if remaining <= 0.15:
+                last_error = httpx.TimeoutException("OpenAI async deadline exceeded")
+                break
+            try:
+                sent_upstream = True
+                async with client.stream("POST", url, headers=headers, json=payload, timeout=remaining) as resp:
+                    if resp.status_code == 400 and json_schema is not None and attempt == 0:
+                        err_bytes = await _read_stream_async(resp, call_deadline)
+                        if b"response_format" in err_bytes.lower():
+                            payload["response_format"] = {"type": "json_object"}
+                            continue
+                        resp.raise_for_status()
+                    if resp.status_code in (429, 500, 502, 503, 504) and attempt == 0 and (call_deadline - time.monotonic()) > 1.0:
+                        await asyncio.sleep(0.35)
+                        continue
+                    resp.raise_for_status()
+                    got_200 = True
+                    raw = await _read_stream_async(resp, call_deadline)
+                data = _parse_limited_json(raw)
+                latency_ms = (time.perf_counter() - t0) * 1000.0
+                prompt_t, comp_t, cached_t = _usage_or_estimate(data, messages, raw)
+                cost = await asyncio.to_thread(
+                    settle_quota,
+                    db_path,
+                    reservation_id,
+                    openid=openid,
+                    task=task,
+                    model=chosen_model,
+                    prompt_tokens=prompt_t,
+                    completion_tokens=comp_t,
+                    cached_tokens=cached_t,
+                    latency_ms=latency_ms,
+                )
+                settled = True
+                meta = {
+                    "model": chosen_model,
+                    "latency_ms": round(latency_ms, 1),
+                    "prompt_tokens": prompt_t,
+                    "completion_tokens": comp_t,
+                    "cached_tokens": cached_t,
+                    "estimated_usd": cost,
+                }
+                return data, meta
+            except (httpx.HTTPError, ValueError) as exc:
+                last_error = exc
+                if got_200:
+                    break
+                if isinstance(exc, (httpx.ReadTimeout, httpx.WriteTimeout, httpx.ReadError, httpx.RemoteProtocolError)):
+                    billable_failure = True
+                    break
+                if isinstance(exc, (httpx.ConnectError, httpx.ConnectTimeout)):
+                    if attempt == 0 and (call_deadline - time.monotonic()) > 1.0:
+                        continue
+                    break
+                if isinstance(exc, httpx.TimeoutException) and sent_upstream and not isinstance(exc, httpx.PoolTimeout):
+                    billable_failure = True
+                break
+    except asyncio.CancelledError:
+        was_cancelled = True
+        billable_failure = billable_failure or sent_upstream
+        raise
+    finally:
+        if acquired:
+            sem.release()
+        if use_test_client:
+            await client.aclose()
+        if not settled:
+            elapsed_ms = (time.perf_counter() - t0) * 1000.0
+            if was_cancelled:
+                # Cancellation cannot await to_thread safely; ensure cleanup finishes deterministically.
+                release_quota(db_path, reservation_id, billable_timeout=billable_failure or got_200, latency_ms=elapsed_ms)
+            else:
+                await asyncio.to_thread(
+                    release_quota, db_path, reservation_id, billable_timeout=billable_failure or got_200, latency_ms=elapsed_ms,
+                )
+    raise RuntimeError(f"OpenAI async request failed ({type(last_error).__name__ if last_error else 'unknown'})") from last_error
+
+
+_IMAGE_DECODE_ERRORS = (OSError, SyntaxError, Image.DecompressionBombError)  # Includes PIL.UnidentifiedImageError.
+_DAMAGED_IMAGE = "图片内容已损坏或格式不受支持，请重新拍照或换一张图片。"
+
+
+class ImageResolutionError(ValueError):
+    """The image exceeds the pixel budget, independently of whether it is corrupt."""
+
+
+@contextmanager
+def image_decode_errors() -> Iterator[None]:
+    try:
+        yield
+    except _IMAGE_DECODE_ERRORS as exc:
+        raise ValueError(_DAMAGED_IMAGE) from exc
+    except ValueError as exc:
+        # photo_vision._read_image wraps Pillow exceptions in its own ValueError.
+        if isinstance(exc.__cause__, _IMAGE_DECODE_ERRORS):
+            raise ValueError(_DAMAGED_IMAGE) from exc
+        raise
+
+
+@contextmanager
+def _open_image(image_bytes: bytes) -> Iterator[Image.Image]:
+    if not _IMAGE_PREPROCESS_SEM.acquire(timeout=6.0):
+        raise RuntimeError("图片预处理并发已满，请稍后重试。")
+    try:
+        with image_decode_errors(), Image.open(BytesIO(image_bytes)) as opened:
+            if opened.width <= 0 or opened.height <= 0 or opened.width * opened.height > _MAX_IMAGE_PIXELS:
+                raise ImageResolutionError("图片分辨率过大（超过 400 万像素），请压缩后再试。")
+            opened.load()  # Image.open alone accepts JPEGs truncated after the header.
+            yield opened
+    finally:
+        _IMAGE_PREPROCESS_SEM.release()
+
+
+def validate_image_bytes(image_bytes: bytes) -> None:
+    """Validate pixels without re-encoding when an endpoint keeps the original image."""
+    with _open_image(image_bytes):
+        pass
+
+
+def prepare_vision_data_url(image_bytes: bytes, *, max_side: int = 768, quality: int = 82) -> tuple[str, str]:
+    """Normalize an image into a compact JPEG data URL with 4 MP pixel guard & bounded concurrency."""
+    img_hash = hashlib.sha256(image_bytes).hexdigest()
+    with _open_image(image_bytes) as opened:
+        image = ImageOps.exif_transpose(opened)
+        if image.mode == "RGBA":
+            bg = Image.new("RGB", image.size, "white")
+            bg.paste(image, mask=image.getchannel("A"))
+            rgb = bg
+        else:
+            rgb = image.convert("RGB")
+        if max(rgb.size) > max_side:
+            rgb.thumbnail((max_side, max_side), Image.Resampling.LANCZOS)
+        buf = BytesIO()
+        rgb.save(buf, format="JPEG", quality=quality, optimize=True)
+    b64 = base64.b64encode(buf.getvalue()).decode("ascii")
+    return f"data:image/jpeg;base64,{b64}", img_hash
+
+
+# ==================== 1. Parallel Vision (Fridge & Dish / Recipe) ====================
+
+_FRIDGE_VISION_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "additionalProperties": False,
+    "required": ["items", "subject_kind", "pet_name", "subject_box", "tip"],
+    "properties": {
+        "items": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "additionalProperties": False,
+                "required": ["name", "amount", "unit", "confidence", "kind"],
+                "properties": {
+                    "name": {"type": "string"},
+                    "amount": {"type": ["number", "null"]},
+                    "unit": {"type": "string"},
+                    "confidence": {"type": "number"},
+                    "kind": {"type": "string", "enum": ["食材", "生活用品"]},
+                },
+            },
+        },
+        "subject_kind": {"type": "string", "enum": ["食材", "生活用品", "宠物", "其他"]},
+        "pet_name": {"type": ["string", "null"]},
+        "subject_box": {
+            "type": ["array", "null"],
+            "items": {"type": "integer"},
+        },
+        "tip": {"type": "string"},
+    },
+}
+
+_RECIPE_VISION_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "additionalProperties": False,
+    "required": ["dish_name", "kind", "tentative", "alternatives", "ingredients", "subject_box", "tip"],
+    "properties": {
+        "dish_name": {"type": "string"},
+        "kind": {"type": "string", "enum": ["食物", "生活用品", "宠物", "其他"]},
+        "tentative": {"type": "boolean"},
+        "alternatives": {"type": "array", "items": {"type": "string"}},
+        "ingredients": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "additionalProperties": False,
+                "required": ["name", "amount", "unit", "confidence"],
+                "properties": {
+                    "name": {"type": "string"},
+                    "amount": {"type": ["number", "null"]},
+                    "unit": {"type": "string"},
+                    "confidence": {"type": "number"},
+                },
+            },
+        },
+        "subject_box": {
+            "type": ["array", "null"],
+            "items": {"type": "integer"},
+        },
+        "tip": {"type": "string"},
+    },
+}
+
+
+_HOUSEHOLD_NAME_RE = re.compile(
+    r"酒精|消毒|喷雾|油壶|水壶|热水壶|保温壶|冷水壶|水杯|吸管杯|保温杯|马克杯|玻璃杯|杯子|"
+    r"鼠标|键盘|洗洁精|洗衣液|洗发水|沐浴露|洗手液|洗碗|牙膏|牙刷|纸巾|抽纸|厨房纸|湿巾|"
+    r"保鲜膜|锡纸|垃圾袋|密封袋|手套|药品|抹布|漂白剂|洁厕|清洁剂|除垢|驱蚊|杀虫|香皂|肥皂|电池|护肤|化妆品|面膜"
+)
+_TRAILING_QTY_RE = re.compile(r"\s*\d+(?:\.\d+)?\s*(?:千克|公斤|克|毫升|升|kg|g|ml|l|个|颗|根|片|袋|盒|瓶|罐|包|杯|把|条)\s*$", re.I)
+def _clean_subject_box(raw: Any) -> list[int] | None:
+    if not isinstance(raw, list) or len(raw) != 4:
+        return None
+    try:
+        vals = [int(round(float(v))) for v in raw]
+    except (TypeError, ValueError):
+        return None
+    x1, y1, x2, y2 = (max(0, min(1000, v)) for v in vals)
+    if x2 - x1 < 40 or y2 - y1 < 40:
+        return None
+    return [x1, y1, x2, y2]
+
+
+def _normalize_vision_item_name(name: str, has_amount: bool) -> str:
+    clean = name.strip()[:36]
+    if has_amount:
+        stripped = _TRAILING_QTY_RE.sub("", clean).strip()
+        if len(stripped) >= 2:
+            clean = stripped
+    return clean
+
+
+def analyze_photo_vision(
+    image_bytes: bytes,
+    *,
+    mode: Literal["fridge", "recipe"],
+    text: str = "",
+    db_path: str | None = None,
+    openid: str = "",
+    timeout_s: float = 10.0,
+    deadline: float | None = None,
+) -> dict[str, Any] | None:
+    """High-accuracy OpenAI Vision analyzer returning `photo_vision`-compatible payloads + `subject_box`."""
+    cfg = load_config()
+    if not cfg.vision_enabled:
+        return None
+    user_hash = _hash_openid(openid)
+    clean_note = text.strip()[:300]
+    img_hash = hashlib.sha256(image_bytes).hexdigest()
+    version = "vision_v4" if mode == "fridge" else "vision_v3"
+    cache_key = hashlib.sha256(f"{version}:{user_hash}:{mode}:{cfg.model_vision}:{img_hash}:{clean_note}".encode("utf-8")).hexdigest()
+    # Register before the cache read so two concurrent misses cannot race past a completed flight.
+    key = (db_path, cache_key)
+    with _INFLIGHT_VISION_LOCK:
+        flight = _INFLIGHT_VISION.get(key)
+        leader = flight is None
+        if flight is None:
+            flight = _INFLIGHT_VISION[key] = Future()
+    if not leader:
+        wait_s = min(timeout_s, cfg.timeout_seconds)
+        if deadline is not None:
+            wait_s = min(wait_s, deadline - time.monotonic())
+        try:
+            return deepcopy(flight.result(timeout=max(0.0, wait_s)))
+        except TimeoutError:
+            if flight.done():
+                # Propagate a TimeoutError raised by the leader itself.
+                return deepcopy(flight.result())
+            return None
+    try:
+        result = _analyze_photo_once(
+            image_bytes, mode=mode, text=clean_note, db_path=db_path, openid=openid,
+            timeout_s=timeout_s, deadline=deadline, cfg=cfg, cache_key=cache_key,
+        )
+        flight.set_result(deepcopy(result))
+        return result
+    except BaseException as exc:
+        flight.set_exception(exc)
+        raise
+    finally:
+        with _INFLIGHT_VISION_LOCK:
+            del _INFLIGHT_VISION[key]
+
+
+def _analyze_photo_once(
+    image_bytes: bytes,
+    *,
+    mode: Literal["fridge", "recipe"],
+    text: str,
+    db_path: str | None,
+    openid: str,
+    timeout_s: float,
+    deadline: float | None,
+    cfg: OpenAIAgentConfig,
+    cache_key: str,
+) -> dict[str, Any] | None:
+    cached = _cache_get(db_path, cache_key)
+    if cached is not None:
+        return cached
+    if deadline is not None and time.monotonic() >= deadline - 0.5:
+        return None
+    data_url, _ = prepare_vision_data_url(image_bytes, max_side=768, quality=82)
+
+    if mode == "fridge":
+        sys_prompt = (
+            "你是家庭冰箱与厨房物品视觉识别专家，擅长在杂乱居家背景中精准锁定用户真正想拍的【唯一前景主主体】。\n"
+            "识别要求：\n"
+            "1. **只识别画面中央或最靠近镜头前景的核心主体**，彻底忽略身后的背景杂物（例如后面的大桶装水、手套盒、其他电器、键盘、桌面角落残留面包边或沙发靠垫）。仅当画面中明确并排摆拍多件主食材时才返回多项（最多 6 项）。\n"
+            "2. 使用规范中文名称，例如套白色泡沫网套的黄色香蕉叫「香蕉」。包装商品只依据当前图中主体标签上清晰可读的文字确认品名与净含量，禁止猜测或套用背景标签。品名不清只写可确认的通称，净含量不清填 amount=null。\n"
+            "可重复灌装的盛油器皿（如带把手和控油嘴的玻璃控油壶）叫「油壶」，kind='生活用品'。带品牌与净含量标签的商超原装桶装或瓶装食用油是食材，kind='食材'，名称填「食用油」或标签明确的「花生油」「菜籽油」「玉米油」「橄榄油」等，不能仅凭把手或瓶形归为油壶。\n"
+            "3. 饮品/调料/茶饮/生鲜/烘焙归 kind='食材'；水杯/吸管杯/油壶/热水壶/喷雾瓶/消毒液/鼠标/键盘/纸巾/洗护归 kind='生活用品'。器皿本身的容量不填为库存数量。\n"
+            "4. 若画面主要目标是猫/狗等宠物（哪怕远拍趴在沙发上只占画面一小块），items 返回空数组，subject_kind='宠物'，pet_name 填 '猫' 或 '狗'。\n"
+            "5. **subject_box**（极其重要，用于后端高清自动放大抠图）：输出 `[x1, y1, x2, y2]`（0..1000 整数坐标，左上到右下），**严密紧贴唯一主体外轮廓**，完整包含吸管/壶盖/喷头/把手，但**坚决把身后重叠的蓝水桶、黑电器、手套盒、沙发靠垫排除在框外**！\n"
+            "6. tip 给一句 22 字以内的温暖俏皮生活小提示（如保存建议或外观夸奖）。\n"
+            "严格按 JSON Schema 输出。"
+        )
+        schema, schema_name = _FRIDGE_VISION_SCHEMA, "fridge_photo_vision_v2"
+    else:
+        sys_prompt = (
+            "你是中餐与家常菜品视觉识别专家，擅长在杂乱餐桌或居家环境中精准锁定【唯一核心菜品或物体】。\n"
+            "识别要求：\n"
+            "1. dish_name 填最地道准确的中国常见菜名（如 糖醋排骨、农家小炒肉、番茄炒蛋、清炒时蔬、酸汤肥牛）；仔细区分糖醋排骨与拔丝地瓜（看骨头与肉质纹理）。若画面主体是杯子/水壶/鼠标/宠物等非食物，填写准确中文名称并设对应 kind。\n"
+            "2. alternatives 给最多 2 个相近候选菜名；拿不准时 tentative=true。\n"
+            "3. ingredients 列出该菜品的核心可见食材（最多 5 项，如实估计常见家用分量或 amount=null）。\n"
+            "4. **subject_box**：输出 `[x1, y1, x2, y2]`（0..1000 整数坐标），严密紧贴画面主菜盘（含盘子边缘）或前景主物体，把背景杂物、桌边其他碗筷排除在框外。\n"
+            "5. tip 给一句 22 字以内的简短风味特点或做法提示。\n"
+            "严格按 JSON Schema 输出。"
+        )
+        schema, schema_name = _RECIPE_VISION_SCHEMA, "recipe_photo_vision_v2"
+
+    user_text = f"补充说明：{text}" if text else "请识别画面中的唯一前景主体并给出精准 subject_box。"
+    messages = [
+        {"role": "system", "content": sys_prompt},
+        {
+            "role": "user",
+            "content": [
+                {"type": "text", "text": user_text},
+                {"type": "image_url", "image_url": {"url": data_url, "detail": "high"}},
+            ],
+        },
+    ]
+
+    if not _OPENAI_VISION_SEM.acquire(timeout=min(4.0, timeout_s)):
+        return None
+    try:
+        data, _ = call_chat_sync(
+            messages=messages,
+            task=f"vision_{mode}",
+            model=cfg.model_vision,
+            max_tokens=620,
+            temperature=0.1,
+            json_schema=schema,
+            schema_name=schema_name,
+            db_path=db_path,
+            openid=openid,
+            timeout_s=timeout_s,
+            deadline=deadline,
+        )
+    finally:
+        _OPENAI_VISION_SEM.release()
+    parsed = json.loads(_strip_json_fence(data["choices"][0]["message"]["content"]))
+    subject_box = _clean_subject_box(parsed.get("subject_box"))
+    tip = str(parsed.get("tip") or "").strip()[:60]
+    if mode == "fridge":
+        items: list[dict[str, Any]] = []
+        for entry in (parsed.get("items") or [])[:6]:
+            name = str(entry.get("name") or "").strip()[:36]
+            if not name:
+                continue
+            amount = entry.get("amount")
+            clean_amount = float(amount) if type(amount) in (int, float) and 0 < float(amount) <= 1_000_000 else None
+            if clean_amount is not None and clean_amount.is_integer():
+                clean_amount = int(clean_amount)
+            name = _normalize_vision_item_name(name, clean_amount is not None)
+            conf = entry.get("confidence", 0.9)
+            clean_conf = round(max(0.0, min(1.0, float(conf))), 3) if type(conf) in (int, float) else 0.9
+            kind = entry.get("kind") if entry.get("kind") in ("食材", "生活用品") else "食材"
+            if _HOUSEHOLD_NAME_RE.search(name):
+                kind = "生活用品"
+            items.append({
+                "name": name,
+                "amount": clean_amount,
+                "unit": str(entry.get("unit") or "").strip()[:10],
+                "confidence": clean_conf,
+                "kind": kind,
+            })
+        result: dict[str, Any] = {"engine": "openai_vision", "ingredients": items}
+        if subject_box is not None:
+            result["subject_box"] = subject_box
+        if parsed.get("subject_kind") == "宠物":
+            pet_name = str(parsed.get("pet_name") or "宠物").strip()[:20] or "宠物"
+            result["ingredients"] = []
+            result["subject"] = {"name": pet_name, "kind": "宠物", "source": "openai_vision", **({"tip": tip} if tip else {})}
+        elif not items:
+            return None
+        elif tip:
+            result["tip"] = tip
+        _cache_set(db_path, cache_key, f"vision_{mode}", result, openid=openid)
+        return result
+
+    dish_name = str(parsed.get("dish_name") or "").strip()[:40]
+    kind = parsed.get("kind") if parsed.get("kind") in ("食物", "生活用品", "宠物", "其他") else "食物"
+    if not dish_name:
+        return None
+    ingredients: list[dict[str, Any]] = []
+    if kind == "食物":
+        for entry in (parsed.get("ingredients") or [])[:5]:
+            name = str(entry.get("name") or "").strip()[:32]
+            if not name:
+                continue
+            amount = entry.get("amount")
+            clean_amount = float(amount) if type(amount) in (int, float) and 0 < float(amount) <= 1_000_000 else None
+            if clean_amount is not None and clean_amount.is_integer():
+                clean_amount = int(clean_amount)
+            conf = entry.get("confidence", 0.85)
+            clean_conf = round(max(0.0, min(1.0, float(conf))), 3) if type(conf) in (int, float) else 0.85
+            ingredients.append({
+                "name": name,
+                "amount": clean_amount,
+                "unit": str(entry.get("unit") or "").strip()[:10],
+                "confidence": clean_conf,
+            })
+    alternatives = [
+        str(alt).strip()[:32]
+        for alt in (parsed.get("alternatives") or [])[:3]
+        if isinstance(alt, str) and alt.strip() and alt.strip() != dish_name
+    ][:2]
+    subject: dict[str, Any] = {
+        "name": dish_name,
+        "kind": kind,
+        "source": "openai_vision",
+        "items": [item["name"] for item in ingredients],
+    }
+    if parsed.get("tentative"):
+        subject["tentative"] = True
+    if alternatives:
+        subject["alternatives"] = alternatives
+    if tip:
+        subject["tip"] = tip
+    result = {"engine": "openai_vision", "subject": subject, "ingredients": ingredients}
+    if subject_box is not None:
+        result["subject_box"] = subject_box
+    _cache_set(db_path, cache_key, f"vision_{mode}", result, openid=openid)
+    return result
+
+
+# ==================== 2. Batch Wide-Fridge Scanner ====================
+
+_FRIDGE_BATCH_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "additionalProperties": False,
+    "required": ["summary", "items"],
+    "properties": {
+        "summary": {"type": "string"},
+        "items": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "additionalProperties": False,
+                "required": ["name", "amount", "unit", "category", "shelf_life_days", "remark", "kind"],
+                "properties": {
+                    "name": {"type": "string"},
+                    "amount": {"type": ["number", "null"]},
+                    "unit": {"type": "string"},
+                    "category": {"type": "string", "enum": ["新鲜蔬菜", "肉禽蛋", "水产海鲜", "豆制品与菌菇", "乳品饮品", "水果", "速食主食", "调味酱料", "其他"]},
+                    "shelf_life_days": {"type": "integer"},
+                    "remark": {"type": "string"},
+                    "kind": {"type": "string", "enum": ["食材", "生活用品"]},
+                },
+            },
+        },
+    },
+}
+
+
+async def scan_fridge_batch_async(
+    image_bytes: bytes,
+    *,
+    note: str = "",
+    db_path: str | None = None,
+    openid: str = "",
+) -> dict[str, Any]:
+    """Identify up to 15 items from a wide fridge interior or grocery haul photo."""
+    cfg = load_config()
+    user_hash = _hash_openid(openid)
+    clean_note = note.strip()[:300]
+    img_hash = hashlib.sha256(image_bytes).hexdigest()
+    cache_key = hashlib.sha256(f"fridge_batch_v2:{user_hash}:{cfg.model_vision}:{img_hash}:{clean_note}".encode("utf-8")).hexdigest()
+    today_iso = _now_china().date().isoformat()
+    cached = await asyncio.to_thread(_cache_get, db_path, cache_key)
+    if cached is not None:
+        return {
+            **cached,
+            "items": [{**item, "storedDate": today_iso} for item in (cached.get("items") or []) if isinstance(item, dict)],
+        }
+    data_url, _ = await asyncio.to_thread(prepare_vision_data_url, image_bytes, max_side=1024, quality=84)
+
+    sys_prompt = (
+        "你是家庭冰箱全景盘点专家。用户拍摄了整个冰箱内部或刚买回家的整篮菜。"
+        "请尽可能完整准确地列出画面中所有可确认的食材与饮品（最多 15 项，不凭空编造看不清的物品）：\n"
+        "- name：简洁规范的中文品名（如 鸡蛋、番茄、鲜牛奶、生菜、五花肉）\n"
+        "- amount/unit：能估出个数/盒/瓶/克数就填写，不确定时 amount 填 null\n"
+        "- shelf_life_days：常见冷藏建议保质天数（如叶菜 3、鲜肉 2、鸡蛋 14、调味瓶 90）\n"
+        "- remark：可选简短备注（如 包装未拆 / 建议尽快吃），没有可留空字符串\n"
+        "严格按 JSON Schema 返回。"
+    )
+    user_text = f"请盘点照片中的全部食材。补充说明：{note.strip()[:300] or '无'}"
+    messages = [
+        {"role": "system", "content": sys_prompt},
+        {
+            "role": "user",
+            "content": [
+                {"type": "text", "text": user_text},
+                {"type": "image_url", "image_url": {"url": data_url, "detail": "high"}},
+            ],
+        },
+    ]
+    data, meta = await call_chat_async(
+        messages=messages,
+        task="scan_fridge_batch",
+        model=cfg.model_vision,
+        max_tokens=1100,
+        temperature=0.15,
+        json_schema=_FRIDGE_BATCH_SCHEMA,
+        schema_name="fridge_batch_scan",
+        db_path=db_path,
+        openid=openid,
+    )
+    parsed = json.loads(_strip_json_fence(data["choices"][0]["message"]["content"]))
+    today_iso = _now_china().date().isoformat()
+    cleaned_items: list[dict[str, Any]] = []
+    cached_items: list[dict[str, Any]] = []
+    seen_names: set[str] = set()
+    for entry in (parsed.get("items") or [])[:15]:
+        name = str(entry.get("name") or "").strip()[:36]
+        if not name or name in seen_names:
+            continue
+        seen_names.add(name)
+        amount = entry.get("amount")
+        clean_amount = float(amount) if type(amount) in (int, float) and 0 < float(amount) <= 1_000_000 else None
+        if clean_amount is not None and clean_amount.is_integer():
+            clean_amount = int(clean_amount)
+        shelf_life = int(entry.get("shelf_life_days") or 5)
+        shelf_life = max(1, min(365, shelf_life))
+        base_item = {
+            "name": name,
+            "amount": clean_amount,
+            "unit": str(entry.get("unit") or "").strip()[:10],
+            "category": str(entry.get("category") or "其他"),
+            "shelf_life_days": shelf_life,
+            "remark": str(entry.get("remark") or "").strip()[:100],
+            "kind": entry.get("kind") if entry.get("kind") in ("食材", "生活用品") else "食材",
+        }
+        cached_items.append(base_item)
+        cleaned_items.append({**base_item, "storedDate": today_iso})
+    result = {
+        "engine": "openai_vision",
+        "summary": str(parsed.get("summary") or f"共识别出 {len(cleaned_items)} 项食材"),
+        "items": cleaned_items,
+        "meta": meta,
+    }
+    await asyncio.to_thread(_cache_set, db_path, cache_key, "scan_fridge_batch", {**result, "items": cached_items}, openid=openid)
+    return result
+
+
+# ==================== 3. Natural Language Fridge Parser ====================
+
+_FRIDGE_PARSE_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "additionalProperties": False,
+    "required": ["items", "summary"],
+    "properties": {
+        "summary": {"type": "string"},
+        "items": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "additionalProperties": False,
+                "required": ["name", "amount", "unit", "days_ago", "remark"],
+                "properties": {
+                    "name": {"type": "string"},
+                    "amount": {"type": ["number", "null"]},
+                    "unit": {"type": "string"},
+                    "days_ago": {"type": "integer"},
+                    "remark": {"type": "string"},
+                },
+            },
+        },
+    },
+}
+
+
+async def parse_fridge_natural_text_async(
+    text: str,
+    *,
+    today_iso: str | None = None,
+    db_path: str | None = None,
+    openid: str = "",
+) -> dict[str, Any]:
+    """Parse casual Chinese inventory text into structured fridge items."""
+    cfg = load_config()
+    today_str = today_iso or _now_china().date().isoformat()
+    user_hash = _hash_openid(openid)
+    cache_key = hashlib.sha256(f"parse_fridge_v2:{user_hash}:{cfg.model_fast}:{today_str}:{text.strip()[:1200]}".encode("utf-8")).hexdigest()
+    cached = await asyncio.to_thread(_cache_get, db_path, cache_key)
+    if cached is not None:
+        return cached
+
+    sys_prompt = (
+        f"你是家庭冰箱录入助手。今天日期是 {today_str}。"
+        "将用户的自然语言拆解为冰箱物品列表（最多 20 项，同类食材切勿重复列出）：\n"
+        "- 务必把中文数字与口语量词转成阿拉伯数字填入 amount：一=1、两/二=2、三=3、四=4、五=5、六=6、半斤=250(unit='克')、一斤=500(unit='克')、一两=50(unit='克')；例如「两盒嫩豆腐」-> amount=2, unit='盒'；「三颗番茄」-> amount=3, unit='颗'；「一瓶鲜牛奶」-> amount=1, unit='瓶'。仅在完全未提及数量时 amount=null。\n"
+        "- days_ago 表示几天前存入（今天=0，昨天=1，前天=2，三天前=3，上周=7，最大 60）。注意区分每样食材各自提到的天数。\n"
+        "- remark 记录用户提到的状态或渠道（如 快软了/临期/盒马买/冷冻），没有则为空字符串。\n"
+        "严格按 JSON Schema 输出。"
+    )
+    data, meta = await call_chat_async(
+        messages=[
+            {"role": "system", "content": sys_prompt},
+            {"role": "user", "content": text.strip()[:1200]},
+        ],
+        task="parse_fridge_text",
+        model=cfg.model_fast,
+        max_tokens=700,
+        temperature=0.1,
+        json_schema=_FRIDGE_PARSE_SCHEMA,
+        schema_name="fridge_text_parse",
+        db_path=db_path,
+        openid=openid,
+    )
+    parsed = json.loads(_strip_json_fence(data["choices"][0]["message"]["content"]))
+    base_date = date.fromisoformat(today_str)
+    items: list[dict[str, Any]] = []
+    seen_keys: set[tuple[str, str]] = set()
+    for entry in (parsed.get("items") or [])[:20]:
+        name = str(entry.get("name") or "").strip()[:36]
+        if not name:
+            continue
+        amount = entry.get("amount")
+        clean_amount = float(amount) if type(amount) in (int, float) and 0 < float(amount) <= 1_000_000 else None
+        if clean_amount is not None and clean_amount.is_integer():
+            clean_amount = int(clean_amount)
+        days_ago = max(0, min(60, int(entry.get("days_ago") or 0)))
+        stored_date = (base_date - timedelta(days=days_ago)).isoformat()
+        dedupe_key = (name, stored_date)
+        if dedupe_key in seen_keys:
+            continue
+        seen_keys.add(dedupe_key)
+        item: dict[str, Any] = {
+            "name": name,
+            "amount": clean_amount,
+            "unit": str(entry.get("unit") or "").strip()[:10],
+            "storedDate": stored_date,
+        }
+        remark = str(entry.get("remark") or "").strip()[:100]
+        if remark:
+            item["remark"] = remark
+        items.append(item)
+    result = {
+        "engine": "openai_agent",
+        "summary": str(parsed.get("summary") or f"识别出 {len(items)} 项食材"),
+        "items": items,
+        "meta": meta,
+    }
+    await asyncio.to_thread(_cache_set, db_path, cache_key, "parse_fridge_text", result, openid=openid)
+    return result
+
+
+# ==================== 4. Smart Recipe Note / Photo Importer ====================
+
+_RECIPE_IMPORT_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "additionalProperties": False,
+    "required": ["title", "category", "remark", "ingredients", "steps"],
+    "properties": {
+        "title": {"type": "string"},
+        "category": {"type": "string", "enum": ["meat", "mixed", "veg", "soup"]},
+        "remark": {"type": "string"},
+        "ingredients": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "additionalProperties": False,
+                "required": ["name", "amount", "unit"],
+                "properties": {
+                    "name": {"type": "string"},
+                    "amount": {"type": ["number", "null"]},
+                    "unit": {"type": "string"},
+                },
+            },
+        },
+        "steps": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "additionalProperties": False,
+                "required": ["phase", "text", "minutes"],
+                "properties": {
+                    "phase": {"type": "string", "enum": ["prep", "marinate", "active_fry", "parallel_cook", "wait"]},
+                    "text": {"type": "string"},
+                    "minutes": {"type": "integer"},
+                },
+            },
+        },
+    },
+}
+
+
+async def import_recipe_async(
+    *,
+    text: str = "",
+    image_bytes: bytes | None = None,
+    servings: int = 2,
+    db_path: str | None = None,
+    openid: str = "",
+) -> dict[str, Any]:
+    """Extract or reverse-engineer a structured home-cooking recipe from text and/or a photo."""
+    cfg = load_config()
+    clean_text = text.strip()[:4000]
+    img_hash = hashlib.sha256(image_bytes).hexdigest() if image_bytes else "noimg"
+    model = cfg.model_vision if image_bytes else cfg.model_main
+    user_hash = _hash_openid(openid)
+    cache_key = hashlib.sha256(f"import_recipe_v2:{user_hash}:{model}:{servings}:{img_hash}:{clean_text}".encode("utf-8")).hexdigest()
+    cached = await asyncio.to_thread(_cache_get, db_path, cache_key)
+    if cached is not None:
+        return cached
+
+    sys_prompt = (
+        f"你是资深家庭中餐菜谱整理专家。请把用户粘贴的小红书/下厨房/口述笔记或菜品照片整理为 {servings} 人份结构化菜谱：\n"
+        "- 忠实提取原文食材；若是照片反推或原文缺步，给出地道可落地的家常配料量与步骤。\n"
+        "- steps 按烹饪顺序输出 3–8 步，每步填合理 minutes（整数分钟）和 phase（prep 备菜/marinate 腌制/active_fry 翻炒/parallel_cook 炖煮蒸/wait 焖置）。\n"
+        "- remark 写一句简短风味特点或火候秘诀（25 字以内）。\n"
+        "严格按 JSON Schema 输出。"
+    )
+    user_parts: list[dict[str, Any]] = []
+    if clean_text:
+        user_parts.append({"type": "text", "text": f"菜谱内容：\n{clean_text}"})
+    else:
+        user_parts.append({"type": "text", "text": "请根据这张菜品照片反推可复刻的家常菜谱与食材清单。"})
+    if image_bytes:
+        data_url, _ = await asyncio.to_thread(prepare_vision_data_url, image_bytes, max_side=768, quality=82)
+        user_parts.append({"type": "image_url", "image_url": {"url": data_url, "detail": "auto"}})
+
+    data, meta = await call_chat_async(
+        messages=[
+            {"role": "system", "content": sys_prompt},
+            {"role": "user", "content": user_parts if image_bytes else user_parts[0]["text"]},
+        ],
+        task="import_recipe",
+        model=model,
+        max_tokens=1100,
+        temperature=0.25,
+        json_schema=_RECIPE_IMPORT_SCHEMA,
+        schema_name="recipe_import",
+        db_path=db_path,
+        openid=openid,
+    )
+    parsed = json.loads(_strip_json_fence(data["choices"][0]["message"]["content"]))
+    dish = _normalize_structured_dish(parsed)
+    result = {"engine": "openai_agent", "dish": dish, "meta": meta}
+    await asyncio.to_thread(_cache_set, db_path, cache_key, "import_recipe", result, openid=openid)
+    return result
+
+
+# ==================== 5. Smart AI Meal Planning (拜托冰箱 / 点我推荐) ====================
+
+_MEAL_PLAN_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "additionalProperties": False,
+    "required": ["headline", "dishes"],
+    "properties": {
+        "headline": {"type": "string"},
+        "dishes": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "additionalProperties": False,
+                "required": [
+                    "title", "category", "reason", "matched_fridge_items",
+                    "estimated_cost_yuan", "ingredients", "steps",
+                ],
+                "properties": {
+                    "title": {"type": "string"},
+                    "category": {"type": "string", "enum": ["meat", "mixed", "veg", "soup"]},
+                    "reason": {"type": "string"},
+                    "matched_fridge_items": {"type": "array", "items": {"type": "string"}},
+                    "estimated_cost_yuan": {"type": "number"},
+                    "ingredients": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "additionalProperties": False,
+                            "required": ["name", "amount", "unit"],
+                            "properties": {
+                                "name": {"type": "string"},
+                                "amount": {"type": ["number", "null"]},
+                                "unit": {"type": "string"},
+                            },
+                        },
+                    },
+                    "steps": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "additionalProperties": False,
+                            "required": ["phase", "text", "minutes"],
+                            "properties": {
+                                "phase": {"type": "string", "enum": ["prep", "marinate", "active_fry", "parallel_cook", "wait"]},
+                                "text": {"type": "string"},
+                                "minutes": {"type": "integer"},
+                            },
+                        },
+                    },
+                },
+            },
+        },
+    },
+}
+
+
+_AVOID_PREFIX_RE = re.compile(r"(?:不吃|忌口|不要|过敏|不能吃|少放|免放|不放)")
+_AVOID_SUFFIX_RE = re.compile(r"(?:(?:严重|重度|极度|轻微|高度|容易|会)?过敏|不能吃|忌口)$")
+_POSITIVE_CLAUSE_RE = re.compile(r"(?:想吃|爱吃|喜欢|多放|要吃|偏爱|可以|但是|不过|但|尽量|最好|希望)")
+
+
+def expand_avoid_terms(avoid_keywords: list[str], taste_avoid_text: str = "") -> list[str]:
+    terms: list[str] = []
+    raw_items = [str(k) for k in avoid_keywords[:40]]
+    bounded_text = str(taste_avoid_text or "")[:300]
+    if bounded_text:
+        for sentence in re.split(r"[。；;!！\n]+", bounded_text):
+            in_avoid_list = False
+            pending_nouns: list[str] = []
+            for clause in re.split(r"[，,]+", sentence):
+                seg = clause.strip()
+                if not seg:
+                    continue
+                if _AVOID_SUFFIX_RE.search(seg) and not seg.endswith("不过敏"):
+                    head = _AVOID_SUFFIX_RE.sub("", seg).strip()
+                    if pending_nouns:
+                        raw_items.extend(pending_nouns)
+                        pending_nouns.clear()
+                    if head:
+                        raw_items.extend(re.split(r"[、\s和与及/]+", head))
+                    in_avoid_list = False
+                    continue
+                prefix_match = _AVOID_PREFIX_RE.search(seg)
+                if prefix_match is not None:
+                    pending_nouns.clear()
+                    tail = seg[prefix_match.end():].strip()
+                    if tail:
+                        raw_items.extend(re.split(r"[、\s和与及/]+", tail))
+                    in_avoid_list = True
+                    continue
+                if in_avoid_list:
+                    if _POSITIVE_CLAUSE_RE.search(seg) or len(seg) > 10:
+                        in_avoid_list = False
+                    else:
+                        raw_items.extend(re.split(r"[、\s和与及/]+", seg))
+                elif not _POSITIVE_CLAUSE_RE.search(seg) and len(seg) <= 8:
+                    # Capture comma-separated allergy subjects like "花生，牛奶过敏".
+                    pending_nouns.extend(re.split(r"[、\s和与及/]+", seg))
+                else:
+                    pending_nouns.clear()
+        if "不辣" in bounded_text or "免辣" in bounded_text or "不能吃辣" in bounded_text:
+            raw_items.append("辣")
+    expanded_raw: list[str] = []
+    for raw in raw_items:
+        clean = re.sub(
+            r"^(?:(?:我|家人|宝宝|孩子|老公|老婆|家里人)?(?:对)|不吃|不要|忌|免|少放|不放)|(?:(?:严重|重度|极度|轻微|高度|容易|会)?过敏|忌口)$",
+            "",
+            str(raw or "").strip(),
+        ).strip()
+        if not clean or clean in {"无", "无忌口", "都可以"}:
+            continue
+        if clean in _COMPOUND_AVOID_SPLITS:
+            expanded_raw.extend(_COMPOUND_AVOID_SPLITS[clean])
+        else:
+            expanded_raw.append(clean)
+            for compound, parts in _COMPOUND_AVOID_SPLITS.items():
+                if compound in clean:
+                    expanded_raw.extend(parts)
+    for clean in expanded_raw:
+        terms.append(clean)
+        for key, syns in _AVOID_SYNONYMS.items():
+            if clean == key or clean in syns:
+                terms.extend(syns)
+    return list(dict.fromkeys(terms))
+
+
+def _dish_violates_avoids(dish: dict[str, Any], avoid_terms: list[str], *, all_veg: bool = False) -> bool:
+    if all_veg and dish.get("category") == "meat":
+        return True
+    haystack = " ".join([
+        str(dish.get("title") or ""),
+        str(dish.get("remark") or ""),
+        str(dish.get("notes") or ""),
+        *(str(i.get("name") or "") for i in dish.get("ingredients") or [] if isinstance(i, dict)),
+        *(str(s.get("text") or "") for s in dish.get("steps") or [] if isinstance(s, dict)),
+    ])
+    veg_haystack = _PLANT_FALSE_POSITIVE_RE.sub("", haystack)
+    if all_veg and any(term in veg_haystack for term in _ALL_VEG_FORBIDDEN):
+        return True
+    if not avoid_terms:
+        return False
+    # Explicit allergies/avoids (e.g. 大豆过敏) must always match the unstripped haystack.
+    return any(term in haystack for term in avoid_terms)
+
+
+def _normalize_structured_dish(raw: dict[str, Any]) -> dict[str, Any]:
+    title = str(raw.get("title") or "").strip()[:50] or "家常快手菜"
+    category = raw.get("category") if raw.get("category") in ("meat", "mixed", "veg", "soup") else "mixed"
+    ingredients: list[dict[str, Any]] = []
+    raw_ingredients = raw.get("ingredients")
+    for entry in (raw_ingredients[:25] if isinstance(raw_ingredients, list) else []):
+        if not isinstance(entry, dict):
+            continue
+        name = str(entry.get("name") or "").strip()[:32]
+        if not name:
+            continue
+        amount = entry.get("amount")
+        clean_amount = float(amount) if type(amount) in (int, float) and 0 < float(amount) <= 100_000 else None
+        if clean_amount is not None and clean_amount.is_integer():
+            clean_amount = int(clean_amount)
+        ingredients.append({
+            "name": name,
+            "amount": clean_amount,
+            "unit": str(entry.get("unit") or "").strip()[:10],
+        })
+    steps: list[dict[str, Any]] = []
+    raw_steps = raw.get("steps")
+    for entry in (raw_steps[:12] if isinstance(raw_steps, list) else []):
+        if not isinstance(entry, dict):
+            continue
+        text = str(entry.get("text") or "").strip()[:240]
+        if not text:
+            continue
+        phase = entry.get("phase") if entry.get("phase") in ("prep", "marinate", "active_fry", "parallel_cook", "wait") else "active_fry"
+        raw_min = entry.get("minutes")
+        minutes = max(1, min(180, int(raw_min))) if type(raw_min) in (int, float) else 5
+        steps.append({"phase": phase, "text": text, "minutes": minutes, "timer": minutes * 60 if minutes >= 3 else 0})
+    reason = str(raw.get("reason") or raw.get("remark") or "").strip()[:120]
+    notes_lines = []
+    if ingredients:
+        ing_text = "、".join(f"{i['name']}{'' if i['amount'] is None else str(i['amount']) + i['unit']}" for i in ingredients)
+        notes_lines.append(f"食材：{ing_text}")
+    for idx, step in enumerate(steps, start=1):
+        notes_lines.append(f"{idx}. {step['text']}")
+    dish: dict[str, Any] = {
+        "title": title,
+        "category": category,
+        "remark": reason,
+        "reason": reason,
+        "notes": "\n".join(notes_lines)[:1400],
+        "ingredients": ingredients,
+        "steps": steps,
+    }
+    raw_matched = raw.get("matched_fridge_items")
+    matched = [
+        str(x).strip()[:24]
+        for x in (raw_matched if isinstance(raw_matched, list) else [])
+        if isinstance(x, str) and x.strip()
+    ]
+    if matched:
+        dish["matched_fridge_items"] = matched
+    est = raw.get("estimated_cost_yuan")
+    if type(est) in (int, float) and 0 <= float(est) <= 2000:
+        dish["estimated_cost_yuan"] = round(float(est), 1)
+    return dish
+
+
+def _desired_dish_count(servings: int, kept_count: int) -> int:
+    target_total = 2 if servings <= 1 else 3 if servings <= 3 else 4 if servings <= 5 else 5
+    return max(1, target_total - max(0, kept_count))
+
+
+async def generate_smart_plan_async(
+    *,
+    mode: Literal["fridge", "normal"],
+    servings: int = 2,
+    meat_ratio: int = 50,
+    budget: float | None = None,
+    taste_avoid_text: str = "",
+    avoid_keywords: list[str] | None = None,
+    fridge_items: list[dict[str, Any]] | None = None,
+    favorite_recipes: list[str] | None = None,
+    kept_titles: list[str] | None = None,
+    recent_titles: list[str] | None = None,
+    user_prompt: str = "",
+    db_path: str | None = None,
+    openid: str = "",
+) -> dict[str, Any]:
+    """Generate a cohesive, fridge-aware, avoid-safe Chinese meal plan using OpenAI."""
+    cfg = load_config()
+    today_iso = _now_china().date().isoformat()
+    today_date = date.fromisoformat(today_iso)
+    avoids = expand_avoid_terms(avoid_keywords or [], taste_avoid_text)
+    kept = [t.strip() for t in (kept_titles or []) if t and t.strip()][:12]
+    recent = [t.strip() for t in (recent_titles or []) if t and t.strip()][:20]
+    need_count = _desired_dish_count(servings, len(kept))
+
+    # Format fridge items with age in days so the model prioritizes soon-to-expire ingredients.
+    fridge_lines: list[str] = []
+    for item in (fridge_items or [])[:40]:
+        name = str(item.get("name") or "").strip()
+        if not name:
+            continue
+        qty = "" if item.get("amount") in (None, "") else f" {item['amount']}{item.get('unit') or ''}"
+        age_tag = ""
+        stored = str(item.get("storedDate") or item.get("stored_at") or "").strip()[:10]
+        if stored:
+            try:
+                days = max(0, (today_date - date.fromisoformat(stored)).days)
+                age_tag = f"（已放{days}天{'·优先消耗' if days >= 3 else ''}）" if days > 0 else "（今日放入）"
+            except ValueError:
+                pass
+        remark = f" [{item['remark']}]" if item.get("remark") else ""
+        fridge_lines.append(f"- {name}{qty}{age_tag}{remark}")
+
+    all_veg = meat_ratio == 0
+    meat_desc = (
+        "纯素/全素（严格不含肉禽蛋海鲜）"
+        if all_veg
+        else "不限（家常自由搭配）"
+        if meat_ratio < 0
+        else "偏清淡素菜为主"
+        if meat_ratio <= 25
+        else "荤素均衡"
+        if meat_ratio <= 60
+        else "偏爱荤菜硬菜"
+    )
+    mode_instruction = (
+        "当前为【拜托冰箱】模式：必须最大限度优先消化冰箱现有食材（尤其标注「优先消耗」或放置天数较久的），仅允许少量补充常见葱姜蒜调料或1-2样极简配菜。"
+        if mode == "fridge"
+        else "当前为【点我推荐】模式：优先结合冰箱已有食材降低采购成本，并兼顾风味丰富度、营养均衡与下饭程度。"
+    )
+    sys_prompt = (
+        "你是极懂中国家庭日常做饭的智能主厨。请直接输出一份今天能轻松做出来的晚饭菜单：\n"
+        f"1. {mode_instruction}\n"
+        f"2. 为 {servings} 人份补充恰好 {need_count} 道新菜（荤素倾向：{meat_desc}）。\n"
+        "3. 同桌搭配讲究色味口感互补（如一主荤/荤素 + 一清爽素菜 + 一快手汤或蛋豆），不与已有菜和近期吃过的菜重复。\n"
+        "4. 绝对禁止出现用户忌口食材，哪怕作为配菜或调味（如忌香菜/辣/内脏等）。\n"
+        "5. 每道菜给真实可用的家用克重/颗数食材清单（便于直接汇入买菜清单）与 2–5 步精简做法。\n"
+        "6. headline 写一句温暖俏皮的 24 字以内餐单总结。\n"
+        "严格按 JSON Schema 返回。"
+    )
+    context_lines = [
+        f"日期：{today_iso}",
+        f"人数：{servings} 人份",
+        f"预算上限：{f'约 ¥{budget:.0f}' if budget and budget > 0 else '家常实惠即可'}",
+        f"口味与忌口：{taste_avoid_text or '无特殊说明'}",
+        f"严格忌口关键词：{('、'.join(avoids[:24])) if avoids else '无'}",
+        f"今日菜单已锁定/保留菜品：{('、'.join(kept)) if kept else '无'}",
+        f"近期刚吃过（请避开重复）：{('、'.join(recent)) if recent else '无'}",
+        f"用户拿手菜库参考：{('、'.join((favorite_recipes or [])[:15])) if favorite_recipes else '无'}",
+        "当前冰箱库存：\n" + ("\n".join(fridge_lines) if fridge_lines else "（冰箱暂无记录）"),
+    ]
+    if user_prompt.strip():
+        context_lines.append(f"用户额外要求：{user_prompt.strip()[:400]}")
+
+    data, meta = await call_chat_async(
+        messages=[
+            {"role": "system", "content": sys_prompt},
+            {"role": "user", "content": "\n".join(context_lines)},
+        ],
+        task=f"plan_{mode}",
+        model=cfg.model_main,
+        max_tokens=1500,
+        temperature=0.55,
+        json_schema=_MEAL_PLAN_SCHEMA,
+        schema_name="smart_meal_plan",
+        db_path=db_path,
+        openid=openid,
+    )
+    parsed = json.loads(_strip_json_fence(data["choices"][0]["message"]["content"]))
+    kept_set = set(kept)
+    dishes: list[dict[str, Any]] = []
+    seen_titles: set[str] = set()
+    for raw_dish in (parsed.get("dishes") or [])[:6]:
+        dish = _normalize_structured_dish(raw_dish)
+        if dish["title"] in kept_set or dish["title"] in seen_titles:
+            continue
+        if _dish_violates_avoids(dish, avoids, all_veg=all_veg):
+            _LOG.warning("Filtered AI dish violating user avoid/veg terms: %s", dish["title"])
+            continue
+        seen_titles.add(dish["title"])
+        dishes.append(dish)
+    if not dishes:
+        raise RuntimeError("AI meal plan returned no compliant dishes")
+    return {
+        "engine": "openai_agent",
+        "headline": str(parsed.get("headline") or "为你挑好了今晚的搭配"),
+        "dishes": dishes,
+        "meta": meta,
+    }

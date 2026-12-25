@@ -1,0 +1,1702 @@
+"""Tests for sueyp_agent OpenAI gateway, budget guard, parallel vision, and Dining Agent."""
+
+from __future__ import annotations
+
+import asyncio
+import base64
+import json
+import sqlite3
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
+from io import BytesIO
+from pathlib import Path
+from typing import Any
+
+import httpx
+import pytest
+from fastapi.testclient import TestClient
+from PIL import Image, ImageDraw
+
+from app import collab_rooms, dining_agent, openai_agent, photo_vision
+from app.main import app
+
+USER_A = "openid_agent_a"
+USER_B = "openid_agent_b"
+
+
+def _sample_jpeg_bytes(color: tuple[int, int, int] = (210, 65, 45)) -> bytes:
+    img = Image.new("RGB", (320, 240), (245, 240, 232))
+    ImageDraw.Draw(img).ellipse((70, 40, 250, 200), fill=color)
+    buf = BytesIO()
+    img.save(buf, format="JPEG", quality=88)
+    return buf.getvalue()
+
+
+def _chat_completion_response(content: str | None = None, *, tool_calls: list[dict[str, Any]] | None = None, prompt_tokens: int = 500, completion_tokens: int = 120) -> dict[str, Any]:
+    msg: dict[str, Any] = {"role": "assistant", "content": content}
+    if tool_calls:
+        msg["tool_calls"] = tool_calls
+    return {
+        "id": "chatcmpl-test",
+        "object": "chat.completion",
+        "choices": [{"index": 0, "message": msg, "finish_reason": "tool_calls" if tool_calls else "stop"}],
+        "usage": {
+            "prompt_tokens": prompt_tokens,
+            "completion_tokens": completion_tokens,
+            "total_tokens": prompt_tokens + completion_tokens,
+            "prompt_tokens_details": {"cached_tokens": 100},
+        },
+    }
+
+
+@pytest.fixture
+def agent_client(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    db_path = str(tmp_path / "agent_test.db")
+    monkeypatch.setenv("DB_PATH", db_path)
+    monkeypatch.setenv("WANFAN_REQUIRE_AUTH", "true")
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-test-unit-only")
+    monkeypatch.setenv("OPENAI_BASE_URL", "https://relay.example.com/v1")
+    monkeypatch.setenv("OPENAI_RELAY_TOKEN", "relay-secret-token")
+    monkeypatch.setenv("OPENAI_MODEL_MAIN", "gpt-4.1-mini")
+    monkeypatch.setenv("OPENAI_MODEL_VISION", "gpt-4.1-mini")
+    monkeypatch.setenv("OPENAI_MODEL_FAST", "gpt-4o-mini")
+    monkeypatch.setenv("OPENAI_MONTHLY_BUDGET_USD", "35.0")
+    monkeypatch.setenv("OPENAI_DAILY_USER_LIMIT", "60")
+    monkeypatch.setenv("OPENAI_ENABLED", "true")
+    monkeypatch.setenv("OPENAI_VISION_PARALLEL", "true")
+    app.state.store = None
+    app.state.llm = None
+    openai_agent._INITIALIZED_DBS.clear()
+    with TestClient(app) as client:
+        yield client, db_path
+    monkeypatch.setattr(openai_agent, "_TEST_SYNC_TRANSPORT", None)
+    monkeypatch.setattr(openai_agent, "_TEST_ASYNC_TRANSPORT", None)
+
+
+def test_config_validation_and_cost_estimation(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-unit")
+    monkeypatch.setenv("OPENAI_BASE_URL", "http://169.254.169.254/v1")
+    cfg = openai_agent.load_config()
+    assert cfg.configured is False  # Unsafe non-HTTPS non-loopback rejected
+
+    monkeypatch.setenv("OPENAI_BASE_URL", "https://api.openai.com/v1")
+    cfg = openai_agent.load_config()
+    assert cfg.configured is True and cfg.relay_mode == "official"
+
+    # Pricing math with cached tokens
+    cost = openai_agent.estimate_cost_usd("gpt-4.1-mini", prompt_tokens=1000, completion_tokens=500, cached_tokens=400)
+    expected = round((600 * 0.40 + 400 * 0.10 + 500 * 1.60) / 1_000_000, 6)
+    assert cost == expected
+
+    # Reasoning / GPT-5 / GPT-6 models switch to max_completion_tokens and omit temperature
+    for model_name in ("gpt-5.4-mini", "gpt-6-luna"):
+        payload = openai_agent._build_chat_payload(model=model_name, messages=[], max_tokens=500, temperature=0.4)
+        assert payload["max_completion_tokens"] == 500
+        assert "max_tokens" not in payload and "temperature" not in payload
+
+
+def test_agent_endpoints_require_auth_and_expose_status(agent_client) -> None:
+    client, _ = agent_client
+    assert client.get("/api/v1/agent/status").status_code == 401
+    assert client.post("/api/v1/agent/chat", json={"message": "hi"}).status_code == 401
+
+    resp = client.get("/api/v1/agent/status", headers={"X-Wx-Openid": USER_A})
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["configured"] is True
+    assert body["ready"] is True
+    assert body["relay_mode"] == "custom_relay"
+    assert body["monthly_budget_usd"] == 35.0
+    assert "sk-test" not in json.dumps(body)
+
+
+@pytest.mark.parametrize("use_async", [False, True])
+@pytest.mark.parametrize(("usage", "prompt", "completion"), [
+    (["unexpected"], None, None),
+    ({"completion_tokens": 19, "prompt_tokens_details": ["bad"]}, None, 19),
+    ({"prompt_tokens": 351, "completion_tokens": [], "prompt_tokens_details": {"cached_tokens": "7"}}, 351, None),
+    ({"prompt_tokens": -1, "completion_tokens": None, "prompt_tokens_details": None}, None, None),
+    ({"prompt_tokens": "100", "completion_tokens": 1.5, "prompt_tokens_details": {"cached_tokens": True}}, None, None),
+])
+def test_malformed_usage_settles_missing_counts_independently(agent_client, monkeypatch, use_async, usage, prompt, completion):
+    _, db_path = agent_client
+    messages = [{"role": "user", "content": "请看看冰箱" * 100}]
+    body = {**_chat_completion_response("番茄" * 150), "usage": usage}
+    transport = httpx.MockTransport(lambda req: httpx.Response(200, json=body))
+    monkeypatch.setattr(openai_agent, "_TEST_ASYNC_TRANSPORT" if use_async else "_TEST_SYNC_TRANSPORT", transport)
+    kwargs = dict(messages=messages, task="usage_test", db_path=db_path, openid=USER_A)
+    if use_async:
+        _, meta = asyncio.run(openai_agent.call_chat_async(**kwargs))
+    else:
+        _, meta = openai_agent.call_chat_sync(**kwargs)
+    assert meta["prompt_tokens"] == (prompt or openai_agent._estimate_messages_tokens(messages))
+    if completion is None:
+        assert meta["completion_tokens"] >= 100
+    else:
+        assert meta["completion_tokens"] == completion
+    assert meta["cached_tokens"] == 0
+    with closing(sqlite3.connect(db_path)) as db:
+        rows = db.execute(
+            "SELECT status, prompt_tokens, completion_tokens, estimated_usd, reserved_usd FROM openai_usage_ledger"
+        ).fetchall()
+    assert rows == [("settled", meta["prompt_tokens"], meta["completion_tokens"], meta["estimated_usd"], 0.0)]
+    assert meta["estimated_usd"] > 0
+
+
+@pytest.mark.parametrize("use_async", [False, True])
+def test_unexpected_parse_error_after_200_keeps_reservation(agent_client, monkeypatch, use_async):
+    _, db_path = agent_client
+    transport = httpx.MockTransport(lambda req: httpx.Response(200, json=_chat_completion_response("ok")))
+    monkeypatch.setattr(openai_agent, "_TEST_ASYNC_TRANSPORT" if use_async else "_TEST_SYNC_TRANSPORT", transport)
+
+    def fail_parse(_raw):
+        raise TypeError("unexpected response")
+
+    monkeypatch.setattr(openai_agent, "_parse_limited_json", fail_parse)
+    kwargs = dict(messages=[{"role": "user", "content": "hi"}], task="parse_error", db_path=db_path, openid=USER_A)
+    with pytest.raises((TypeError, RuntimeError)):
+        if use_async:
+            asyncio.run(openai_agent.call_chat_async(**kwargs))
+        else:
+            openai_agent.call_chat_sync(**kwargs)
+    with closing(sqlite3.connect(db_path)) as db:
+        rows = db.execute("SELECT status, estimated_usd, reserved_usd FROM openai_usage_ledger").fetchall()
+    assert len(rows) == 1
+    assert rows[0][0] == "timeout" and rows[0][1] > 0 and rows[0][2] == 0
+
+
+@pytest.mark.parametrize("fail_first", [False, True])
+def test_concurrent_vision_shares_one_call_and_cleans_up(agent_client, monkeypatch, fail_first):
+    _, db_path = agent_client
+    entered, joined, release = threading.Event(), threading.Event(), threading.Event()
+    calls = []
+
+    def handler(request):
+        calls.append(json.loads(request.content))
+        entered.set()
+        assert release.wait(5)
+        if fail_first and len(calls) == 1:
+            return httpx.Response(400)
+        result = {"items": [{"name": "花生油", "kind": "食材"}], "subject_kind": "食材"}
+        return httpx.Response(200, json=_chat_completion_response(json.dumps(result)))
+
+    monkeypatch.setattr(openai_agent, "_TEST_SYNC_TRANSPORT", httpx.MockTransport(handler))
+    img = _sample_jpeg_bytes()
+
+    def analyze(**kwargs):
+        return openai_agent.analyze_photo_vision(img, mode="fridge", text="早餐", db_path=db_path, openid=USER_A, **kwargs)
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        first = pool.submit(analyze)
+        try:
+            assert entered.wait(5)
+            # A caller running out of time must not cancel or replace the active request.
+            assert analyze(deadline=time.monotonic() + 0.05) is None
+            flight, = openai_agent._INFLIGHT_VISION.values()
+            wait_for_result = flight.result
+
+            def observe_wait(timeout):
+                joined.set()
+                return wait_for_result(timeout)
+
+            monkeypatch.setattr(flight, "result", observe_wait)
+            second = pool.submit(analyze)
+            assert joined.wait(5)
+        finally:
+            release.set()
+        if fail_first:
+            for future in (first, second):
+                with pytest.raises(RuntimeError):
+                    future.result(timeout=5)
+            assert len(calls) == 1
+            assert analyze()["ingredients"][0]["name"] == "花生油"
+        else:
+            result, shared = first.result(timeout=5), second.result(timeout=5)
+            assert result == shared
+            assert result["ingredients"][0]["kind"] == "食材"
+            shared["ingredients"].clear()
+            assert result["ingredients"]
+    assert not openai_agent._INFLIGHT_VISION
+    assert len(calls) == (2 if fail_first else 1)
+    assert openai_agent.get_status(db_path, USER_A)["monthly_calls"] == 1
+    prompt = calls[-1]["messages"][0]["content"]
+    assert "玻璃控油壶/食用油" not in prompt
+    assert all(term in prompt for term in ("油壶", "食用油", "花生油", "净含量", "清晰可读"))
+
+
+def test_tool_rounds_send_photo_only_once(agent_client, monkeypatch):
+    client, _ = agent_client
+    requests = []
+    monkeypatch.setenv("OPENAI_MODEL_VISION", "gpt-4.1")
+
+    def handler(request):
+        requests.append(json.loads(request.content))
+        if len(requests) < 4:
+            return httpx.Response(200, json=_chat_completion_response("照片中有番茄", tool_calls=[{
+                "id": f"call_{len(requests)}", "type": "function",
+                "function": {"name": "get_fridge_inventory", "arguments": "{}"},
+            }]))
+        return httpx.Response(200, json=_chat_completion_response("可以炒番茄。"))
+
+    monkeypatch.setattr(openai_agent, "_TEST_ASYNC_TRANSPORT", httpx.MockTransport(handler))
+    resp = client.post("/api/v1/agent/chat", headers={"X-Wx-Openid": USER_A}, json={
+        "message": "看看照片能做什么", "data_base64": base64.b64encode(_sample_jpeg_bytes()).decode(),
+    })
+    assert resp.status_code == 200 and resp.json()["reply"] == "可以炒番茄。"
+    assert [r["model"] for r in requests] == ["gpt-4.1", *(["gpt-4.1-mini"] * 3)]
+    assert requests[0]["messages"][-1]["content"][1]["type"] == "image_url"
+    for request in requests[1:]:
+        history = json.dumps(request["messages"], ensure_ascii=False)
+        assert "image_url" not in history and "data:image" not in history
+        assert "看看照片能做什么" in history and "照片中有番茄" in history
+        assert request["messages"][-1]["role"] == "tool"
+
+
+@pytest.mark.parametrize(("path", "options"), [
+    ("fridge/scan-image", {}),
+    ("agent/chat", {}),
+    ("agent/import-recipe", {}),
+    ("agent/scan-fridge-batch", {}),
+    ("collab/media", {}),
+    ("collab/media", {"remove_bg": True}),
+    ("collab/media", {"analyze_mode": "fridge"}),
+    ("collab/media", {"upload_id": "broken_photo", "chunk_index": 0, "total_chunks": 1}),
+])
+def test_truncated_jpeg_rejected_before_dispatch(agent_client, monkeypatch, path, options):
+    client, db_path = agent_client
+    # JPEG header and dimensions are intact, only decoding the pixels reveals the truncation.
+    encoded = base64.b64encode(_sample_jpeg_bytes()[:-100]).decode()
+    payload = {"image_base64": encoded} if path == "fridge/scan-image" else {
+        "mime": "image/jpeg", "data_base64": encoded, **options,
+    }
+    transport = httpx.MockTransport(lambda req: pytest.fail("corrupt image reached upstream"))
+    monkeypatch.setattr(openai_agent, "_TEST_SYNC_TRANSPORT", transport)
+    monkeypatch.setattr(openai_agent, "_TEST_ASYNC_TRANSPORT", transport)
+    for enabled in ("true", "false"):
+        monkeypatch.setenv("OPENAI_ENABLED", enabled)
+        response = client.post(f"/api/v1/{path}", headers={"X-Wx-Openid": USER_A}, json=payload)
+        assert response.status_code == 422
+        assert response.json()["detail"] == "图片内容已损坏或格式不受支持，请重新拍照或换一张图片。"
+    assert openai_agent.get_status(db_path, USER_A)["monthly_calls"] == 0
+
+
+def test_completed_media_upload_replays_tip(agent_client, monkeypatch):
+    client, _ = agent_client
+    analysis = {"engine": "openai_vision", "ingredients": [{"name": "番茄"}], "tip": "记得尽快吃"}
+    monkeypatch.setattr(collab_rooms, "cutout_and_analyze_photo", lambda data, **kwargs: (data, False, analysis))
+    payload = {
+        "mime": "image/jpeg", "data_base64": base64.b64encode(_sample_jpeg_bytes()).decode(),
+        "analyze_mode": "fridge", "remove_bg": False, "upload_id": "replay_tip", "chunk_index": 0, "total_chunks": 1,
+    }
+    first, replay = [client.post("/api/v1/collab/media", headers={"X-Wx-Openid": USER_A}, json=payload) for _ in range(2)]
+    assert first.status_code == replay.status_code == 200
+    assert first.json()["tip"] == analysis["tip"]
+    assert replay.json() == first.json()
+
+
+def test_parallel_vision_runs_with_local_cutout_and_caches_result(agent_client, monkeypatch: pytest.MonkeyPatch) -> None:
+    client, db_path = agent_client
+    calls: list[dict[str, Any]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert request.headers.get("X-Relay-Token") == "relay-secret-token"
+        assert request.headers.get("Authorization") == "Bearer sk-test-unit-only"
+        calls.append(json.loads(request.content))
+        body = _chat_completion_response(json.dumps({
+            "items": [
+                {"name": "鲜牛奶", "amount": 950, "unit": "毫升", "confidence": 0.96, "kind": "食材"},
+                {"name": "番茄", "amount": 3, "unit": "个", "confidence": 0.92, "kind": "食材"},
+            ],
+            "subject_kind": "食材",
+            "pet_name": None,
+            "subject_box": [180, 140, 820, 860],
+            "tip": "鲜牛奶记得冷藏尽快喝完～",
+        }, ensure_ascii=False))
+        return httpx.Response(200, json=body)
+
+    monkeypatch.setattr(openai_agent, "_TEST_SYNC_TRANSPORT", httpx.MockTransport(handler))
+    monkeypatch.setattr(photo_vision, "_find_model", lambda _: None)
+
+    img = _sample_jpeg_bytes()
+    b64 = base64.b64encode(img).decode("ascii")
+    resp = client.post(
+        "/api/v1/collab/media",
+        headers={"X-Wx-Openid": USER_A},
+        json={"mime": "image/jpeg", "data_base64": b64, "remove_bg": True, "analyze_mode": "fridge", "analyze_text": "鸡蛋2个"},
+    )
+    assert resp.status_code == 200
+    saved = resp.json()
+    assert saved["mime"] == "image/png" and saved["cutout"] is True
+    assert saved["engine"] == "openai_vision"
+    names = [i["name"] for i in saved["ingredients"]]
+    assert names[:3] == ["鲜牛奶", "番茄", "鸡蛋"]
+    assert len(calls) == 1
+
+    # Second identical analysis should hit SQLite response cache without calling upstream again.
+    cached_resp = client.post(
+        "/api/v1/collab/analyze-photo",
+        headers={"X-Wx-Openid": USER_A},
+        json={"mime": "image/jpeg", "data_base64": b64, "mode": "fridge", "text": "鸡蛋2个"},
+    )
+    assert cached_resp.status_code == 200
+    assert cached_resp.json()["engine"] == "openai_vision"
+    assert len(calls) == 1
+
+    # Usage ledger recorded cleanly without leaking openid
+    status = openai_agent.get_status(db_path, USER_A)
+    assert status["monthly_calls"] == 1 and status["monthly_spent_usd"] > 0
+
+
+def test_budget_circuit_breaker_triggers_clean_fallback(agent_client, monkeypatch: pytest.MonkeyPatch) -> None:
+    client, db_path = agent_client
+    monkeypatch.setenv("OPENAI_MONTHLY_BUDGET_USD", "0.001")
+    # Record spend above budget
+    openai_agent.record_usage(
+        db_path, openid=USER_A, task="seed", model="gpt-4.1", prompt_tokens=1000, completion_tokens=500, cached_tokens=0, latency_ms=120.0,
+    )
+    status = client.get("/api/v1/agent/status", headers={"X-Wx-Openid": USER_A}).json()
+    assert status["ready"] is False and status["remaining_usd"] == 0.0
+
+    # Meal plan gracefully returns fallback instead of 500
+    plan_resp = client.post(
+        "/api/v1/agent/plan",
+        headers={"X-Wx-Openid": USER_A},
+        json={"mode": "fridge", "servings": 2, "fridge_items": [{"name": "番茄"}]},
+    )
+    assert plan_resp.status_code == 200
+    assert plan_resp.json()["engine"] == "fallback"
+    assert plan_resp.json()["reason"] == "budget_exhausted"
+
+
+def test_smart_meal_plan_filters_avoid_violations(agent_client, monkeypatch: pytest.MonkeyPatch) -> None:
+    client, _ = agent_client
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        body = _chat_completion_response(json.dumps({
+            "headline": "先把三天前的番茄和豆腐吃掉",
+            "dishes": [
+                {
+                    "title": "香菜拌牛肉",
+                    "category": "meat",
+                    "reason": "违规菜品测试",
+                    "matched_fridge_items": ["牛肉"],
+                    "estimated_cost_yuan": 28,
+                    "ingredients": [{"name": "牛肉", "amount": 200, "unit": "克"}, {"name": "香菜", "amount": 20, "unit": "克"}],
+                    "steps": [{"phase": "prep", "text": "切配拌匀", "minutes": 8}],
+                },
+                {
+                    "title": "番茄滑蛋豆腐煲",
+                    "category": "mixed",
+                    "reason": "优先消耗三天前番茄与嫩豆腐",
+                    "matched_fridge_items": ["番茄", "嫩豆腐"],
+                    "estimated_cost_yuan": 14,
+                    "ingredients": [
+                        {"name": "番茄", "amount": 2, "unit": "个"},
+                        {"name": "嫩豆腐", "amount": 1, "unit": "盒"},
+                        {"name": "鸡蛋", "amount": 2, "unit": "个"},
+                    ],
+                    "steps": [
+                        {"phase": "prep", "text": "番茄去皮切丁，豆腐切块", "minutes": 5},
+                        {"phase": "parallel_cook", "text": "炒出番茄汁加水煮豆腐，淋蛋液出锅", "minutes": 8},
+                    ],
+                },
+            ],
+        }, ensure_ascii=False))
+        return httpx.Response(200, json=body)
+
+    monkeypatch.setattr(openai_agent, "_TEST_ASYNC_TRANSPORT", httpx.MockTransport(handler))
+    resp = client.post(
+        "/api/v1/agent/plan",
+        headers={"X-Wx-Openid": USER_A},
+        json={
+            "mode": "fridge",
+            "servings": 2,
+            "taste_avoid_text": "不吃香菜",
+            "fridge_items": [{"name": "番茄", "amount": 3, "unit": "个", "storedDate": "2026-12-20"}],
+        },
+    )
+    assert resp.status_code == 200
+    data = resp.json()
+    assert data["engine"] == "openai_agent"
+    assert [d["title"] for d in data["dishes"]] == ["番茄滑蛋豆腐煲"]
+    assert data["dishes"][0]["matched_fridge_items"] == ["番茄", "嫩豆腐"]
+
+
+def test_parse_fridge_and_scan_fridge_batch_and_import_recipe(agent_client, monkeypatch: pytest.MonkeyPatch) -> None:
+    client, _ = agent_client
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        req_json = json.loads(request.content)
+        schema_name = (req_json.get("response_format") or {}).get("json_schema", {}).get("name", "")
+        if schema_name == "fridge_text_parse":
+            payload = {
+                "summary": "解析出 2 项食材",
+                "items": [
+                    {"name": "肥牛卷", "amount": 250, "unit": "克", "days_ago": 1, "remark": "盒马买"},
+                    {"name": "嫩豆腐", "amount": 2, "unit": "盒", "days_ago": 0, "remark": ""},
+                ],
+            }
+        elif schema_name == "fridge_batch_scan":
+            payload = {
+                "summary": "盘点出 3 项冷藏食材",
+                "items": [
+                    {"name": "鸡蛋", "amount": 10, "unit": "个", "category": "肉禽蛋", "shelf_life_days": 14, "remark": "", "kind": "食材"},
+                    {"name": "鲜牛奶", "amount": 1, "unit": "瓶", "category": "乳品饮品", "shelf_life_days": 7, "remark": "", "kind": "食材"},
+                    {"name": "西蓝花", "amount": 1, "unit": "颗", "category": "新鲜蔬菜", "shelf_life_days": 4, "remark": "建议尽快吃", "kind": "食材"},
+                ],
+            }
+        else:
+            payload = {
+                "title": "电饭煲葱油鸡",
+                "category": "meat",
+                "remark": "免开火鲜嫩入味",
+                "ingredients": [{"name": "鸡腿", "amount": 2, "unit": "个"}, {"name": "小葱", "amount": 1, "unit": "把"}],
+                "steps": [
+                    {"phase": "marinate", "text": "鸡腿加生抽料酒姜片腌 15 分钟", "minutes": 15},
+                    {"phase": "parallel_cook", "text": "铺葱姜入电饭煲按煮饭键 25 分钟", "minutes": 25},
+                ],
+            }
+        return httpx.Response(200, json=_chat_completion_response(json.dumps(payload, ensure_ascii=False)))
+
+    monkeypatch.setattr(openai_agent, "_TEST_ASYNC_TRANSPORT", httpx.MockTransport(handler))
+    headers = {"X-Wx-Openid": USER_A}
+
+    r_parse = client.post("/api/v1/agent/parse-fridge", headers=headers, json={"text": "昨天盒马买了半斤肥牛，今天两盒嫩豆腐"})
+    assert r_parse.status_code == 200
+    assert r_parse.json()["engine"] == "openai_agent"
+    assert len(r_parse.json()["items"]) == 2
+    assert r_parse.json()["action"]["type"] == "update_fridge"
+
+    img_b64 = base64.b64encode(_sample_jpeg_bytes()).decode("ascii")
+    r_scan = client.post("/api/v1/agent/scan-fridge-batch", headers=headers, json={"mime": "image/jpeg", "data_base64": img_b64})
+    assert r_scan.status_code == 200
+    assert len(r_scan.json()["items"]) == 3
+    assert r_scan.json()["action"]["type"] == "update_fridge"
+
+    r_imp = client.post("/api/v1/agent/import-recipe", headers=headers, json={"text": "葱油鸡：鸡腿2个小葱1把电饭煲焖熟"})
+    assert r_imp.status_code == 200
+    assert r_imp.json()["dish"]["title"] == "电饭煲葱油鸡"
+    assert r_imp.json()["action"]["type"] == "save_recipes"
+
+
+def test_dining_agent_tool_calling_and_confirmed_room_execution(agent_client, monkeypatch: pytest.MonkeyPatch) -> None:
+    client, _ = agent_client
+    headers = {"X-Wx-Openid": USER_A}
+
+    # Create a real collab room & seed fridge stock first.
+    created = client.post("/api/v1/collab/room", headers=headers, json={"action": "create", "hostName": "苏苏", "name": "屁屁苏苏的菜单"}).json()
+    code = created["room"]["code"]
+    client.post(
+        "/api/v1/collab/room",
+        headers=headers,
+        json={"action": "changeFridge", "code": code, "added": [{"name": "番茄", "amount": 3, "unit": "个", "storedDate": "2026-12-20"}]},
+    )
+
+    round_counter = {"n": 0}
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        round_counter["n"] += 1
+        if round_counter["n"] == 1:
+            return httpx.Response(200, json=_chat_completion_response(
+                None,
+                tool_calls=[
+                    {"id": "call_1", "type": "function", "function": {"name": "get_fridge_inventory", "arguments": "{}"}},
+                    {"id": "call_2", "type": "function", "function": {"name": "check_shopping_gap", "arguments": json.dumps({"ingredient_names": ["番茄", "鸡蛋", "肥牛"]}, ensure_ascii=False)}},
+                ],
+            ))
+        if round_counter["n"] == 2:
+            # Verify tool outputs were fed back cleanly!
+            req_body = json.loads(request.content)
+            tool_msgs = [m for m in req_body["messages"] if m.get("role") == "tool"]
+            assert len(tool_msgs) == 2
+            assert "番茄" in tool_msgs[0]["content"]
+            return httpx.Response(200, json=_chat_completion_response(
+                None,
+                tool_calls=[{
+                    "id": "call_3",
+                    "type": "function",
+                    "function": {
+                        "name": "propose_menu_dishes",
+                        "arguments": json.dumps({
+                            "mode": "add",
+                            "date": "2026-12-24",
+                            "headline": "清掉 4 天前番茄的快手菜",
+                            "dishes": [{
+                                "title": "番茄肥牛锅",
+                                "category": "meat",
+                                "reason": "消耗临期番茄，下饭又暖胃",
+                                "ingredients": [{"name": "番茄", "amount": 3, "unit": "个"}, {"name": "肥牛", "amount": 250, "unit": "克"}],
+                                "steps": [{"phase": "active_fry", "text": "番茄炒出沙加水煮开烫肥牛", "minutes": 10}],
+                            }],
+                        }, ensure_ascii=False),
+                    },
+                }],
+            ))
+        return httpx.Response(200, json=_chat_completion_response("我看到冰箱里 3 个番茄已经放了 4 天，建议今晚做「番茄肥牛锅」，只需补买肥牛，点下方卡片一键加入菜单！"))
+
+    monkeypatch.setattr(openai_agent, "_TEST_ASYNC_TRANSPORT", httpx.MockTransport(handler))
+    chat_resp = client.post(
+        "/api/v1/agent/chat",
+        headers=headers,
+        json={"message": "帮我清冰箱排今晚的菜", "room_code": code, "date": "2026-12-24"},
+    )
+    assert chat_resp.status_code == 200
+    chat = chat_resp.json()
+    assert chat["engine"] == "openai_agent"
+    assert chat["tools_used"] == ["get_fridge_inventory", "check_shopping_gap", "propose_menu_dishes"]
+    assert len(chat["actions"]) == 1
+    card = chat["actions"][0]
+    assert card["type"] == "add_dishes"
+
+    # Chat itself must NOT have mutated the room yet!
+    before = client.post("/api/v1/collab/room", headers=headers, json={"action": "get", "code": code}).json()["room"]
+    assert before.get("dayMenus", {}).get("2026-12-24", before.get("dishes", [])) == []
+
+    # Now confirm the Action Card via /api/v1/agent/apply-action
+    applied = client.post(
+        "/api/v1/agent/apply-action",
+        headers=headers,
+        json={"type": card["type"], "payload": card["payload"], "room_code": code},
+    )
+    assert applied.status_code == 200
+    result = applied.json()
+    assert result["ok"] is True and result["applied_to"] == "collab_room"
+    after = client.post("/api/v1/collab/room", headers=headers, json={"action": "get", "code": code}).json()["room"]
+    after_dishes = after["dayMenus"]["2026-12-24"] if "dayMenus" in after else after["dishes"]
+    assert [d["title"] for d in after_dishes] == ["番茄肥牛锅"]
+
+    # Permission check: non-member USER_B cannot apply action to USER_A's room!
+    denied = client.post(
+        "/api/v1/agent/apply-action",
+        headers={"X-Wx-Openid": USER_B},
+        json={"type": card["type"], "payload": card["payload"], "room_code": code},
+    )
+    assert denied.status_code == 400
+
+    # Also verify update_fridge (combined add + remove) and save_recipes execute cleanly via collab_rooms!
+    fridge_res = client.post(
+        "/api/v1/agent/apply-action",
+        headers=headers,
+        json={
+            "type": "update_fridge",
+            "room_code": code,
+            "payload": {
+                "added": [{"name": "肥牛卷", "amount": 250, "unit": "克", "storedDate": "2026-12-24"}],
+                "removed_names": ["番茄"],
+            },
+        },
+    )
+    assert fridge_res.status_code == 200
+    fridge_items = [it["name"] for it in fridge_res.json()["fridge"]["items"]]
+    assert fridge_items == ["肥牛卷"]
+
+    rec_res = client.post(
+        "/api/v1/agent/apply-action",
+        headers=headers,
+        json={
+            "type": "save_recipes",
+            "room_code": code,
+            "payload": {
+                "recipes": [{"title": "电饭煲葱油鸡", "ingredients": [{"name": "鸡腿", "amount": 2, "unit": "个"}], "steps": [{"text": "焖熟", "minutes": 20}]}],
+            },
+        },
+    )
+    assert rec_res.status_code == 200
+    assert [r["title"] for r in rec_res.json()["room"]["recipes"]] == ["电饭煲葱油鸡"]
+
+
+def test_p0_auth_legacy_ai_and_llm_paid_provider_guard(agent_client, monkeypatch: pytest.MonkeyPatch) -> None:
+    client, db_path = agent_client
+    # P0-1: /api/v1/ai/ask and /api/v1/ai/inspire require identity when WANFAN_REQUIRE_AUTH=true
+    assert client.post("/api/v1/ai/ask", json={"question": "汤咸了怎么办"}).status_code == 401
+    assert client.post("/api/v1/ai/inspire", json={"prompt": "两人家常晚饭"}).status_code == 401
+
+    # P0-1: LLMOrchestrator blocks non-OpenAI paid providers on live egress and honors OPENAI_ENABLED=false
+    from app.llm import LLMOrchestrator
+    gw = LLMOrchestrator()
+    gw.configure_pool("deepseek", api_key="sk-fake-deepseek")
+    assert gw._provider_allowed_for_live_egress("deepseek") is False
+    assert gw._provider_allowed_for_live_egress("openai") is True
+    assert gw._provider_allowed_for_live_egress("ollama") is True
+
+    monkeypatch.setenv("OPENAI_ENABLED", "false")
+    assert gw._is_pool_configured("openai") is False
+    # P0-4: Local rule fallback in /api/v1/agent/import-recipe works without AttributeError on CookingStep.action
+    resp = client.post(
+        "/api/v1/agent/import-recipe",
+        headers={"X-Wx-Openid": USER_A},
+        json={"text": "番茄炒蛋\n食材：番茄2个，鸡蛋3个，盐适量\n步骤：1.番茄切块鸡蛋打散。2.热锅滑蛋再炒番茄出锅。"},
+    )
+    assert resp.status_code == 200, resp.text
+    body = resp.json()
+    assert body["engine"] == "rule_parser"
+    assert body["dish"]["title"] == "番茄炒蛋"
+    assert len(body["dish"]["steps"]) >= 1 and body["dish"]["steps"][0]["text"]
+
+
+def test_p0_atomic_quota_reservation_prevents_concurrent_penetration_and_sync_excludes_cache(
+    agent_client, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from concurrent.futures import ThreadPoolExecutor
+    from app import db_sync
+
+    _, db_path = agent_client
+    monkeypatch.setenv("OPENAI_DAILY_USER_LIMIT", "2")
+    monkeypatch.setenv("OPENAI_MONTHLY_BUDGET_USD", "35.0")
+
+    sync_calls: list[str] = []
+    monkeypatch.setattr(openai_agent, "schedule_sync", lambda p: sync_calls.append(str(p)))
+
+    def slow_ok(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json=_chat_completion_response("ok"))
+
+    monkeypatch.setattr(openai_agent, "_TEST_SYNC_TRANSPORT", httpx.MockTransport(slow_ok))
+
+    def worker(_i: int) -> str:
+        try:
+            openai_agent.call_chat_sync(
+                messages=[{"role": "user", "content": "hi"}],
+                task="race_test",
+                max_tokens=100,
+                db_path=db_path,
+                openid=USER_A,
+            )
+            return "ok"
+        except openai_agent.OpenAIQuotaError as exc:
+            return exc.code
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        outcomes = list(pool.map(worker, range(8)))
+    assert outcomes.count("ok") == 2
+    assert outcomes.count("daily_limit_reached") == 6
+    assert len(sync_calls) == 2
+
+    # P0-3: db_sync._has_local_data ignores cache / ledger / applied-actions metadata tables
+    assert db_sync._has_local_data(Path(db_path)) is False
+
+    # Timeout settles non-zero reserved cost instead of logging 0
+    monkeypatch.setenv("OPENAI_DAILY_USER_LIMIT", "10")
+    def timeout_handler(request: httpx.Request) -> httpx.Response:
+        raise httpx.ReadTimeout("simulated upstream read timeout")
+
+    monkeypatch.setattr(openai_agent, "_TEST_SYNC_TRANSPORT", httpx.MockTransport(timeout_handler))
+    before_spent = openai_agent.get_status(db_path, USER_A)["monthly_spent_usd"]
+    with pytest.raises(RuntimeError):
+        openai_agent.call_chat_sync(
+            messages=[{"role": "user", "content": "timeout test"}],
+            task="timeout_test",
+            max_tokens=200,
+            db_path=db_path,
+            openid=USER_A,
+        )
+    after_spent = openai_agent.get_status(db_path, USER_A)["monthly_spent_usd"]
+    assert after_spent > before_spent
+
+
+def test_p1_idempotency_atomic_batch_local_fridge_and_media_auth(agent_client) -> None:
+    client, db_path = agent_client
+    headers_a = {"X-Wx-Openid": USER_A}
+    headers_b = {"X-Wx-Openid": USER_B}
+
+    created = client.post("/api/v1/collab/room", headers=headers_a, json={"action": "create", "hostName": "甲", "name": "测试菜单"}).json()
+    code = created["room"]["code"]
+
+    # P1-2: Persistent action_id prevents duplicate dish insertion on retry
+    action_body = {
+        "action_id": "act_idem_001",
+        "type": "add_dishes",
+        "room_code": code,
+        "payload": {
+            "date": "2026-12-24",
+            "dishes": [{"title": "清炒时蔬", "ingredients": [{"name": "青菜", "amount": 200, "unit": "克"}]}],
+        },
+    }
+    first = client.post("/api/v1/agent/apply-action", headers=headers_a, json=action_body)
+    second = client.post("/api/v1/agent/apply-action", headers=headers_a, json=action_body)
+    assert first.status_code == 200 and second.status_code == 200
+    assert second.json().get("idempotent_replay") is True
+    room_after = client.post("/api/v1/collab/room", headers=headers_a, json={"action": "get", "code": code}).json()["room"]
+    dishes_after = room_after["dayMenus"]["2026-12-24"] if "dayMenus" in room_after else room_after["dishes"]
+    assert [d["title"] for d in dishes_after] == ["清炒时蔬"]
+
+    # P1-1: Personal local fridge scope routes to client_local instead of disconnected personal_cloud_fridge
+    local_res = client.post(
+        "/api/v1/agent/apply-action",
+        headers=headers_a,
+        json={
+            "action_id": "act_local_fridge_001",
+            "type": "update_fridge",
+            "fridge_scope": "local",
+            "payload": {"added": [{"name": "鸡蛋", "amount": 6, "unit": "个", "storedDate": "2026-12-24"}]},
+        },
+    )
+    assert local_res.status_code == 200
+    assert local_res.json()["applied_to"] == "client_local"
+
+    # P1-5: Cross-user collab-media://m_... spoofing in another user's room is rejected
+    b64 = base64.b64encode(_sample_jpeg_bytes()).decode("ascii")
+    up = client.post("/api/v1/collab/media", headers=headers_a, json={"mime": "image/jpeg", "data_base64": b64, "remove_bg": False}).json()
+    room_b = client.post("/api/v1/collab/room", headers=headers_b, json={"action": "create", "hostName": "乙", "name": "乙的菜单"}).json()["room"]["code"]
+    spoof = client.post(
+        "/api/v1/collab/room",
+        headers=headers_b,
+        json={"action": "add", "code": room_b, "dish": {"id": "spoof1", "title": "偷图", "photo": up["ref"], "ingredients": []}},
+    ).json()
+    assert spoof.get("code") == "MEDIA_FORBIDDEN"
+    assert client.get(f"/api/v1/collab/media/{up['media_id']}", headers=headers_b).status_code == 404
+
+
+def test_p1_all_veg_compound_avoids_and_batch_scan_cache_date(agent_client, monkeypatch: pytest.MonkeyPatch) -> None:
+    client, db_path = agent_client
+    # P1-3: Compound avoids & suffix allergy expansion
+    terms = openai_agent.expand_avoid_terms([], "花生过敏，不吃葱蒜")
+    assert "花生" in terms and "花生酱" in terms and "大蒜" in terms and "小葱" in terms
+
+    # P1-3: meatRatio=0 must not fall back to 50 in load_agent_context
+    ctx = dining_agent.load_agent_context(db_path, USER_A, client_context={"plan_options": {"meatRatio": 0, "servings": 2}})
+    assert ctx["plan_options"]["meat_ratio"] == 0
+
+    # P1-3: All-veg filtering rejects meat dishes deterministically
+    meat_dish = {"title": "红烧肉", "category": "meat", "ingredients": [{"name": "五花肉"}]}
+    veg_dish = {"title": "清炒西兰花", "category": "veg", "ingredients": [{"name": "西兰花"}]}
+    assert openai_agent._dish_violates_avoids(meat_dish, [], all_veg=True) is True
+    assert openai_agent._dish_violates_avoids(veg_dish, [], all_veg=True) is False
+
+    # P1-6: scan_fridge_batch refreshes storedDate dynamically across days on cache hit
+    import asyncio
+    from datetime import datetime, timedelta, timezone
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        payload = {
+            "summary": "1 项食材",
+            "items": [{"name": "番茄", "amount": 2, "unit": "个", "category": "新鲜蔬菜", "shelf_life_days": 5, "remark": "", "kind": "食材"}],
+        }
+        return httpx.Response(200, json=_chat_completion_response(json.dumps(payload, ensure_ascii=False)))
+
+    monkeypatch.setattr(openai_agent, "_TEST_ASYNC_TRANSPORT", httpx.MockTransport(handler))
+    img = _sample_jpeg_bytes()
+    day1 = datetime(2026, 12, 24, 23, 55, tzinfo=timezone(timedelta(hours=8)))
+    day2 = datetime(2026, 12, 25, 0, 5, tzinfo=timezone(timedelta(hours=8)))
+    monkeypatch.setattr(openai_agent, "_now_china", lambda: day1)
+    r1 = asyncio.run(openai_agent.scan_fridge_batch_async(img, db_path=db_path, openid=USER_A))
+    assert r1["items"][0]["storedDate"] == "2026-12-24"
+    monkeypatch.setattr(openai_agent, "_now_china", lambda: day2)
+    r2 = asyncio.run(openai_agent.scan_fridge_batch_async(img, db_path=db_path, openid=USER_A))
+    assert r2["items"][0]["storedDate"] == "2026-12-25"
+
+    # P1-4: >4MP image rejected before OpenAI call
+    huge = Image.new("RGB", (2200, 2200), (200, 180, 160))
+    buf = BytesIO()
+    huge.save(buf, format="JPEG", quality=40)
+    with pytest.raises(ValueError, match="400 万像素"):
+        openai_agent.prepare_vision_data_url(buf.getvalue())
+
+
+def test_p0_budget_bypass_per_user_cooldown_and_import_fallback(agent_client, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify legacy custom_base_url uses atomic budget ledger, user quota does not trip global cooldown,
+    and /api/v1/agent/import-recipe fallback never triggers a second live OpenAI call."""
+    from app.llm import LLMOrchestrator
+    from app.schemas import AIChefAskRequest, LLMConfigUpdate
+    from app.store import Store
+
+    client, db_path = agent_client
+    monkeypatch.setenv("OPENAI_DAILY_USER_LIMIT", "1")
+    calls = {"n": 0}
+
+    def sync_handler(request: httpx.Request) -> httpx.Response:
+        calls["n"] += 1
+        return httpx.Response(200, json=_chat_completion_response(json.dumps({"answer": "好喝", "quick_tips": ["少盐"]}, ensure_ascii=False)))
+
+    monkeypatch.setattr(openai_agent, "_TEST_SYNC_TRANSPORT", httpx.MockTransport(sync_handler))
+    from app import llm as llm_mod
+    monkeypatch.setattr(llm_mod, "_resolve_llm_base_url", lambda raw, pid: (httpx.URL(raw), "93.184.216.34"))
+    store = Store(db_path)
+    llm = LLMOrchestrator(store=store)
+    llm.update_config(
+        LLMConfigUpdate(provider_id="openai", api_key="sk-test-unit-only", base_url="https://relay.example.com/v1"),
+        store=store,
+    )
+    assert llm.pool_configs["openai"].get("custom_base_url") == "1"
+
+    # First call by USER_A succeeds and settles into ledger.
+    res1 = llm.ask_chef(AIChefAskRequest(question="番茄炒蛋怎么更嫩？"), store=store, openid=USER_A)
+    assert res1.dispatch_mode == "live_llm"
+    assert calls["n"] == 1
+    assert openai_agent.get_status(db_path, USER_A)["user_daily_calls"] == 1
+
+    # Second call by USER_A hits daily limit (falls back cleanly, zero upstream call).
+    res2 = llm.ask_chef(AIChefAskRequest(question="糖醋排骨怎么炒糖色？"), store=store, openid=USER_A)
+    assert res2.dispatch_mode == "smart_fallback"
+    assert calls["n"] == 1
+    # USER_A hitting daily quota must NOT trip global 60s circuit breaker for USER_B!
+    in_cd, _ = llm.is_pool_in_cooldown("openai")
+    assert in_cd is False
+    res_b = llm.ask_chef(AIChefAskRequest(question="青菜怎么炒脆？"), store=store, openid=USER_B)
+    assert res_b.dispatch_mode == "live_llm"
+    assert calls["n"] == 2
+    store.close()
+
+    # /api/v1/agent/import-recipe fallback must be pure local rule_parser (no second LLM call).
+    monkeypatch.setenv("OPENAI_DAILY_USER_LIMIT", "10")
+    async def failing_async(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(500, json={"error": "boom"})
+
+    monkeypatch.setattr(openai_agent, "_TEST_ASYNC_TRANSPORT", httpx.MockTransport(failing_async))
+    calls_before = calls["n"]
+    resp = client.post(
+        "/api/v1/agent/import-recipe",
+        headers={"X-Wx-Openid": "openid_agent_c"},
+        json={"text": "番茄炒蛋\n食材：番茄 2个，鸡蛋 3个\n步骤：1. 炒鸡蛋 2. 炒番茄合炒"},
+    )
+    assert resp.status_code == 200
+    assert resp.json()["engine"] == "rule_parser"
+    assert calls["n"] == calls_before
+
+
+def test_p0_unique_action_ids_scope_bound_idempotency_and_fridge_scope(agent_client, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify unique action IDs, cross-room conflict rejection, strict fridge_scope, and empty fridge_items."""
+    client, db_path = agent_client
+    headers_a = {"X-Wx-Openid": USER_A}
+
+    room_a = client.post("/api/v1/collab/room", headers=headers_a, json={"action": "create", "hostName": "甲", "name": "菜单A"}).json()["room"]["code"]
+    room_b = client.post("/api/v1/collab/room", headers=headers_a, json={"action": "createMenu", "hostName": "甲", "name": "菜单B"}).json()["room"]["code"]
+
+    # Same action_id applied twice to same room replays idempotently; reusing it on Room B is rejected!
+    card_payload = {
+        "date": "2026-12-24",
+        "dishes": [{"title": "番茄炒蛋", "ingredients": [{"name": "番茄", "amount": 2, "unit": "个"}]}],
+    }
+    r1 = client.post(
+        "/api/v1/agent/apply-action",
+        headers=headers_a,
+        json={"action_id": "act_scope_1234", "type": "add_dishes", "room_code": room_a, "payload": card_payload},
+    )
+    assert r1.status_code == 200 and r1.json().get("idempotent_replay") is not True
+    r2 = client.post(
+        "/api/v1/agent/apply-action",
+        headers=headers_a,
+        json={"action_id": "act_scope_1234", "type": "add_dishes", "room_code": room_a, "payload": card_payload},
+    )
+    assert r2.status_code == 200 and r2.json().get("idempotent_replay") is True
+    r_conflict = client.post(
+        "/api/v1/agent/apply-action",
+        headers=headers_a,
+        json={"action_id": "act_scope_1234", "type": "add_dishes", "room_code": room_b, "payload": card_payload},
+    )
+    assert r_conflict.status_code == 400 and "重新生成" in r_conflict.json()["detail"]
+
+    # Repeated identical fridge parse requests generate distinct action IDs (no 14-day hash collision).
+    monkeypatch.setenv("OPENAI_ENABLED", "false")
+    p1 = client.post("/api/v1/agent/parse-fridge", headers=headers_a, json={"text": "鸡蛋4个"}).json()
+    p2 = client.post("/api/v1/agent/parse-fridge", headers=headers_a, json={"text": "鸡蛋4个"}).json()
+    assert p1["action"]["id"] != p2["action"]["id"]
+
+    # Strict fridge_scope enforcement
+    # 1. local with room_code still targets client_local (never mutates room fridge!)
+    res_local = client.post(
+        "/api/v1/agent/apply-action",
+        headers=headers_a,
+        json={
+            "type": "update_fridge",
+            "room_code": room_a,
+            "fridge_scope": "local",
+            "payload": {"added": [{"name": "生菜", "amount": 1, "unit": "颗", "storedDate": "2026-12-24"}]},
+        },
+    )
+    assert res_local.status_code == 200 and res_local.json()["applied_to"] == "client_local"
+    room_a_fridge = client.post("/api/v1/collab/room", headers=headers_a, json={"action": "getFridge", "code": room_a}).json()["room"]["items"]
+    assert room_a_fridge == []
+
+    # 2. personal_cloud with room_code writes to personal cloud fridge, NOT room_a
+    res_pc = client.post(
+        "/api/v1/agent/apply-action",
+        headers=headers_a,
+        json={
+            "type": "update_fridge",
+            "room_code": room_a,
+            "fridge_scope": "personal_cloud",
+            "payload": {"added": [{"name": "土豆", "amount": 2, "unit": "个", "storedDate": "2026-12-24"}]},
+        },
+    )
+    assert res_pc.status_code == 200 and res_pc.json()["applied_to"] == "personal_cloud_fridge"
+    assert client.post("/api/v1/collab/room", headers=headers_a, json={"action": "getFridge", "code": room_a}).json()["room"]["items"] == []
+
+    # 3. room without room_code is rejected with 400
+    res_missing = client.post(
+        "/api/v1/agent/apply-action",
+        headers=headers_a,
+        json={
+            "type": "update_fridge",
+            "fridge_scope": "room",
+            "payload": {"added": [{"name": "土豆", "amount": 1, "unit": "个", "storedDate": "2026-12-24"}]},
+        },
+    )
+    assert res_missing.status_code == 400
+
+    # 4. load_agent_context with fridge_scope="local" does not pull personal cloud fridge ("土豆")
+    ctx_local = dining_agent.load_agent_context(
+        db_path, USER_A, fridge_scope="local", client_context={"fridge_items": [{"name": "胡萝卜"}]},
+    )
+    assert [it["name"] for it in ctx_local["fridge"]] == ["胡萝卜"]
+
+
+def test_p1_redos_all_veg_egg_tenant_cache_ephemeral_media_and_cancel(agent_client, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify linear ReDoS-safe avoid parsing, all-veg egg block, tenant-isolated cache,
+    ephemeral mt_ media, reserve_quota(None) fail-closed, CancelledError cleanup, and purge_user_data."""
+    import asyncio
+    import time
+
+    client, db_path = agent_client
+    headers_a = {"X-Wx-Openid": USER_A}
+    headers_b = {"X-Wx-Openid": USER_B}
+
+    # P1-2: ReDoS guard & P2-1: compound avoids + all-veg egg block
+    t0 = time.perf_counter()
+    openai_agent.expand_avoid_terms([], "甲" * 6000)
+    assert (time.perf_counter() - t0) < 0.05
+    terms = openai_agent.expand_avoid_terms([], "不吃鸡蛋，虾，想吃清淡番茄")
+    assert "鸡蛋" in terms and "虾" in terms and "番茄" not in terms
+    egg_veg = {"title": "番茄炒蛋", "category": "veg", "ingredients": [{"name": "番茄"}, {"name": "鸡蛋"}]}
+    assert openai_agent._dish_violates_avoids(egg_veg, [], all_veg=True) is True
+
+    # P1-4: reserve_quota(None) refuses untracked paid calls when no mock transport is active
+    with pytest.raises(RuntimeError, match="db_path"):
+        openai_agent.reserve_quota(None, USER_A, task="t", model="gpt-4.1-mini", max_tokens=100, messages=[])
+
+    # P2-6: Official api.openai.com never receives X-Relay-Token
+    monkeypatch.setenv("OPENAI_BASE_URL", "https://api.openai.com/v1")
+    monkeypatch.setenv("OPENAI_RELAY_TOKEN", "should-not-leak")
+    hdrs = openai_agent._build_headers(openai_agent.load_config())
+    assert "X-Relay-Token" not in hdrs
+    monkeypatch.setenv("OPENAI_BASE_URL", "https://relay.example.com/v1")
+
+    # P1-6: Tenant-isolated vision cache & full 300-char text key + missing usage estimates > 0
+    seen_calls = {"n": 0}
+
+    def vision_handler(request: httpx.Request) -> httpx.Response:
+        seen_calls["n"] += 1
+        resp_body = _chat_completion_response(json.dumps({
+            "items": [{"name": "番茄", "amount": 2, "unit": "个", "confidence": 0.95, "kind": "食材"}],
+            "subject_kind": "食材", "pet_name": None, "subject_box": [100, 100, 900, 900], "tip": "",
+        }, ensure_ascii=False))
+        resp_body["usage"] = {}  # Missing usage must still estimate conservative cost > 0
+        return httpx.Response(200, json=resp_body)
+
+    monkeypatch.setattr(openai_agent, "_TEST_SYNC_TRANSPORT", httpx.MockTransport(vision_handler))
+    img = _sample_jpeg_bytes()
+    note1 = "a" * 130 + "一"
+    note2 = "a" * 130 + "二"
+    openai_agent.analyze_photo_vision(img, mode="fridge", text=note1, db_path=db_path, openid=USER_A)
+    openai_agent.analyze_photo_vision(img, mode="fridge", text=note1, db_path=db_path, openid=USER_B)
+    openai_agent.analyze_photo_vision(img, mode="fridge", text=note2, db_path=db_path, openid=USER_A)
+    assert seen_calls["n"] == 3  # Distinct user + distinct suffix past 120 chars both miss cache!
+    assert openai_agent.get_status(db_path, USER_A)["monthly_spent_usd"] > 0
+
+    # P1-5: Cancelled async call releases pending reservation synchronously
+    async def slow_handler(request: httpx.Request) -> httpx.Response:
+        await asyncio.sleep(5)
+        return httpx.Response(200, json=_chat_completion_response("{}"))
+
+    monkeypatch.setattr(openai_agent, "_TEST_ASYNC_TRANSPORT", httpx.MockTransport(slow_handler))
+
+    async def _run_cancel() -> None:
+        task = asyncio.create_task(
+            openai_agent.call_chat_async(
+                messages=[{"role": "user", "content": "hi"}],
+                task="cancel_test",
+                db_path=db_path,
+                openid=USER_A,
+            )
+        )
+        await asyncio.sleep(0.05)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    asyncio.run(_run_cancel())
+    import sqlite3
+    with sqlite3.connect(db_path) as conn:
+        pending_count = conn.execute("SELECT COUNT(*) FROM openai_usage_ledger WHERE status = 'pending'").fetchone()[0]
+    assert pending_count == 0
+
+    # P1-8: Ephemeral media uploads go to collab_media_temp (mt_), never permanent collab_media, and cannot be saved to rooms
+    b64 = base64.b64encode(img).decode("ascii")
+    ep = client.post(
+        "/api/v1/collab/media",
+        headers=headers_a,
+        json={"mime": "image/jpeg", "data_base64": b64, "remove_bg": False, "ephemeral": True},
+    )
+    assert ep.status_code == 200
+    ep_data = ep.json()
+    assert ep_data["media_id"].startswith("mt_")
+    assert client.get(f"/api/v1/collab/media/{ep_data['media_id']}", headers=headers_a).status_code == 200
+    assert client.get(f"/api/v1/collab/media/{ep_data['media_id']}", headers=headers_b).status_code == 404
+    room_a = client.post("/api/v1/collab/room", headers=headers_a, json={"action": "create", "hostName": "甲", "name": "临时图测试"}).json()["room"]["code"]
+    bad_ref = client.post(
+        "/api/v1/collab/room",
+        headers=headers_a,
+        json={"action": "add", "code": room_a, "dish": {"id": "d_tmp", "title": "菜", "photo": ep_data["ref"], "ingredients": []}},
+    ).json()
+    assert bad_ref.get("code") == "MEDIA_FORBIDDEN"
+
+    # P2-7: Malformed types return 422/400 instead of 500
+    assert client.post("/api/v1/agent/chat", headers=headers_a, json={"message": "hi", "room_code": 12345}).status_code == 422
+    assert client.post(
+        "/api/v1/agent/apply-action",
+        headers=headers_a,
+        json={"type": "update_fridge", "payload": {"added": "not-a-list"}},
+    ).status_code == 400
+
+    # P2-5: purge_user_data removes cache & temp media while retaining anonymized usage ledger
+    openai_agent.purge_user_data(db_path, USER_A)
+    with sqlite3.connect(db_path) as conn:
+        assert conn.execute("SELECT COUNT(*) FROM collab_media_temp WHERE owner_id = ?", (USER_A,)).fetchone()[0] == 0
+        assert conn.execute("SELECT COUNT(*) FROM openai_response_cache WHERE openid_hash = ?", (openai_agent._hash_openid(USER_A),)).fetchone()[0] == 0
+        assert conn.execute("SELECT COUNT(*) FROM openai_usage_ledger").fetchone()[0] > 0
+
+
+def test_p0_db_sync_blocked_first_upload_makes_flush_return_false(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify aborted first upload enters blocked state and flush() explicitly returns False."""
+    import gzip
+    import sqlite3
+    from app import db_sync
+
+    src_db = tmp_path / "seed.db"
+    with sqlite3.connect(src_db) as conn:
+        conn.execute("CREATE TABLE t (id INTEGER PRIMARY KEY)")
+        conn.execute("INSERT INTO t VALUES (1)")
+        conn.commit()
+    initial_snap = gzip.compress(src_db.read_bytes(), compresslevel=1)
+
+    work_db = tmp_path / "work.db"
+    monkeypatch.setenv("CLOUDRUN_SNAPSHOT_GUARD", "test-cas")
+    cfg = db_sync._Config("env-test", True, "collab-state/test.db.gz", "http://api.weixin.qq.com")
+    sync = db_sync._DatabaseSync(cfg)
+    remote = {"collab-state/test.db.gz": initial_snap}
+    monkeypatch.setattr(db_sync, "_download", lambda c: remote.get(c.cloud_path))
+    monkeypatch.setattr(db_sync, "_upload", lambda c, data: remote.__setitem__(c.cloud_path, data))
+    assert sync.restore(work_db) is True
+    assert sync.check_handover() is True
+
+    # Remote changes before first upload -> upload must abort, state=blocked, flush() returns False!
+    remote["collab-state/test.db.gz"] = b"newer-remote-snapshot"
+    sync.schedule(work_db)
+    assert sync.flush(timeout=5.0) is False
+    st = sync.status()
+    assert st["restore_state"] == "blocked"
+    assert st["pending"] is True
+    assert remote["collab-state/test.db.gz"] == b"newer-remote-snapshot"
+
+
+def test_p0_smoke_script_isolates_cloud_storage_env() -> None:
+    """Verify scripts/smoke_openai_agent.py strips cloud storage env vars and forces CLOUDRUN_DB_SYNC=false."""
+    smoke_src = (Path(__file__).resolve().parents[2] / "scripts" / "smoke_openai_agent.py").read_text(encoding="utf-8")
+    assert 'env["CLOUDRUN_DB_SYNC"] = "false"' in smoke_src
+    for var in ("CLOUDRUN_STORAGE_ENV", "CBR_ENV_ID", "TCB_ENV", "CLOUDRUN_SNAPSHOT_GUARD"):
+        assert var in smoke_src
+    assert 'health.get("storage_sync")' in smoke_src
+
+
+def test_round2_meat_ratio_unrestricted_household_filter_malformed_batch_and_scan_image_pixels(
+    agent_client, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify Round-2 audit fixes: meat_ratio=-1 ('不限'), household fridge filter,
+    fridge_room_code split, malformed batch rejection, and >4MP scan-image pixel guard."""
+    from app.main import _validated_image_data_uri
+
+    client, db_path = agent_client
+    headers_a = {"X-Wx-Openid": USER_A}
+
+    # 1. meat_ratio=-1 ('不限' from onboarding.js) must NOT return HTTP 422 or clamp to 0 (all-veg).
+    ctx = dining_agent.load_agent_context(
+        db_path,
+        USER_A,
+        fridge_scope="local",
+        client_context={
+            "plan_options": {"meatRatio": -1, "servings": 2},
+            "fridge_items": [
+                {"name": "番茄", "amount": 2, "unit": "个"},
+                {"name": "油壶", "category": "生活用品"},
+                {"name": "待核对食材", "status": "review"},
+            ],
+        },
+    )
+    assert ctx["plan_options"]["meat_ratio"] == -1
+    assert [it["name"] for it in ctx["fridge"]] == ["番茄"]
+
+    async def meat_ok_handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json=_chat_completion_response(json.dumps({
+            "headline": "自由荤素搭配",
+            "dishes": [{
+                "title": "红烧肉",
+                "category": "meat",
+                "reason": "不限荤素时应保留荤菜",
+                "matched_fridge_items": [],
+                "estimated_cost_yuan": 28,
+                "ingredients": [{"name": "五花肉", "amount": 300, "unit": "克"}],
+                "steps": [{"phase": "parallel_cook", "text": "小火慢炖收汁", "minutes": 35}],
+            }],
+        }, ensure_ascii=False)))
+
+    monkeypatch.setattr(openai_agent, "_TEST_ASYNC_TRANSPORT", httpx.MockTransport(meat_ok_handler))
+    plan_res = client.post(
+        "/api/v1/agent/plan",
+        headers=headers_a,
+        json={"mode": "normal", "servings": 2, "meat_ratio": -1},
+    )
+    assert plan_res.status_code == 200
+    assert plan_res.json()["engine"] == "openai_agent"
+    assert [d["title"] for d in plan_res.json()["dishes"]] == ["红烧肉"]
+
+    # 2. Separate fridge_room_code lets legacy non-today views read local menu + shared room fridge.
+    room_code = client.post("/api/v1/collab/room", headers=headers_a, json={"action": "create", "hostName": "甲", "name": "共享冰箱房"}).json()["room"]["code"]
+    client.post(
+        "/api/v1/collab/room",
+        headers=headers_a,
+        json={"action": "changeFridge", "code": room_code, "added": [{"name": "肥牛卷", "amount": 1, "unit": "盒", "storedDate": "2026-12-24"}]},
+    )
+    ctx_split = dining_agent.load_agent_context(
+        db_path,
+        USER_A,
+        room_code="",
+        fridge_room_code=room_code,
+        fridge_scope="room",
+        client_context={"dishes": [{"title": "明日自选菜"}]},
+    )
+    assert [d["title"] for d in ctx_split["day_dishes"]] == ["明日自选菜"]
+    assert [it["name"] for it in ctx_split["fridge"]] == ["肥牛卷"]
+
+    # 3. Malformed batch entries (negative amount / non-dict dish) are rejected cleanly with 400.
+    bad_amt = client.post(
+        "/api/v1/agent/apply-action",
+        headers=headers_a,
+        json={"type": "update_fridge", "fridge_scope": "local", "payload": {"added": [{"name": "番茄", "amount": -2}]}},
+    )
+    assert bad_amt.status_code == 400
+    bad_dish = client.post(
+        "/api/v1/agent/apply-action",
+        headers=headers_a,
+        json={"type": "add_dishes", "payload": {"dishes": ["not-a-dict"]}},
+    )
+    assert bad_dish.status_code == 400
+
+    # 4. _validated_image_data_uri rejects >4MP images on /api/v1/fridge/scan-image.
+    huge = Image.new("RGB", (2100, 2100), (220, 210, 200))
+    buf = BytesIO()
+    huge.save(buf, format="JPEG", quality=40)
+    assert _validated_image_data_uri(base64.b64encode(buf.getvalue()).decode("ascii")) is None
+
+
+def test_round2_db_sync_missing_remote_and_ephemeral_snapshot_exclusion(tmp_path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import gzip
+    from app import collab_rooms, db_sync
+
+    db_path = tmp_path / "sync_test.db"
+    # Seed a valid non-empty collab room + ephemeral temp media row
+    res = collab_rooms.handle_collab_action(str(db_path), USER_A, {"action": "create", "hostName": "甲", "name": "同步测试"})
+    assert res.get("room")
+    secret_marker = "EPHEMERAL_SECRET_MARKER_XYZ_98765"
+    with sqlite3.connect(db_path) as db:
+        collab_rooms._ensure_media_table(db)
+        db.execute(
+            "INSERT INTO collab_media_temp (media_id, mime, data_base64, size_bytes, owner_id, expires_at, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+            ("mt_deadbeef12345678", "image/jpeg", secret_marker, len(secret_marker), USER_A, time.time() + 1800, "2026-12-24T00:00:00+00:00"),
+        )
+        db.commit()
+
+    # 1. _snapshot must strip collab_media_temp AND scrub its bytes via secure_delete
+    snap_gz = db_sync._snapshot(db_path)
+    raw_sqlite = gzip.decompress(snap_gz)
+    assert secret_marker.encode("utf-8") not in raw_sqlite
+    snap_db = tmp_path / "verify_snap.db"
+    snap_db.write_bytes(raw_sqlite)
+    with sqlite3.connect(snap_db) as db:
+        assert db.execute("SELECT COUNT(*) FROM collab_media_temp").fetchone()[0] == 0
+
+    # 2. Missing (None) or empty (b"") remote snapshot before first guarded upload must BLOCK (never match None in allowed_hashes)
+    for bad_remote in (None, b""):
+        work_db = tmp_path / f"guarded_{'none' if bad_remote is None else 'empty'}.db"
+        cfg = db_sync._Config(enabled=True, env_id="env-test", cloud_path="collab-state/test.db.gz", openapi_base="https://api.weixin.qq.com")
+        monkeypatch.setenv("CLOUDRUN_SNAPSHOT_GUARD", "v2.9.2")
+        remote_blob = snap_gz
+        uploads: list[bytes] = []
+        download_calls = {"n": 0}
+
+        def fake_download(c):
+            download_calls["n"] += 1
+            if c.cloud_path != cfg.cloud_path:
+                return remote_blob
+            # First download is restore(); subsequent download during _run() returns missing/empty remote
+            return remote_blob if download_calls["n"] == 1 else bad_remote
+
+        monkeypatch.setattr(db_sync, "_download", fake_download)
+        monkeypatch.setattr(db_sync, "_upload", lambda c, data: uploads.append(data))
+        monkeypatch.setattr(db_sync, "_DEBOUNCE_SECONDS", 0.01)
+
+        syncer = db_sync._DatabaseSync(cfg)
+        assert syncer.restore(work_db) is True
+        syncer.schedule(work_db)
+        assert syncer.flush(timeout=3.0) is False
+        assert uploads == []
+        assert syncer.status()["restore_state"] == "blocked"
+
+
+def test_round2_store_clear_user_data_and_chunked_ephemeral_consistency(agent_client, monkeypatch: pytest.MonkeyPatch) -> None:
+    from app import collab_rooms, db_sync
+
+    client, db_path = agent_client
+    headers_a = {"X-Wx-Openid": USER_A}
+    headers_b = {"X-Wx-Openid": USER_B}
+
+    # 1. Seed Agent cache, applied_actions, and temp media for USER_A and USER_B, then clear USER_A via store.clear_user_data
+    openai_agent._cache_set(db_path, "k_user_a", "plan", {"ok": 1}, openid=USER_A)
+    openai_agent._cache_set(db_path, "k_user_b", "plan", {"ok": 2}, openid=USER_B)
+    client.post(
+        "/api/v1/agent/apply-action",
+        headers=headers_a,
+        json={"action_id": "act_clear_a", "type": "update_fridge", "fridge_scope": "local", "payload": {"added": [{"name": "番茄"}]}},
+    )
+    client.post(
+        "/api/v1/agent/apply-action",
+        headers=headers_b,
+        json={"action_id": "act_clear_b", "type": "update_fridge", "fridge_scope": "local", "payload": {"added": [{"name": "土豆"}]}},
+    )
+    img_b64 = base64.b64encode(_sample_jpeg_bytes()).decode("ascii")
+    up_a = client.post("/api/v1/collab/media", headers=headers_a, json={"mime": "image/jpeg", "data_base64": img_b64, "ephemeral": True}).json()
+    up_b = client.post("/api/v1/collab/media", headers=headers_b, json={"mime": "image/jpeg", "data_base64": img_b64, "ephemeral": True}).json()
+    assert up_a["media_id"].startswith("mt_") and up_b["media_id"].startswith("mt_")
+
+    # Must run atomically inside store._menu_transaction without nested-connection SQLite lock timeout
+    client.app.state.store.clear_user_data(USER_A)
+    with sqlite3.connect(db_path) as db:
+        assert db.execute("SELECT COUNT(*) FROM openai_response_cache WHERE cache_key = 'k_user_a'").fetchone()[0] == 0
+        assert db.execute("SELECT COUNT(*) FROM openai_response_cache WHERE cache_key = 'k_user_b'").fetchone()[0] == 1
+        assert db.execute("SELECT COUNT(*) FROM agent_applied_actions WHERE action_id = 'act_clear_a'").fetchone()[0] == 0
+        assert db.execute("SELECT COUNT(*) FROM agent_applied_actions WHERE action_id = 'act_clear_b'").fetchone()[0] == 1
+        assert db.execute("SELECT COUNT(*) FROM collab_media_temp WHERE media_id = ?", (up_a["media_id"],)).fetchone()[0] == 0
+        assert db.execute("SELECT COUNT(*) FROM collab_media_temp WHERE media_id = ?", (up_b["media_id"],)).fetchone()[0] == 1
+
+    # 2. Chunked ephemeral upload: inconsistent ephemeral flag on chunk 1 must fail 400; consistent chunks stay in collab_media_temp without triggering schedule_sync
+    mid = len(img_b64) // 2
+    sync_calls: list[str] = []
+    monkeypatch.setattr(collab_rooms, "schedule_sync", lambda p: sync_calls.append(str(p)))
+    c0 = client.post(
+        "/api/v1/collab/media",
+        headers=headers_a,
+        json={"upload_id": "ephem_chunk_0001", "chunk_index": 0, "total_chunks": 2, "mime": "image/jpeg", "data_base64": img_b64[:mid], "ephemeral": True},
+    )
+    assert c0.status_code == 200 and c0.json()["complete"] is False
+    bad_c1 = client.post(
+        "/api/v1/collab/media",
+        headers=headers_a,
+        json={"upload_id": "ephem_chunk_0001", "chunk_index": 1, "total_chunks": 2, "mime": "image/jpeg", "data_base64": img_b64[mid:], "ephemeral": False},
+    )
+    assert bad_c1.status_code == 422
+    ok_c1 = client.post(
+        "/api/v1/collab/media",
+        headers=headers_a,
+        json={"upload_id": "ephem_chunk_0001", "chunk_index": 1, "total_chunks": 2, "mime": "image/jpeg", "data_base64": img_b64[mid:], "ephemeral": True},
+    )
+    assert ok_c1.status_code == 200
+    assert ok_c1.json()["media_id"].startswith("mt_")
+    assert sync_calls == []
+    with sqlite3.connect(db_path) as db:
+        assert db.execute("SELECT COUNT(*) FROM collab_media WHERE media_id = ?", (ok_c1.json()["media_id"],)).fetchone()[0] == 0
+        assert db.execute("SELECT COUNT(*) FROM collab_media_temp WHERE media_id = ?", (ok_c1.json()["media_id"],)).fetchone()[0] == 1
+
+
+def test_round2_openai_cancel_200_read_error_relay_token_and_veg_filter(agent_client, monkeypatch: pytest.MonkeyPatch) -> None:
+    import asyncio
+    import threading
+
+    _, db_path = agent_client
+
+    # 1. Relay A token must NOT leak when base_url_override switches to a different host B
+    monkeypatch.setenv("OPENAI_BASE_URL", "https://relay-a.example.com/v1")
+    monkeypatch.setenv("OPENAI_RELAY_TOKEN", "relay-a-secret-token")
+    base_cfg = openai_agent.load_config()
+    same_origin = openai_agent._apply_cfg_overrides(base_cfg, base_url_override="https://relay-a.example.com/v1/extra")
+    diff_origin = openai_agent._apply_cfg_overrides(base_cfg, base_url_override="https://relay-b.example.com/v1")
+    assert openai_agent._build_headers(same_origin).get("X-Relay-Token") == "relay-a-secret-token"
+    assert "X-Relay-Token" not in openai_agent._build_headers(diff_origin)
+    monkeypatch.setenv("OPENAI_BASE_URL", "https://api.openai.com/v1")
+    monkeypatch.delenv("OPENAI_RELAY_TOKEN", raising=False)
+
+    # 2. HTTP 200 oversized / mid-stream read error keeps conservative billing reservation (never deletes ledger row)
+    class Oversized200Stream(httpx.SyncByteStream):
+        def __iter__(self):
+            yield b"x" * (openai_agent._MAX_RESPONSE_BYTES + 1024)
+
+    monkeypatch.setattr(
+        openai_agent,
+        "_TEST_SYNC_TRANSPORT",
+        httpx.MockTransport(lambda req: httpx.Response(200, stream=Oversized200Stream())),
+    )
+    with pytest.raises(RuntimeError):
+        openai_agent.call_chat_sync(
+            messages=[{"role": "user", "content": "hi"}],
+            task="test_oversize_200",
+            db_path=db_path,
+            openid="openid_oversize_user",
+        )
+    with sqlite3.connect(db_path) as db:
+        row = db.execute(
+            "SELECT status, estimated_usd FROM openai_usage_ledger WHERE task = 'test_oversize_200'"
+        ).fetchone()
+    assert row is not None and row[0] == "timeout" and row[1] > 0.0
+
+    # 3. Cancelling call_chat_async while reserve_quota is executing must NOT leave an orphaned pending row
+    entered = threading.Event()
+    release_gate = threading.Event()
+    real_reserve = openai_agent.reserve_quota
+
+    def slow_reserve(*args, **kwargs):
+        entered.set()
+        release_gate.wait(timeout=3.0)
+        return real_reserve(*args, **kwargs)
+
+    monkeypatch.setattr(openai_agent, "reserve_quota", slow_reserve)
+    monkeypatch.setattr(
+        openai_agent,
+        "_TEST_ASYNC_TRANSPORT",
+        httpx.MockTransport(lambda req: httpx.Response(200, json=_chat_completion_response("{}"))),
+    )
+
+    async def _run_cancel() -> None:
+        task = asyncio.create_task(
+            openai_agent.call_chat_async(
+                messages=[{"role": "user", "content": "cancel me"}],
+                task="test_cancel_reserve",
+                db_path=db_path,
+                openid="openid_cancel_user",
+            )
+        )
+        while not entered.is_set():
+            await asyncio.sleep(0.01)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        release_gate.set()
+        await asyncio.sleep(0.05)
+
+    asyncio.run(_run_cancel())
+    with sqlite3.connect(db_path) as db:
+        pending = db.execute(
+            "SELECT COUNT(*) FROM openai_usage_ledger WHERE task = 'test_cancel_reserve'"
+        ).fetchone()[0]
+    assert pending == 0
+
+    # 4. all_veg filter blocks egg/dairy variants while permitting plant protein dishes
+    assert openai_agent._dish_violates_avoids({"title": "卤蛋拼盘", "category": "veg", "ingredients": []}, [], all_veg=True) is True
+    assert openai_agent._dish_violates_avoids({"title": "奶酪焗西兰花", "category": "veg", "ingredients": []}, [], all_veg=True) is True
+    assert openai_agent._dish_violates_avoids({"title": "蛋清炒时蔬", "category": "veg", "ingredients": []}, [], all_veg=True) is True
+    assert openai_agent._dish_violates_avoids(
+        {"title": "植物蛋白拌木耳", "category": "veg", "ingredients": [{"name": "大豆蛋白", "amount": 100, "unit": "克"}]},
+        [],
+        all_veg=True,
+    ) is False
+
+
+def test_round2_plan_scope_household_filter_and_action_validation(agent_client, monkeypatch: pytest.MonkeyPatch) -> None:
+    client, _ = agent_client
+    headers_a = {"X-Wx-Openid": USER_A}
+
+    # 1. /agent/plan honors fridge_scope='room' over forged client fridge_items AND filters household/review items in local scope
+    room_code = client.post("/api/v1/collab/room", headers=headers_a, json={"action": "create", "hostName": "甲", "name": "范围锁房"}).json()["room"]["code"]
+    client.post(
+        "/api/v1/collab/room",
+        headers=headers_a,
+        json={"action": "changeFridge", "code": room_code, "added": [{"name": "芦笋", "amount": 1, "unit": "把", "storedDate": "2026-12-24"}]},
+    )
+    captured_prompts: list[str] = []
+
+    async def capture_handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        captured_prompts.append(body["messages"][-1]["content"])
+        return httpx.Response(200, json=_chat_completion_response(json.dumps({
+            "headline": "清爽时蔬",
+            "dishes": [{
+                "title": "清炒芦笋",
+                "category": "veg",
+                "reason": "使用冰箱芦笋",
+                "matched_fridge_items": ["芦笋"],
+                "estimated_cost_yuan": 10,
+                "ingredients": [{"name": "芦笋", "amount": 200, "unit": "克"}],
+                "steps": [{"phase": "active_fry", "text": "大火快炒", "minutes": 4}],
+            }],
+        }, ensure_ascii=False)))
+
+    monkeypatch.setattr(openai_agent, "_TEST_ASYNC_TRANSPORT", httpx.MockTransport(capture_handler))
+    res_room = client.post(
+        "/api/v1/agent/plan",
+        headers=headers_a,
+        json={
+            "mode": "fridge",
+            "fridge_room_code": room_code,
+            "fridge_scope": "room",
+            "fridge_items": [{"name": "伪造食材龙虾"}],
+        },
+    )
+    assert res_room.status_code == 200
+    assert "芦笋" in captured_prompts[-1] and "伪造食材龙虾" not in captured_prompts[-1]
+
+    res_local = client.post(
+        "/api/v1/agent/plan",
+        headers=headers_a,
+        json={
+            "mode": "fridge",
+            "fridge_scope": "local",
+            "fridge_items": [
+                {"name": "青菜"},
+                {"name": "75%酒精喷雾"},
+                {"name": "保温杯", "category": "生活用品"},
+                {"name": "待确认蔬菜", "status": "review"},
+            ],
+        },
+    )
+    assert res_local.status_code == 200
+    assert "青菜" in captured_prompts[-1]
+    assert "75%酒精喷雾" not in captured_prompts[-1]
+    assert "保温杯" not in captured_prompts[-1]
+    assert "待确认蔬菜" not in captured_prompts[-1]
+
+    # 2. Invalid action_id, malformed nested ingredients/steps, and same-title/different-ingredients replay conflict all return 400 (never 500)
+    bad_aid = client.post(
+        "/api/v1/agent/apply-action",
+        headers=headers_a,
+        json={"action_id": "bad id !", "type": "add_dishes", "payload": {"dishes": [{"title": "番茄炒蛋"}]}},
+    )
+    assert bad_aid.status_code == 400
+
+    bad_nested = client.post(
+        "/api/v1/agent/apply-action",
+        headers=headers_a,
+        json={"action_id": "act_nested_bad", "type": "add_dishes", "payload": {"dishes": [{"title": "番茄炒蛋", "ingredients": ["not-a-dict"]}]}},
+    )
+    assert bad_nested.status_code == 400
+
+    first = client.post(
+        "/api/v1/agent/apply-action",
+        headers=headers_a,
+        json={"action_id": "act_ing_scope", "type": "add_dishes", "payload": {"dishes": [{"title": "番茄炒蛋", "ingredients": [{"name": "番茄", "amount": 2, "unit": "个"}]}]}},
+    )
+    assert first.status_code == 200
+    conflict = client.post(
+        "/api/v1/agent/apply-action",
+        headers=headers_a,
+        json={"action_id": "act_ing_scope", "type": "add_dishes", "payload": {"dishes": [{"title": "番茄炒蛋", "ingredients": [{"name": "牛肉", "amount": 300, "unit": "克"}]}]}},
+    )
+    assert conflict.status_code == 400
+
+
+def test_round3_soy_allergy_cloud_fridge_tags_chunk_purge_and_malformed_usage(agent_client, monkeypatch: pytest.MonkeyPatch) -> None:
+    import asyncio
+    from app import collab_rooms
+
+    client, db_path = agent_client
+    headers_a = {"X-Wx-Openid": USER_A}
+
+    # 1. Explicit soy allergy (大豆过敏) must still block 大豆蛋白 in BOTH normal and all_veg modes
+    soy_dish = {"title": "凉拌大豆蛋白丝", "category": "veg", "ingredients": [{"name": "大豆蛋白", "amount": 100, "unit": "克"}]}
+    soy_avoids = openai_agent.expand_avoid_terms([], "大豆过敏")
+    assert openai_agent._dish_violates_avoids(soy_dish, soy_avoids, all_veg=False) is True
+    assert openai_agent._dish_violates_avoids(soy_dish, soy_avoids, all_veg=True) is True
+    # Without soy allergy, all_veg still permits plant protein
+    assert openai_agent._dish_violates_avoids(soy_dish, [], all_veg=True) is False
+
+    # 2. Cloud fridge preserves category='生活用品' and status='review' so Agent filters them out
+    room_code = client.post("/api/v1/collab/room", headers=headers_a, json={"action": "create", "hostName": "甲", "name": "云冰箱过滤房"}).json()["room"]["code"]
+    saved_fridge = client.post(
+        "/api/v1/collab/room",
+        headers=headers_a,
+        json={
+            "action": "changeFridge",
+            "code": room_code,
+            "added": [
+                {"name": "漂白剂", "category": "生活用品", "storedDate": "2026-12-24"},
+                {"name": "疑似过期菜", "status": "review", "storedDate": "2026-12-24"},
+                {"name": "西兰花", "amount": 1, "unit": "颗", "storedDate": "2026-12-24"},
+            ],
+        },
+    ).json()["room"]["items"]
+    by_name = {it["name"]: it for it in saved_fridge}
+    assert by_name["漂白剂"].get("category") == "生活用品"
+    assert by_name["疑似过期菜"].get("status") == "review"
+    ctx = dining_agent.load_agent_context(db_path, USER_A, room_code=room_code, fridge_room_code=room_code, fridge_scope="room")
+    assert [it["name"] for it in ctx["fridge"]] == ["西兰花"]
+
+    # 3. deleteAccount and store.clear_user_data both purge collab_media_chunks and collab_media_uploads
+    img_b64 = base64.b64encode(_sample_jpeg_bytes()).decode("ascii")
+    mid = len(img_b64) // 2
+    c0 = client.post(
+        "/api/v1/collab/media",
+        headers=headers_a,
+        json={"upload_id": "del_chunk_00001", "chunk_index": 0, "total_chunks": 2, "mime": "image/jpeg", "data_base64": img_b64[:mid], "ephemeral": True},
+    )
+    assert c0.status_code == 200 and c0.json()["complete"] is False
+    client.post("/api/v1/collab/room", headers=headers_a, json={"action": "deleteAccount"})
+    with sqlite3.connect(db_path) as db:
+        assert db.execute("SELECT COUNT(*) FROM collab_media_chunks WHERE openid = ?", (USER_A,)).fetchone()[0] == 0
+    # Re-sending only chunk 1 after account deletion must NOT resurrect chunk 0
+    c1_after = client.post(
+        "/api/v1/collab/media",
+        headers=headers_a,
+        json={"upload_id": "del_chunk_00001", "chunk_index": 1, "total_chunks": 2, "mime": "image/jpeg", "data_base64": img_b64[mid:], "ephemeral": True},
+    )
+    assert c1_after.status_code == 200 and c1_after.json()["complete"] is False
+    # Also verify store.clear_user_data cleans chunks & receipts on same connection
+    client.app.state.store.clear_user_data(USER_A)
+    with sqlite3.connect(db_path) as db:
+        assert db.execute("SELECT COUNT(*) FROM collab_media_chunks WHERE openid = ?", (USER_A,)).fetchone()[0] == 0
+        assert db.execute("SELECT COUNT(*) FROM collab_media_uploads WHERE openid = ?", (USER_A,)).fetchone()[0] == 0
+
+    # 4. Malformed HTTP 200 usage (e.g. prompt_tokens_details=[1,2] or non-dict usage) settles cleanly without dropping billing
+    bad_usage_body = {
+        "id": "chatcmpl-bad-usage",
+        "object": "chat.completion",
+        "choices": [{"index": 0, "message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}],
+        "usage": {"prompt_tokens": 300, "completion_tokens": 80, "prompt_tokens_details": ["unexpected_list"]},
+    }
+    monkeypatch.setattr(openai_agent, "_TEST_SYNC_TRANSPORT", httpx.MockTransport(lambda req: httpx.Response(200, json=bad_usage_body)))
+    data_sync, meta_sync = openai_agent.call_chat_sync(
+        messages=[{"role": "user", "content": "hi"}],
+        task="test_bad_usage_sync",
+        db_path=db_path,
+        openid="openid_usage_sync",
+    )
+    assert data_sync["choices"][0]["message"]["content"] == "ok"
+    assert meta_sync["prompt_tokens"] == 300 and meta_sync["cached_tokens"] == 0 and meta_sync["estimated_usd"] > 0
+
+    monkeypatch.setattr(openai_agent, "_TEST_ASYNC_TRANSPORT", httpx.MockTransport(lambda req: httpx.Response(200, json=bad_usage_body)))
+    data_async, meta_async = asyncio.run(openai_agent.call_chat_async(
+        messages=[{"role": "user", "content": "hi"}],
+        task="test_bad_usage_async",
+        db_path=db_path,
+        openid="openid_usage_async",
+    ))
+    assert data_async["choices"][0]["message"]["content"] == "ok"
+    assert meta_async["prompt_tokens"] == 300 and meta_async["cached_tokens"] == 0 and meta_async["estimated_usd"] > 0
+
+
+def test_r15_round2_audit_read_error_billing_allergy_household_and_tool_cap(
+    agent_client, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Regression coverage for Round-2 dual-audit P1/P2 backend fixes."""
+    import asyncio
+
+    client, db_path = agent_client
+    headers_a = {"X-Wx-Openid": USER_A}
+
+    # 1. ReadError after request sent keeps billable timeout reservation in both sync and async paths.
+    def raise_read_err(request: httpx.Request) -> httpx.Response:
+        raise httpx.ReadError("upstream reset", request=request)
+
+    monkeypatch.setattr(openai_agent, "_TEST_SYNC_TRANSPORT", httpx.MockTransport(raise_read_err))
+    with pytest.raises(RuntimeError):
+        openai_agent.call_chat_sync(
+            messages=[{"role": "user", "content": "hi"}],
+            task="test_read_err_sync",
+            db_path=db_path,
+            openid="openid_readerr_sync",
+        )
+    monkeypatch.setattr(openai_agent, "_TEST_ASYNC_TRANSPORT", httpx.MockTransport(raise_read_err))
+    with pytest.raises(RuntimeError):
+        asyncio.run(openai_agent.call_chat_async(
+            messages=[{"role": "user", "content": "hi"}],
+            task="test_read_err_async",
+            db_path=db_path,
+            openid="openid_readerr_async",
+        ))
+    with sqlite3.connect(db_path) as db:
+        rows = db.execute(
+            "SELECT task, status, estimated_usd FROM openai_usage_ledger WHERE task IN ('test_read_err_sync', 'test_read_err_async')"
+        ).fetchall()
+    assert len(rows) == 2 and all(r[1] == "timeout" and r[2] > 0.0 for r in rows)
+
+    # 2. Explicit severity & comma-separated allergies extract cleanly ("花生严重过敏", "花生，牛奶过敏").
+    t1 = openai_agent.expand_avoid_terms([], "我对花生严重过敏")
+    assert "花生" in t1 and "花生严重" not in t1
+    t2 = openai_agent.expand_avoid_terms([], "花生，牛奶过敏")
+    assert "花生" in t2 and "牛奶" in t2
+    t3 = openai_agent.expand_avoid_terms([], "我爱吃苹果，花生过敏")
+    assert "花生" in t3 and "苹果" not in t3
+
+    # 3. update_fridge preserves kind/category='生活用品' and status='review' through apply_agent_action.
+    room_code = client.post(
+        "/api/v1/collab/room", headers=headers_a, json={"action": "create", "hostName": "甲", "name": "盘点属性房"},
+    ).json()["room"]["code"]
+    applied = client.post(
+        "/api/v1/agent/apply-action",
+        headers=headers_a,
+        json={
+            "type": "update_fridge",
+            "room_code": room_code,
+            "fridge_scope": "room",
+            "payload": {
+                "added": [
+                    {"name": "保鲜盒", "kind": "生活用品", "category": "生活用品"},
+                    {"name": "待确认菜", "status": "review"},
+                    {"name": "番茄", "amount": 2, "unit": "个"},
+                ],
+                "removed_names": [],
+            },
+        },
+    )
+    assert applied.status_code == 200
+    ctx = dining_agent.load_agent_context(
+        db_path, USER_A, room_code=room_code, fridge_room_code=room_code, fridge_scope="room",
+    )
+    assert [it["name"] for it in ctx["fridge"]] == ["番茄"]
+
+    # 4. Non-list client_context ingredients / avoidKeywords never raise TypeError (500).
+    ctx_malformed = dining_agent.load_agent_context(
+        db_path,
+        USER_A,
+        fridge_scope="local",
+        client_context={
+            "dishes": [{"title": "测试菜", "ingredients": 123}],
+            "plan_options": {"avoidKeywords": 456},
+        },
+    )
+    assert ctx_malformed["day_dishes"][0]["ingredients"] == []
+    assert ctx_malformed["plan_options"]["avoid_keywords"] == []
+
+    # 5. More than 6 tool_calls in one assistant turn caps both assistant.tool_calls and tool results cleanly.
+    seen_payloads: list[dict] = []
+
+    async def seven_tools_handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        seen_payloads.append(body)
+        if len(seen_payloads) == 1:
+            calls = [
+                {"id": f"call_{i}", "type": "function", "function": {"name": "get_fridge_inventory", "arguments": "{}"}}
+                for i in range(7)
+            ]
+            return httpx.Response(200, json={
+                "id": "chatcmpl-7tools",
+                "object": "chat.completion",
+                "choices": [{"index": 0, "message": {"role": "assistant", "content": "", "tool_calls": calls}, "finish_reason": "tool_calls"}],
+                "usage": {"prompt_tokens": 50, "completion_tokens": 30},
+            })
+        return httpx.Response(200, json=_chat_completion_response("已查看冰箱"))
+
+    monkeypatch.setattr(openai_agent, "_TEST_ASYNC_TRANSPORT", httpx.MockTransport(seven_tools_handler))
+    chat_resp = client.post(
+        "/api/v1/agent/chat",
+        headers=headers_a,
+        json={"message": "看看冰箱", "fridge_scope": "local"},
+    )
+    assert chat_resp.status_code == 200
+    assert chat_resp.json()["reply"] == "已查看冰箱"
+    assert len(seen_payloads) == 2
+    msgs_r2 = seen_payloads[1]["messages"]
+    asst_msg = [m for m in msgs_r2 if m.get("role") == "assistant"][-1]
+    tool_msgs = [m for m in msgs_r2 if m.get("role") == "tool"]
+    assert len(asst_msg["tool_calls"]) == 6 and len(tool_msgs) == 6
+    assert [c["id"] for c in asst_msg["tool_calls"]] == [m["tool_call_id"] for m in tool_msgs]
+
+
+
+

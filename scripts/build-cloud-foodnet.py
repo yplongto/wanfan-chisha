@@ -32,7 +32,7 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 class FPNMatteHead(nn.Module):
-    """112x112 foreground decoder on all four RepViT stages (56, 28, 14, 7)."""
+    """112x112 foreground decoder on all four RepViT stages (56, 28, 14, 7) + 112x112 RGB edge skip."""
 
     def __init__(self, c0: int = 48, c1: int = 96, c2: int = 192, c3: int = 384,
                  mid: int = 32, out_res: int = 112):
@@ -53,7 +53,20 @@ class FPNMatteHead(nn.Module):
             nn.ReLU(inplace=True),
         )
         if out_res == 112:
+            self.rgb_skip = nn.Sequential(
+                nn.Conv2d(3, 12, 3, stride=2, padding=1, bias=False),
+                nn.BatchNorm2d(12),
+                nn.ReLU(inplace=True),
+                nn.Conv2d(12, 12, 3, padding=1, groups=12, bias=False),
+                nn.Conv2d(12, 12, 1, bias=False),
+                nn.BatchNorm2d(12),
+                nn.ReLU(inplace=True),
+            )
             self.up_refine = nn.Sequential(
+                nn.Conv2d(28, 28, 3, padding=1, groups=28, bias=False),
+                nn.Conv2d(28, 16, 1, bias=False),
+                nn.BatchNorm2d(16),
+                nn.ReLU(inplace=True),
                 nn.Conv2d(16, 16, 3, padding=1, groups=16, bias=False),
                 nn.Conv2d(16, 16, 1, bias=False),
                 nn.BatchNorm2d(16),
@@ -61,12 +74,14 @@ class FPNMatteHead(nn.Module):
                 nn.Conv2d(16, 1, 1),
             )
         else:
+            self.rgb_skip = None
             self.up_refine = nn.Conv2d(16, 1, 1)
         u = torch.linspace(-1.0, 1.0, 56, dtype=torch.float32)
         dy, dx = torch.meshgrid(u, u, indexing="ij")
         self.register_buffer("coords", torch.stack([dx, dy, (dx.square() + dy.square()).sqrt()]).unsqueeze(0))
 
-    def forward(self, f0: torch.Tensor, f1: torch.Tensor, f2: torch.Tensor, f3: torch.Tensor) -> torch.Tensor:
+    def forward(self, f0: torch.Tensor, f1: torch.Tensor, f2: torch.Tensor, f3: torch.Tensor,
+                rgb_norm: torch.Tensor | None = None) -> torch.Tensor:
         p3 = self.lat3(f3)
         p2 = self.smooth2(self.lat2(f2) + F.interpolate(p3, scale_factor=2.0, mode="bilinear", align_corners=False))
         p1 = self.smooth1(self.lat1(f1) + F.interpolate(p2, scale_factor=2.0, mode="bilinear", align_corners=False))
@@ -75,6 +90,12 @@ class FPNMatteHead(nn.Module):
         feat = self.fuse(torch.cat([p0, coords], dim=1))
         if self.out_res == 112:
             feat = F.interpolate(feat, scale_factor=2.0, mode="bilinear", align_corners=False)
+            if self.rgb_skip is not None:
+                if rgb_norm is None:
+                    rgb_feat = feat.new_zeros((feat.shape[0], 12, 112, 112))
+                else:
+                    rgb_feat = self.rgb_skip(rgb_norm)
+                feat = torch.cat([feat, rgb_feat], dim=1)
         return self.up_refine(feat)
 
 
@@ -116,7 +137,7 @@ class CloudFoodNet(nn.Module):
         clip_emb = F.normalize(self.clip_head(feat), p=2, dim=-1)
         if not with_matte:
             return logits, clip_emb
-        alpha = self.matte_head(f0, f1, f2, f3).sigmoid()
+        alpha = self.matte_head(f0, f1, f2, f3, x).sigmoid()
         return logits, clip_emb, alpha
 
 
@@ -312,7 +333,7 @@ class MattePool:
         if clutter_prob and len(images) > 1:
             for i, mask in enumerate(masks):
                 fg = (mask > 127).astype(np.uint8)
-                if 0.05 <= cv2.countNonZero(fg) / fg.size <= 0.72:
+                if 0.03 <= cv2.countNonZero(fg) / fg.size <= 0.76:
                     self.boxes[i] = cv2.boundingRect(fg)
         self.clean = list(self.boxes)
 
@@ -324,13 +345,14 @@ class MattePool:
         ty = self.side * (cy - scale * (y + h / 2) / self.res)
         transform = np.array([[scale, 0, tx], [0, scale, ty]], dtype=np.float32)
         shape = (self.side, self.side)
-        alpha = cv2.resize((self.masks[i] > 127).astype(np.float32), shape)
-        # Warp premultiplied RGB and alpha together so the 1px feather cannot import old background.
+        alpha = cv2.resize(self.masks[i].astype(np.float32) * (1.0 / 255.0), shape, interpolation=cv2.INTER_LINEAR)
+        alpha = np.clip((alpha - 0.12) / 0.76, 0.0, 1.0)
+        # Warp premultiplied RGB and alpha together so feathering cannot import old background.
         rgba = np.empty((*shape, 4), dtype=np.float32)
         rgba[:, :, :3] = self.images[i] * (alpha[:, :, None] / 255.0)
         rgba[:, :, 3] = alpha
         layer = cv2.warpAffine(rgba, transform, shape, flags=cv2.INTER_LINEAR)
-        layer = cv2.GaussianBlur(layer, (3, 3), 0.8)
+        layer = cv2.GaussianBlur(layer, (3, 3), 0.55)
         canvas *= 1.0 - layer[:, :, 3:4]
         canvas += layer[:, :, :3]
         return layer[:, :, 3]
@@ -339,17 +361,17 @@ class MattePool:
         bg = random.randrange(len(self.images) - 1)
         bg += int(bg >= i)
         canvas = self.images[bg].astype(np.float32) / 255.0
-        if random.random() < 0.65:
+        if random.random() < 0.70:
             count = random.randint(1, 2)
             # Sample a few spare indices to exclude the subject and background in O(1).
             candidates = random.sample(self.clean, min(len(self.clean), count + 2))
             donors = [j for j in candidates if j != i and j != bg][:count]
-            anchors = [(0.50, 0.16), (0.19, 0.20), (0.81, 0.20), (0.15, 0.50), (0.85, 0.50)]
+            anchors = [(0.50, 0.16), (0.19, 0.20), (0.81, 0.20), (0.15, 0.50), (0.85, 0.50), (0.24, 0.80), (0.76, 0.80)]
             for j, (cx, cy) in zip(donors, random.sample(anchors, len(donors))):
-                self._paste(canvas, j, random.uniform(0.30, 0.75),
+                self._paste(canvas, j, random.uniform(0.28, 0.78),
                             cx + random.uniform(-0.09, 0.09), cy + random.uniform(-0.09, 0.09))
         # Only the last layer owns the target. All visible distractors are negatives.
-        alpha = self._paste(canvas, i, random.uniform(0.38, 0.85),
+        alpha = self._paste(canvas, i, random.uniform(0.30, 0.86),
                             random.uniform(0.36, 0.64), random.uniform(0.36, 0.64))
         target = cv2.resize(alpha, (self.res, self.res), interpolation=cv2.INTER_AREA)
         return np.clip(canvas, 0.0, 1.0), np.clip(target, 0.0, 1.0)
@@ -419,7 +441,7 @@ def train_matte(model: CloudFoodNet, matte_manifest: Path, teacher_onnx: Path, d
             if bgr is None or msk is None:
                 continue
             fg = float((msk > 127).mean())
-            if 0.04 < fg < 0.94:
+            if 0.025 < fg < 0.94:
                 imgs_224.append(cv2.resize(bgr[:, :, ::-1], (224, 224), interpolation=cv2.INTER_AREA))
                 masks_out.append(cv2.resize(msk, (out_res, out_res), interpolation=cv2.INTER_AREA))
                 h_kept += 1
@@ -452,13 +474,14 @@ def train_matte(model: CloudFoodNet, matte_manifest: Path, teacher_onnx: Path, d
                 bx, by = bx.flip(3), by.flip(3)
             with torch.no_grad():
                 xn = (bx - model.img_mean) / model.img_std
-                f0, f1, f2, f3 = model.backbone(xn)
+                with torch.autocast(device_type=device.type, dtype=torch.float16, enabled=device.type in ("mps", "cuda")):
+                    f0, f1, f2, f3 = model.backbone(xn)
             opt.zero_grad(set_to_none=True)
-            pred_logits = model.matte_head(f0.float(), f1.float(), f2.float(), f3.float())
+            pred_logits = model.matte_head(f0.float(), f1.float(), f2.float(), f3.float(), xn.float())
             prob = pred_logits.sigmoid()
-            # Edge-aware boundary weight (3x weight on object outline pixels for razor-sharp boundaries!)
+            # Edge-aware boundary weight (3.5x on outline pixels) + solid-interior hole guard
             avg_by = F.avg_pool2d(by, kernel_size=5, stride=1, padding=2)
-            edge_w = 1.0 + 2.5 * (by - avg_by).abs()
+            edge_w = 1.0 + 2.6 * (by - avg_by).abs() + 0.5 * ((by > 0.85).float() * (1.0 - prob.detach()))
             bce = (F.binary_cross_entropy_with_logits(pred_logits, by, reduction="none") * edge_w).mean()
             dice = 1.0 - (2.0 * (prob * by).sum((2, 3)) + 1.0) / (prob.sum((2, 3)) + by.sum((2, 3)) + 1.0)
             # Boundary gradient L1 loss sharpens edge transitions directly
@@ -645,6 +668,10 @@ def main():
                         help="Optional extra NPZ(s) with paths + clip512 (Asian dishes, raw produce, user real photos, non-food negatives)")
     parser.add_argument("--aux-ratio", type=float, default=0.22, help="Auxiliary open-CLIP sampling ratio per epoch")
     parser.add_argument("--unified-clip", type=Path, help="Optional dish_unified_clip.npz for soft logit distillation")
+    parser.add_argument("--recipe-subjects", type=Path, default=ROOT / "backend/app/data/recipe_subjects.npz",
+                        help="Frozen open-vocab text prototypes for prototype-distribution KL distillation")
+    parser.add_argument("--ingredient-embeddings", type=Path, default=ROOT / "backend/app/data/ingredient_embeddings.npz",
+                        help="Frozen pantry text prototypes for fridge prototype-distribution KL distillation")
     parser.add_argument("--matte-manifest", type=Path, help="Matte training manifest JSON")
     parser.add_argument("--human-matte-manifest", type=Path, action="append", default=[],
                         help="Optional human foreground mask manifest JSON(s) [[img, mask], ...]")
@@ -742,6 +769,17 @@ def main():
 
     dev_loader = preload_dev_loader(args.manifest.parent, dev_samples, res=224, batch_size=64)
 
+    # Frozen text prototype banks for zero-cost ranking-geometry KL distillation
+    dish_protos = pantry_protos = None
+    if args.recipe_subjects and args.recipe_subjects.exists():
+        with np.load(args.recipe_subjects, allow_pickle=False) as rs:
+            dish_protos = torch.from_numpy(rs["vectors"].astype(np.float32)).to(device)
+    if args.ingredient_embeddings and args.ingredient_embeddings.exists():
+        with np.load(args.ingredient_embeddings, allow_pickle=False) as ie:
+            pantry_protos = torch.from_numpy(ie["embeddings"].astype(np.float32)).to(device)
+    if dish_protos is not None or pantry_protos is not None:
+        print(f"[Proto-KL] Enabled frozen text prototype distillation (dish={0 if dish_protos is None else len(dish_protos)}, pantry={0 if pantry_protos is None else len(pantry_protos)})", flush=True)
+
     model = CloudFoodNet(len(labels), pretrained=args.resume is None).to(device, memory_format=torch.channels_last)
     best_top1 = 0.0
     best_state = None
@@ -756,7 +794,10 @@ def main():
         prev_top1 = float(ckpt.get("dev_top1", 0.0))
         if prev_top1 <= 0.0:
             prev_top1, _ = evaluate(model, dev_loader, device)
-        best_top1 = prev_top1
+        # When fine-tuning new epochs (e.g. with expanded aux data or Prototype-KL),
+        # select the best epoch from this run rather than silently reverting to the
+        # pre-fine-tune checkpoint if supervised dev_top1 shifts by ~0.1-0.5%.
+        best_top1 = 0.0 if args.epochs > 0 else prev_top1
         best_state = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
         print(f"Resumed from {args.resume} (prev dev_top1={prev_top1*100:.2f}%)", flush=True)
 
@@ -884,12 +925,24 @@ def main():
                     else:
                         loss = ce
                 if has_clip.sum() > 0:
-                    # Stronger CLIP alignment weight (2.2) so RepViT clip_emb aligns globally for unfamiliar dishes!
+                    # Stronger CLIP alignment + frozen text-prototype ranking KL for unfamiliar dishes & fridge produce
                     sup_clip = sup & (has_clip > 0.5)
                     if sup_clip.any():
                         loss = loss + 2.0 * (1.0 - (emb[sup_clip] * clip_t[sup_clip]).sum(dim=-1)).mean()
                     if aux.any():
-                        loss = loss + 2.4 * (1.0 - (emb[aux] * clip_t[aux]).sum(dim=-1)).mean()
+                        loss = loss + 2.6 * (1.0 - (emb[aux] * clip_t[aux]).sum(dim=-1)).mean()
+                    valid_c = has_clip > 0.5
+                    ev, tv = emb[valid_c], clip_t[valid_c]
+                    if len(ev) >= 4:
+                        if dish_protos is not None:
+                            pt_d = F.softmax((tv @ dish_protos.T) * 20.0, dim=-1)
+                            loss = loss + 0.35 * F.kl_div(F.log_softmax((ev @ dish_protos.T) * 20.0, dim=-1), pt_d, reduction="batchmean")
+                        if pantry_protos is not None:
+                            pt_p = F.softmax((tv @ pantry_protos.T) * 20.0, dim=-1)
+                            loss = loss + 0.45 * F.kl_div(F.log_softmax((ev @ pantry_protos.T) * 20.0, dim=-1), pt_p, reduction="batchmean")
+                    if len(ev) >= 8:
+                        sim_mat = (ev @ tv.T) * 10.0
+                        loss = loss + 0.18 * F.cross_entropy(sim_mat, torch.arange(len(ev), device=device), label_smoothing=0.10)
             loss.backward()
             torch.nn.utils.clip_grad_norm_(model.parameters(), 2.0)
             opt.step()

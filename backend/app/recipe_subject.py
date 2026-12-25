@@ -130,9 +130,8 @@ def _open_vocab_summary(clip_vec: np.ndarray, supervised_set: set[str]):
 def evaluate_fast(fast_pred) -> dict | None:
     """Fast-path single-model decision from RepViT-M0.9 (~11 ms).
 
-    Returns a complete subject dict ONLY when the dish is clearly in-distribution,
-    unambiguously food, and not challenged by an unseen open-vocab dish.
-    Otherwise returns None so the caller escalates to full MobileCLIP2 + ensemble.
+    Confirm only strong in-distribution dishes. Clear but less certain food
+    votes keep alternatives and never prefill unverified ingredients.
     """
     if (fast_pred is None or fast_pred.centers is None or fast_pred.limits is None
             or fast_pred.global_center is None):
@@ -151,18 +150,28 @@ def evaluate_fast(fast_pred) -> dict | None:
     raw_top = float(logits[top])
     s_name = names[top]
 
-    # Prototype cosine check (OOD guard against non-food and unfamiliar dishes)
-    proto_sim = float(np.dot(fast_pred.clip_emb, fast_pred.centers[top]))
-    if proto_sim < float(fast_pred.limits[0, top]) or float(np.dot(fast_pred.clip_emb, fast_pred.global_center)) < 0.36:
-        return None
-
-    # Open-vocab CLIP check (0.15ms): reject non-food or potential unfamiliar unseen dishes!
     ov = _open_vocab_summary(fast_pred.clip_emb, set(names))
-    if ov["top_group"] != "菜品" or ov["top_sim"] < 0.220 or (ov["best_raw_k_sim"] - ov["best_nonfood_sim"]) < 0.020:
+    if ov["top_group"] != "菜品" or ov["top_sim"] < 0.220:
         return None
     s_idx = ov["words"].index(s_name) if s_name in ov["words"] else -1
     s_text_sim = float(ov["sims"][s_idx]) if s_idx >= 0 else -1.0
     s_raw_sim = float(ov["raw_sims"][s_idx]) if s_idx >= 0 else -1.0
+    # An open dish has no class centroid. Require a clear lead in both
+    # debiased food ranking and raw food-vs-nonfood similarity.
+    if (ov["u_name"] and ov["u_sim"] >= .295 and ov["u_raw_sim"] >= .240
+            and ov["u_sim"] - max(s_text_sim, ov["best_k_sim"]) >= .040
+            and ov["u_raw_sim"] - ov["best_nonfood_sim"] >= .035):
+        choices = (ov["u2_name"], s_name, names[second])
+        return {
+            "name": ov["u_name"], "kind": "食物", "source": "semantic",
+            "tentative": True, "items": [],
+            "alternatives": list(dict.fromkeys(c for c in choices if c and c != ov["u_name"]))[:2],
+        }
+    proto_sim = float(np.dot(fast_pred.clip_emb, fast_pred.centers[top]))
+    if (proto_sim < float(fast_pred.limits[0, top])
+            or float(np.dot(fast_pred.clip_emb, fast_pred.global_center)) < .36
+            or ov["best_raw_k_sim"] - ov["best_nonfood_sim"] < .020):
+        return None
     if ov["debiased"] and s_idx >= 0 and s_raw_sim < 0.180:
         # Predicted supervised dish has weak raw CLIP text alignment — escalate to MobileCLIP2.
         return None
@@ -178,6 +187,13 @@ def evaluate_fast(fast_pred) -> dict | None:
             "name": s_name, "kind": "食物", "source": "semantic",
             "tentative": False, "items": _curated_items(s_name),
             "alternatives": [a for a in alts if a != s_name][:2],
+        }
+    if (raw_top >= .8 and p1 >= .42 and gap >= .95 and s_raw_sim >= .210
+            and s_raw_sim - ov["best_nonfood_sim"] >= .025
+            and s_text_sim >= ov["best_k_sim"] - .012 and s_text_sim >= ov["u_sim"]):
+        return {
+            "name": s_name, "kind": "食物", "source": "semantic",
+            "tentative": True, "items": [], "alternatives": [names[second], names[third]],
         }
     return None
 

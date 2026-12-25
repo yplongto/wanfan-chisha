@@ -1,0 +1,108 @@
+<view class="agent-page">
+  <view class="agent-status-bar">
+    <view class="status-left">
+      <view class="status-dot {{statusReady ? 'dot-live' : 'dot-fallback'}}"></view>
+      <text class="status-title">{{statusText}}</text>
+    </view>
+    <text class="status-meta">{{contextMeta}}</text>
+  </view>
+
+  <scroll-view class="agent-messages" scroll-y="{{true}}" scroll-into-view="{{scrollTarget}}" scroll-with-animation="{{true}}">
+    <view class="msg-list">
+      <view wx:for="{{messages}}" wx:key="id" id="msg-{{item.id}}" class="msg-row {{item.role === 'user' ? 'msg-user' : 'msg-assistant'}}">
+        <view class="msg-bubble {{item.role === 'user' ? 'bubble-user' : 'bubble-assistant'}}">
+          <image wx:if="{{item.image}}" class="msg-photo" src="{{item.image}}" mode="aspectFill" />
+          <text class="msg-text" user-select="{{true}}">{{item.content}}</text>
+          <text wx:if="{{item.metaLabel}}" class="msg-meta">{{item.metaLabel}}</text>
+        </view>
+
+        <view wx:if="{{item.actions && item.actions.length}}" class="action-cards">
+          <view wx:for="{{item.actions}}" wx:for-item="card" wx:for-index="cardIdx" wx:key="id" class="action-card">
+            <view class="card-head">
+              <text class="card-title">{{card.title}}</text>
+              <text wx:if="{{card.applied}}" class="card-badge-done">已应用 ✓</text>
+            </view>
+            <text wx:if="{{card.summary}}" class="card-summary">{{card.summary}}</text>
+            <view wx:if="{{card.previewRows.length}}" class="card-rows">
+              <view wx:for="{{card.previewRows}}" wx:for-item="row" wx:key="head" class="card-row">
+                <text class="card-row-head">{{row.head}}</text>
+                <text wx:if="{{row.sub}}" class="card-row-sub">{{row.sub}}</text>
+              </view>
+            </view>
+            <text wx:if="{{card.error}}" class="card-error">{{card.error}}</text>
+            <button
+              class="card-confirm-btn {{card.applied ? 'card-btn-done' : ''}}"
+              data-msg-id="{{item.id}}"
+              data-card-idx="{{cardIdx}}"
+              bindtap="confirmAction"
+              loading="{{card.applying}}"
+              disabled="{{card.applied || card.applying || busy}}"
+            >{{card.applied ? '已写入 ✓' : card.confirmLabel}}</button>
+          </view>
+        </view>
+      </view>
+
+      <view wx:if="{{busy}}" id="msg-loading" class="msg-row msg-assistant">
+        <view class="msg-bubble bubble-assistant bubble-loading">
+          <text class="msg-text">{{busyText}}</text>
+        </view>
+      </view>
+      <view id="msg-bottom" class="msg-bottom-spacer"></view>
+    </view>
+  </scroll-view>
+
+  <view wx:if="{{quickReplies.length && !busy}}" class="quick-replies">
+    <scroll-view scroll-x="{{true}}" class="quick-scroll">
+      <view class="quick-row">
+        <button wx:for="{{quickReplies}}" wx:key="*this" class="quick-reply-chip" data-text="{{item}}" bindtap="sendQuickReply">{{item}}</button>
+      </view>
+    </scroll-view>
+  </view>
+
+  <view class="quick-bar">
+    <scroll-view scroll-x="{{true}}" class="quick-scroll">
+      <view class="quick-row">
+        <button wx:for="{{quickPrompts}}" wx:key="id" class="tool-chip" data-id="{{item.id}}" bindtap="tapQuickPrompt" disabled="{{busy}}">{{item.label}}</button>
+      </view>
+    </scroll-view>
+  </view>
+
+  <view class="composer-wrap">
+    <view wx:if="{{pendingImage}}" class="attached-strip">
+      <image class="attached-thumb" src="{{pendingImage}}" mode="aspectFill" />
+      <text class="attached-tip">已附照片，发送时将一并识图</text>
+      <button class="attached-clear" bindtap="clearAttachedImage">移除</button>
+    </view>
+    <view class="composer-row">
+      <button class="composer-icon-btn" bindtap="pickAttachImage" disabled="{{busy}}" aria-label="附照片">📷</button>
+      <input
+        class="composer-input"
+        value="{{draft}}"
+        maxlength="600"
+        confirm-type="send"
+        placeholder="说需求：如「清冰箱做2道快手菜」或发菜照…"
+        bindinput="editDraft"
+        bindconfirm="sendMessage"
+        disabled="{{busy}}"
+      />
+      <button class="composer-send-btn" bindtap="sendMessage" disabled="{{busy || (!draft && !pendingImage)}}">发送</button>
+    </view>
+  </view>
+
+  <view wx:if="{{pasteSheet}}" class="paste-overlay" bindtap="closePasteSheet">
+    <view class="paste-sheet" catchtap="stopTap">
+      <view class="paste-head">
+        <text class="paste-title">粘贴菜谱文案导入</text>
+        <button class="paste-close" bindtap="closePasteSheet">×</button>
+      </view>
+      <textarea
+        class="paste-textarea"
+        value="{{pasteText}}"
+        maxlength="3000"
+        placeholder="粘贴小红书、下厨房或聊天里的菜谱做法，AI 会自动拆成食材清单和步骤，一键存入拿手菜…"
+        bindinput="editPasteText"
+      />
+      <button class="paste-submit" bindtap="submitPasteRecipe" loading="{{busy}}" disabled="{{busy || !pasteText}}">AI 解析菜谱</button>
+    </view>
+  </view>
+</view>
