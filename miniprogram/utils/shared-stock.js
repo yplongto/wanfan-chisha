@@ -4,9 +4,11 @@ const { isUserMediaRef, isMediaRef } = require('./media-sync')
 // Only stable cloud references travel with a record. Never share a local preview path.
 function stockOf(items = []) {
   return items.filter(item => item.name && /^\d{4}-\d{2}-\d{2}$/.test(item.storedDate))
-    .map(({ name, amount, unit, storedDate, photoRef, photo, remark }) => {
+    .map(({ name, amount, unit, storedDate, photoRef, photo, remark, kind, category, status }) => {
       const ref = [photoRef, photo].find(value => isUserMediaRef(value) && isMediaRef(value))
-      return { name, amount, unit, storedDate, ...(ref ? { photo: ref } : {}), ...(remark ? { remark } : {}) }
+      return { name, amount, unit, storedDate, ...(ref ? { photo: ref } : {}), ...(remark ? { remark } : {}),
+        ...(typeof kind === 'string' ? { kind } : {}), ...(typeof category === 'string' ? { category } : {}),
+        ...(typeof status === 'string' ? { status } : {}) }
     })
 }
 

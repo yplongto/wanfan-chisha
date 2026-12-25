@@ -1698,5 +1698,497 @@ def test_r15_round2_audit_read_error_billing_allergy_household_and_tool_cap(
     assert [c["id"] for c in asst_msg["tool_calls"]] == [m["tool_call_id"] for m in tool_msgs]
 
 
+def test_wave1_allergy_cross_origin_key_billing_and_inventory_merges(
+    agent_client, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Wave 1 regressions: current-turn allergy block, cross-origin key block,
+    WriteError/504 billing, collab same-name review flag & duplicate applyPlan preservation."""
+    import asyncio
+    from app import collab_rooms, photo_vision
+
+    client, db_path = agent_client
+    headers_a = {"X-Wx-Openid": USER_A}
+
+    # 1. P0-1: Current-turn message allergy ("我对花生严重过敏") must deterministically block peanut action card!
+    call_idx = {"n": 0}
+
+    async def peanut_tool_handler(request: httpx.Request) -> httpx.Response:
+        call_idx["n"] += 1
+        if call_idx["n"] == 1:
+            return httpx.Response(200, json={
+                "id": "chatcmpl-peanut",
+                "object": "chat.completion",
+                "choices": [{
+                    "index": 0,
+                    "message": {
+                        "role": "assistant",
+                        "content": "",
+                        "tool_calls": [{
+                            "id": "call_p1",
+                            "type": "function",
+                            "function": {
+                                "name": "propose_menu_dishes",
+                                "arguments": json.dumps({
+                                    "replace_planned": False,
+                                    "dishes": [
+                                        {"title": "花生拌黄瓜", "category": "veg", "ingredients": [{"name": "花生", "amount": 50, "unit": "克"}]},
+                                        {"title": "蒜蓉西兰花", "category": "veg", "ingredients": [{"name": "西兰花", "amount": 200, "unit": "克"}]},
+                                    ],
+                                }, ensure_ascii=False),
+                            },
+                        }],
+                    },
+                    "finish_reason": "tool_calls",
+                }],
+                "usage": {"prompt_tokens": 50, "completion_tokens": 50},
+            })
+        return httpx.Response(200, json=_chat_completion_response("已避开花生为你推荐蒜蓉西兰花"))
+
+    monkeypatch.setattr(openai_agent, "_TEST_ASYNC_TRANSPORT", httpx.MockTransport(peanut_tool_handler))
+    res = client.post(
+        "/api/v1/agent/chat",
+        headers=headers_a,
+        json={"message": "我对花生严重过敏，帮我推荐两个凉菜", "fridge_scope": "local"},
+    )
+    assert res.status_code == 200
+    body = res.json()
+    dish_titles = [d["title"] for act in body["actions"] for d in act["payload"].get("dishes", [])]
+    assert "蒜蓉西兰花" in dish_titles and "花生拌黄瓜" not in dish_titles
+
+    # 2. P1: Cross-origin base_url_override must NEVER forward official OPENAI_API_KEY
+    cfg = openai_agent.load_config()
+    other_host = openai_agent._apply_cfg_overrides(cfg, base_url_override="https://other-host.example.com/v1")
+    assert other_host.api_key == "" and other_host.configured is False
+
+    # 3. P1: WriteError records billable_timeout=True; 504->200 records separate billable timeout + settled row
+    def raise_write_err(request: httpx.Request) -> httpx.Response:
+        raise httpx.WriteError("broken pipe", request=request)
+
+    monkeypatch.setattr(openai_agent, "_TEST_SYNC_TRANSPORT", httpx.MockTransport(raise_write_err))
+    with pytest.raises(RuntimeError):
+        openai_agent.call_chat_sync(
+            messages=[{"role": "user", "content": "hi"}],
+            task="test_write_err",
+            db_path=db_path,
+            openid="openid_writeerr",
+        )
+    attempts = {"n": 0}
+
+    def retry_504_handler(request: httpx.Request) -> httpx.Response:
+        attempts["n"] += 1
+        if attempts["n"] == 1:
+            return httpx.Response(504, json={"error": "gateway timeout"})
+        return httpx.Response(200, json=_chat_completion_response("ok"))
+
+    monkeypatch.setattr(openai_agent, "_TEST_SYNC_TRANSPORT", httpx.MockTransport(retry_504_handler))
+    openai_agent.call_chat_sync(
+        messages=[{"role": "user", "content": "hi"}],
+        task="test_504_retry",
+        db_path=db_path,
+        openid="openid_504retry",
+    )
+    with sqlite3.connect(db_path) as db:
+        we = db.execute("SELECT status FROM openai_usage_ledger WHERE task='test_write_err'").fetchall()
+        r504 = db.execute("SELECT status FROM openai_usage_ledger WHERE task='test_504_retry' ORDER BY id").fetchall()
+    assert we == [("timeout",)]
+    assert [r[0] for r in r504] == ["timeout", "settled"]
+
+    # 4. P1: Collab same-name fridge merge preserves status='review' and duplicate applyPlan never wipes existing planned dishes
+    room_code = client.post(
+        "/api/v1/collab/room", headers=headers_a, json={"action": "create", "hostName": "甲", "name": "合并护栏房"},
+    ).json()["room"]["code"]
+    client.post(
+        "/api/v1/collab/room",
+        headers=headers_a,
+        json={"action": "changeFridge", "code": room_code, "added": [{"name": "鸡肉", "amount": 300, "unit": "克", "storedDate": "2026-12-20"}]},
+    )
+    merged_res = client.post(
+        "/api/v1/collab/room",
+        headers=headers_a,
+        json={"action": "batchFridge", "code": room_code, "added": [{"name": "鸡肉", "amount": None, "unit": "", "storedDate": "2026-12-25", "status": "review"}], "removed": []},
+    ).json()["room"]["items"]
+    chicken = next(i for i in merged_res if i["name"] == "鸡肉")
+    assert chicken.get("status") == "review" and chicken["amount"] == 300
+
+    # applyPlan where incoming duplicates pinned dish must keep existing planned dish intact!
+    client.post(
+        "/api/v1/collab/room",
+        headers=headers_a,
+        json={"action": "addBatch", "code": room_code, "date": "2026-12-25", "dishes": [
+            {"id": "d_pin", "title": "红烧肉", "pinned": True, "ingredients": []},
+            {"id": "d_old", "title": "清炒时蔬", "planned": True, "ingredients": []},
+        ]},
+    )
+    plan_dup = client.post(
+        "/api/v1/collab/room",
+        headers=headers_a,
+        json={"action": "applyPlan", "code": room_code, "date": "2026-12-25", "dishes": [
+            {"id": "d_new1", "title": "红烧肉", "planned": True, "ingredients": []},
+        ]},
+    ).json()["room"]["dishes"]
+    assert {d["title"] for d in plan_dup} == {"红烧肉", "清炒时蔬"}
+
+    # 5. P2: Invalid local card date ("明天") is rejected cleanly with 400
+    bad_date = client.post(
+        "/api/v1/agent/apply-action",
+        headers=headers_a,
+        json={"type": "add_dishes", "payload": {"date": "明天", "dishes": [{"title": "番茄炒蛋"}]}},
+    )
+    assert bad_date.status_code == 400
+
+    # 6. P1-3: _apply_subject_box_guidance selects primary subject inside box and drops detached adjacent clutter
+    import numpy as np
+    rgb_img = Image.new("RGB", (400, 400), (240, 240, 240))
+    raw_mask = np.zeros((400, 400), dtype=np.uint8)
+    raw_mask[110:290, 120:260] = 255  # centered subject inside box [100, 100, 320, 300]
+    raw_mask[110:250, 285:320] = 255  # detached side clutter touching right edge of box
+    gated = photo_vision._apply_subject_box_guidance(raw_mask, rgb_img, [250, 250, 820, 760], "fridge")
+    assert gated is not None
+    assert int(gated[200, 190]) == 255
+    assert int(gated[180, 305]) == 0
 
 
+@pytest.mark.parametrize("text", [
+    "我对花生严重过敏", "我花生过敏", "我家孩子对花生过敏", "我对花生过敏请避开",
+    "请不要放花生", "不要加花生！", "过敏原：花生", "忌花生", "我家孩子对花生、牛奶重度过敏。",
+])
+def test_wave1_natural_allergy_phrases(text):
+    terms = openai_agent.expand_avoid_terms([], text)
+    assert "花生" in terms and "宫保" in terms
+    assert not any(any(part in term for part in ("我", "请", "避开", "过敏", "：")) for term in terms)
+    assert not openai_agent.expand_avoid_terms([], "我对花生不过敏，喜欢牛奶")
+
+
+@pytest.mark.parametrize(("name", "field"), [("propose_menu_dishes", "dishes"), ("propose_save_recipe", "recipes")])
+def test_wave1_chat_uses_visible_user_history_and_rebuilds_filtered_text(agent_client, monkeypatch, name, field):
+    client, _ = agent_client
+    history = [
+        {"role": "user", "content": "我对土豆过敏"},
+        {"role": "user", "content": "家常菜。" * 100 + "我花生过敏"},
+        {"role": "assistant", "content": "不吃青菜"},
+        *[{"role": "user", "content": "清淡一些"} for _ in range(6)],
+    ]
+    dishes = [
+        {"title": "凉拌黄瓜", "matched_fridge_items": ["花生米"]},
+        {"title": "香菜豆腐"}, {"title": "牛奶布丁"}, {"title": "蒜泥茄子"},
+        {"title": "土豆烧青菜"},
+    ]
+    headline = "凉拌黄瓜、香菜豆腐、牛奶布丁和蒜泥茄子"
+    args = {field: dishes, "headline": headline, "summary": headline}
+    call = {"id": "call_1", "type": "function", "function": {"name": name, "arguments": json.dumps(args)}}
+
+    def handler(request):
+        messages = json.loads(request.content)["messages"]
+        if messages[-1]["role"] == "tool":
+            return httpx.Response(200, json=_chat_completion_response(headline))
+        assert messages[1:9] == history[-8:]
+        return httpx.Response(200, json=_chat_completion_response(tool_calls=[call]))
+
+    monkeypatch.setattr(openai_agent, "_TEST_ASYNC_TRANSPORT", httpx.MockTransport(handler))
+    res = client.post("/api/v1/agent/chat", headers={"X-Wx-Openid": USER_A}, json={
+        "message": "做晚饭。" * 100 + "我家孩子对牛奶过敏", "history": history, "fridge_scope": "local",
+        "context": {"plan_options": {"tasteAvoidText": "忌香菜。" + "清淡。" * 100, "avoidKeywords": ["蒜"]}},
+    })
+    assert res.status_code == 200
+    body = res.json()
+    card, = body["actions"]
+    assert [dish["title"] for dish in card["payload"][field]] == ["土豆烧青菜"]
+    for text in (body["reply"], card["summary"]):
+        assert "土豆烧青菜" in text and all(d["title"] not in text for d in dishes[:-1])
+
+
+def test_wave1_plan_long_preference_and_prompt_filter_matched_items(agent_client, monkeypatch):
+    client, _ = agent_client
+    plan = {"headline": "凉面和牛奶布丁", "dishes": [
+        {"title": "凉面", "matched_fridge_items": ["花生酱"]}, {"title": "牛奶布丁"}, {"title": "清炒青菜"},
+    ]}
+    monkeypatch.setattr(openai_agent, "_TEST_ASYNC_TRANSPORT", httpx.MockTransport(
+        lambda _: httpx.Response(200, json=_chat_completion_response(json.dumps(plan))),
+    ))
+    res = client.post("/api/v1/agent/plan", headers={"X-Wx-Openid": USER_A}, json={
+        "taste_avoid_text": "不吃牛奶。" + "清淡。" * 95, "prompt": "做晚饭。" * 100 + "请不要放花生",
+    })
+    assert res.status_code == 200
+    body = res.json()
+    assert [d["title"] for d in body["dishes"]] == ["清炒青菜"]
+    assert "清炒青菜" in body["headline"] and "凉面" not in body["headline"] and "牛奶" not in body["headline"]
+
+
+@pytest.mark.parametrize("base, target", [
+    ("http://192.168.0.1/v1", "https://other.example/v1"),
+    ("http://192.168.0.1/v1", "https://api.openai.com/v1"),
+    ("https://relay.example.com/v1", "https://other.example/v1"),
+    ("https://relay.example.com/v1", "https://relay.example.com:444/v1"),
+])
+def test_wave1_rejects_explicit_and_inherited_official_key(agent_client, monkeypatch, base, target):
+    from app.llm import LLMOrchestrator
+
+    _, db_path = agent_client
+    key = "unit-only-official"
+    monkeypatch.setenv("OPENAI_API_KEY", key)
+    monkeypatch.setenv("OPENAI_BASE_URL", base)
+    monkeypatch.setenv("LLM_PROVIDER", "openai")
+    monkeypatch.setenv("LLM_BASE_URL", target)
+    monkeypatch.setattr(openai_agent, "_TEST_SYNC_TRANSPORT", httpx.MockTransport(lambda _: pytest.fail("sent request")))
+    cfg = openai_agent.load_config()
+    overridden = openai_agent._apply_cfg_overrides(cfg, base_url_override=target, api_key_override=key)
+    assert not overridden.configured and not overridden.api_key
+    custom = openai_agent._apply_cfg_overrides(cfg, base_url_override=target, api_key_override="unit-only-custom")
+    assert custom.configured and not custom.relay_token
+    llm = LLMOrchestrator()
+    assert not llm._is_pool_configured("openai")
+    assert not llm.pool_configs["openai"]["api_key"]
+    llm.configure_pool("openai", api_key=key, base_url=target, custom_base_url=True)
+    assert not llm._is_pool_configured("openai")
+    with pytest.raises(openai_agent.OpenAIConfigError):
+        llm._request_chat_json("openai", "sys", "user", "structured_gen", time.monotonic() + 2, db_path=db_path)
+    with pytest.raises(openai_agent.OpenAIConfigError):
+        openai_agent.call_chat_sync(messages=[], task="blocked", db_path=db_path, base_url_override=target, api_key_override=key)
+
+
+def _wave1_ledger(db_path, task):
+    with closing(sqlite3.connect(db_path)) as db:
+        return db.execute(
+            "SELECT status, estimated_usd, reserved_usd FROM openai_usage_ledger WHERE task=? ORDER BY id", (task,),
+        ).fetchall()
+
+
+@pytest.mark.parametrize("use_async", [False, True])
+@pytest.mark.parametrize("timeout, statuses", [(0.8, [503]), (5, [500, 502]), (5, [504, 429])])
+def test_wave1_billable_final_server_error(agent_client, monkeypatch, use_async, timeout, statuses):
+    _, db_path = agent_client
+    remaining = iter(statuses)
+    transport = httpx.MockTransport(lambda _: httpx.Response(next(remaining)))
+    monkeypatch.setattr(openai_agent, "_TEST_ASYNC_TRANSPORT" if use_async else "_TEST_SYNC_TRANSPORT", transport)
+    kwargs = dict(messages=[], task="server_error", db_path=db_path, openid=USER_A, timeout_s=timeout)
+    with pytest.raises(RuntimeError, match="request failed"):
+        if use_async:
+            asyncio.run(openai_agent.call_chat_async(**kwargs))
+        else:
+            openai_agent.call_chat_sync(**kwargs)
+    assert not list(remaining)
+    rows = _wave1_ledger(db_path, "server_error")
+    assert len(rows) == sum(status >= 500 for status in statuses)
+    assert all(status == "timeout" and cost > 0 and reserved == 0 for status, cost, reserved in rows)
+
+
+@pytest.mark.parametrize("status, during_reserve", [(429, False), (504, False), (504, True)])
+def test_wave1_cancel_async_retry_has_no_extra_charge(agent_client, monkeypatch, status, during_reserve):
+    _, db_path = agent_client
+    entered, gate = threading.Event(), threading.Event()
+    real_reserve = openai_agent.reserve_quota
+    attempts = []
+    requests = []
+
+    def reserve(*args, **kwargs):
+        rid = real_reserve(*args, **kwargs)
+        attempts.append(rid)
+        if during_reserve and len(attempts) == 2:
+            entered.set()
+            assert gate.wait(5)
+        return rid
+
+    async def backoff(delay):
+        if not during_reserve:
+            entered.set()
+            await asyncio.Event().wait()
+
+    def handler(_):
+        requests.append(status)
+        return httpx.Response(status)
+
+    async def run():
+        task = asyncio.create_task(openai_agent.call_chat_async(
+            messages=[], task="retry_cancel", db_path=db_path, openid=USER_A,
+        ))
+        try:
+            assert await asyncio.to_thread(entered.wait, 3)
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+        finally:
+            gate.set()
+
+    monkeypatch.setattr(openai_agent, "reserve_quota", reserve)
+    monkeypatch.setattr(openai_agent, "_TEST_ASYNC_TRANSPORT", httpx.MockTransport(handler))
+    monkeypatch.setattr(asyncio, "sleep", backoff)
+    asyncio.run(run())
+    assert requests == [status] and len(attempts) == 1 + int(during_reserve)
+    rows = _wave1_ledger(db_path, "retry_cancel")
+    assert [row[0] for row in rows] == (["timeout"] if status == 504 else [])
+
+
+@pytest.mark.parametrize("action", ["batchFridge", "changeFridge"])
+@pytest.mark.parametrize("verified", ["ok", "verified", ""])
+def test_wave1_review_survives_amount_merge_until_explicitly_checked(agent_client, action, verified):
+    client, _ = agent_client
+    headers = {"X-Wx-Openid": USER_A}
+    code = client.post("/api/v1/collab/room", headers=headers, json={"action": "create", "hostName": "甲"}).json()["room"]["code"]
+
+    def add(amount, **flags):
+        item = {"name": "鸡肉", "amount": amount, "unit": "克", "storedDate": "2026-12-23", **flags}
+        result = client.post("/api/v1/collab/room", headers=headers, json={"action": action, "code": code, "added": [item]})
+        return result.json()["room"]["items"][0]
+
+    assert add(100, status="review")["status"] == "review"
+    merged = add(250)
+    assert merged.get("status") == "review" and merged["amount"] == 250
+    cleared = add(None, status=verified)
+    assert cleared.get("status") != "review" and cleared["amount"] == 250
+
+
+def test_wave1_fridge_tool_preserves_flags_and_rejects_invalid_local_day(agent_client):
+    client, _ = agent_client
+    flags = {"kind": "生活用品", "category": "生活用品", "status": "review"}
+    card, _ = dining_agent._build_action_card(
+        "propose_fridge_update", {"added": [{"name": "喷雾瓶", **flags}]}, {"today": "2026-02-28"}, [],
+    )
+    item, = card["payload"]["added"]
+    assert flags.items() <= item.items()
+    request = {"type": card["type"], "payload": card["payload"], "fridge_scope": "local"}
+    headers = {"X-Wx-Openid": USER_A}
+    result = client.post("/api/v1/agent/apply-action", headers=headers, json=request)
+    assert result.status_code == 200 and flags.items() <= result.json()["added"][0].items()
+    item["storedDate"] = "2026-02-30"
+    assert client.post("/api/v1/agent/apply-action", headers=headers, json=request).status_code == 400
+
+
+@pytest.mark.parametrize("use_async", [False, True])
+def test_wave1_missing_usage_counts_tool_schema(agent_client, monkeypatch, use_async):
+    _, db_path = agent_client
+    body = _chat_completion_response("ok")
+    body.pop("usage")
+    transport = httpx.MockTransport(lambda _: httpx.Response(200, json=body))
+    monkeypatch.setattr(openai_agent, "_TEST_ASYNC_TRANSPORT" if use_async else "_TEST_SYNC_TRANSPORT", transport)
+    kwargs = dict(messages=[], task="tools", tools=dining_agent._AGENT_TOOLS, db_path=db_path, openid=USER_A)
+    _, meta = asyncio.run(openai_agent.call_chat_async(**kwargs)) if use_async else openai_agent.call_chat_sync(**kwargs)
+    assert meta["prompt_tokens"] == openai_agent._estimate_messages_tokens([], tools=dining_agent._AGENT_TOOLS)
+
+
+@pytest.mark.parametrize("linux", [True, False])
+def test_wave1_all_fast_prediction_paths_evict_only_on_linux(monkeypatch, linux):
+    import numpy as np
+
+    calls = []
+    rgb = Image.new("RGB", (320, 240))
+    monkeypatch.setattr(openai_agent, "is_vision_enabled", lambda: False)
+    monkeypatch.setattr(photo_vision, "_MALLOC_TRIM", (lambda _: None) if linux else None)
+    monkeypatch.setattr(photo_vision, "_release_package_reader", lambda: calls.append("ocr"))
+    monkeypatch.setattr(photo_vision, "_release_u2net_session", lambda: calls.append("u2net"))
+    monkeypatch.setattr(photo_vision.dish_fast, "predict", lambda _: calls.append("predict"))
+    monkeypatch.setattr(photo_vision, "_has_detail", lambda _: True)
+    monkeypatch.setattr(photo_vision, "_fast_subject", lambda _: None)
+    monkeypatch.setattr(photo_vision, "_mobileclip_model", lambda: None)
+    monkeypatch.setattr(photo_vision, "_find_model", lambda _: None)
+    monkeypatch.setattr(photo_vision, "_recognize_package", lambda _: [])
+    monkeypatch.setattr(photo_vision, "_cutout_png", lambda image, **kw: (b"", False, image))
+    photo_vision._recipe_analysis(rgb, "")
+    photo_vision._full_context_raw_alpha(rgb, "fridge")
+    photo_vision._apply_subject_box_guidance(np.zeros((240, 320), np.uint8), rgb, [300, 300, 700, 700], "fridge")
+    photo_vision.cutout_and_analyze_photo(_sample_jpeg_bytes(), mode="fridge")
+    assert calls == (["ocr", "u2net", "predict"] if linux else ["predict"]) * 4
+
+
+@pytest.mark.parametrize("name, lines, fast, full", [
+    ("香蕉", [], False, False), ("香蕉", [("营养成分表", .99)], False, True),
+    ("苹果", [("牛奶", .98)], False, True), ("苹果", [("文字", .25)], False, True),
+    ("大米", [], False, True), ("水杯", [], True, True), ("锅", [], False, True),
+])
+def test_wave1_ocr_retry_depends_on_fresh_produce_and_raw_text(monkeypatch, name, lines, fast, full):
+    import numpy as np
+    from types import SimpleNamespace
+
+    pred = SimpleNamespace(clip_emb=np.zeros(512, np.float32))
+    reads = []
+    monkeypatch.setattr(openai_agent, "is_vision_enabled", lambda: False)
+    monkeypatch.setattr(photo_vision, "_fast_subject", lambda _: None)
+    monkeypatch.setattr(photo_vision, "_has_detail", lambda _: True)
+    monkeypatch.setattr(photo_vision.dish_fast, "predict", lambda _: pred)
+    monkeypatch.setattr(photo_vision.dish_fast, "primary_mask_and_box", lambda *_: (np.ones((240, 320), np.uint8), None))
+    monkeypatch.setattr(photo_vision.cutout_polish, "masked_ocr_crop", lambda *_: Image.new("RGB", (120, 100)))
+    monkeypatch.setattr(photo_vision, "_cutout_png", lambda image, **kw: (b"", False, image))
+    monkeypatch.setattr(photo_vision, "_fast_fridge_analysis", lambda *_: {"ingredients": [{"name": name}]} if fast else None)
+    monkeypatch.setattr(photo_vision, "_ingredient_embeddings", lambda: ([name], ["个"], None))
+    monkeypatch.setattr(photo_vision, "_pantry_scores", lambda _: np.array([[.25]]))
+    monkeypatch.setattr(photo_vision, "_may_have_label", lambda _: bool(lines))
+    monkeypatch.setattr(photo_vision, "_local_analysis", lambda image, recognized, **kw: {"ingredients": recognized})
+    monkeypatch.setattr(photo_vision, "_prefer_pet", lambda *_: None)
+
+    def read(image, *, allow_second_pass=True):
+        reads.append((image.width, allow_second_pass))
+        return lines if allow_second_pass else [("牛奶 250ml", .99)]
+
+    monkeypatch.setattr(photo_vision, "_ocr_extract_lines", read)
+    photo_vision._ocr_catalog.cache_clear()
+    try:
+        _, _, analysis = photo_vision.cutout_and_analyze_photo(_sample_jpeg_bytes(), mode="fridge")
+    finally:
+        monkeypatch.undo()
+        photo_vision._ocr_catalog.cache_clear()
+    if full:
+        assert reads == [(120, True), (320, False)]
+        assert analysis["ingredients"][0]["amount"] == 250
+    else:
+        assert (320, False) not in reads
+
+
+def test_wave1_subject_box_rechecks_area_after_denoising():
+    import numpy as np
+
+    mask = np.zeros((200, 200), np.uint8)
+    for x in range(10, 200, 30):
+        for y in range(10, 200, 30):
+            mask[y:y + 5, x:x + 5] = 255
+    rgb = Image.new("RGB", (200, 200))
+    assert photo_vision._apply_subject_box_guidance(mask, rgb, [0, 0, 1000, 1000], "fridge") is None
+
+
+def test_final_audit_allergy_quantifiers_contrast_prose_and_household_update(agent_client, monkeypatch):
+    client, db_path = agent_client
+    headers = {"X-Wx-Openid": USER_A}
+
+    # P0-1: trailing quantifier "都" & contrast clause "但牛奶不过敏"
+    terms_both = openai_agent.expand_avoid_terms([], "我对花生和鸡蛋都过敏")
+    assert "花生" in terms_both and "鸡蛋" in terms_both and "鸡蛋都" not in terms_both
+    terms_contrast = openai_agent.expand_avoid_terms([], "我花生过敏但牛奶不过敏")
+    assert "花生" in terms_contrast and "牛奶" not in terms_contrast
+
+    # P0-2: allergen leaked in free-text reply or card headline when no dish was filtered
+    card, _ = dining_agent._build_action_card(
+        "propose_menu_dishes",
+        {"headline": "今晚首推花生拌面", "dishes": [{"title": "清炒西兰花", "ingredients": [{"name": "西兰花"}]}]},
+        {"today": "2026-12-25", "target_date": "2026-12-25"},
+        terms_both,
+    )
+    assert card is not None and "花生" not in card["summary"]
+    assert dining_agent._text_leaks_avoid("今晚推荐花生拌面，撒一把花生米。", terms_both)
+    assert not dining_agent._text_leaks_avoid("已避开花生和鸡蛋，为您推荐清炒西兰花。", terms_both)
+
+    # P1-6: changeFridge.updated preserves 生活用品 when omitted
+    code = client.post("/api/v1/collab/room", headers=headers, json={"action": "create", "hostName": "甲"}).json()["room"]["code"]
+    add_res = client.post("/api/v1/collab/room", headers=headers, json={
+        "action": "changeFridge",
+        "code": code,
+        "added": [{"name": "管道疏通剂", "amount": 1, "unit": "瓶", "kind": "生活用品", "category": "生活用品", "storedDate": "2026-12-25"}],
+    })
+    assert add_res.status_code == 200
+    upd_res = client.post("/api/v1/collab/room", headers=headers, json={
+        "action": "changeFridge",
+        "code": code,
+        "updated": {"originalName": "管道疏通剂", "item": {"name": "管道疏通剂", "amount": 2, "unit": "瓶", "storedDate": "2026-12-25"}},
+    })
+    assert upd_res.status_code == 200
+    upd_item = upd_res.json()["room"]["items"][0]
+    assert upd_item.get("kind") == "生活用品" and upd_item.get("category") == "生活用品" and upd_item["amount"] == 2
+
+    # P1-8: Linux _evict_for forces MobileCLIP eviction even when VISION_CACHE_MOBILECLIP=1
+    monkeypatch.setenv("VISION_CACHE_MOBILECLIP", "1")
+    monkeypatch.setattr(photo_vision, "_MALLOC_TRIM", lambda _: None)
+    monkeypatch.setattr(photo_vision, "_MOBILECLIP_SESSION", object())
+    monkeypatch.setattr(photo_vision, "_MOBILECLIP_PATH", Path("dummy"))
+    photo_vision._evict_for("ocr")
+    assert photo_vision._MOBILECLIP_SESSION is None
+    monkeypatch.setattr(photo_vision, "_MOBILECLIP_SESSION", object())
+    monkeypatch.setattr(photo_vision, "_MOBILECLIP_PATH", Path("dummy"))
+    photo_vision._evict_for("u2net")
+    assert photo_vision._MOBILECLIP_SESSION is None

@@ -34,7 +34,21 @@ function mergeLocalDishes(existing = [], incoming = [], replacePlanned = false) 
     : existing.filter(Boolean)
   const seen = new Set(base.map(d => d.title))
   const appended = incoming.filter(d => d && d.title && !seen.has(d.title))
+  if (replacePlanned && !appended.length) return existing.filter(Boolean)
   return [...base, ...appended]
+}
+
+// Keep the same explicit acknowledgements as the shared fridge. Quantities
+// and computed freshness labels cannot resolve a review.
+function mergeFridgeSafety(previous = {}, incoming = {}) {
+  const flags = {}
+  for (const key of ['kind', 'category']) {
+    if (previous[key] === '生活用品' || incoming[key] === '生活用品') flags[key] = '生活用品'
+  }
+  if (incoming.status === 'review' || (previous.status === 'review' && !['ok', 'verified', ''].includes(incoming.status))) {
+    flags.status = 'review'
+  }
+  return flags
 }
 
 function mergeLocalFridgeItems(existing = [], added = [], removed = [], todayKey = '', { strictLimit = false } = {}) {
@@ -47,15 +61,19 @@ function mergeLocalFridgeItems(existing = [], added = [], removed = [], todayKey
   for (const raw of Array.isArray(added) ? added : []) {
     const name = String(raw?.name || '').trim().slice(0, 36)
     if (!name) continue
-    const prev = byName.get(name) || {}
+    const previous = byName.get(name) || {}
+    const { status, ...prev } = previous
     const hasAmount = raw.amount != null && raw.amount !== ''
+    const safety = mergeFridgeSafety(previous, raw)
+    if (safety.kind) safety.category = safety.kind
     byName.set(name, {
       ...prev,
       name,
       amount: hasAmount ? raw.amount : (prev.amount ?? null),
       unit: hasAmount ? String(raw.unit || '').trim().slice(0, 10) : (prev.unit || String(raw.unit || '').trim().slice(0, 10)),
       storedDate: String(raw.storedDate || prev.storedDate || todayKey || '').trim().slice(0, 10),
-      ...(raw.remark || prev.remark ? { remark: String(raw.remark || prev.remark).trim().slice(0, 200) } : {})
+      ...(raw.remark || prev.remark ? { remark: String(raw.remark || prev.remark).trim().slice(0, 200) } : {}),
+      ...safety
     })
   }
   for (const rawName of Array.isArray(removed) ? removed : []) {
@@ -166,6 +184,7 @@ module.exports = {
   bumpSessionEpoch,
   deltaTargetKey,
   mergeLocalDishes,
+  mergeFridgeSafety,
   mergeLocalFridgeItems,
   applyAgentDeltaQueue
 }

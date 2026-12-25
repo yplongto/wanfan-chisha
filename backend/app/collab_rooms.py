@@ -268,6 +268,25 @@ def _with_fridge_photo(item: Json) -> Json:
     return {**item, "photo": _clean_photo(item.get("photo")) or match_ingredient_media_ref(item["name"])}
 
 
+def _merge_fridge_item(known: Json, item: Json, raw: Json) -> Json:
+    stored = known if item["amount"] is None and known.get("amount") else item
+    remark = item.get("remark") or known.get("remark")
+    merged = {
+        **stored, "storedDate": item["storedDate"], "photo": item.get("photo", known.get("photo")),
+        **({"remark": remark} if remark else {}),
+    }
+    for field in ("kind", "category"):
+        if item.get(field) == "生活用品" or known.get(field) == "生活用品":
+            merged[field] = "生活用品"
+    # The sanitizer only stores review. An explicit acknowledgement can clear
+    # it even when an omitted amount makes us reuse the previous record.
+    if raw.get("status") in ("ok", "verified", ""):
+        merged.pop("status", None)
+    elif item.get("status") == "review" or known.get("status") == "review":
+        merged["status"] = "review"
+    return _with_fridge_photo(merged)
+
+
 def _same_dish(first: Json, second: Json) -> bool:
     return (
         first["title"] == second["title"]
@@ -655,14 +674,8 @@ class _Rooms:
             raise _invalid("请填写要放入或移除的食材。")
         current = self._fridge(key)
         by_name = {item["name"]: item for item in current["items"]}
-        for item in added:
-            known = by_name.get(item["name"], {})
-            stored = known if item["amount"] is None and known.get("amount") else item
-            remark = item.get("remark") or known.get("remark")
-            by_name[item["name"]] = _with_fridge_photo({
-                **stored, "storedDate": item["storedDate"], "photo": item.get("photo", known.get("photo")),
-                **({"remark": remark} if remark else {}),
-            })
+        for item, raw in zip(added, raw_added, strict=True):
+            by_name[item["name"]] = _merge_fridge_item(by_name.get(item["name"], {}), item, raw)
         for name in removed:
             by_name.pop(name, None)
         if len(by_name) > _MAX_FRIDGE_ITEMS:
@@ -699,6 +712,11 @@ class _Rooms:
                 raise RoomError("FRIDGE_ITEM_MISSING", "这项食材已被移除。")
             if item["name"] != original_name and any(existing["name"] == item["name"] for existing in items):
                 raise RoomError("FRIDGE_ITEM_EXISTS", "冰箱里已有同名食材，请更换名称。")
+            if items[index].get("status") == "review" and raw_item.get("status") not in ("ok", "verified", ""):
+                item["status"] = "review"
+            if (items[index].get("kind") == "生活用品" or items[index].get("category") == "生活用品") and not raw_item.get("kind") and not raw_item.get("category"):
+                item["kind"] = "生活用品"
+                item["category"] = "生活用品"
             existing_photo = items[index]["photo"]
             if "photo" not in raw_item and existing_photo != match_ingredient_media_ref(original_name):
                 item["photo"] = existing_photo
@@ -711,14 +729,8 @@ class _Rooms:
             if not added and not removed:
                 raise _invalid("请填写要放入或移除的食材。")
             by_name = {item["name"]: item for item in current["items"]}
-            for item in added:
-                known = by_name.get(item["name"], {})
-                stored = known if item["amount"] is None and known.get("amount") else item
-                remark = item.get("remark") or known.get("remark")
-                by_name[item["name"]] = _with_fridge_photo({
-                    **stored, "storedDate": item["storedDate"], "photo": item.get("photo", known.get("photo")),
-                    **({"remark": remark} if remark else {}),
-                })
+            for item, raw in zip(added, event.get("added", []), strict=True):
+                by_name[item["name"]] = _merge_fridge_item(by_name.get(item["name"], {}), item, raw)
             if removed:
                 by_name.pop(removed, None)
             if len(by_name) > _MAX_FRIDGE_ITEMS:
@@ -838,14 +850,19 @@ class _Rooms:
             kept_ids = {dish["id"] for dish in kept}
             names = {dish["title"] for dish in kept}
             by_id = {dish["id"]: dish for dish in dishes}
+            additions: list[Json] = []
             for dish in planned:
                 if dish["title"] in names:
                     continue
                 previous = by_id.get(dish["id"])
                 if dish["id"] in kept_ids or (previous is not None and not _same_dish(previous, dish)):
                     raise RoomError("DISH_EXISTS", "菜品编号冲突，请重新排菜。")
-                kept.append(previous if previous is not None else _new_dish(dish, member))
+                additions.append(previous if previous is not None else _new_dish(dish, member))
                 names.add(dish["title"])
+            # Never wipe existing planned dishes when every incoming dish duplicates already-kept dishes.
+            if not additions:
+                return None
+            kept.extend(additions)
             _check_menu_size(len(kept))
             return None if _json(kept) == _json(dishes) else kept
 

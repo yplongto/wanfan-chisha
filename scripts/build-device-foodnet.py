@@ -31,7 +31,7 @@ import numpy as np
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-from torch.utils.data import DataLoader, Dataset
+from torch.utils.data import DataLoader, Dataset, default_collate
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -155,7 +155,7 @@ class ClipAdapter512(nn.Module):
         else:
             h = F.relu(self.fc1(gap))
             y = self.fc2(h) + h
-        return F.normalize(y, p=2, dim=-1)
+        return F.normalize(y, p=2, dim=-1, eps=1e-6)
 
 
 class DeviceFoodNetTrain(nn.Module):
@@ -226,7 +226,7 @@ class DeviceFoodNetTrain(nn.Module):
             x = blk(x)
         gap = x.mean(dim=(2, 3))
         logits = self.cls_head(self.drop(gap))
-        clip_emb = self.clip_head(gap) if isinstance(self.clip_head, ClipAdapter512) else F.normalize(self.clip_head(gap), p=2, dim=-1)
+        clip_emb = self.clip_head(gap) if isinstance(self.clip_head, ClipAdapter512) else F.normalize(self.clip_head(gap), p=2, dim=-1, eps=1e-6)
         return logits, clip_emb
 
 
@@ -309,10 +309,10 @@ class DeviceFoodNet(nn.Module):
                 clip_emb = self.clip_head(gap, qat=True)
             else:
                 w_clip = fake_quant_w8_per_channel(self.clip_head.weight)
-                clip_emb = F.normalize(F.linear(gap, w_clip, self.clip_head.bias), p=2, dim=-1)
+                clip_emb = F.normalize(F.linear(gap, w_clip, self.clip_head.bias), p=2, dim=-1, eps=1e-6)
         else:
             logits = self.cls_head(self.drop(gap))
-            clip_emb = self.clip_head(gap, qat=False) if isinstance(self.clip_head, ClipAdapter512) else F.normalize(self.clip_head(gap), p=2, dim=-1)
+            clip_emb = self.clip_head(gap, qat=False) if isinstance(self.clip_head, ClipAdapter512) else F.normalize(self.clip_head(gap), p=2, dim=-1, eps=1e-6)
         if not with_matte:
             return logits, clip_emb
         alpha_logits = self.matte_head(s0, s1, s2)
@@ -414,6 +414,21 @@ def split_device_samples(records: list, labels: list[str], base_dir: Path, rng: 
     return train_paths, dev_samples
 
 
+def _fast_valid_image(path: Path) -> bool:
+    """Fast header check for standard JPEG/PNG/WebP; falls back to OpenCV decode for unknown headers."""
+    try:
+        st = path.stat()
+        if st.st_size < 128:
+            return False
+        with path.open("rb") as f:
+            hdr = f.read(12)
+        if hdr.startswith(b"\xff\xd8\xff") or hdr.startswith(b"\x89PNG\r\n\x1a\n") or (hdr[:4] == b"RIFF" and hdr[8:12] == b"WEBP"):
+            return True
+    except OSError:
+        return False
+    return _read_image(path) is not None
+
+
 def filter_aux_samples(groups: dict, vectors: np.ndarray | None, base_dir: Path, dev_paths: set[Path]):
     """Keep the original vector index, including offsets from earlier NPZ files."""
     kept = {}
@@ -424,7 +439,7 @@ def filter_aux_samples(groups: dict, vectors: np.ndarray | None, base_dir: Path,
             path = (base_dir / row[0]).resolve()
             if path in dev_paths:
                 held_out += 1
-            elif _read_image(path) is None:
+            elif not _fast_valid_image(path):
                 unreadable += 1
             elif vectors is None or not 0 <= row[2] < len(vectors):
                 raise ValueError(f"Invalid auxiliary CLIP index: {row[2]}")
@@ -477,7 +492,12 @@ class DeviceDataset(Dataset):
             rel, label, tidx = sample[:3]
             is_aux = False
         image_root = self.aux_base_dir if is_aux else self.base_dir
-        rgb = _require_image(image_root / rel)[:, :, ::-1]
+        bgr = _read_image(image_root / rel)
+        if bgr is None:
+            # The collator removes this sentinel before the forward pass.
+            zero = torch.zeros((3, self.res, self.res), dtype=torch.float32)
+            return zero, -1, -1, (1 if is_aux else 0)
+        rgb = bgr[:, :, ::-1]
         h, w = rgb.shape[:2]
         if self.train:
             scale = random.uniform(0.65, 1.0)
@@ -504,6 +524,12 @@ class DeviceDataset(Dataset):
         # Input normalized to [-1, +1) matching WASM (u8 - 128) / 128
         tensor = torch.from_numpy(np.ascontiguousarray(crop.transpose(2, 0, 1))).float().sub_(128.0).div_(128.0)
         return tensor, int(label), int(tidx), (1 if is_aux else 0)
+
+
+def collate_device_batch(batch):
+    # Auxiliary samples have label=-1 and uncached supervised samples have tidx=-1.
+    valid = [row for row in batch if not (row[1] == -1 and row[2] == -1)]
+    return default_collate(valid) if valid else None
 
 
 def lookup_teacher_batch(y_cpu: torch.Tensor, tidx_cpu: torch.Tensor, is_aux_cpu: torch.Tensor,
@@ -600,6 +626,11 @@ def _project_clip(vectors: np.ndarray, mean: np.ndarray, proj: np.ndarray) -> np
     return projected / np.maximum(np.linalg.norm(projected, axis=1, keepdims=True), 1e-8)
 
 
+def _check_cloud_ckpt(cloud_ckpt: Path | None):
+    if cloud_ckpt is not None and not cloud_ckpt.is_file():
+        raise FileNotFoundError(f"--cloud-ckpt not found: {cloud_ckpt}")
+
+
 def compute_teacher_cache(cloud_onnx: Path, manifest: Path, clip_pca_out: Path,
                           teacher_cache: Path, recipe_subjects_npz: Path, per_class: int = 300, *,
                           labels: list[str] | None = None, train_paths: dict[int, list[str]] | None = None,
@@ -611,15 +642,25 @@ def compute_teacher_cache(cloud_onnx: Path, manifest: Path, clip_pca_out: Path,
                           dev_paths: set[Path] | None = None,
                           clip_dim: int = 128,
                           max_aux_photos: int = 6000):
-    """Run our trained CloudFoodNet (fast on MPS via --cloud-ckpt, or ONNX fallback) on balanced
+    """Run our trained CloudFoodNet (explicit checkpoint on MPS/CPU, otherwise ONNX) on balanced
     training photos and ENSEMBLE with MobileCLIP2-S0 unified head + TRUE MobileCLIP2 clip512
     to generate super-strong soft teacher logits + 128-d/512-d CLIP targets!
     """
+    _check_cloud_ckpt(cloud_ckpt)
     manifest_records = json.loads(manifest.read_text())
     if labels is None or train_paths is None:
         labels = sorted({lbl for _, lbl in manifest_records})
         train_paths, _ = split_device_samples(manifest_records, labels, manifest.parent, random.Random(2026))
-    use_mps = bool(cloud_ckpt and cloud_ckpt.exists() and torch.backends.mps.is_available())
+    use_mps = cloud_ckpt is not None and torch.backends.mps.is_available()
+    teacher_path = cloud_ckpt if cloud_ckpt is not None else cloud_onnx
+    with teacher_path.open("rb") as source:
+        teacher_sha256 = hashlib.file_digest(source, "sha256").hexdigest()[:16]
+    if cloud_ckpt is None:
+        meta_path = cloud_onnx.with_name(cloud_onnx.stem + "_meta.npz")
+        if meta_path.is_file():
+            with np.load(meta_path, allow_pickle=False) as meta:
+                if meta["names"].tolist() != labels:
+                    raise ValueError("Cloud ONNX class order does not match training labels")
     aux_path_lists = []
     for aux_path in [aux_clip_cache, *(aux_clip_npz or [])]:
         if aux_path and aux_path.exists():
@@ -630,8 +671,9 @@ def compute_teacher_cache(cloud_onnx: Path, manifest: Path, clip_pca_out: Path,
             except (OSError, ValueError, BadZipFile):
                 aux_path_lists.append([])
     fingerprint = {
-        "version": 1, "clip_dim": clip_dim, "per_class": per_class, "max_aux_photos": max_aux_photos,
-        "cloud_onnx": _file_stamp(cloud_onnx), "cloud_ckpt": _file_stamp(cloud_ckpt), "use_mps": use_mps,
+        "version": 2, "clip_dim": clip_dim, "per_class": per_class, "max_aux_photos": max_aux_photos,
+        "teacher_sha256": teacher_sha256, "teacher_labels": list(labels),
+        "teacher": _file_stamp(teacher_path), "use_checkpoint": cloud_ckpt is not None, "use_mps": use_mps,
         "labels_hash": _json_hash(labels), "manifest": _file_stamp(manifest), "train_hash": _json_hash(train_paths),
         "manifest_paths_hash": _json_hash([str(row[0]) for row in manifest_records]),
         "dev_paths_hash": _json_hash(sorted(str(p) for p in (dev_paths or set()))),
@@ -749,9 +791,9 @@ def compute_teacher_cache(cloud_onnx: Path, manifest: Path, clip_pca_out: Path,
     elif aux_clip_manifest:
         print(f"[Teacher] Auxiliary manifest supplied without a readable cache: {aux_clip_cache}", flush=True)
 
-    if use_mps:
+    if cloud_ckpt is not None:
         bcf = _cloud_training()
-        device = torch.device("mps")
+        device = torch.device("mps" if use_mps else "cpu")
         ckpt = torch.load(cloud_ckpt, map_location="cpu", weights_only=False)
         if ckpt["names"] != labels:
             raise ValueError(f"Cloud checkpoint class mismatch: {len(ckpt['names'])} vs {len(labels)}")
@@ -759,7 +801,7 @@ def compute_teacher_cache(cloud_onnx: Path, manifest: Path, clip_pca_out: Path,
         bcf.load_cloud_state(cnet, ckpt)
         cnet = cnet.to(device, memory_format=torch.channels_last).eval()
 
-        print(f"[Teacher] Running CloudFoodNet MPS checkpoint on {len(rels)} photos...", flush=True)
+        print(f"[Teacher] Running CloudFoodNet {device.type.upper()} checkpoint on {len(rels)} photos...", flush=True)
         loader = DataLoader(_TeacherImgDS(manifest.parent, rels), batch_size=128, shuffle=False, num_workers=4)
         logits_parts, clip_parts = [], []
         done = 0
@@ -771,7 +813,7 @@ def compute_teacher_cache(cloud_onnx: Path, manifest: Path, clip_pca_out: Path,
                 clip_parts.append(ce.float().cpu().numpy())
                 done += len(bx)
                 if done % 10240 < 128 or done == len(rels):
-                    print(f"  [Teacher MPS] {done}/{len(rels)} ({done / max(1e-3, time.time() - t0):.1f} img/s, {time.time() - t0:.1f}s)", flush=True)
+                    print(f"  [Teacher {device.type.upper()}] {done}/{len(rels)} ({done / max(1e-3, time.time() - t0):.1f} img/s, {time.time() - t0:.1f}s)", flush=True)
         logits_f32 = np.concatenate(logits_parts, axis=0)
         clip512 = np.concatenate(clip_parts, axis=0)
     else:
@@ -1019,12 +1061,29 @@ def train_device_matte(model: DeviceFoodNet, matte_manifest: Path, teacher_onnx:
     imgs, masks, cutouts = [], [], {}
 
     def add_pair(rgb, mask):
+        h, w = rgb.shape[:2]
+        if mask.shape != (h, w):
+            mask = cv2.resize(mask, (w, h), interpolation=cv2.INTER_LINEAR)
         if clutter_prob:
             layer = device_cutout(rgb, mask)
             if layer is not None:
                 cutouts[len(imgs)] = layer
-        imgs.append(cv2.resize(rgb, (160, 160), interpolation=cv2.INTER_AREA))
-        masks.append(cv2.resize(mask, (40, 40), interpolation=cv2.INTER_AREA))
+        # Match actual on-device viewfinder framing (94% center square on portrait/square,
+        # white letterbox on wide images) so device FPN trains on real inference geometry!
+        if w > 1.12 * h:
+            canvas_img = np.full((160, 160, 3), 255, dtype=np.uint8)
+            canvas_msk = np.zeros((160, 160), dtype=np.uint8)
+            nh = max(1, round(h * 160 / w))
+            y0 = (160 - nh) // 2
+            canvas_img[y0:y0 + nh] = cv2.resize(rgb, (160, nh), interpolation=cv2.INTER_AREA)
+            canvas_msk[y0:y0 + nh] = cv2.resize(mask, (160, nh), interpolation=cv2.INTER_AREA)
+            imgs.append(canvas_img)
+            masks.append(cv2.resize(canvas_msk, (40, 40), interpolation=cv2.INTER_AREA))
+        else:
+            side = max(1, round(min(w, h) * 0.94))
+            x0, y0 = (w - side) // 2, (h - side) // 2
+            imgs.append(cv2.resize(rgb[y0:y0 + side, x0:x0 + side], (160, 160), interpolation=cv2.INTER_AREA))
+            masks.append(cv2.resize(mask[y0:y0 + side, x0:x0 + side], (40, 40), interpolation=cv2.INTER_AREA))
 
     for rel, _ in rows:
         bgr = cv2.imread(str(matte_manifest.parent / rel))
@@ -1074,16 +1133,17 @@ def train_device_matte(model: DeviceFoodNet, matte_manifest: Path, teacher_onnx:
         p.requires_grad_(True)
     model.eval()
     model.matte_head.train()
-    opt = torch.optim.AdamW(model.matte_head.parameters(), lr=4e-3, weight_decay=1e-2)
+    opt = torch.optim.AdamW(model.matte_head.parameters(), lr=4.8e-3, weight_decay=1e-2)
+    t_dm0 = time.time()
     for ep in range(epochs):
-        lr = 4e-3 * (0.05 + 0.95 * math.cos(ep / epochs * math.pi / 2) ** 2)
+        lr = 4.8e-3 * (0.05 + 0.95 * math.cos(ep / epochs * math.pi / 2) ** 2)
         for g in opt.param_groups:
             g["lr"] = lr
         perm = np.random.permutation(n)
         tot = 0.0
         steps = 0
-        for s in range(0, n, 64):
-            idx = perm[s:s + 64]
+        for s in range(0, n, 128):
+            idx = perm[s:s + 128]
             bx, by = pool.batch(idx)
             bx = bx.mul_(255.0).sub_(128.0).div_(128.0).to(device)
             by = by.to(device)
@@ -1112,8 +1172,8 @@ def train_device_matte(model: DeviceFoodNet, matte_manifest: Path, teacher_onnx:
             opt.step()
             tot += loss_value
             steps += 1
-        if (ep + 1) % 6 == 0 or ep == epochs - 1:
-            print(f"  [Device Matte] ep {ep + 1}/{epochs}: loss={tot / max(1, steps):.4f}", flush=True)
+        if (ep + 1) % 4 == 0 or ep == epochs - 1:
+            print(f"  [Device Matte] ep {ep + 1}/{epochs}: loss={tot / max(1, steps):.4f} ({time.time() - t_dm0:.1f}s)", flush=True)
     if epochs > 0 and n > 0:
         model.matte_uninitialized = False
 
@@ -1252,11 +1312,12 @@ def export_miniprogram(model: DeviceFoodNet, labels: list[str], pca_npz: Path,
     js_model = ("// Generated by scripts/build-device-foodnet.py\nmodule.exports=" +
                 json.dumps(model_payload, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
     out_model_js.parent.mkdir(parents=True, exist_ok=True)
-    out_model_js.write_bytes(js_model)
-    model_bytes = out_model_js.stat().st_size
+    stage_model = out_model_js.with_suffix(".js.stage")
+    stage_model.write_bytes(js_model)
+    model_bytes = stage_model.stat().st_size
     if model_bytes != len(js_model):
         raise IOError(f"foodnet export size changed while writing: {len(js_model)} -> {model_bytes} bytes")
-    print(f"[Device Export] {out_model_js}: exact_bytes={model_bytes} ({model_bytes/1048576:.3f} MiB) | backbone_raw={len(w_bin):,} B", flush=True)
+    print(f"[Device Export] staged {out_model_js.name}: exact_bytes={model_bytes} ({model_bytes/1048576:.3f} MiB) | backbone_raw={len(w_bin):,} B", flush=True)
 
     # Export open-vocab prototypes (v3: lossless 512-d + 2-layer MLP adapter; v2: PCA-128) into dishvocab!
     if is_v3:
@@ -1342,18 +1403,33 @@ def export_miniprogram(model: DeviceFoodNet, labels: list[str], pca_npz: Path,
     js_vocab = ("// Generated by scripts/build-device-foodnet.py\nmodule.exports=" +
                 json.dumps(vocab_payload, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
     out_vocab_js.parent.mkdir(parents=True, exist_ok=True)
-    out_vocab_js.write_bytes(js_vocab)
-    vocab_bytes = out_vocab_js.stat().st_size
+    stage_vocab = out_vocab_js.with_suffix(".js.stage")
+    stage_vocab.write_bytes(js_vocab)
+    vocab_bytes = stage_vocab.stat().st_size
     if vocab_bytes != len(js_vocab):
         raise IOError(f"vocab export size changed while writing: {len(js_vocab)} -> {vocab_bytes} bytes")
-    print(f"[Device Export] {out_vocab_js}: exact_bytes={vocab_bytes} ({vocab_bytes/1048576:.3f} MiB) | vocab={len(v_names)} dim={v_vec.shape[1]}", flush=True)
+    # Swap model + vocab with backup-and-rollback so an OSError between swaps cannot leave mixed versions.
+    bak_model = out_model_js.with_suffix(".js.prev")
+    if out_model_js.exists():
+        import shutil as _shutil
+        _shutil.copy2(out_model_js, bak_model)
+    stage_model.replace(out_model_js)
+    try:
+        stage_vocab.replace(out_vocab_js)
+    except OSError:
+        if bak_model.exists():
+            bak_model.replace(out_model_js)
+        raise
+    finally:
+        bak_model.unlink(missing_ok=True)
+    print(f"[Device Export] Atomically published {out_model_js.name} + {out_vocab_js.name}: vocab_bytes={vocab_bytes} ({vocab_bytes/1048576:.3f} MiB) | vocab={len(v_names)} dim={v_vec.shape[1]}", flush=True)
 
 
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("manifest", type=Path)
     parser.add_argument("--cloud-onnx", type=Path, required=True)
-    parser.add_argument("--cloud-ckpt", type=Path, help="Optional CloudFoodNet .pt for fast MPS teacher inference")
+    parser.add_argument("--cloud-ckpt", type=Path, help="Use this CloudFoodNet .pt teacher on MPS or CPU instead of ONNX")
     parser.add_argument("--clip-cache", type=Path, help="Optional clip_cache_203.npz for true MobileCLIP2 clip512 + ensemble")
     parser.add_argument("--aux-clip-manifest", type=Path,
                         help="Optional JSON [[relative_path, label], ...] for disjoint Food-101 CLIP samples")
@@ -1374,7 +1450,10 @@ def main():
     parser.add_argument("--per-class", type=int, default=240)
     parser.add_argument("--epochs", type=int, default=10)
     parser.add_argument("--qat-epochs", type=int, default=4)
-    parser.add_argument("--clip-dim", type=int, default=128, choices=(128, 512),
+    parser.add_argument("--batch-size", type=int, default=128)
+    parser.add_argument("--amp", choices=("none", "bf16", "fp16"), default="none",
+                        help="Optional MPS/CUDA autocast dtype for Stage-1 float training (QAT stays fp32)")
+    parser.add_argument("--clip-dim", type=int, default=512, choices=(128, 512),
                         help="128 (v2 PCA linear in dishmodel) or 512 (v3 full 512-d 2-layer MLP in dishvocab)")
     parser.add_argument("--max-aux-photos", type=int, default=6000)
     parser.add_argument("--aux-ratio", type=float, default=0.17)
@@ -1384,6 +1463,7 @@ def main():
     parser.add_argument("--resume-train", nargs="?", const="__SAVE__", default=None, metavar="CHECKPOINT",
                         help="Resume Stage-1 weights from CHECKPOINT, or from --save when supplied without a path")
     args = parser.parse_args()
+    _check_cloud_ckpt(args.cloud_ckpt)
     if not 0.0 <= args.clutter_prob <= 1.0:
         parser.error("--clutter-prob must be in [0, 1]")
 
@@ -1534,8 +1614,12 @@ def main():
     ema = copy.deepcopy(train_model).eval()
     T = 2.5
     global_step = 0
-    warmup_steps = 150
+    warmup_steps = 120
     stage1_ckpt = args.save.with_name(args.save.stem + "_stage1.pt")
+    amp_dtype = {"bf16": torch.bfloat16, "fp16": torch.float16}.get(args.amp)
+    use_amp = amp_dtype is not None and device.type in ("mps", "cuda")
+    if use_amp:
+        print(f"[AMP] Stage-1 enabled {device.type} autocast ({args.amp}), batch_size={args.batch_size}", flush=True)
 
     for ep in range(args.epochs):
         t0 = time.time()
@@ -1543,14 +1627,15 @@ def main():
 
         loader = DataLoader(
             DeviceDataset(args.manifest.parent, ep_samples, aux_base_dir=aux_base_dir, train=True),
-            batch_size=64, shuffle=True, num_workers=4, drop_last=True,
+            batch_size=args.batch_size, shuffle=True, num_workers=4, drop_last=True,
+            collate_fn=collate_device_batch,
         )
         n_steps = len(loader)
         total_steps = max(1, args.epochs * n_steps)
 
         train_model.train()
         tot_loss = 0.0
-        for step, (x, y_cpu, tidx_cpu, is_aux_cpu) in enumerate(loader):
+        for step, (x, y_cpu, tidx_cpu, is_aux_cpu) in enumerate(filter(None, loader)):
             global_step += 1
             progress = global_step / total_steps
             cos_mult = 0.05 + 0.95 * 0.5 * (1.0 + math.cos(math.pi * min(1.0, progress)))
@@ -1565,23 +1650,29 @@ def main():
                 y_cpu, tidx_cpu, is_aux_cpu, t_logits, t_clip, aux_clip, device,
             )
             opt.zero_grad(set_to_none=True)
-            logits, emb = train_model(x, with_matte=False)
+            with torch.autocast(device_type=device.type, dtype=amp_dtype, enabled=use_amp):
+                logits, emb = train_model(x, with_matte=False)
+            logits = logits.float()
+            emb = emb.float()
             loss = foodnet_distillation_loss(
                 logits, emb, y, tl, tc, has_cls, has_clip, T,
                 dish_protos=dish_protos, pantry_protos=pantry_protos,
             )
+            loss_value = loss.item()
+            if not math.isfinite(loss_value):
+                raise FloatingPointError(f"Non-finite Stage-1 loss at epoch {ep + 1}, step {step + 1}")
             loss.backward()
-            torch.nn.utils.clip_grad_norm_(train_model.parameters(), 2.0)
+            torch.nn.utils.clip_grad_norm_(train_model.parameters(), 2.0, error_if_nonfinite=True)
             opt.step()
-            tot_loss += loss.item()
+            tot_loss += loss_value
             with torch.no_grad():
                 decay = min(0.994, (1.0 + global_step) / (10.0 + global_step))
                 for ep_p, mp_p in zip(ema.parameters(), train_model.parameters()):
                     ep_p.mul_(decay).add_(mp_p, alpha=1.0 - decay)
                 for eb, mb in zip(ema.buffers(), train_model.buffers()):
                     eb.copy_(mb)
-            if (step + 1) % 150 == 0:
-                rate = (step + 1) * 64 / max(1e-3, time.time() - t0)
+            if (step + 1) % 100 == 0:
+                rate = (step + 1) * args.batch_size / max(1e-3, time.time() - t0)
                 print(f"  [Ep {ep + 1}/{args.epochs}] step {step + 1}/{n_steps} loss={tot_loss/(step+1):.4f} ({rate:.1f} img/s, {time.time()-t0:.1f}s)", flush=True)
 
         t1, t3 = evaluate(train_model, dev_loader, device)
@@ -1635,7 +1726,8 @@ def main():
         ep_samples = sample_epoch_samples()
         loader = DataLoader(
             DeviceDataset(args.manifest.parent, ep_samples, aux_base_dir=aux_base_dir, train=True),
-            batch_size=64, shuffle=True, num_workers=4, drop_last=True,
+            batch_size=args.batch_size, shuffle=True, num_workers=4, drop_last=True,
+            collate_fn=collate_device_batch,
         )
         mult = 0.1 + 0.9 * 0.5 * (1.0 + math.cos(math.pi * qep / max(1, args.qat_epochs)))
         qopt.param_groups[0]["lr"] = 1.2e-4 * mult
@@ -1643,7 +1735,7 @@ def main():
         model.train()
         model.matte_head.eval()
         tot_loss = 0.0
-        for step, (x, y_cpu, tidx_cpu, is_aux_cpu) in enumerate(loader):
+        for step, (x, y_cpu, tidx_cpu, is_aux_cpu) in enumerate(filter(None, loader)):
             q_step += 1
             x = x.to(device, memory_format=torch.channels_last)
             y = y_cpu.to(device)
@@ -1666,8 +1758,8 @@ def main():
                     ep_p.mul_(qdecay).add_(mp_p, alpha=1.0 - qdecay)
                 for eb, mb in zip(qema.buffers(), model.buffers()):
                     eb.copy_(mb)
-            if (step + 1) % 150 == 0:
-                rate = (step + 1) * 64 / max(1e-3, time.time() - t0)
+            if (step + 1) % 100 == 0:
+                rate = (step + 1) * args.batch_size / max(1e-3, time.time() - t0)
                 print(f"  [QAT {qep + 1}/{args.qat_epochs}] step {step + 1}/{len(loader)} loss={tot_loss/(step+1):.4f} ({rate:.1f} img/s, {time.time()-t0:.1f}s)", flush=True)
         t1, t3 = evaluate(model, dev_loader, device)
         e1, e3 = evaluate(qema, dev_loader, device)
@@ -1707,11 +1799,12 @@ def main():
     for cid in sorted(train_by_class):
         pool = train_by_class[cid]
         proto_samples.extend(rng.sample(pool, min(80, len(pool))))
-    ploader = DataLoader(DeviceDataset(args.manifest.parent, proto_samples, train=False), batch_size=128, num_workers=4)
+    ploader = DataLoader(DeviceDataset(args.manifest.parent, proto_samples, train=False), batch_size=128,
+                         num_workers=4, collate_fn=collate_device_batch)
     model.eval()
     embs_by = defaultdict(list)
     with torch.no_grad():
-        for x, y, _, _ in ploader:
+        for x, y, _, _ in filter(None, ploader):
             x = x.to(device, memory_format=torch.channels_last)
             _, emb = model(x, with_matte=False)
             for row, cid in zip(emb.cpu().numpy(), y.numpy()):

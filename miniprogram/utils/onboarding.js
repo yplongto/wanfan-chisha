@@ -77,11 +77,12 @@ function parseTasteAvoidText(rawText = '') {
   let avoidSpicy = false
   let excludeSeafood = false
 
-  const rawTokens = text
-    .split(/[,，、；;。\n\r\t/／]+/)
-    .flatMap(seg => seg.trim().split(/\s+/))
-    .map(s => s.trim())
-    .filter(Boolean)
+  const clauses = text.split(/(?:但是|不过(?!敏)|只是|但|[,，。；;!！?？]+)/).filter(Boolean)
+  const rawTokens = []
+  for (const clause of clauses) {
+    if (/不过敏|(?:无|没有|不)忌口|(?:无|没有)过敏原/.test(clause)) continue
+    rawTokens.push(...clause.split(/以及|[、\s/／和与及或跟]+/).filter(Boolean))
+  }
 
   for (const token of rawTokens) {
     if (/^(?:不限|无|无忌口|都可以|随便)$/.test(token)) continue
@@ -111,24 +112,19 @@ function parseTasteAvoidText(rawText = '') {
       continue
     }
 
-    // 拆解「不吃香菜和胡萝卜」「不吃葱蒜、海鲜」等忌口词
-    const stripped = token
-      .replace(/^(?:不吃|不要|不能吃|忌吃|忌口|忌|避开|不放|少吃|去|免|讨厌)+/, '')
-      .replace(/(?:过敏|不行|不要|不吃|等|之类的|类)+$/, '')
+    // 拆解「不吃香菜和胡萝卜」「我对花生和鸡蛋都过敏」「不吃葱蒜、海鲜」等忌口词
+    const part = token
+      .replace(/^(?:我们?(?:家|的)?|家里)?(?:家人|宝宝|孩子|小孩|老公|老婆|家里人)?(?:对|不吃|不要|不能吃|忌吃|忌口|忌|避开|不放|少吃|去|免|讨厌)+/, '')
+      .replace(/(?:(?:全都|全部|都|均|全|也)*(?:严重|重度|极度|轻微|高度|容易|会|很|非常|特别)*过敏|不行|不要|不吃|等|之类的|类)+$/, '')
+      .replace(/(?:全都|全部|都|均|全|也)+$/, '')
       .trim()
-    if (!stripped) continue
-
-    const parts = stripped.split(/[和与及或跟]+/).map(s => s.trim()).filter(Boolean)
-    for (const part of parts) {
-      if (!part || /^(?:辣|辣椒)$/.test(part)) {
-        if (/辣/.test(part)) avoidSpicy = true
-        continue
-      }
-      avoidSet.add(part)
-      if (/海鲜|鱼|虾|蟹/.test(part)) {
-        if (part === '海鲜') excludeSeafood = true
-      }
+    if (!part) continue
+    if (/^(?:辣|辣椒)$/.test(part)) {
+      avoidSpicy = true
+      continue
     }
+    avoidSet.add(part)
+    if (part === '海鲜') excludeSeafood = true
   }
 
   return {

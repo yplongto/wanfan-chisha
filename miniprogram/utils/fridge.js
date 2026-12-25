@@ -3,6 +3,7 @@ const rooms = require('./room-client')
 const shared = require('./shared-stock')
 const mediaSync = require('./media-sync')
 const review = require('./photo-review')
+const { mergeFridgeSafety } = require('./agent-delta')
 
 const quickFoods = ['鸡蛋4个', '番茄3颗', '青菜250g', '牛腩350g', '嫩豆腐300g']
 const foodGroups = [
@@ -84,7 +85,7 @@ function fridgeMark(name) {
 }
 
 function fridgeCategory(item) {
-  return item.category === '生活用品' ? item.category : review.describe(item.name).kind
+  return item.kind === '生活用品' || item.category === '生活用品' ? '生活用品' : review.describe(item.name).kind
 }
 
 function inventoryDisplay(items, today) {
@@ -111,7 +112,7 @@ function inventoryDisplay(items, today) {
       age,
       ageLabel: ageText,
       shelfLabel,
-      status: needsReview ? 'review' : priority ? 'priority' : age !== null ? 'fresh' : 'unknown'
+      status: item.status === 'review' ? 'review' : (needsReview ? 'review' : priority ? 'priority' : age !== null ? 'fresh' : 'unknown')
     }
   }).sort((a, b) => {
     const order = { priority: 0, review: 1, fresh: 2, unknown: 3 }
@@ -355,6 +356,7 @@ const fridgeControls = {
     if (photo === null || scope !== this.fridgeScope) return false
     return this.changeFridge({ updated: { originalName: editingFridgeName, item: {
       name, amount: Number(amount) || null, unit, storedDate: fridgeStoredDate, remark: fridgeRemark.trim(),
+      ...mergeFridgeSafety(this.data.fridgeItems.find(row => row.name === editingFridgeName)),
       ...this.editedPhotoFields(photo)
     } } })
   },
@@ -386,10 +388,11 @@ const fridgeControls = {
     }
     const cleanRemark = String(remark || '').trim().slice(0, 200)
     return this.changeFridge({
-      added: added.map(({ name, amount, unit, remark: itemRemark }) => {
+      added: added.map(item => {
+        const { name, amount, unit, remark: itemRemark } = item
         const note = String(itemRemark || cleanRemark || '').trim().slice(0, 200)
         return {
-          name, amount, unit, storedDate,
+          name, amount, unit, storedDate, ...mergeFridgeSafety(item),
           ...(photo ? { photo } : {}),
           ...(note ? { remark: note } : {})
         }

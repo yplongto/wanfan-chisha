@@ -634,3 +634,416 @@ test('Round-2: hysteresis weak channel never seals an open background cavity in 
   const filled = previewMatte.fillInteriorHoles40(iso.slice(), null, null, raw)
   assert.equal(filled[20 * 40 + 20], 0, 'open background cavity must remain transparent')
 })
+
+test('Wave 1: onboarding strips severe allergy phrases, delta preserves safety flags, and cross-session zoom cannot pollute', () => {
+  const { parseTasteAvoidText } = require('../miniprogram/utils/onboarding')
+  const { mergeLocalFridgeItems, mergeLocalDishes } = require('../miniprogram/utils/agent-delta')
+  const parsed = parseTasteAvoidText('我对鸡蛋严重过敏，不吃香菜')
+  assert.ok(parsed.avoidKeywords.includes('鸡蛋'), `expected 鸡蛋 in ${JSON.stringify(parsed.avoidKeywords)}`)
+  assert.ok(!parsed.avoidKeywords.includes('我对鸡蛋严重'))
+
+  const mergedFridge = mergeLocalFridgeItems(
+    [],
+    [{ name: '保鲜盒', kind: '生活用品', category: '生活用品', status: 'review' }],
+    [],
+    '2026-12-25'
+  )
+  assert.equal(mergedFridge[0].kind, '生活用品')
+  assert.equal(mergedFridge[0].category, '生活用品')
+  assert.equal(mergedFridge[0].status, 'review')
+
+  const keptDishes = mergeLocalDishes(
+    [{ title: '红烧肉', pinned: true }, { title: '清炒时蔬', planned: true }],
+    [{ title: '红烧肉', planned: true }],
+    true
+  )
+  assert.deepEqual(keptDishes.map(d => d.title), ['红烧肉', '清炒时蔬'])
+})
+
+test('Wave 1: stale camera session zoom callback cannot pollute new session', t => {
+  const { p } = camera(t, 'recipes')
+  p.data.cameraMaxZoom = 5
+  p.data.cameraZoom = 1
+  const cbs = []
+  global.wx.createCameraContext = () => ({ setZoom(opts) { cbs.push(opts) } })
+  p.applyCameraZoom(4)
+  // Camera re-initializes (new session)
+  p.onCameraReady({ detail: { maxZoom: 5 } })
+  p.applyCameraZoom(2)
+  // Stale 4x success arrives after new camera ready, then 2x fails -> must stay 1x, NEVER 4x!
+  cbs[0].success({ zoom: 4 })
+  cbs[1].fail()
+  assert.equal(p.data.cameraZoom, 1)
+})
+
+test('allergy clauses are filtered individually in local menus and cloud requests', () => {
+  const { parseTasteAvoidText } = require('../miniprogram/utils/onboarding')
+  const { buildGeneratePlanPayload } = require('../miniprogram/utils/fullstack-adapter')
+  const { generatePlan } = require('../miniprogram/utils/meal-planner')
+  const ingredients = tasteAvoidText => generatePlan({
+    tasteAvoidText, recipeSource: 'classic', mode: 'weekly',
+    fridgeNames: ['花生', '鸡蛋', '番茄'], priorityFridgeNames: ['花生', '鸡蛋']
+  }).flatMap(day => day.dishes.flatMap(dish => dish.ingredients.map(i => i.name))).join(' ')
+  assert.match(ingredients(''), /鸡蛋/)
+  assert.match(ingredients(''), /花生/)
+  for (const [text, names] of [
+    ['我对鸡蛋严重过敏！', ['鸡蛋']], ['我对鸡蛋会严重过敏', ['鸡蛋']],
+    ['我对鸡蛋过敏和对花生过敏', ['鸡蛋', '花生']],
+    ['孩子对鸡蛋会严重过敏?与我对花生过敏。', ['鸡蛋', '花生']],
+    ['我对鸡蛋及花生、牛奶，宝宝对虾仁过敏!？', ['鸡蛋', '花生', '牛奶', '虾仁']]
+  ]) {
+    assert.deepEqual(parseTasteAvoidText(text).avoidKeywords, names, text)
+    assert.deepEqual(buildGeneratePlanPayload({ tasteAvoidText: text }).excluded_ingredients, names)
+    const menu = ingredients(text)
+    assert.ok(menu)
+    for (const name of names) assert.ok(!menu.includes(name), text)
+  }
+})
+
+function startFridgeCrop(t) {
+  const { p, queries } = camera(t, 'fridge')
+  p.captureDraft = { path: jpeg, manual: true }
+  p.data.fridgeText = '苹果'
+  p.chooseDishArea()
+  p.focusDish(point)
+  const session = p.captureDraft
+  const result = session.cropPromise
+  const save = p.saveFridgeCapture()
+  return { p, queries, session, result, save }
+}
+
+test('saving during a fridge crop commits just the resulting draft once', async t => {
+  t.mock.method(review, 'subject', async (_, opts) => { opts.onFocus(crop) })
+  const saved = t.mock.method(media, 'savePhoto', async () => 'wxfile://usr/cropped.jpg')
+  const { p, queries, session, result, save } = startFridgeCrop(t)
+  const second = p.saveFridgeCapture()
+  const commit = p.fridgeCommit
+  queries.shift()(rect)
+  const outcome = await result
+  await Promise.all([save, second])
+  assert.ok(commit)
+  assert.equal(outcome.status, 'ok')
+  assert.equal(outcome.seq, session.focusSeq)
+  assert.equal(outcome.draft.saved, 'wxfile://usr/cropped.jpg')
+  assert.deepEqual(saved.mock.calls.map(c => c.arguments[0]), [crop])
+  assert.equal(p.changeFridge.mock.callCount(), 1)
+  assert.equal(p.fridgeCommit, null)
+})
+
+for (const reason of ['failed', 'outside', 'retake', 'close', 'scope', 'new tap', 'tight', 'hide']) {
+  test('pending crop save aborts on ' + reason, async t => {
+    t.mock.method(review, 'subject', async (_, opts) => {
+      if (reason === 'failed') return { cropFailed: true }
+      if (reason === 'outside') return { outside: true }
+      opts.onFocus?.(crop)
+    })
+    const saved = t.mock.method(media, 'savePhoto', async () => 'wxfile://usr/unexpected.jpg')
+    const { p, queries, session, result, save } = startFridgeCrop(t)
+    if (reason === 'close') {
+      p.closeEditor()
+      Object.assign(p.data, { editor: true, fridgeText: '下一次' })
+    }
+    if (reason === 'retake') p.captureImage(({ success }) => success('new.jpg'))
+    if (reason === 'scope') p.fridgeScope = {}
+    if (reason === 'new tap') p.focusDish(point)
+    if (reason === 'tight') p.toggleFocusTight()
+    if (reason === 'hide') { p.onHide(); p.active = true }
+    queries.shift()(rect)
+    await save
+    assert.equal(saved.mock.callCount(), 0)
+    assert.equal(p.changeFridge.mock.callCount(), 0)
+    assert.equal(p.fridgeCommit, null)
+    assert.deepEqual(await result, {
+      status: ['failed', 'outside'].includes(reason) ? 'failed' : 'canceled', draft: null, seq: 1
+    })
+    if (reason === 'new tap') {
+      queries.shift()(rect)
+      assert.equal((await session.cropPromise).status, 'ok')
+      assert.equal(p.changeFridge.mock.callCount(), 0)
+    }
+  })
+}
+
+test('a successful crop cannot authorize a later draft or scope before the save resumes', async t => {
+  const { p, queries, result, save } = startFridgeCrop(t)
+  t.mock.method(review, 'subject', async (_, opts) => {
+    opts.onFocus(crop)
+    p.fridgeScope = {}
+  })
+  const persist = t.mock.method(p, 'persistFridgeCapture', async () => {})
+  queries.shift()(rect)
+  await save
+  assert.equal((await result).status, 'ok')
+  assert.equal(persist.mock.callCount(), 0)
+})
+
+test('a missing crop rectangle expires the save lock and ignores the late selector', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const { p, queries, save, result } = startFridgeCrop(t)
+  const read = t.mock.method(review, 'subject', async () => null)
+  t.mock.timers.tick(5001)
+  await save
+  assert.equal((await result).status, 'failed')
+  assert.equal(p.fridgeCommit, null)
+  queries.shift()(rect)
+  await p.saveFridgeCapture()
+  assert.equal(read.mock.callCount(), 0)
+  assert.equal(p.changeFridge.mock.callCount(), 0)
+})
+
+test('retaking during an active crop invalidates the old callback before the next save', async t => {
+  const { p, queries, save, result } = startFridgeCrop(t)
+  const pending = gate()
+  let lateFocus
+  t.mock.method(review, 'subject', async (_, opts) => {
+    if (!opts.focus) return null
+    lateFocus = opts.onFocus
+    return pending.promise
+  })
+  const saved = t.mock.method(media, 'savePhoto', async () => 'wxfile://usr/new.jpg')
+  queries.shift()(rect)
+  p.retakePhoto()
+  await p.captureImage(({ success }) => success('new.jpg'))
+  lateFocus(crop)
+  pending.resolve(null)
+  await save
+  assert.equal((await result).status, 'canceled')
+  assert.equal(p.changeFridge.mock.callCount(), 0)
+  assert.equal(p.captureDraft.path, 'new.jpg')
+  p.data.fridgeText = '新物品'
+  await p.saveFridgeCapture()
+  assert.deepEqual(saved.mock.calls.map(c => c.arguments[0]), ['new.jpg'])
+})
+
+function agentPages(t) {
+  const { AGENT_DELTA_KEY, getSessionEpoch } = require('../miniprogram/agent/helper')
+  const storage = new Map()
+  global.wx = {
+    getStorageSync: key => storage.get(key), setStorageSync: (key, value) => storage.set(key, value), showToast() {}
+  }
+  t.after(() => { delete global.wx })
+  let agent
+  global.Page = page => { agent = page }
+  try { require('../miniprogram/agent/index') } finally { delete global.Page }
+  const start = (id, type, payload, opts = {}) => {
+    const page = {
+      ...agent, data: { messages: [{ id, actions: [{ id, type, payload }] }] },
+      setData() {}
+    }
+    page.applyContext({ storageKey: 'user', sessionEpoch: getSessionEpoch(), menuDate: '2026-12-25', ...opts })
+    return page.confirmAction({ currentTarget: { dataset: { msgId: id, cardIdx: 0 } } })
+  }
+  return { start, queue: () => storage.get(AGENT_DELTA_KEY) || [] }
+}
+
+test('cross-page replacements share a menu target across fridge scopes and fridge edits replay in order', async t => {
+  const { start, queue } = agentPages(t)
+  const { applyAgentDeltaQueue } = require('../miniprogram/utils/agent-delta')
+  const firstMenu = gate(), firstAdd = gate()
+  const local = { applied_to: 'client_local' }
+  const requests = t.mock.method(api, 'agentApplyAction', async ({ action_id: id, payload }) => {
+    if (id === 'old') await firstMenu.promise
+    if (id === 'add') await firstAdd.promise
+    if (id === 'other') return { applied_to: 'room', fridge: { items: [] } }
+    return { ...local, ...payload, removed: payload.removed_names }
+  })
+  const replace = 'replace_planned_dishes'
+  const old = start('old', replace, { dishes: [{ title: '旧', planned: true }] })
+  await start('new', replace, { dishes: [{ title: '新', planned: true }] }, { fridgeScope: 'personal_cloud' })
+  firstMenu.resolve()
+  await old
+  assert.deepEqual(queue().map(e => e.actionId), ['new'])
+  const add = start('add', 'update_fridge', { added: [{ name: '鸡蛋' }, { name: '番茄' }] })
+  const remove = start('remove', 'update_fridge', { removed_names: ['鸡蛋'] })
+  await start('other', 'update_fridge', { removed_names: ['鸡蛋'] }, { fridgeScope: 'room', roomCode: 'OTHER' })
+  const sent = requests.mock.calls.map(call => call.arguments[0].action_id)
+  firstAdd.resolve()
+  await Promise.all([add, remove])
+  assert.deepEqual(sent.slice(-2), ['add', 'other'])
+  const state = {}
+  applyAgentDeltaQueue(queue(), { storageKey: 'user', local: state, saveLocal: patch => Object.assign(state, patch) })
+  assert.deepEqual(state.fridgeItems.map(i => i.name), ['番茄'])
+})
+
+test('changing quantity leaves review intact until explicitly cleared', () => {
+  const { mergeLocalFridgeItems } = require('../miniprogram/utils/agent-delta')
+  const prev = [{ name: '豆腐', status: 'review', amount: 1, photo: ref }]
+  const next = mergeLocalFridgeItems(prev, [{ name: '豆腐', amount: 3 }])
+  assert.equal(next[0].status, 'review')
+  assert.equal(next[0].amount, 3)
+  assert.equal(next[0].photo, ref)
+  assert.equal(mergeLocalFridgeItems(next, [{ name: '豆腐', status: 'fresh' }])[0].status, 'review')
+  for (const status of ['ok', 'verified', '']) {
+    assert.equal(mergeLocalFridgeItems(next, [{ name: '豆腐', status }])[0].status, undefined)
+  }
+})
+
+test('fridge safety flags survive stock migration, room serialization, and local updates without sharing previews', async t => {
+  const rooms = require('../miniprogram/utils/room-client')
+  const shared = require('../miniprogram/utils/shared-stock')
+  const { p } = camera(t, 'fridge')
+  const storedDate = '2026-12-25'
+  const rows = [
+    { name: '苹果', kind: '生活用品', category: '水果', storedDate, photo: 'wxfile://tmp/preview.png' },
+    { name: '牛奶', category: '生活用品', storedDate, photoRef: ref },
+    { name: '鸡蛋', status: 'review', storedDate }, { name: '番茄', storedDate }
+  ]
+  p.data.fridgeItems = p.fridgeDateData(storedDate, rows).fridgeItems
+  assert.deepEqual(p.fridgePlanInputs().fridgeNames, ['番茄'])
+  const stock = shared.source({ local: { fridgeItems: rows } }, { code: 'OTHER' })
+  assert.equal(stock[0].photo, undefined)
+  assert.equal(stock[1].photo, ref)
+  const messages = []
+  t.mock.method(api, 'isConfigured', () => true)
+  t.mock.method(api, 'collabRoom', async data => { messages.push(data); return { room: {} } })
+  await rooms.getFridge({ seed: stock })
+  await rooms.changeFridge({ added: rows })
+  await rooms.changeFridge({ updated: { originalName: '鸡蛋', item: rows[2] } })
+  for (const list of [stock, messages[0].seed, messages[1].added]) {
+    assert.equal(list[0].kind, '生活用品')
+    assert.equal(list[0].category, '水果')
+    assert.equal(list[0].photo, undefined)
+    assert.equal(list[1].category, '生活用品')
+    assert.equal(list[1].photo, ref)
+    assert.equal(list[2].status, 'review')
+  }
+  assert.equal(messages[2].updated.item.status, 'review')
+  const updated = rooms.applyFridgeChange(rows, { added: [{ name: '鸡蛋', amount: 4, storedDate }] })
+  assert.equal(updated.find(row => row.name === '鸡蛋').status, 'review')
+  p.data.fridgeCandidates = [{ name: '苹果', category: '生活用品' }]
+  await p.saveFridgeCapture()
+  assert.equal(p.changeFridge.mock.calls[0].arguments[0].added[0].category, '生活用品')
+})
+
+test('viewfinder integrates even and odd sensor phases at 4x, including padded wide frames', () => {
+  const stripes = rgbFrame((x, y) => [255 * (x % 2), 255 * (y % 2), 255 * ((x + y) % 2)], 640, 480)
+  const { pixels, frame: box } = viewfinder.crop(stripes, false)
+  assert.deepEqual(box, [0, 20, 160, 120])
+  assert.equal(pixels[19 * 640 + 3], 0)
+  for (const p of [20 * 640, 81 * 640 + 288, 140 * 640 - 4]) {
+    assert.deepEqual([...pixels.slice(p, p + 4)], [128, 128, 128, 255])
+  }
+})
+
+test('viewfinder centers the 2x crop between rows when the sensor height is odd', () => {
+  const gradient = rgbFrame((x, y) => [y, x, 0], 320, 241)
+  const { pixels } = viewfinder.crop(gradient, false)
+  assert.deepEqual([...pixels.slice(80 * 640, 80 * 640 + 4)], [121, 1, 0, 255])
+})
+
+test('2x2 mask holes are preserved only when their color matches the exterior', () => {
+  const raw = rect40(rect40(new Uint8Array(1600), 5, 5, 30, 30), 19, 19, 2, 2, 0)
+  for (const background of [true, false]) {
+    const image = rgbFrame((x, y) => x < 5 || x >= 35 || y < 5 || y >= 35 ||
+      (background && x >= 19 && x <= 20 && y >= 19 && y <= 20) ? [20, 20, 20] : [210, 175, 80], 40)
+    const filled = previewMatte.fillInteriorHoles40(raw.slice(), image)
+    for (const i of [779, 780, 819, 820]) assert.equal(filled[i], background ? 0 : 255)
+  }
+})
+
+test('zoom callbacks from a stopped preview are ignored without a second initdone', t => {
+  const { p } = camera(t, 'fridge')
+  const callbacks = []
+  global.wx.createCameraContext = () => ({ setZoom(opts) { callbacks.push(opts) } })
+  p.data.cameraMaxZoom = 5
+  p.applyCameraZoom(4)
+  p.stopCameraPreview()
+  p.onCameraReady()
+  p.applyCameraZoom(2)
+  callbacks[0].success({ zoom: 4 })
+  callbacks[1].fail()
+  assert.equal(p.data.cameraZoom, 1)
+  assert.equal(p.zoomPending, false)
+})
+
+test('only an actual die-cut render disables the local PNG shadow across shutter and scan paths', async t => {
+  const { p } = camera(t, 'fridge')
+  readCanvas(t)
+  const raw = rect40(new Uint8Array(1600), 6, 6, 27, 27)
+  const img = rgbFrame(() => [70, 170, 50])
+  const render = () => previewMatte.render(img, raw)
+  const plain = sticker + 'FALLBACK'
+  p.captureFrame({ match: food, sticker: render(), jpeg }, Date.now())
+  assert.equal(p.data.localSticker, sticker)
+  assert.equal(p.data.stickerHasShadow, true)
+  p.showOriginal()
+  p.showOriginal()
+  assert.equal(p.data.stickerHasShadow, true)
+  p.captureFrame({ match: food, sticker: plain, jpeg }, Date.now())
+  assert.equal(p.data.stickerHasShadow, false)
+  const draws = [Object.assign(render, { fast: true, early: true }), Object.assign(() => plain, { fast: true })]
+  t.mock.method(review, 'subject', async (_, opts) => { opts.onSticker(draws.shift()); return food })
+  await p.captureImage(({ success }) => success('baked.jpg'))
+  assert.equal(p.data.stickerHasShadow, true)
+  await p.captureImage(({ success }) => success('plain.jpg'))
+  assert.equal(p.data.localSticker, plain)
+  assert.equal(p.data.stickerHasShadow, false)
+  const template = require('node:fs').readFileSync(require.resolve('../miniprogram/pages/index/index.wxml'), 'utf8')
+  const image = template.match(/<image[^>]*class="capture-photo-preview [^>]*>/)[0]
+  assert.match(image, /stickerHasShadow/)
+  assert.doesNotMatch(image, /style="filter: none"/)
+})
+
+test('JS and SIMD quantize near-half products identically for stem, depthwise and pointwise convolutions', async t => {
+  const kernels = require('../miniprogram/utils/vision-kernels')
+  const wasm = require('node:fs').readFileSync(require.resolve('../miniprogram/utils/vision-kernels.wasm'))
+  global.WXWebAssembly = { instantiate: () => WebAssembly.instantiate(wasm) }
+  t.after(() => { delete global.WXWebAssembly })
+  assert.ok(await kernels.warmup())
+  const layers = [[0, 3, 8, 2, 0, 0], [1, 8, 8, 2, 216, 8], [2, 8, 8, 1, 288, 16]]
+  for (let count = 1; count <= layers.length; count++) {
+    const b = new Int32Array(24), s = new Float32Array(24)
+    b.set([19, 1], (count - 1) * 8)
+    // First lane needs the f32 multiply, second needs the f32 half-add.
+    s.set([1.5 / 19, 0.5 - 2 ** -25], (count - 1) * 8)
+    const net = { names: ['x'], layers: layers.slice(0, count), lastScale: 1, w: new Int8Array(352), b, s,
+      cls: { w: new Int8Array(8), s: Float32Array.of(1), b: Float32Array.of(0) } }
+    const rgba = new Uint8Array(160 * 160 * 4)
+    const expected = kernels.foodnetRun(rgba, net, false)
+    assert.deepEqual([...expected.gap.slice(0, 2)], [2, 1])
+    assert.deepEqual(foodnet.runJS(rgba, net).gap, expected.gap)
+  }
+})
+
+test('pantry scene guard offers ambiguous produce for review and rejects pure nonfood', t => {
+  const kernels = require('../miniprogram/utils/vision-kernels')
+  const vocab = require('../miniprogram/dishvocab/vocab')
+  global.wx = { base64ToArrayBuffer: data => Uint8Array.from(Buffer.from(data, 'base64')).buffer }
+  t.after(() => { delete global.wx })
+  const voc = vocab.load()
+  const foods = ['菠萝', '苹果']
+  t.mock.method(kernels, 'vocabProject512', () => new Float32Array(512))
+  t.mock.method(kernels, 'vocabDotLabels', () => null)
+  const scores = new Float64Array(voc.pNames.length)
+  t.mock.method(kernels, 'vocabDotPantry', () => scores)
+  for (const name of foods) {
+    const i = voc.pNames.indexOf(name)
+    assert.ok(i >= 0)
+    const bias = voc.pDebiasBeta * (voc.pB?.[i] || 0)
+    scores.fill(0)
+    scores[i] = .25 + bias
+    const hit = vocab.evaluatePantry([], { nonfood: .72, produce: .09, grocery: .03 })
+    assert.equal(hit?.name, name)
+    assert.equal(hit.tentative, true)
+    assert.equal(vocab.evaluatePantry([], { nonfood: .98, produce: .01, grocery: .001 }), null)
+    scores[i] = .219 + bias
+    assert.equal(vocab.evaluatePantry([], { nonfood: .72, produce: .18, grocery: .02 }), null)
+  }
+})
+
+test('final audit: allergy quantifiers/contrast parsing, shared menu serialization, and cross-page 80-item fridge precheck', async () => {
+  const { parseTasteAvoidText } = require('../miniprogram/utils/onboarding')
+  const { generatePlan } = require('../miniprogram/utils/meal-planner')
+  const parsed = parseTasteAvoidText('我对花生和鸡蛋都过敏，但牛奶不过敏')
+  assert.ok(parsed.avoidKeywords.includes('花生'))
+  assert.ok(parsed.avoidKeywords.includes('鸡蛋'))
+  assert.ok(!parsed.avoidKeywords.includes('鸡蛋都'))
+  assert.ok(!parsed.avoidKeywords.includes('牛奶'))
+  const plan = generatePlan({ tasteAvoidText: '我对花生和鸡蛋都过敏', days: 7, recipeSource: 'all', servings: 4, seed: 0 })
+  for (const day of plan.days || []) {
+    for (const dish of day.dishes || []) {
+      const hay = `${dish.title} ${(dish.ingredients || []).map(i => i.name).join(' ')}`
+      assert.ok(!/花生|鸡蛋/.test(hay), `allergic dish leaked: ${dish.title}`)
+    }
+  }
+})

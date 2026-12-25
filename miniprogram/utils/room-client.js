@@ -2,6 +2,7 @@ const api = require('./backend-client')
 const config = require('../config')
 const { isMediaRef, isDefaultIconRef } = require('./media-sync')
 const { currentWeek } = require('./menu-calendar')
+const { mergeFridgeSafety } = require('./agent-delta')
 const LOCAL_ROOMS_KEY = 'wanfan_local_collab_rooms_v1'
 const LOCAL_FRIDGES_KEY = 'wanfan_local_collab_fridges_v1'
 const ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789'
@@ -66,7 +67,7 @@ function replaceFridgeItem(items, update) {
   if (name !== original && items.some(item => item.name === name)) throw makeRoomError('FRIDGE_ITEM_EXISTS', '冰箱里已有同名食材，请更换名称。')
   const note = typeof remark === 'string' ? remark.trim().slice(0, 200) : ''
   const photo = item.photo ?? (previous.photoRef || previous.photo)
-  const next = { name, amount, unit, storedDate, ...(photo ? { photo } : {}) }
+  const next = { name, amount, unit, storedDate, ...mergeFridgeSafety(previous, item), ...(photo ? { photo } : {}) }
   if (note) next.remark = note
   return items.map(item => item.name === original ? next : item)
 }
@@ -79,10 +80,11 @@ function applyFridgeChange(items, { added, removed, updated }) {
   const byName = new Map(items.map(item => [item.name, item]))
   for (const item of added || []) {
     const known = byName.get(item.name)
-    const stored = item.amount == null && known?.amount ? known : item
+    const { status, ...stored } = item.amount == null && known?.amount ? known : item
     const remark = item.remark || known?.remark
     const photo = item.photo || known?.photo
-    byName.set(item.name, { ...stored, storedDate: item.storedDate, ...(remark ? { remark } : {}), ...(photo ? { photo } : {}) })
+    byName.set(item.name, { ...stored, ...mergeFridgeSafety(known, item), storedDate: item.storedDate,
+      ...(remark ? { remark } : {}), ...(photo ? { photo } : {}) })
   }
   if (removed) byName.delete(removed)
   if (byName.size > 80) throw makeRoomError('FRIDGE_FULL', '冰箱最多记录 80 种食材，移除一项后再添加。')
@@ -423,7 +425,8 @@ function sharedDish(dish) {
 
 function fridgeEntry(item) {
   const photo = sharedPhoto(item)
-  return { ...ingredient(item), ...fields(item, 'storedDate remark'), ...(photo !== undefined && !isDefaultIconRef(photo) ? { photo } : {}) }
+  return { ...ingredient(item), ...fields(item, 'storedDate remark kind category status'),
+    ...(photo !== undefined && !isDefaultIconRef(photo) ? { photo } : {}) }
 }
 
 // Updates carry intent in photo alone. A preview reference may already be stale.

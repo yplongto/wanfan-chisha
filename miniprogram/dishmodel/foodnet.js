@@ -75,6 +75,15 @@ function load() {
         table = { w: tw, threshold: raw.table.threshold }
       }
     }
+    let scene = null
+    if (raw.scene?.w && raw.scene?.s && raw.scene?.b && Array.isArray(raw.scene.names)) {
+      const sc = unpackLinear(raw.scene)
+      const outC = raw.layers[raw.layers.length - 1]?.[2]
+      if (sc.b.length === raw.scene.names.length && sc.s.length === sc.b.length &&
+          (!outC || sc.w.length === sc.b.length * outC)) {
+        scene = { ...sc, names: raw.scene.names }
+      }
+    }
     net = {
       names: raw.names,
       layers: raw.layers,
@@ -83,7 +92,8 @@ function load() {
       cls: unpackLinear(raw.cls),
       clip: raw.clip == null ? null : unpackLinear(raw.clip),
       matte,
-      table
+      table,
+      scene
     }
     kernels.prepareFoodNet?.(net)
     loadVocab()
@@ -95,7 +105,10 @@ function load() {
 }
 
 // Pure-JS fallback for legacy WeChat clients without WXWebAssembly SIMD128.
-function clampU8(v) { return v <= 0 ? 0 : v >= 255 ? 255 : (v + 0.5) | 0 }
+function quantizeU8(acc, scale) {
+  const v = Math.fround(Math.fround(acc) * scale)
+  return v <= 0 ? 0 : v >= 255 ? 255 : Math.fround(v + 0.5) | 0
+}
 function runJS(rgba, model) {
   let cur = new Int16Array(80 * 80 * 48)
   let nxt = new Int16Array(80 * 80 * 48)
@@ -133,7 +146,7 @@ function runJS(rgba, model) {
                 acc += cur[px] * w[wt] + cur[px + 1] * w[wt + outC] + cur[px + 2] * w[wt + outC * 2]
               }
             }
-            nxt[outPos + k] = clampU8(acc * s[bOff + k])
+            nxt[outPos + k] = quantizeU8(acc, s[bOff + k])
           }
         }
       }
@@ -156,7 +169,7 @@ function runJS(rgba, model) {
                 acc += cur[(iy * side + ix) * inC + k] * w[wOff + (ky * 3 + kx) * inC + k]
               }
             }
-            nxt[outPos + k] = clampU8(acc * s[bOff + k])
+            nxt[outPos + k] = quantizeU8(acc, s[bOff + k])
           }
         }
       }
@@ -169,7 +182,7 @@ function runJS(rgba, model) {
           let acc = b[bOff + k]
           const wk = wOff + k * inC
           for (let j = 0; j < inC; j++) acc += cur[xOff + j] * w[wk + j]
-          nxt[yOff + k] = clampU8(acc * s[bOff + k])
+          nxt[yOff + k] = quantizeU8(acc, s[bOff + k])
         }
       }
     }
@@ -177,7 +190,7 @@ function runJS(rgba, model) {
   }
   const nCells = side * side
   const outC = layers[layers.length - 1][2]
-  const inv = model.lastScale / nCells
+  const inv = Math.fround(Math.fround(model.lastScale) / nCells)
   const gap = new Float32Array(outC)
   for (let c = 0; c < outC; c++) {
     let sum = 0
@@ -216,12 +229,41 @@ function isTable(gap, model = load()) {
   return norm > 0 && dot > tbl.threshold * Math.sqrt(norm)
 }
 
+function sceneProbs(gap, model = load()) {
+  const sc = model?.scene
+  if (!sc || !gap || sc.w.length !== sc.b.length * gap.length) return null
+  const dim = gap.length
+  let norm = 0
+  for (let i = 0; i < dim; i++) norm += gap[i] * gap[i]
+  if (!(norm > 0)) return null
+  const inv = 1 / Math.sqrt(norm)
+  const n = sc.b.length
+  const logits = new Float32Array(n)
+  let max = -Infinity
+  for (let k = 0; k < n; k++) {
+    let dot = 0
+    const off = k * dim
+    for (let j = 0; j < dim; j++) dot += gap[j] * sc.w[off + j]
+    const v = dot * inv * sc.s[k] + sc.b[k]
+    logits[k] = v
+    if (v > max) max = v
+  }
+  let sum = 0
+  const probs = new Float32Array(n)
+  for (let k = 0; k < n; k++) {
+    probs[k] = Math.exp(logits[k] - max)
+    sum += probs[k]
+  }
+  for (let k = 0; k < n; k++) probs[k] /= sum
+  return { dish: probs[0], produce: probs[1], grocery: probs[2], nonfood: probs[3] }
+}
+
 function infer(rgba, wantMatte = true, options = {}) {
   const model = load()
   if (!model || rgba?.length !== 160 * 160 * 4) return null
   const out = kernels.foodnetRun(rgba, model, wantMatte) || (!options.wasmOnly && runJS(rgba, model))
   if (!out) return null
-  return { ...out, names: model.names, table: isTable(out.gap, model) }
+  return { ...out, names: model.names, table: isTable(out.gap, model), scene: sceneProbs(out.gap, model) }
 }
 
 function softmaxTop(logits) {
@@ -303,10 +345,17 @@ function decide(first, second, options) {
   const voc = vocEngine?.evaluateOpenVocab ? vocEngine.evaluateOpenVocab(clip, top, sName, names, features) : null
   if (!voc && (p1 < 0.75 || gap < 1.8)) return { needObjectCheck: true, mask: first.mask }
   const full = voc?.dim === 512
+  const sc = second ? sceneProbs(features) : (first.scene ?? sceneProbs(features))
+  // Independent 4-class INT8 scene/reject head guard: reject strongly non-food images
+  // (e.g. household objects/golf balls/live fish) before they can confirm a spurious dish.
+  if (sc && (sc.nonfood >= 0.62 || (sc.nonfood >= 0.42 && sc.dish < 0.25))) {
+    return { needObjectCheck: true, mask: first.mask }
+  }
   const inDistOk = !!voc && voc.protoSim >= voc.p15 - (full ? 0 : 0.05)
   const protoRankGap = full && voc.bestProtoSim != null ? voc.bestProtoSim - voc.protoSim : 0
   const semanticConflict = full && (
     protoRankGap > 0.065 ||
+    (sc && sc.nonfood >= 0.28) ||
     (voc.sRawSim != null && voc.sRawSim > -1 && voc.sRawSim < 0.175) ||
     (voc.uName && voc.uSim > voc.sTextSim + 0.015 && (voc.uRawSim ?? voc.uSim) >= 0.205) ||
     (voc.bestKSim != null && voc.sTextSim > -1 && voc.bestKSim > voc.sTextSim + 0.025)
@@ -382,7 +431,8 @@ function decidePantry(first, second, options) {
   const vocEngine = options?.vocab || vocabMod
   if (!vocEngine?.evaluatePantry) return null
   const features = second?.gap ? avgVec(first.gap, second.gap) : first.gap
-  const res = vocEngine.evaluatePantry(features)
+  const sc = second ? sceneProbs(features) : (first.scene ?? sceneProbs(features))
+  const res = vocEngine.evaluatePantry(features, sc)
   if (!res) return null
   return { ...res, mask: first.mask }
 }
@@ -391,4 +441,4 @@ function available() {
   return !!load()
 }
 
-module.exports = { available, load, loadVocab, warmup, infer, decide, decidePantry, isTable, runJS }
+module.exports = { available, load, loadVocab, warmup, infer, decide, decidePantry, isTable, sceneProbs, runJS }

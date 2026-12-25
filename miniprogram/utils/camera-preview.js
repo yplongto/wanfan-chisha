@@ -1,5 +1,17 @@
 const { describe } = require('./photo-review')
 
+// Both the live tracker and still-photo callbacks return a PNG string synchronously.
+// Carry its render metadata for this handoff only, without retaining a photo cache.
+let shadowPng
+function markStickerShadow(png) {
+  shadowPng = png
+  Promise.resolve().then(() => { if (shadowPng === png) shadowPng = null })
+}
+
+function stickerData(png) {
+  return { localSticker: png || '', stickerHasShadow: !!png && png === shadowPng }
+}
+
 function wantsPreview(page) {
   const d = page.data
   const empty = d.editorTarget === 'fridge' ? !d.fridgePhoto && !d.fridgePhotoRef && !d.editingFridgeName
@@ -46,6 +58,7 @@ const cameraPreview = {
     const prevZoom = Number(this.data.cameraZoom || 1)
     const wasPending = Boolean(this.zoomPending)
     if (!wasPending) this.lastAppliedZoom = null
+    const session = this.cameraSession || 0
     const version = this.zoomVersion = (this.zoomVersion || 0) + 1
     if (this.zoomTimer != null) clearTimeout(this.zoomTimer)
     // An earlier request can move the lens even if its callback is superseded.
@@ -56,6 +69,7 @@ const cameraPreview = {
       this.setData({ cameraHint: '' })
     }
     const settle = actual => {
+      if (session !== (this.cameraSession || 0)) return
       const validActual = Number.isFinite(actual) ? Math.min(maxZ, Math.max(1, actual)) : null
       if (validActual != null) this.lastAppliedZoom = validActual
       if (version !== this.zoomVersion || !this.zoomPending) return
@@ -119,6 +133,8 @@ const cameraPreview = {
       const rawMax = Number(event.detail?.maxZoom)
       const cameraMaxZoom = Number.isFinite(rawMax) && rawMax > 1 ? Math.min(8, Math.floor(rawMax * 10) / 10) : 1
       this._pinch = null
+      this.cameraSession = (this.cameraSession || 0) + 1
+      this.lastAppliedZoom = null
       this.zoomVersion = (this.zoomVersion || 0) + 1
       this.zoomPending = false
       this.zoomSettledAt = this.frameWatch ? Date.now() : null
@@ -165,7 +181,13 @@ const cameraPreview = {
   },
 
   stopCameraPreview({ keepPinch = false } = {}) {
-    if (!keepPinch) this._pinch = null
+    if (!keepPinch) {
+      this._pinch = null
+      this.cameraSession = (this.cameraSession || 0) + 1
+      this.lastAppliedZoom = this.zoomSettledAt = null
+      this.zoomChanged = false
+      if (this.data.cameraZoom > 1) this.setData({ cameraZoom: 1 })
+    }
     if (this.zoomTimer != null) {
       clearTimeout(this.zoomTimer)
       this.zoomTimer = null
@@ -200,4 +222,4 @@ const cameraPreview = {
   }
 }
 
-module.exports = { cameraPreview, zoomStepsFor }
+module.exports = { cameraPreview, zoomStepsFor, markStickerShadow, stickerData }

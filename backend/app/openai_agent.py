@@ -203,8 +203,14 @@ def _validate_base_url(raw: str) -> str:
     url = (raw or "https://api.openai.com/v1").strip().rstrip("/")
     if any(ch.isspace() or ord(ch) < 32 or ch in "\\?#" for ch in url):
         raise OpenAIConfigError("OPENAI_BASE_URL 包含非法字符。")
-    parsed = urlparse(url)
-    host = (parsed.hostname or "").lower()
+    try:
+        parsed = urlparse(url)
+        host = (parsed.hostname or "").lower()
+        port = parsed.port
+    except ValueError as exc:
+        raise OpenAIConfigError("OPENAI_BASE_URL 主机或端口无效。") from exc
+    if port == 0:
+        raise OpenAIConfigError("OPENAI_BASE_URL 端口无效。")
     if parsed.username or parsed.password or not host:
         raise OpenAIConfigError("OPENAI_BASE_URL 必须为合法的 HTTPS 地址（本地调试允许 127.0.0.1/localhost）。")
     if parsed.scheme == "http" and host in {"127.0.0.1", "localhost", "::1"}:
@@ -250,18 +256,20 @@ def _verify_public_egress(target_url: str) -> None:
 
 def load_config() -> OpenAIAgentConfig:
     api_key = os.getenv("OPENAI_API_KEY", "").strip()
+    relay_token = os.getenv("OPENAI_RELAY_TOKEN", "").strip()
     base_url_raw = os.getenv("OPENAI_BASE_URL", "https://api.openai.com/v1").strip() or "https://api.openai.com/v1"
     try:
         base_url = _validate_base_url(base_url_raw)
     except OpenAIConfigError:
         base_url = "https://api.openai.com/v1"
         api_key = ""
+        relay_token = ""
     return OpenAIAgentConfig(
         enabled=_parse_bool(os.getenv("OPENAI_ENABLED"), True),
         vision_parallel=_parse_bool(os.getenv("OPENAI_VISION_PARALLEL"), True),
         api_key=api_key,
         base_url=base_url,
-        relay_token=os.getenv("OPENAI_RELAY_TOKEN", "").strip(),
+        relay_token=relay_token,
         model_main=os.getenv("OPENAI_MODEL_MAIN", "gpt-4.1-mini").strip() or "gpt-4.1-mini",
         model_vision=os.getenv("OPENAI_MODEL_VISION", "").strip() or (os.getenv("OPENAI_MODEL_MAIN", "gpt-4.1-mini").strip() or "gpt-4.1-mini"),
         model_fast=os.getenv("OPENAI_MODEL_FAST", "gpt-4o-mini").strip() or "gpt-4o-mini",
@@ -421,7 +429,26 @@ def _usage_summary(db_path: str | None, openid: str = "") -> dict[str, Any]:
     }
 
 
-def _estimate_messages_tokens(messages: list[dict[str, Any]]) -> int:
+def _schedule_bg_release(
+    db_path: str | None,
+    reservation_id: int | None,
+    *,
+    billable_timeout: bool,
+    latency_ms: float,
+) -> None:
+    """Release quota off the asyncio event loop when a coroutine is cancelled."""
+    if not db_path or not reservation_id:
+        return
+    threading.Thread(
+        target=release_quota,
+        args=(db_path, reservation_id),
+        kwargs={"billable_timeout": billable_timeout, "latency_ms": latency_ms},
+        daemon=True,
+        name="openai-quota-release",
+    ).start()
+
+
+def _estimate_messages_tokens(messages: list[dict[str, Any]], tools: list[dict[str, Any]] | None = None) -> int:
     total_chars = 0
     image_count = 0
     for msg in messages:
@@ -435,6 +462,17 @@ def _estimate_messages_tokens(messages: list[dict[str, Any]]) -> int:
                         total_chars += len(str(part.get("text") or ""))
                     elif part.get("type") == "image_url":
                         image_count += 1
+        tool_calls = msg.get("tool_calls")
+        if isinstance(tool_calls, list):
+            for tc in tool_calls:
+                if isinstance(tc, dict):
+                    fn = tc.get("function") if isinstance(tc.get("function"), dict) else {}
+                    total_chars += len(str(fn.get("name") or "")) + len(str(fn.get("arguments") or ""))
+    if tools:
+        try:
+            total_chars += len(json.dumps(tools, ensure_ascii=False))
+        except Exception:
+            total_chars += len(tools) * 350
     return max(120, total_chars // 2 + image_count * 765)
 
 
@@ -457,6 +495,7 @@ def reserve_quota(
     model: str,
     max_tokens: int,
     messages: list[dict[str, Any]],
+    tools: list[dict[str, Any]] | None = None,
     config: OpenAIAgentConfig | None = None,
 ) -> int | None:
     """Atomically check & reserve monthly USD budget and per-user daily quota under BEGIN IMMEDIATE."""
@@ -469,7 +508,7 @@ def reserve_quota(
         if _TEST_SYNC_TRANSPORT is not None or _TEST_ASYNC_TRANSPORT is not None:
             return None
         raise RuntimeError("Budget ledger db_path is required; refusing untracked paid OpenAI call")
-    prompt_est = _estimate_messages_tokens(messages)
+    prompt_est = _estimate_messages_tokens(messages, tools=tools)
     reserved_usd = max(0.0001, estimate_cost_usd(model, prompt_est, max(64, int(max_tokens)), 0))
     now = _now_china()
     month_key = now.strftime("%Y-%m")
@@ -1008,7 +1047,21 @@ async def _read_stream_async(resp: httpx.Response, deadline: float) -> bytes:
 
 def _url_origin(url: str) -> tuple[str, str, int | None]:
     parsed = urlparse(url)
-    return (parsed.scheme.lower(), (parsed.hostname or "").lower(), parsed.port)
+    return (parsed.scheme.lower(), (parsed.hostname or "").lower(), parsed.port or {"http": 80, "https": 443}.get(parsed.scheme))
+
+
+def _key_allowed_for_url(api_key: str, target: str, cfg: OpenAIAgentConfig) -> bool:
+    # load_config clears an invalid base's key. Compare the unmasked environment
+    # value too, so an explicit override cannot reintroduce that credential.
+    official = os.getenv("OPENAI_API_KEY", "").strip()
+    if not official or api_key.strip() != official:
+        return True
+    if not cfg.configured or cfg.api_key != official:
+        return False
+    try:
+        return _url_origin(_validate_base_url(target)) == _url_origin(cfg.base_url)
+    except (OpenAIConfigError, ValueError):
+        return False
 
 
 def _apply_cfg_overrides(
@@ -1020,9 +1073,12 @@ def _apply_cfg_overrides(
     if not base_url_override and not api_key_override:
         return cfg
     base_url = _validate_base_url(base_url_override) if base_url_override else cfg.base_url
-    api_key = api_key_override.strip() if api_key_override and api_key_override.strip() else cfg.api_key
+    same_origin = _url_origin(base_url) == _url_origin(cfg.base_url)
+    api_key = (api_key_override or "").strip() or (cfg.api_key if same_origin else "")
+    if not _key_allowed_for_url(api_key, base_url, cfg) or (not same_origin and api_key == cfg.api_key):
+        api_key = ""
     # Never leak Relay A's X-Relay-Token to a different custom host B.
-    relay_token = cfg.relay_token if _url_origin(base_url) == _url_origin(cfg.base_url) else ""
+    relay_token = cfg.relay_token if same_origin else ""
     return OpenAIAgentConfig(
         enabled=cfg.enabled,
         vision_parallel=cfg.vision_parallel,
@@ -1038,10 +1094,12 @@ def _apply_cfg_overrides(
     )
 
 
-def _usage_or_estimate(data: dict[str, Any], messages: list[dict[str, Any]], raw_bytes: bytes) -> tuple[int, int, int]:
+def _usage_or_estimate(
+    data: dict[str, Any], messages: list[dict[str, Any]], raw_bytes: bytes, tools: list[dict[str, Any]] | None = None,
+) -> tuple[int, int, int]:
     prompt_t, comp_t, cached_t = _extract_usage(data)
     if prompt_t <= 0:
-        prompt_t = _estimate_messages_tokens(messages)
+        prompt_t = _estimate_messages_tokens(messages, tools=tools)
     if comp_t <= 0:
         output_bytes = 0
         choices = data.get("choices")
@@ -1099,7 +1157,7 @@ def call_chat_sync(
         else _get_sync_client(proxy_url)
     )
     reservation_id = reserve_quota(
-        db_path, openid, task=task, model=chosen_model, max_tokens=max_tokens, messages=messages, config=cfg,
+        db_path, openid, task=task, model=chosen_model, max_tokens=max_tokens, messages=messages, tools=tools, config=cfg,
     )
     headers = _build_headers(cfg)
     payload = _build_chat_payload(
@@ -1128,6 +1186,11 @@ def call_chat_sync(
             if remaining <= 0.15:
                 last_error = httpx.TimeoutException("OpenAI call deadline exceeded")
                 break
+            if reservation_id is None:
+                reservation_id = reserve_quota(
+                    db_path, openid, task=task, model=chosen_model, max_tokens=max_tokens,
+                    messages=messages, tools=tools, config=cfg,
+                )
             sent_request = False
             try:
                 sent_request = True
@@ -1138,7 +1201,15 @@ def call_chat_sync(
                             payload["response_format"] = {"type": "json_object"}
                             continue
                         resp.raise_for_status()
+                    is_server_error = resp.status_code >= 500
+                    if is_server_error:
+                        billable_failure = True
                     if resp.status_code in (429, 500, 502, 503, 504) and attempt == 0 and (call_deadline - time.monotonic()) > 1.0:
+                        if is_server_error:
+                            # Upstream 5xx may have executed; settle first attempt as billable timeout before backoff.
+                            release_quota(db_path, reservation_id, billable_timeout=True, latency_ms=(time.perf_counter() - t0) * 1000.0)
+                            reservation_id = None
+                            billable_failure = False
                         time.sleep(0.35)
                         continue
                     resp.raise_for_status()
@@ -1146,7 +1217,7 @@ def call_chat_sync(
                     raw = _read_stream_sync(resp, call_deadline)
                 data = _parse_limited_json(raw)
                 latency_ms = (time.perf_counter() - t0) * 1000.0
-                prompt_t, comp_t, cached_t = _usage_or_estimate(data, messages, raw)
+                prompt_t, comp_t, cached_t = _usage_or_estimate(data, messages, raw, tools=tools)
                 cost = settle_quota(
                     db_path,
                     reservation_id,
@@ -1172,7 +1243,7 @@ def call_chat_sync(
                 last_error = exc
                 if got_200:
                     break
-                if isinstance(exc, (httpx.ReadTimeout, httpx.WriteTimeout, httpx.ReadError, httpx.RemoteProtocolError)):
+                if isinstance(exc, (httpx.ReadTimeout, httpx.WriteTimeout, httpx.ReadError, httpx.WriteError, httpx.RemoteProtocolError)):
                     # Request may already have been billed upstream; do not retry blindly.
                     billable_failure = True
                     break
@@ -1187,7 +1258,7 @@ def call_chat_sync(
         _OPENAI_SYNC_SEM.release()
         if use_test_client:
             client.close()
-        if not settled:
+        if not settled and reservation_id is not None:
             release_quota(
                 db_path, reservation_id, billable_timeout=billable_failure or got_200, latency_ms=(time.perf_counter() - t0) * 1000.0,
             )
@@ -1243,6 +1314,7 @@ async def call_chat_async(
             model=chosen_model,
             max_tokens=max_tokens,
             messages=messages,
+            tools=tools,
             config=cfg,
         )
         with reserve_lock:
@@ -1309,16 +1381,42 @@ async def call_chat_async(
             if remaining <= 0.15:
                 last_error = httpx.TimeoutException("OpenAI async deadline exceeded")
                 break
+            if reservation_id is None:
+                with reserve_lock:
+                    reserved_holder[0] = None
+                reservation_id = await asyncio.to_thread(_reserve_guarded)
+                if reservation_id is None:
+                    raise asyncio.CancelledError()
+            sent_upstream = False
             try:
                 sent_upstream = True
                 async with client.stream("POST", url, headers=headers, json=payload, timeout=remaining) as resp:
                     if resp.status_code == 400 and json_schema is not None and attempt == 0:
+                        sent_upstream = False
                         err_bytes = await _read_stream_async(resp, call_deadline)
                         if b"response_format" in err_bytes.lower():
                             payload["response_format"] = {"type": "json_object"}
                             continue
                         resp.raise_for_status()
+                    is_server_error = resp.status_code >= 500
+                    if is_server_error:
+                        billable_failure = True
+                    elif resp.status_code >= 400:
+                        # Explicit 4xx rejection (e.g. 400/429) was not executed upstream;
+                        # cancellation while draining/closing the response must not charge timeout.
+                        sent_upstream = False
                     if resp.status_code in (429, 500, 502, 503, 504) and attempt == 0 and (call_deadline - time.monotonic()) > 1.0:
+                        if is_server_error:
+                            cur_res = reservation_id
+                            await asyncio.to_thread(
+                                release_quota, db_path, cur_res,
+                                billable_timeout=True, latency_ms=(time.perf_counter() - t0) * 1000.0,
+                            )
+                            reservation_id = None
+                            with reserve_lock:
+                                reserved_holder[0] = None
+                            billable_failure = False
+                            sent_upstream = False
                         await asyncio.sleep(0.35)
                         continue
                     resp.raise_for_status()
@@ -1326,7 +1424,7 @@ async def call_chat_async(
                     raw = await _read_stream_async(resp, call_deadline)
                 data = _parse_limited_json(raw)
                 latency_ms = (time.perf_counter() - t0) * 1000.0
-                prompt_t, comp_t, cached_t = _usage_or_estimate(data, messages, raw)
+                prompt_t, comp_t, cached_t = _usage_or_estimate(data, messages, raw, tools=tools)
                 cost = await asyncio.to_thread(
                     settle_quota,
                     db_path,
@@ -1353,11 +1451,12 @@ async def call_chat_async(
                 last_error = exc
                 if got_200:
                     break
-                if isinstance(exc, (httpx.ReadTimeout, httpx.WriteTimeout, httpx.ReadError, httpx.RemoteProtocolError)):
+                if isinstance(exc, (httpx.ReadTimeout, httpx.WriteTimeout, httpx.ReadError, httpx.WriteError, httpx.RemoteProtocolError)):
                     billable_failure = True
                     break
                 if isinstance(exc, (httpx.ConnectError, httpx.ConnectTimeout)):
                     if attempt == 0 and (call_deadline - time.monotonic()) > 1.0:
+                        sent_upstream = False
                         continue
                     break
                 if isinstance(exc, httpx.TimeoutException) and sent_upstream and not isinstance(exc, httpx.PoolTimeout):
@@ -1365,6 +1464,12 @@ async def call_chat_async(
                 break
     except asyncio.CancelledError:
         was_cancelled = True
+        with reserve_lock:
+            reserve_cancelled = True
+            orphan_id = reserved_holder[0]
+            reserved_holder[0] = None
+        if reservation_id is None and orphan_id is not None:
+            reservation_id = orphan_id
         billable_failure = billable_failure or sent_upstream
         raise
     finally:
@@ -1372,11 +1477,27 @@ async def call_chat_async(
             sem.release()
         if use_test_client:
             await client.aclose()
-        if not settled:
+        if not settled and reservation_id is not None:
             elapsed_ms = (time.perf_counter() - t0) * 1000.0
             if was_cancelled:
-                # Cancellation cannot await to_thread safely; ensure cleanup finishes deterministically.
-                release_quota(db_path, reservation_id, billable_timeout=billable_failure or got_200, latency_ms=elapsed_ms)
+                # Try shielding a quick off-loop release first; fall back to daemon thread if shielded wait is interrupted.
+                try:
+                    await asyncio.shield(
+                        asyncio.wait_for(
+                            asyncio.to_thread(
+                                release_quota,
+                                db_path,
+                                reservation_id,
+                                billable_timeout=billable_failure or got_200,
+                                latency_ms=elapsed_ms,
+                            ),
+                            timeout=1.5,
+                        )
+                    )
+                except BaseException:
+                    _schedule_bg_release(
+                        db_path, reservation_id, billable_timeout=billable_failure or got_200, latency_ms=elapsed_ms,
+                    )
             else:
                 await asyncio.to_thread(
                     release_quota, db_path, reservation_id, billable_timeout=billable_failure or got_200, latency_ms=elapsed_ms,
@@ -2124,25 +2245,35 @@ _MEAL_PLAN_SCHEMA: dict[str, Any] = {
 }
 
 
-_AVOID_PREFIX_RE = re.compile(r"(?:不吃|忌口|不要|过敏|不能吃|少放|免放|不放)")
-_AVOID_SUFFIX_RE = re.compile(r"(?:(?:严重|重度|极度|轻微|高度|容易|会)?过敏|不能吃|忌口)$")
+_AVOID_PREFIX_RE = re.compile(r"(?:不能吃|不吃|忌口?|不要(?:放|加|吃)?|过敏原?|少放|免放|不放|不加)")
+_AVOID_SUFFIX_RE = re.compile(r"(?:(?:都|均|全|也|全部|全都)*(?:严重|重度|极度|轻微|高度|容易|会|很|非常|特别)*过敏(?!原)|不能吃|忌口)(?=$|请|麻烦|帮我|一定|要避开|别放)")
+_AVOID_SUBJECT_RE = re.compile(r"^(?:我们?(?:家|的)?|家里)?(?:家人|宝宝|孩子|小孩|儿子|女儿|老公|老婆)?(?:对)?")
+_AVOID_PUNCTUATION = " \t\n,，。!！?？:：；;“”‘’「」"
 _POSITIVE_CLAUSE_RE = re.compile(r"(?:想吃|爱吃|喜欢|多放|要吃|偏爱|可以|但是|不过|但|尽量|最好|希望)")
+_CONTRAST_SPLIT_RE = re.compile(r"[，,]+|(?=(?:但是|不过(?!敏)|只是|但))")
 
 
-def expand_avoid_terms(avoid_keywords: list[str], taste_avoid_text: str = "") -> list[str]:
+def expand_avoid_terms(avoid_keywords: list[str], taste_avoid_text: str = "", *messages: str) -> list[str]:
     terms: list[str] = []
     raw_items = [str(k) for k in avoid_keywords[:40]]
-    bounded_text = str(taste_avoid_text or "")[:300]
-    if bounded_text:
-        for sentence in re.split(r"[。；;!！\n]+", bounded_text):
+    # Each source owns its list state and its own input window. A long earlier
+    # preference must never hide an allergy in a later turn.
+    for source in (taste_avoid_text, *messages):
+        text = str(source or "")
+        for sentence in re.split(r"[。；;!！?？\n]+", text):
             in_avoid_list = False
             pending_nouns: list[str] = []
-            for clause in re.split(r"[，,]+", sentence):
-                seg = clause.strip()
+            for clause in _CONTRAST_SPLIT_RE.split(sentence):
+                seg = re.sub(r"^(?:但是|不过|只是|但)", "", clause.strip(_AVOID_PUNCTUATION)).strip(_AVOID_PUNCTUATION)
                 if not seg:
                     continue
-                if _AVOID_SUFFIX_RE.search(seg) and not seg.endswith("不过敏"):
-                    head = _AVOID_SUFFIX_RE.sub("", seg).strip()
+                if re.search(r"不过敏|(?:无|没有|不)忌口|(?:无|没有)过敏原", seg):
+                    pending_nouns.clear()
+                    in_avoid_list = False
+                    continue
+                suffix = _AVOID_SUFFIX_RE.search(seg)
+                if suffix and suffix.start():
+                    head = seg[:suffix.start()].strip(_AVOID_PUNCTUATION)
                     if pending_nouns:
                         raw_items.extend(pending_nouns)
                         pending_nouns.clear()
@@ -2153,7 +2284,7 @@ def expand_avoid_terms(avoid_keywords: list[str], taste_avoid_text: str = "") ->
                 prefix_match = _AVOID_PREFIX_RE.search(seg)
                 if prefix_match is not None:
                     pending_nouns.clear()
-                    tail = seg[prefix_match.end():].strip()
+                    tail = seg[prefix_match.end():].strip(_AVOID_PUNCTUATION)
                     if tail:
                         raw_items.extend(re.split(r"[、\s和与及/]+", tail))
                     in_avoid_list = True
@@ -2168,15 +2299,14 @@ def expand_avoid_terms(avoid_keywords: list[str], taste_avoid_text: str = "") ->
                     pending_nouns.extend(re.split(r"[、\s和与及/]+", seg))
                 else:
                     pending_nouns.clear()
-        if "不辣" in bounded_text or "免辣" in bounded_text or "不能吃辣" in bounded_text:
+        if "不辣" in text or "免辣" in text or "不能吃辣" in text:
             raw_items.append("辣")
     expanded_raw: list[str] = []
     for raw in raw_items:
-        clean = re.sub(
-            r"^(?:(?:我|家人|宝宝|孩子|老公|老婆|家里人)?(?:对)|不吃|不要|忌|免|少放|不放)|(?:(?:严重|重度|极度|轻微|高度|容易|会)?过敏|忌口)$",
-            "",
-            str(raw or "").strip(),
-        ).strip()
+        clean = _AVOID_SUBJECT_RE.sub("", str(raw or "").strip(_AVOID_PUNCTUATION))
+        clean = re.sub(r"^(?:请)?(?:" + _AVOID_PREFIX_RE.pattern + r"|免)", "", clean)
+        clean = _AVOID_SUFFIX_RE.split(clean, maxsplit=1)[0].strip(_AVOID_PUNCTUATION)
+        clean = re.sub(r"(?:全都|全部|都|均|全|也)+$", "", clean).strip(_AVOID_PUNCTUATION)
         if not clean or clean in {"无", "无忌口", "都可以"}:
             continue
         if clean in _COMPOUND_AVOID_SPLITS:
@@ -2201,6 +2331,7 @@ def _dish_violates_avoids(dish: dict[str, Any], avoid_terms: list[str], *, all_v
         str(dish.get("title") or ""),
         str(dish.get("remark") or ""),
         str(dish.get("notes") or ""),
+        *(str(name) for name in dish.get("matched_fridge_items") or []),
         *(str(i.get("name") or "") for i in dish.get("ingredients") or [] if isinstance(i, dict)),
         *(str(s.get("text") or "") for s in dish.get("steps") or [] if isinstance(s, dict)),
     ])
@@ -2300,7 +2431,7 @@ async def generate_smart_plan_async(
     cfg = load_config()
     today_iso = _now_china().date().isoformat()
     today_date = date.fromisoformat(today_iso)
-    avoids = expand_avoid_terms(avoid_keywords or [], taste_avoid_text)
+    avoids = expand_avoid_terms(avoid_keywords or [], taste_avoid_text, user_prompt)
     kept = [t.strip() for t in (kept_titles or []) if t and t.strip()][:12]
     recent = [t.strip() for t in (recent_titles or []) if t and t.strip()][:20]
     need_count = _desired_dish_count(servings, len(kept))
@@ -2362,7 +2493,7 @@ async def generate_smart_plan_async(
         "当前冰箱库存：\n" + ("\n".join(fridge_lines) if fridge_lines else "（冰箱暂无记录）"),
     ]
     if user_prompt.strip():
-        context_lines.append(f"用户额外要求：{user_prompt.strip()[:400]}")
+        context_lines.append(f"用户额外要求：{user_prompt.strip()[:600]}")
 
     data, meta = await call_chat_async(
         messages=[
@@ -2382,12 +2513,13 @@ async def generate_smart_plan_async(
     kept_set = set(kept)
     dishes: list[dict[str, Any]] = []
     seen_titles: set[str] = set()
+    filtered = False
     for raw_dish in (parsed.get("dishes") or [])[:6]:
         dish = _normalize_structured_dish(raw_dish)
         if dish["title"] in kept_set or dish["title"] in seen_titles:
             continue
         if _dish_violates_avoids(dish, avoids, all_veg=all_veg):
-            _LOG.warning("Filtered AI dish violating user avoid/veg terms: %s", dish["title"])
+            filtered = True
             continue
         seen_titles.add(dish["title"])
         dishes.append(dish)
@@ -2395,7 +2527,7 @@ async def generate_smart_plan_async(
         raise RuntimeError("AI meal plan returned no compliant dishes")
     return {
         "engine": "openai_agent",
-        "headline": str(parsed.get("headline") or "为你挑好了今晚的搭配"),
+        "headline": "、".join(d["title"] for d in dishes) if filtered else str(parsed.get("headline") or "为你挑好了今晚的搭配"),
         "dishes": dishes,
         "meta": meta,
     }

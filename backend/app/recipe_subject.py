@@ -127,6 +127,18 @@ def _open_vocab_summary(clip_vec: np.ndarray, supervised_set: set[str]):
     }
 
 
+# Broad supervised super-classes whose fine-grained open-vocab subtypes
+# (e.g. 蛋糕 -> 提拉米苏/芝士蛋糕, 面包 -> 三明治/汉堡/热狗/松饼/华夫饼, 沙拉 -> 蔬菜沙拉,
+# 炸鸡/肉排 -> 牛排/煎三文鱼, 面/粉 -> 日式拉面/泰式炒河粉/越南河粉) must escalate to MobileCLIP2
+# whenever a plausible open-vocab dish competes closely with the supervised class.
+_BROAD_SUPERVISED_CLASSES = frozenset({
+    "蛋糕", "面包", "饼干", "甜点", "点心", "布丁", "蛋挞", "派",
+    "炒面", "汤面", "拌面", "拉面", "米粉", "炒粉", "炒河粉", "河粉", "意面",
+    "沙拉", "蔬菜", "凉拌菜", "煎饺", "春卷", "饺子", "包子", "烧卖", "汤圆",
+    "烤肉", "烤鱼", "煎鱼", "牛腩", "炖汤", "浓汤", "海鲜", "刺身", "寿司", "披萨",
+})
+
+
 def evaluate_fast(fast_pred) -> dict | None:
     """Fast-path single-model decision from RepViT-M0.9 (~11 ms).
 
@@ -178,6 +190,12 @@ def evaluate_fast(fast_pred) -> dict | None:
     u_raw_floor = 0.200 if ov["debiased"] else 0.0
     if ov["u_sim"] >= 0.235 and ov["u_raw_sim"] >= u_raw_floor and ov["u_sim"] >= max(s_text_sim, ov["best_k_sim"]) + 0.010:
         # Potential unfamiliar dish — escalate to true MobileCLIP2 zero-shot!
+        return None
+    # Hierarchy conflict guard: broad supervised super-classes (like 蛋糕 / 面包 / 沙拉 / 炒面)
+    # must escalate to MobileCLIP2 whenever a specific open-vocab subtype is competitive.
+    if (s_name in _BROAD_SUPERVISED_CLASSES and ov["u_name"]
+            and ov["u_sim"] >= 0.220 and ov["u_raw_sim"] >= u_raw_floor
+            and ov["u_sim"] >= s_text_sim - 0.055):
         return None
 
     # Confident in-distribution supervised dish -> fast return (~15-28ms total)!

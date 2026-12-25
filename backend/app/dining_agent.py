@@ -155,6 +155,9 @@ _AGENT_TOOLS: list[dict[str, Any]] = [
                                 "unit": {"type": "string"},
                                 "days_ago": {"type": "integer"},
                                 "remark": {"type": "string"},
+                                "kind": {"type": "string", "enum": ["生活用品", "食材"]},
+                                "category": {"type": "string"},
+                                "status": {"type": "string", "description": "不确定时标记 review，用户明确复核后才可传 verified"},
                             },
                             "required": ["name"],
                         },
@@ -430,6 +433,38 @@ def _compute_shopping_gap(ingredient_names: list[str], fridge: list[dict[str, An
     }
 
 
+def _fridge_flags(raw: dict[str, Any]) -> dict[str, str]:
+    return {
+        key: raw[key].strip()[:24]
+        for key in ("kind", "category", "status")
+        if isinstance(raw.get(key), str) and (key == "status" or raw[key].strip())
+    }
+
+
+_SAFE_AVOID_MENTION_RE = re.compile(
+    r"(?:已避开|避开|不含|不包含|没有|无|不放|不加|去除了?|免放|不吃|忌口|过敏)"
+)
+
+
+def _text_leaks_avoid(text: str, avoid_terms: list[str]) -> bool:
+    if not text or not avoid_terms:
+        return False
+    for clause in re.split(r"[，,。；;!！?？\n]+", text):
+        seg = clause.strip()
+        if not seg:
+            continue
+        for term in avoid_terms:
+            idx = seg.find(term)
+            if idx < 0:
+                continue
+            prefix_ctx = seg[max(0, idx - 6):idx]
+            suffix_ctx = seg[idx + len(term):idx + len(term) + 6]
+            if _SAFE_AVOID_MENTION_RE.search(prefix_ctx) or re.match(r"^(?:过敏|忌口)", suffix_ctx):
+                continue
+            return True
+    return False
+
+
 def _build_action_card(
     tool_name: str,
     args: dict[str, Any],
@@ -441,14 +476,13 @@ def _build_action_card(
     action_id = "act_" + secrets.token_hex(6)
     today_date = date.fromisoformat(context["today"])
 
-    if tool_name == "propose_menu_dishes":
-        mode = "replace_planned" if args.get("mode") == "replace_planned" else "add"
-        target_day = str(args.get("date") or context["target_date"]).strip() or context["target_date"]
-        headline = str(args.get("headline") or "推荐菜单方案").strip()[:60]
+    if tool_name in ("propose_menu_dishes", "propose_save_recipe"):
+        saving = tool_name == "propose_save_recipe"
+        field = "recipes" if saving else "dishes"
         clean_dishes: list[dict[str, Any]] = []
         filtered_titles: list[str] = []
-        for raw_dish in (args.get("dishes") or [])[:8]:
-            if not isinstance(raw_dish, dict):
+        for raw_dish in (args.get(field) or [])[:5 if saving else 8]:
+            if not isinstance(raw_dish, dict) or (saving and not str(raw_dish.get("title") or "").strip()):
                 continue
             dish = openai_agent._normalize_structured_dish(raw_dish)
             if openai_agent._dish_violates_avoids(dish, avoid_terms, all_veg=all_veg):
@@ -456,18 +490,38 @@ def _build_action_card(
                 continue
             clean_dishes.append(dish)
         if not clean_dishes:
+            if saving and not filtered_titles:
+                return None, {"ok": False, "error": "缺少可保存的菜谱内容。"}
             return None, {
                 "ok": False,
                 "error": "全部提议菜品触碰了用户忌口，请更换完全不含忌口食材的菜品。",
                 "filtered": filtered_titles,
             }
+        summary = "、".join(d["title"] for d in clean_dishes) if filtered_titles else ""
+        if saving:
+            raw_summary = str(args.get("summary") or "收藏到拿手菜单").strip()[:80]
+            if _text_leaks_avoid(raw_summary, avoid_terms):
+                raw_summary = "、".join(d["title"] for d in clean_dishes)
+            card = {
+                "id": action_id,
+                "type": "save_recipes",
+                "title": f"收藏拿手菜（{len(clean_dishes)} 道）",
+                "summary": summary or raw_summary,
+                "payload": {"recipes": clean_dishes},
+            }
+            return card, {"ok": True, "card_id": action_id, "recipe_count": len(clean_dishes), "filtered_for_avoids": filtered_titles}
+        mode = "replace_planned" if args.get("mode") == "replace_planned" else "add"
+        target_day = str(args.get("date") or context["target_date"]).strip() or context["target_date"]
         action_type = "replace_planned_dishes" if mode == "replace_planned" else "add_dishes"
         title_prefix = "更新推荐菜单" if mode == "replace_planned" else "加入菜单"
+        raw_headline = str(args.get("headline") or "推荐菜单方案").strip()[:60]
+        if _text_leaks_avoid(raw_headline, avoid_terms):
+            raw_headline = "、".join(d["title"] for d in clean_dishes)
         card = {
             "id": action_id,
             "type": action_type,
             "title": f"{title_prefix}（{len(clean_dishes)} 道菜）",
-            "summary": headline,
+            "summary": summary or raw_headline,
             "payload": {
                 "date": target_day,
                 "mode": mode,
@@ -495,6 +549,7 @@ def _build_action_card(
                 "amount": clean_amount,
                 "unit": str(raw.get("unit") or "").strip()[:10],
                 "storedDate": (today_date - timedelta(days=days_ago)).isoformat(),
+                **_fridge_flags(raw),
             }
             remark = str(raw.get("remark") or "").strip()[:100]
             if remark:
@@ -520,24 +575,6 @@ def _build_action_card(
             "payload": {"added": added, "removed_names": removed_names},
         }
         return card, {"ok": True, "card_id": action_id, "added": len(added), "removed": len(removed_names)}
-
-    if tool_name == "propose_save_recipe":
-        summary = str(args.get("summary") or "收藏到拿手菜单").strip()[:80]
-        recipes = [
-            openai_agent._normalize_structured_dish(raw)
-            for raw in (args.get("recipes") or [])[:5]
-            if isinstance(raw, dict) and str(raw.get("title") or "").strip()
-        ]
-        if not recipes:
-            return None, {"ok": False, "error": "缺少可保存的菜谱内容。"}
-        card = {
-            "id": action_id,
-            "type": "save_recipes",
-            "title": f"收藏拿手菜（{len(recipes)} 道）",
-            "summary": summary,
-            "payload": {"recipes": recipes},
-        }
-        return card, {"ok": True, "card_id": action_id, "recipe_count": len(recipes)}
 
     return None, {"ok": False, "error": f"Unknown tool: {tool_name}"}
 
@@ -585,7 +622,19 @@ async def run_agent_chat_async(
         if opts["meat_ratio"] < 0
         else ("全素（严禁任何肉禽海鲜蛋奶荤腥）" if all_veg else f"{opts['meat_ratio']}%")
     )
-    avoid_terms = openai_agent.expand_avoid_terms(opts["avoid_keywords"], opts["taste_avoid_text"][:300])
+    visible_history = []
+    for turn in (history or [])[-8:]:
+        if not isinstance(turn, dict):
+            continue
+        role = turn.get("role")
+        content = str(turn.get("content") or "").strip()[:1000]
+        if role in ("user", "assistant") and content:
+            visible_history.append({"role": role, "content": content})
+    clean_msg = (message or "").strip()[:1500]
+    avoid_terms = openai_agent.expand_avoid_terms(
+        opts["avoid_keywords"], opts["taste_avoid_text"], clean_msg,
+        *(turn["content"] for turn in visible_history if turn["role"] == "user"),
+    )
     cfg = openai_agent.load_config()
 
     if not cfg.configured:
@@ -614,16 +663,7 @@ async def run_agent_chat_async(
 
     if image_bytes:
         sys_prompt += "\n仅首轮可见照片。若需要调用工具，请在首轮回复或工具参数中保留后续所需的可见信息。"
-    messages: list[dict[str, Any]] = [{"role": "system", "content": sys_prompt}]
-    for turn in (history or [])[-8:]:
-        if not isinstance(turn, dict):
-            continue
-        role = turn.get("role")
-        content = str(turn.get("content") or "").strip()[:1000]
-        if role in ("user", "assistant") and content:
-            messages.append({"role": role, "content": content})
-
-    clean_msg = (message or "").strip()[:1500]
+    messages: list[dict[str, Any]] = [{"role": "system", "content": sys_prompt}, *visible_history]
     if image_bytes:
         clean_msg = clean_msg or "请帮我看看这张照片，识别食材或菜品并给出建议。"
         data_url, _ = await asyncio.to_thread(openai_agent.prepare_vision_data_url, image_bytes, max_side=768, quality=82)
@@ -641,6 +681,7 @@ async def run_agent_chat_async(
     tools_used: list[str] = []
     total_meta: dict[str, Any] = {"model": cfg.model_vision if image_bytes else cfg.model_main, "latency_ms": 0.0, "estimated_usd": 0.0}
     reply_text = ""
+    filtered = False
 
     try:
         for round_idx in range(_MAX_TOOL_ROUNDS):
@@ -702,6 +743,8 @@ async def run_agent_chat_async(
                     tool_out = _compute_shopping_gap(list(args.get("ingredient_names") or []), context["fridge"])
                 else:
                     card, tool_out = _build_action_card(tool_name, args, context, avoid_terms, all_veg=all_veg)
+                    if tool_out.get("filtered_for_avoids") or tool_out.get("filtered"):
+                        filtered = True
                     if card is not None:
                         actions.append(card)
 
@@ -731,6 +774,20 @@ async def run_agent_chat_async(
             "meta": total_meta,
         }
 
+    reply_leaked = _text_leaks_avoid(reply_text, avoid_terms)
+    if filtered or reply_leaked:
+        titles = []
+        for card in actions:
+            payload = card["payload"]
+            dishes = payload.get("dishes") or payload.get("recipes") or []
+            if dishes:
+                if filtered or _text_leaks_avoid(str(card.get("summary") or ""), avoid_terms):
+                    card["summary"] = "、".join(d["title"] for d in dishes)
+                titles.extend(d["title"] for d in dishes)
+        reply_text = (
+            f"已按忌口筛选，保留了{'、'.join(dict.fromkeys(titles))}。请核对卡片后再确认。"
+            if titles else "检测到回复内容触碰了你的过敏或忌口要求，已拦截；请告诉我你想吃的安全食材，我为你重新安排。"
+        )
     if not reply_text:
         reply_text = "方案已整理好，点击下方卡片确认即可写入菜单或冰箱。" if actions else "告诉我今晚几个人吃、想清哪些冰箱食材，我来帮你安排。"
     return {
@@ -904,6 +961,10 @@ def apply_agent_action(
         if raw_date is not None and not isinstance(raw_date, str):
             raise ValueError("日期参数格式无效。")
         target_day = (raw_date or today).strip() or today
+        try:
+            collab_rooms._check_day(target_day)
+        except Exception as exc:
+            raise ValueError("日期格式无效，应为 YYYY-MM-DD。") from exc
         raw_dish_list = _require_list_field(payload, "dishes", label="菜品列表")
         raw_dishes: list[dict[str, Any]] = []
         for entry in raw_dish_list[:10]:
@@ -998,20 +1059,22 @@ def apply_agent_action(
                 clean_amt = int(raw_amt) if float(raw_amt).is_integer() else float(raw_amt)
             else:
                 raise ValueError(f"食材「{raw['name'].strip()[:20]}」的数量格式无效。")
+            raw_date = raw.get("storedDate")
+            if raw_date is not None and not isinstance(raw_date, str):
+                raise ValueError("日期参数格式无效。")
+            try:
+                stored_date = collab_rooms._check_day((raw_date or "").strip() or today)
+            except collab_rooms.RoomError as exc:
+                raise ValueError("日期格式无效，应为 YYYY-MM-DD。") from exc
             item: dict[str, Any] = {
                 "name": raw["name"].strip()[:36],
                 "amount": clean_amt,
                 "unit": str(raw.get("unit") or "").strip()[:10],
-                "storedDate": str(raw.get("storedDate") or today).strip()[:10] or today,
+                "storedDate": stored_date,
+                **_fridge_flags(raw),
             }
             if raw.get("remark"):
                 item["remark"] = str(raw["remark"]).strip()[:200]
-            if raw.get("kind") == "生活用品":
-                item["kind"] = "生活用品"
-            if raw.get("category") == "生活用品":
-                item["category"] = "生活用品"
-            if raw.get("status") == "review":
-                item["status"] = "review"
             added.append(item)
         removed: list[str] = []
         for raw_name in raw_removed[:25]:

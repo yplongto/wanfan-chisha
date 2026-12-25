@@ -16,6 +16,7 @@ from unicodedata import normalize
 
 import httpx
 
+from app import openai_agent
 from app.collector import _AMOUNT, _FUZZY_AMOUNT, _LEAFY_GREENS, _SERVINGS, _open_recipe, _parse_ingredient, _quantity, _recipe_steps
 from app.engine import _STOCK_GRAMS_PER_PIECE, generate_plan, get_all_recipes, merge_grocery, scale_recipe
 from app.pricing import RETAIL_PACK_SPECS, SHOPPING_PLATFORMS, AffiliatePriceAdapter, _DISH_SUBSTITUTES, ingredient_key
@@ -520,13 +521,19 @@ class LLMOrchestrator:
                 "api_key": pool_key,
             }
 
-        fallback_key = os.getenv("LLM_API_KEY", "").strip()
-        if fallback_key and not self.pool_configs[self.provider_id]["api_key"]:
-            self.pool_configs[self.provider_id]["api_key"] = fallback_key
         if os.getenv("LLM_BASE_URL"):
             self.pool_configs[self.provider_id]["base_url"] = self.base_url
             if self.base_url.rstrip("/") != preset.base_url.rstrip("/"):
                 self.pool_configs[self.provider_id]["custom_base_url"] = "1"
+        oa_cfg = openai_agent.load_config()
+        for pid, pool in self.pool_configs.items():
+            if not openai_agent._key_allowed_for_url(pool["api_key"], pool["base_url"], oa_cfg):
+                pool["api_key"] = ""
+        fallback_key = os.getenv("LLM_API_KEY", "").strip()
+        if fallback_key and not self.pool_configs[self.provider_id]["api_key"] and openai_agent._key_allowed_for_url(
+            fallback_key, self.base_url, oa_cfg,
+        ):
+            self.pool_configs[self.provider_id]["api_key"] = fallback_key
         if os.getenv("LLM_FAST_MODEL"):
             self.pool_configs[self.provider_id]["fast_model"] = self.fast_model
         if os.getenv("LLM_VISION_MODEL"):
@@ -609,6 +616,8 @@ class LLMOrchestrator:
             cfg["fast_model"] = fast_model.strip()
         if vision_model:
             cfg["vision_model"] = vision_model.strip()
+        if not openai_agent._key_allowed_for_url(cfg["api_key"], cfg["base_url"], openai_agent.load_config()):
+            cfg["api_key"] = ""
         self.pool_configs[provider_id] = cfg
         if provider_id == self.provider_id:
             self.api_key = cfg["api_key"]
@@ -620,12 +629,11 @@ class LLMOrchestrator:
         cfg = self.pool_configs.get(pid)
         if not cfg:
             return False
-        if pid == "openai":
-            from app import openai_agent
-            if not openai_agent.load_config().enabled:
-                return False
+        oa_cfg = openai_agent.load_config()
+        if pid == "openai" and not oa_cfg.enabled:
+            return False
         if cfg.get("api_key"):
-            return True
+            return openai_agent._key_allowed_for_url(cfg["api_key"], cfg["base_url"], oa_cfg)
         if pid == "ollama" and self.http_transport is not None and self.provider_id == "ollama":
             return True
         return False
@@ -905,15 +913,15 @@ class LLMOrchestrator:
         cfg = self.pool_configs[pid]
         model_name = cfg["vision_model"] if task_tier == "vision_multimodal" else cfg["fast_model"]
         custom_base_url = bool(cfg.get("custom_base_url"))
+        oa_cfg = openai_agent.load_config()
+        if (pid == "openai" and (not oa_cfg.enabled or not cfg.get("api_key"))) or not openai_agent._key_allowed_for_url(
+            cfg["api_key"], cfg["base_url"], oa_cfg,
+        ):
+            raise openai_agent.OpenAIConfigError("OpenAI 未配置、已关闭或凭据来源不匹配。")
         if pid == "openai" and self.http_transport is None:
             # Converge ALL live OpenAI requests (including custom_base_url overrides) onto the single audited
             # openai_agent gateway so OPENAI_ENABLED, atomic $35 monthly budget, daily limits, pooling,
             # SSRF checks, and COS sync cannot be bypassed.
-            from app import openai_agent
-
-            oa_cfg = openai_agent.load_config()
-            if not oa_cfg.enabled:
-                raise openai_agent.OpenAIConfigError("OpenAI 已关闭。")
             messages = [
                 {"role": "system", "content": system_prompt},
                 {"role": "user", "content": user_prompt},
@@ -929,7 +937,7 @@ class LLMOrchestrator:
                 openid=openid,
                 deadline=hop_deadline,
                 base_url_override=cfg["base_url"] if custom_base_url else None,
-                api_key_override=cfg["api_key"] if custom_base_url and cfg.get("api_key") else None,
+                api_key_override=cfg["api_key"] if custom_base_url else None,
             )
             content = data["choices"][0]["message"]["content"]
             parsed = json.loads(_strip_json_fence(content))
@@ -943,10 +951,8 @@ class LLMOrchestrator:
             "Content-Type": "application/json",
             "Accept-Encoding": "identity",
         }
-        if pid == "openai":
-            relay_token = os.getenv("OPENAI_RELAY_TOKEN", "").strip()
-            if relay_token:
-                headers["X-Relay-Token"] = relay_token
+        if pid == "openai" and oa_cfg.relay_token and openai_agent._url_origin(cfg["base_url"]) == openai_agent._url_origin(oa_cfg.base_url):
+            headers["X-Relay-Token"] = oa_cfg.relay_token
         payload: dict[str, Any] = {
             "model": model_name,
             "messages": [

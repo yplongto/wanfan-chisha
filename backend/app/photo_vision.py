@@ -279,15 +279,19 @@ def _release_package_reader() -> bool:
     return True
 
 
-def _release_recipe_encoder() -> None:
-    # Keep the optimized graph warm across label reads. Release its weights
-    # before allocating the much larger U2Net segmentation buffers.
+def _release_recipe_encoder(*, force: bool = False) -> bool:
+    # Keep the optimized graph warm across label reads unless force-evicted
+    # before allocating a mutually-exclusive heavy ONNX runtime (U2NetP / RapidOCR).
     global _MOBILECLIP_SESSION, _MOBILECLIP_PATH
-    if _MOBILECLIP_SESSION is not None and os.getenv("VISION_CACHE_MOBILECLIP") != "1":
-        _MOBILECLIP_SESSION = _MOBILECLIP_PATH = None
-        gc.collect(0)
-        if _MALLOC_TRIM is not None:
-            _MALLOC_TRIM(ctypes.c_size_t(0))
+    if _MOBILECLIP_SESSION is None:
+        return False
+    if not force and os.getenv("VISION_CACHE_MOBILECLIP") == "1":
+        return False
+    _MOBILECLIP_SESSION = _MOBILECLIP_PATH = None
+    gc.collect(0)
+    if _MALLOC_TRIM is not None:
+        _MALLOC_TRIM(ctypes.c_size_t(0))
+    return True
 
 
 def _release_u2net_session() -> bool:
@@ -296,6 +300,34 @@ def _release_u2net_session() -> bool:
         return False
     _U2NET_SESSION = _U2NET_PATH = None
     return True
+
+
+def _evict_for(target: str) -> None:
+    """Enforce mutually-exclusive heavy ONNX residency on Linux / memory-tight hosts (0.5 GB RAM guard)."""
+    trimmed = False
+    linux_tight = _MALLOC_TRIM is not None
+    if target == "u2net":
+        trimmed = _release_recipe_encoder(force=linux_tight) or trimmed
+        if linux_tight:
+            trimmed = _release_package_reader() or trimmed
+            trimmed = dish_fast.release() or trimmed
+    elif target == "ocr":
+        if linux_tight:
+            trimmed = _release_u2net_session() or trimmed
+            trimmed = _release_recipe_encoder(force=True) or trimmed
+            trimmed = dish_fast.release() or trimmed
+    elif target == "mobileclip":
+        if linux_tight:
+            trimmed = _release_package_reader() or trimmed
+            trimmed = _release_u2net_session() or trimmed
+    elif target == "dish_fast":
+        if linux_tight:
+            trimmed = _release_package_reader() or trimmed
+            trimmed = _release_u2net_session() or trimmed
+    if trimmed:
+        gc.collect(0)
+        if linux_tight:
+            _MALLOC_TRIM(ctypes.c_size_t(0))
 
 
 def _run_model(path: Path, inputs: Iterable[np.ndarray], *,
@@ -314,20 +346,12 @@ def _run_model(path: Path, inputs: Iterable[np.ndarray], *,
         keep_clip = mobileclip and (policy == "1" or (policy is None and optimized))
         trimmed = False
         if u2net:
-            _release_recipe_encoder()
-            if _MALLOC_TRIM is not None:
-                if _release_package_reader():
-                    trimmed = True
-                if dish_fast.release():
-                    trimmed = True
+            _evict_for("u2net")
         if u2net and path != _U2NET_PATH and _U2NET_SESSION is not None:
             _U2NET_SESSION = _U2NET_PATH = None
             trimmed = True
-        if mobileclip and _MALLOC_TRIM is not None:
-            if _release_package_reader():
-                trimmed = True
-            if _release_u2net_session():
-                trimmed = True
+        if mobileclip:
+            _evict_for("mobileclip")
             if not detailed and dish_fast.release():
                 trimmed = True
         if mobileclip and (not keep_clip or path != _MOBILECLIP_PATH) and _MOBILECLIP_SESSION is not None:
@@ -734,8 +758,7 @@ def _ocr_extract_lines(rgb: Image.Image, *, allow_second_pass: bool = True) -> l
             from rapidocr_onnxruntime import RapidOCR
 
             cv2.setNumThreads(1)
-            if _MALLOC_TRIM is not None and dish_fast.release():
-                _MALLOC_TRIM(ctypes.c_size_t(0))
+            _evict_for("ocr")
             ocr = _package_reader(RapidOCR)
             if all(hasattr(ocr, name) for name in ("auto_text_det", "get_crop_img_list", "text_rec")):
                 lines = _read_label(ocr, rgb, side=480 if allow_second_pass else 544)
@@ -819,8 +842,9 @@ def _valid_ocr_amount(match: re.Match[str], *, labeled: bool) -> tuple[float, st
 class _PackageItems(list[PhotoIngredient]):
     """Keep incomplete measurements local to OCR, out of the returned ingredient fields."""
 
-    def __init__(self, items: Iterable[PhotoIngredient], text: str):
+    def __init__(self, items: Iterable[PhotoIngredient], text: str, *, has_raw_text: bool = False):
         super().__init__(items)
+        self.has_raw_text = has_raw_text
         remaining = _OCR_AMOUNT.sub(" ", _OCR_LABELED_AMOUNT.sub(" ", text))
         self.fragments = [
             (float(m[2]), _OCR_PARTIAL_UNITS.get(m[3]))
@@ -1332,6 +1356,9 @@ def _recognize_package(image: Image.Image, *, allow_second_pass: bool = True) ->
         rgb = _on_white(image)
         lines = _ocr_extract_lines(rgb) if allow_second_pass else _ocr_extract_lines(rgb, allow_second_pass=False)
         items = _parse_ocr_items(lines)
+        if not isinstance(items, _PackageItems):
+            items = _PackageItems(items, "")
+        items.has_raw_text = bool(lines)
         if len(items) == 1:
             item = items[0]
             label = " ".join(text for text, confidence in lines if confidence >= .65)
@@ -1342,7 +1369,7 @@ def _recognize_package(image: Image.Image, *, allow_second_pass: bool = True) ->
         return items
     except Exception as error:
         _LOG.warning("Package recognition failed (%s)", type(error).__name__)
-        return []
+        return _PackageItems([], "", has_raw_text=True)
 
 
 def _local_analysis(image: Image.Image, recognized: list[PhotoIngredient], *, mode: str, text: str, single_subject: bool) -> dict:
@@ -1462,8 +1489,7 @@ def _may_have_label(image: Image.Image) -> bool:
             from rapidocr_onnxruntime import RapidOCR
 
             cv2.setNumThreads(1)
-            if _MALLOC_TRIM is not None and dish_fast.release():
-                _MALLOC_TRIM(ctypes.c_size_t(0))
+            _evict_for("ocr")
             reader = _package_reader(RapidOCR)
             scale = 160 / max(image.size)
             small = cv2.resize(np.asarray(image), None, fx=scale, fy=scale, interpolation=cv2.INTER_LINEAR)
@@ -1535,12 +1561,7 @@ def _recipe_analysis(image: Image.Image, text: str, *, preview: bool = False,
     if has_detail and (path is None or path.is_file()):
         try:
             if fast_pred is None:
-                if _MALLOC_TRIM is not None:
-                    evicted = _release_package_reader()
-                    evicted = _release_u2net_session() or evicted
-                    if evicted:
-                        gc.collect(0)
-                        _MALLOC_TRIM(ctypes.c_size_t(0))
+                _evict_for("dish_fast")
                 fast_pred = dish_fast.predict(rgb)
             if fast_out is not None and fast_pred is not None:
                 fast_out.append(fast_pred)
@@ -1617,6 +1638,18 @@ _PACKAGED_ITEM_RE = re.compile(
     r"奶|乳|汁|茶|酒|酱|醋|饮|水|可乐|雪碧|苏打|咖啡|喷雾|消毒|洗洁|洗衣|洗发|沐浴|洗手|牙膏|纸巾|湿巾|"
     r"吐司|面包|豆腐|零食|饼干|薯片|罐头|芝士|黄油|奶油|鸡精|盐|糖|淀粉|调料|火锅底料|面条|挂面|速冻|汤圆|饺子"
 )
+_FRESH_PRODUCE_ITEMS = frozenset({
+    "番茄", "西红柿", "圣女果", "青菜", "小青菜", "小白菜", "油菜", "大白菜", "娃娃菜",
+    "包菜", "卷心菜", "紫甘蓝", "菠菜", "生菜", "油麦菜", "空心菜", "韭菜", "西兰花", "花菜", "菜花",
+    "胡萝卜", "白萝卜", "土豆", "红薯", "紫薯", "芋头", "山药", "莲藕", "竹笋", "莴笋", "芦笋",
+    "黄瓜", "西葫芦", "丝瓜", "苦瓜", "冬瓜", "南瓜", "贝贝南瓜", "茄子", "玉米",
+    "青椒", "彩椒", "甜椒", "辣椒", "小米椒", "洋葱", "大蒜", "生姜", "小葱", "大葱", "芹菜", "香菜",
+    "豆角", "四季豆", "豌豆", "荷兰豆", "毛豆", "豆芽", "秋葵", "茼蒿", "芥蓝", "豌豆苗", "蒜薹",
+    "香菇", "金针菇", "木耳", "银耳", "杏鲍菇", "平菇", "口蘑", "鸡腿菇", "茶树菇", "蘑菇", "海带",
+    "苹果", "青苹果", "香蕉", "橙子", "橘子", "柚子", "西柚", "柠檬", "青柠", "葡萄", "青提",
+    "桃子", "油桃", "西瓜", "哈密瓜", "甜瓜", "芒果", "木瓜", "菠萝", "梨", "猕猴桃",
+    "牛油果", "火龙果", "石榴", "椰子", "椰青", "百香果", "无花果", "山竹", "李子", "柿子",
+})
 
 
 def _is_packaged_fridge_item(name: str, unit: str = "") -> bool:
@@ -1627,6 +1660,12 @@ def _is_packaged_fridge_item(name: str, unit: str = "") -> bool:
     if infer_fridge_defaults(name)[1] in _PACKAGED_UNITS:
         return True
     return bool(_PACKAGED_ITEM_RE.search(name))
+
+
+def _is_fresh_produce_item(name: str, unit: str = "") -> bool:
+    if not name or name in _HOUSEHOLD_PRODUCTS or _is_packaged_fridge_item(name, unit):
+        return False
+    return name in _FRESH_PRODUCE_ITEMS
 
 
 def _fast_fridge_analysis(fast_pred, text: str) -> dict | None:
@@ -1688,15 +1727,15 @@ def _adaptive_sticker_start_side(subject: Image.Image, default_side: int = 640) 
     arr = np.asarray(thumb, dtype=np.int16)
     alpha = arr[..., 3] > 32
     fill = float(alpha.mean())
-    if fill < 0.82 or min(subject.size) < .70 * max(subject.size):
+    if fill < 0.62:
         return default_side
     rgb = arr[..., :3]
     dx = np.abs(np.diff(rgb, axis=1)).mean(axis=2)
     dy = np.abs(np.diff(rgb, axis=0)).mean(axis=2)
     edge_energy = float(dx[alpha[:, 1:]].mean() if alpha[:, 1:].any() else 0.0) + float(dy[alpha[1:, :]].mean() if alpha[1:, :].any() else 0.0)
-    # Dense high-frequency textures (busy dishes / printed bags with large fill) blow past 360 KiB at 640px
-    # and force a second full polish+PNG pass (~114ms). Starting at 512px encodes cleanly in one pass (~53ms).
-    if edge_energy > 36.0:
+    # Dense high-frequency textures (busy dishes / printed bags / netted fruit with large fill)
+    # blow past 360 KiB at 640px and force a second polish+PNG pass (~114ms). Starting at 512px encodes in 1 pass.
+    if (fill >= 0.72 and edge_energy > 22.0) or (fill >= 0.62 and edge_energy > 30.0):
         return min(default_side, 512)
     return default_side
 
@@ -1742,12 +1781,7 @@ def _full_context_raw_alpha(
     fast_pred = None
     if min(rgb.size) >= 64 and _has_detail(rgb):
         try:
-            if _MALLOC_TRIM is not None:
-                evicted = _release_package_reader()
-                evicted = _release_u2net_session() or evicted
-                if evicted:
-                    gc.collect(0)
-                    _MALLOC_TRIM(ctypes.c_size_t(0))
+            _evict_for("dish_fast")
             fast_pred = dish_fast.predict(rgb)
             raw = _raw_fpn_alpha(rgb, fast_pred, mode)
             if raw is not None:
@@ -1817,8 +1851,7 @@ def _apply_subject_box_guidance(
                 model_input = crop
                 if min(crop.size) < 48:
                     model_input = crop.resize((224, 224), Image.Resampling.BILINEAR)
-                if _MALLOC_TRIM is not None and _release_u2net_session():
-                    _MALLOC_TRIM(ctypes.c_size_t(0))
+                _evict_for("dish_fast")
                 local = _raw_fpn_alpha(crop, dish_fast.predict(model_input), mode)
                 if local is not None:
                     candidate = np.zeros((h, w), np.uint8)
@@ -1829,7 +1862,9 @@ def _apply_subject_box_guidance(
             except Exception as error:
                 _LOG.warning("Local subject FPN unavailable (%s)", type(error).__name__)
 
-    if raw_alpha is None or coverage * bw * bh < 16:
+    # Reject tiny incidental fragments inside a large semantic box (avoids blowing a 4x4 speck up to 640px).
+    min_box_hits = max(16, int(bw * bh * 0.015))
+    if raw_alpha is None or coverage * bw * bh < min_box_hits:
         return None
     gated = raw_alpha.copy()
     if spill > 0 or np.count_nonzero(raw_alpha) > np.count_nonzero(raw_alpha[inside]):
@@ -1841,16 +1876,53 @@ def _apply_subject_box_guidance(
         envelope = cutout_polish._smoothstep(1 - distance / falloff)
         gated = np.rint(gated * envelope).astype(np.uint8)
 
-    # Select by overlap with the requested subject, never by image center.
-    n, labels, stats, _ = cv2.connectedComponentsWithStats((gated >= 96).astype(np.uint8), connectivity=8)
+    # Select the primary subject inside the semantic box by box-centered overlap,
+    # preventing an adjacent side object that also touches the box from staying attached.
+    n, labels, stats, centroids = cv2.connectedComponentsWithStats((gated >= 96).astype(np.uint8), connectivity=8)
     hits = np.bincount(labels[inside].ravel(), minlength=n)
-    keep = (hits >= 4) & (hits >= .15 * stats[:, cv2.CC_STAT_AREA])
-    keep[0] = False
-    if not keep.any():
+    box_cx, box_cy = (x0 + x1) * 0.5, (y0 + y1) * 0.5
+    box_diag = max(4.0, math.hypot(bw, bh))
+    best_cid = 0
+    best_score = -1.0
+    for cid in range(1, n):
+        area = int(stats[cid, cv2.CC_STAT_AREA])
+        h_in = int(hits[cid])
+        if h_in < 4 or h_in < 0.15 * area:
+            continue
+        dist = math.hypot(float(centroids[cid][0]) - box_cx, float(centroids[cid][1]) - box_cy) / box_diag
+        score = h_in * (0.25 + 0.75 * max(0.0, 1.0 - dist * 1.4))
+        if score > best_score:
+            best_score = score
+            best_cid = cid
+    if best_cid <= 0:
         return None
-    if not keep[1:].all():
-        support = cv2.dilate(keep[labels].astype(np.uint8), np.ones((7, 7), np.uint8))
-        gated[(support == 0) | ((labels > 0) & ~keep[labels])] = 0
+    keep = np.zeros(n, dtype=bool)
+    keep[best_cid] = True
+    # Keep closely-coupled sub-parts (e.g. disconnected handle/cap) only if inside box and near primary.
+    primary_box = stats[best_cid]
+    px0, py0 = int(primary_box[cv2.CC_STAT_LEFT]), int(primary_box[cv2.CC_STAT_TOP])
+    px1, py1 = px0 + int(primary_box[cv2.CC_STAT_WIDTH]), py0 + int(primary_box[cv2.CC_STAT_HEIGHT])
+    near_pad = max(8, int(min(bw, bh) * 0.10))
+    for cid in range(1, n):
+        if cid == best_cid:
+            continue
+        area = int(stats[cid, cv2.CC_STAT_AREA])
+        h_in = int(hits[cid])
+        if h_in < 4 or h_in < 0.50 * area:
+            continue
+        cx0, cy0 = int(stats[cid, cv2.CC_STAT_LEFT]), int(stats[cid, cv2.CC_STAT_TOP])
+        cx1, cy1 = cx0 + int(stats[cid, cv2.CC_STAT_WIDTH]), cy0 + int(stats[cid, cv2.CC_STAT_HEIGHT])
+        close = not (cx1 < px0 - near_pad or cx0 > px1 + near_pad or cy1 < py0 - near_pad or cy0 > py1 + near_pad)
+        if close and area >= int(stats[best_cid, cv2.CC_STAT_AREA]) * 0.04 and area <= int(stats[best_cid, cv2.CC_STAT_AREA]) * 0.65:
+            # Verify it is not a detached tall strip along the box edge
+            if min(cx1 - cx0, cy1 - cy0) >= 6:
+                dist = math.hypot(float(centroids[cid][0]) - box_cx, float(centroids[cid][1]) - box_cy) / box_diag
+                if dist < 0.42:
+                    keep[cid] = True
+    support = cv2.dilate(keep[labels].astype(np.uint8), np.ones((7, 7), np.uint8))
+    gated[(support == 0) | ((labels > 0) & ~keep[labels])] = 0
+    if np.count_nonzero((gated >= 96)[inside]) < min_box_hits:
+        return None
     cutout_polish.fill_enclosed_holes(gated)
     return gated
 
@@ -1999,9 +2071,7 @@ def cutout_and_analyze_photo(
         if orig_rgb is not None and not supplied_alpha and min(orig_rgb.size) >= 64 and _has_detail(orig_rgb):
             try:
                 if fast_pred is None:
-                    if _MALLOC_TRIM is not None and _release_package_reader():
-                        gc.collect(0)
-                        _MALLOC_TRIM(ctypes.c_size_t(0))
+                    _evict_for("dish_fast")
                     fast_pred = dish_fast.predict(orig_rgb)
                 if raw_alpha is None:
                     isolated_alpha, pbox = dish_fast.primary_mask_and_box(orig_rgb, fast_pred)
@@ -2015,27 +2085,45 @@ def cutout_and_analyze_photo(
         # that pass the lightweight label check, preserving full OCR for packaged items & text labels.
         fast_analysis = None
         skip_ocr = False
+        unpacked_produce = False
         if not match and fast_pred is not None:
             fast_analysis = _fast_fridge_analysis(fast_pred, text)
             if fast_analysis is not None:
                 fast_items = fast_analysis.get("ingredients") or []
                 unpacked = bool(fast_items) and all(
-                    not _is_packaged_fridge_item(it["name"], it.get("unit", "")) for it in fast_items
+                    _is_fresh_produce_item(it["name"], it.get("unit", "")) for it in fast_items
                 )
                 if unpacked and not _may_have_label(ocr_crop or orig_rgb or _on_white(image)):
                     skip_ocr = True
+            else:
+                # Even when CloudFoodNet is not confident enough to skip MobileCLIP2,
+                # check if the top-1 pantry cue is clearly fresh unpacked produce with no text box
+                # so we skip redundant full-image OCR retry (~60ms saved per fresh produce photo!).
+                try:
+                    p_names, p_units, _ = _ingredient_embeddings()
+                    p_scores = _pantry_scores(fast_pred.clip_emb[None].astype(np.float32))[0]
+                    top_p = int(np.argmax(p_scores))
+                    if float(p_scores[top_p]) >= 0.215 and _is_fresh_produce_item(p_names[top_p], p_units[top_p]):
+                        unpacked_produce = True
+                except Exception:
+                    pass
         # Run OCR on the isolated primary subject when available so background clutter
         # (laptops, neighboring packages) cannot hijack the main item.
         if skip_ocr:
+            recognized = []
+        elif unpacked_produce and not _may_have_label(ocr_crop or orig_rgb or _on_white(image)):
             recognized = []
         elif match and not match.check_label:
             same_sticker = image.mode == "RGBA" and match.similarity >= .98
             recognized = [] if (same_sticker or not _may_have_label(_on_white(image))) else _recognize_package(image)
         else:
             recognized = _recognize_package(ocr_crop or image)
-            # A single full-image pass can recover clipped packaging. Never
-            # attach a neighboring package's quantity to the foreground.
-            if ocr_crop is not None and (not recognized or any(it.get("amount") is None for it in recognized)):
+            crop_had_text = bool(getattr(recognized, "has_raw_text", bool(recognized)))
+            # A single full-image pass can recover clipped packaging. Skip the redundant
+            # full-image pass ONLY when the subject crop is fresh produce AND crop OCR saw zero raw text.
+            if ocr_crop is not None and (not unpacked_produce or crop_had_text) and (
+                not recognized or any(it.get("amount") is None for it in recognized)
+            ):
                 full_items = _recognize_package(image, allow_second_pass=False)
                 if not recognized:
                     recognized = full_items

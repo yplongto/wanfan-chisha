@@ -14,9 +14,9 @@ const { shoppingControlsData, shoppingControls } = require('../../utils/shopping
 const { menuShareData, menuShareControls } = require('../../utils/menu-poster')
 const { onboardingData, onboardingControls, surveyFromLocal } = require('../../utils/onboarding')
 const { fullstackData, fullstackControls } = require('../../utils/fullstack-controls')
-const { getSessionEpoch, bumpSessionEpoch, applyAgentDeltaQueue } = require('../../utils/agent-delta')
+const { getSessionEpoch, bumpSessionEpoch, applyAgentDeltaQueue, mergeFridgeSafety } = require('../../utils/agent-delta')
 const { searchRecipes, getIngredientInfo } = require('../../utils/planner-recipes')
-const { cameraPreview } = require('../../utils/camera-preview')
+const { cameraPreview, stickerData } = require('../../utils/camera-preview')
 
 const BUILD_LABEL = 'v3.0.0-agent'
 const DISH_SEARCH_QUICK_TERMS = ['红烧', '番茄', '鸡', '牛肉', '豆腐', '汤']
@@ -256,6 +256,7 @@ Page({
 
   data: {
     ...captureModeData,
+    stickerHasShadow: false,
     buildLabel: BUILD_LABEL,
     cameraHint: '', cameraZoom: 1, cameraMaxZoom: 1, cameraZoomSteps: [],
     shutterPending: false, shutterHint: '', shutterSticker: '',
@@ -420,7 +421,8 @@ Page({
     const menuRoom = this.currentMenuRoom()
     const eligibleFridge = typeof this.fridgePlanItems === 'function'
       ? this.fridgePlanItems()
-      : (this.data.fridgeItems || []).filter(item => item && item.status !== 'review' && item.category !== '生活用品')
+      : (this.data.fridgeItems || []).filter(item => item && item.status !== 'review' &&
+        item.kind !== '生活用品' && item.category !== '生活用品')
     const allLocalFridge = Array.isArray(this.local?.fridgeItems) && !this.usesCloudFridge()
       ? this.local.fridgeItems
       : (this.data.fridgeItems || [])
@@ -490,8 +492,12 @@ Page({
 
   onHide() {
     this.active = false
+    if (this.fridgeCommit?.waitingForCrop) this.fridgeCommit = null
     if (this.captureSelection?.inlineCamera) this.clearCaptureSelection()
-    if (this.captureDraft?.tap) this.captureDraft.tap = null
+    if (this.captureDraft?.tap) {
+      this.captureDraft.tap.finish?.()
+      this.captureDraft.tap = null
+    }
     this.stopCameraPreview()
     this.cancelDishSwipe()
     this.stopPolling()
@@ -1024,13 +1030,26 @@ Page({
 
   async saveFridgeCapture() {
     if (this.captureSelection || this.fridgeCommit || this.data.fridgeBusy || this.data.roomBusy) return
-    const draft = this.captureDraft
-    this.keepFridgeEdits({ manual: false })
-    this.stopPhotoScan()
-    const commit = this.fridgeCommit = {}
+    const session = this.captureDraft
+    const commit = this.fridgeCommit = { waitingForCrop: !!session?.cropPromise }
+    const scope = this.fridgeScope
+    const seq = session?.focusSeq
+    let activeDraft = session
+    const current = () => this.fridgeCommit === commit && this.data.editor && this.data.editorTarget === 'fridge' &&
+      scope === this.fridgeScope && !this.captureSelection && activeDraft === this.captureDraft &&
+      !activeDraft?.table && session?.focusSeq === seq
     try {
+      if (session?.cropPromise) {
+        const result = await session.cropPromise.catch(() => null)
+        commit.waitingForCrop = false
+        if (result?.status !== 'ok' || !result.draft || result.draft === session || result.seq !== seq || !this.active) return
+        activeDraft = result.draft
+      }
+      if (!current()) return
+      this.keepFridgeEdits({ manual: false })
+      this.stopPhotoScan()
       if (this.data.roomOffline && !await this.reconnectForSave()) return
-      if (draft !== this.captureDraft) return
+      if (!current()) return
       if (!this.requireMenuEditor() || !this.canEditFridge()) return
       await this.persistFridgeCapture()
     } finally {
@@ -1054,11 +1073,13 @@ Page({
       return
     }
     const mergedMap = new Map()
-    const detected = normalizeIngredients(this.data.fridgeCandidates)
+    const detected = (this.data.fridgeCandidates || []).slice(0, 40).flatMap(row =>
+      normalizeIngredients([row]).map(item => ({ ...item, ...mergeFridgeSafety(row) })))
     for (const item of [...detected, ...readFridgeText(this.data.fridgeText)]) {
       if (!item?.name) continue
       const existing = mergedMap.get(item.name)
-      mergedMap.set(item.name, existing && existing.amount && !item.amount ? existing : item)
+      const chosen = existing?.amount && !item.amount ? existing : item
+      mergedMap.set(item.name, { ...chosen, ...mergeFridgeSafety(existing, item) })
     }
     const merged = [...mergedMap.values()]
     if (!merged.length) {
@@ -1289,7 +1310,7 @@ Page({
     const commitFridge = fridge && subject && !(subject.source === 'pantry' && subject.tentative)
     const patch = {
       localPhoto: true, hasOriginal: !!path, photoEncoding, previewChecked: false, photoBreakdown: '',
-      captureTime: started, cloudPhoto: false, localSticker: snapshot.sticker || '', subject, framePhoto: true,
+      captureTime: started, cloudPhoto: false, ...stickerData(snapshot.sticker), subject, framePhoto: true,
       tablePhoto: !!raw.table && !!path,
       photoTiming: photoEncoding ? localTiming + '，正在生成照片…' : raw.table ? '拍到了多道菜，点照片里想识别的那一道' :
         cloudSync ? localTiming + '，云端同步抠图和核对中…' : localTiming + '，请核对',
@@ -1449,6 +1470,7 @@ Page({
   },
 
   resetFocus(session) {
+    session.tap?.finish?.()
     this.stopDishAnalysis()
     this.stopPhotoScan()
     session.focusSeq = (session.focusSeq || 0) + 1
@@ -1469,16 +1491,17 @@ Page({
     return this.commitCrop(session.focusPath)
   },
 
-  commitCrop(crop) {
+  commitCrop(crop, tap) {
     const fridge = this.data.editorTarget === 'fridge'
     const manual = fridge && Boolean(this.captureDraft?.manual || this.photoScan?.manual || this.data.fridgeText.trim())
     const started = Math.max(Date.now(), this.data.captureTime + 1)
-    this.releaseCapture({ nextPath: crop, keepCandidates: manual })
-    this.captureDraft = { path: crop, started, ready: started, table: false, manual }
+    this.releaseCapture({ nextPath: crop, keepCandidates: manual, cropTap: tap })
+    const draft = this.captureDraft = { path: crop, started, ready: started, table: false, manual }
     this.setData({
       captureTime: started, hasOriginal: true, previewChecked: false, editorMessage: '', fridgeMessage: '',
       ...(fridge ? { fridgePhoto: crop, fridgePhotoRef: '' } : { photo: crop, photoRef: '' })
     })
+    tap?.finish?.('ok', draft)
     if (manual) {
       if (this.data.backendConfigured) return this.cutoutCapture(crop).catch(() => {})
       return
@@ -1496,10 +1519,26 @@ Page({
     const source = session.path || session.saved
     if (!source) return
     this.resetFocus(session)
+    const scope = this.fridgeScope
     const token = session.tap = { started: Date.now(), seq: session.focusSeq }
+    if (fridge) {
+      session.cropPromise = new Promise(resolve => {
+        // A detached selector may never deliver its rectangle.
+        const timer = setTimeout(() => token.finish('failed'), 5000)
+        token.finish = (status = 'canceled', draft = null) => {
+          clearTimeout(timer)
+          token.finish = null
+          resolve({ status, draft, seq: token.seq })
+        }
+      })
+    }
+    const current = () => this.active && this.data.editor && session === this.captureDraft &&
+      (!fridge || (scope === this.fridgeScope && this.data.editorTarget === 'fridge')) &&
+      session.tap === token && session.focusSeq === token.seq && session.table && this.data.tablePhoto &&
+      !this.captureSelection && !this.data.saving && !this.data.fridgeBusy
     this.createSelectorQuery().select('.capture-photo-preview').boundingClientRect(rect => {
-      if (!rect || !this.active || session !== this.captureDraft || session.tap !== token || session.focusSeq !== token.seq ||
-          !session.table || !this.data.tablePhoto || this.data.saving || this.data.fridgeBusy) return
+      if (!current() || (fridge && !token.finish)) return token.finish?.()
+      if (!rect) return token.finish?.('failed')
       const focus = {
         x: (point.clientX ?? point.x) - rect.left,
         y: (point.clientY ?? point.y) - rect.top,
@@ -1507,7 +1546,8 @@ Page({
         ...(this.data.focusTight ? { tight: true } : {})
       }
       session.focus = token
-      this.scanLocalPhoto(source, null, true, focus)
+      const finish = () => token.finish?.(current() ? 'failed' : 'canceled')
+      Promise.resolve(this.scanLocalPhoto(source, null, true, focus)).then(finish, finish)
     }).exec()
   },
 
@@ -1545,7 +1585,10 @@ Page({
         fridge, dish: !fridge, scope, cancelled, focus, sensor: !focus && draft?.sensor, preview: focus ? null : draft?.preview,
         onFocus: jpeg => {
           if (!focus || !jpeg || !draft || cancelled() || this.data.saving || this.data.fridgeBusy) return
-          if (fridge) return this.commitCrop(jpeg)
+          if (fridge) {
+            if (!scan.region?.finish || !this.active || !this.data.editor || this.data.editorTarget !== 'fridge' || this.captureSelection) return
+            return this.commitCrop(jpeg, scan.region)
+          }
           draft.focusPath = jpeg
           this.setData({ focusReady: true })
         },
@@ -1558,7 +1601,7 @@ Page({
               const instant = draw() || ''
               if (instant) {
                 stickerDone = true
-                this.setData({ localSticker: instant })
+                this.setData(stickerData(instant))
               }
             } catch (_) {}
           }
@@ -1595,7 +1638,7 @@ Page({
         }
         if (previewSticker) {
           this.setData({
-            localSticker: previewSticker,
+            ...stickerData(previewSticker),
             ...(!concurrent ? { photoTiming: focus ? '这道菜没看清，点另一处试试' : !fridge && draft?.nameOnly ? '本机没有可靠候选，可用这张照片试试云端快识' : '本机未看清，可手动填写或重拍' } : {})
           })
         } else if (!concurrent) {
@@ -1637,7 +1680,7 @@ Page({
       const commitFridge = fridge && !scan.manual && !this.data.editingFridgeName && !(subject.source === 'pantry' && subject.tentative)
       this.setData({
         processingPhoto: false, localPhoto: true,
-        ...(!allowSticker ? { localSticker: '' } : localSticker ? { localSticker } : {}),
+        ...(!allowSticker ? stickerData('') : localSticker ? stickerData(localSticker) : {}),
         photoTiming: concurrent && !concurrent.cloudDone
           ? timing + (fridge ? '，可先编辑 · 云端识别中…' : '，可先编辑 · 云端抠图和识别中…') : timing,
         subject,
@@ -1655,7 +1698,7 @@ Page({
           if (this.captureDraft !== draft || !this.active || this.data.fridgeBusy || draft.ref || draft.table || this.data.showFrameSource) return
           try {
             const png = sticker()
-            if (png && !draft.table) this.setData({ localSticker: png })
+            if (png && !draft.table) this.setData(stickerData(png))
           } catch (_) { /* unsupported canvas, retain original */ }
         }, 0)
       })
@@ -1673,7 +1716,11 @@ Page({
     if (!scan.concurrent && this.data.processingPhoto) this.setData({ processingPhoto: false })
   },
 
-  releaseCapture({ keep = false, nextPath = '', keepCandidates = false } = {}) {
+  releaseCapture({ keep = false, nextPath = '', keepCandidates = false, cropTap = null } = {}) {
+    if (!cropTap) {
+      this.captureDraft?.tap?.finish?.()
+      this.fridgeCommit = null
+    }
     if (this.data.previewOnce) this.setData({ previewOnce: false })
     this.stopCameraPreview()
     this.stopPhotoScan()
@@ -1682,7 +1729,7 @@ Page({
     if (this.captureDraft || this.data.analyzing || this.data.photoTiming || this.data.subject || this.data.dishPicks?.length || this.data.fridgeCandidates?.length) {
       this.setData({
         processingPhoto: false, analyzing: false, localPhoto: false, hasOriginal: false, photoEncoding: false,
-        photoTiming: '', photoBreakdown: '', localSticker: '', framePhoto: false, tablePhoto: false,
+        photoTiming: '', photoBreakdown: '', localSticker: '', stickerHasShadow: false, framePhoto: false, tablePhoto: false,
         showFrameSource: false, focusReady: false, focusTight: false, cloudPhoto: false, captureTime: 0,
         cameraZoom: 1,
         subject: null, dishPicks: [], fridgeAlternatives: [], ...(keepCandidates ? {} : { fridgeCandidates: [] })

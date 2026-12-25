@@ -180,7 +180,7 @@ function pantryPenalty(name) {
   return 0
 }
 
-function evaluatePantry(gap) {
+function evaluatePantry(gap, scene) {
   const voc = cache || load()
   if (!voc || voc.dim !== 512 || !voc.pW || !voc.pNames?.length) return null
   const vec = kernels.vocabProject512(gap, voc)
@@ -199,12 +199,12 @@ function evaluatePantry(gap) {
     else if (score > s3) { s3 = score; b3 = i }
   }
   if (b1 < 0) return null
-  // Cross-check non-food/pet subjects via the shared recipe_subjects CLIP bank
-  const sub = kernels.vocabDotAll(vec, voc, 0)
-  if (sub?.vSims) {
+  // Cross-check non-food/pet subjects via the shared recipe_subjects CLIP bank (skip unneeded 203-class dots!)
+  const vSims = kernels.vocabDotLabels ? kernels.vocabDotLabels(vec, voc) : kernels.vocabDotAll(vec, voc, 0)?.vSims
+  if (vSims) {
     let topV = -1, topSim = -2, secSim = -2
     for (let i = 0; i < voc.vNames.length; i++) {
-      const r = sub.vSims[i]
+      const r = vSims[i]
       if (r > topSim) { secSim = topSim; topSim = r; topV = i }
       else if (r > secSim) secSim = r
     }
@@ -217,6 +217,9 @@ function evaluatePantry(gap) {
   if (s1 < 0.215 || (s1 < 0.242 && margin < 0.007)) return null
   const name = voc.pNames[b1]
   const isHousehold = PANTRY_HOUSEHOLD.has(name)
+  // A conflicting scene can offer a food candidate for review only with support from both heads.
+  const conflict = !isHousehold && scene?.nonfood >= 0.72 && s1 < 0.268
+  if (conflict && !(s1 >= 0.22 && (scene.produce || 0) + (scene.grocery || 0) >= 0.12)) return null
   const alts = [b2 >= 0 ? voc.pNames[b2] : '', b3 >= 0 ? voc.pNames[b3] : '']
     .filter((v, i, a) => v && v !== name && !PANTRY_HOUSEHOLD.has(v) && a.indexOf(v) === i)
   return {
@@ -226,7 +229,7 @@ function evaluatePantry(gap) {
     source: 'pantry',
     score: s1,
     margin,
-    tentative: s1 < 0.275 || margin < 0.024,
+    tentative: conflict || s1 < 0.275 || margin < 0.024,
     alternatives: isHousehold ? [] : alts,
     tip: isHousehold ? '可以记录为生活用品，不参与做菜推荐。' : '这是按实拍外观识别的食材，请核对名称。'
   }

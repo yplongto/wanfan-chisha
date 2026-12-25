@@ -319,6 +319,17 @@ function vocabProject512(gap, voc) {
   return normalize(linearJS(hidden, b.w, b.s, b.b, b.res ? 2 : 0))
 }
 
+function vocabDotLabels(vec, voc) {
+  if (vec?.length !== voc.dim) return null
+  if (prepareVocab(voc)) {
+    const { clip, labels } = kernel.vocab
+    clip.out.set(vec)
+    labels.run()
+    return labels.out.slice()
+  }
+  return linearJS(vec, voc.vW, voc.vS)
+}
+
 function vocabDotAll(vec, voc, topIdx = 0) {
   if (vec?.length !== voc.dim) return null
   let vSims, cSims
@@ -348,4 +359,4 @@ function vocabDotPantry(vec, voc) {
 }
 
 module.exports = { warmup, convolve, project, prepareFoodNet, foodnetReady, foodnetRun,
-  prepareVocab, vocabActive, vocabProject512, vocabDotAll, vocabDotPantry, active: () => !!kernel }
+  prepareVocab, vocabActive, vocabProject512, vocabDotLabels, vocabDotAll, vocabDotPantry, active: () => !!kernel }

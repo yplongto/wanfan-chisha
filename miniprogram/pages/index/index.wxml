@@ -582,8 +582,7 @@
           <block wx:if="{{localSticker || (editorTarget === 'fridge' ? fridgePhoto || fridgePhotoRef : photo || photoRef)}}">
             <view class="capture-photo-frame {{(editorTarget === 'fridge' && !editingFridgeName) || dishPicks.length ? 'capture-fridge-preview' : ''}}">
               <image wx:if="{{localSticker || (editorTarget === 'fridge' ? fridgePhoto : photo)}}"
-                class="capture-photo-preview {{!localSticker && cloudPhoto && !showFrameSource && !tablePhoto ? 'capture-photo-preview-baked' : (showFrameSource || tablePhoto || (!localSticker && !cloudPhoto) ? 'capture-photo-preview-raw' : '')}}"
-                style="{{localSticker && !showFrameSource && !tablePhoto ? '' : 'filter: none'}}"
+                class="capture-photo-preview {{showFrameSource || tablePhoto || (!localSticker && !cloudPhoto) ? 'capture-photo-preview-raw' : (localSticker && !stickerHasShadow ? '' : 'capture-photo-preview-baked')}}"
                 mode="aspectFit" src="{{localSticker || (editorTarget === 'fridge' ? fridgePhoto : photo)}}" data-capture="{{captureTime}}"
                 data-layer="{{showFrameSource || tablePhoto ? 'original' : localSticker ? 'local' : cloudPhoto ? 'cloud' : 'original'}}"
                 bindload="onPhotoLoaded" binderror="onStickerError" bindtap="focusDish" />

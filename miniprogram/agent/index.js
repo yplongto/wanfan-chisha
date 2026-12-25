@@ -6,7 +6,6 @@ const {
   MAX_LOCAL_FRIDGE_ITEMS,
   QUICK_PROMPTS,
   getSessionEpoch,
-  deltaTargetKey,
   buildAgentContext,
   summarizeActionCard,
   mergeLocalDishes,
@@ -16,6 +15,7 @@ const {
 let msgSeq = 0
 let confirmSeq = 0
 const latestConfirmByTarget = new Map()
+const fridgeWrites = new Map()
 const nextMsgId = () => `${Date.now().toString(36)}_${++msgSeq}`
 const SAFE_INLINE_BASE64_LIMIT = 90000
 const MAX_FALLBACK_BASE64_LIMIT = 450000
@@ -428,13 +428,35 @@ Page({
       return
     }
 
-    const targetKey = deltaTargetKey({ type: card.type, date: cardDate }, this.ctx.menuDate) || card.type
+    const ctx = this.ctx
+    const isSuperseding = card.type === 'replace_planned_dishes'
+    const targetKey = `${ctx.storageKey || ''}|${targetRoomCode || 'local'}|${cardDate}`
     const mySeq = ++confirmSeq
-    latestConfirmByTarget.set(targetKey, mySeq)
+    if (isSuperseding) latestConfirmByTarget.set(targetKey, mySeq)
 
+    // Serialize both the remote mutation and its local enqueue across page instances
+    // for fridge updates AND superseding menu replacements (prevents out-of-order shared writes).
+    let serialKey, previous, pending, release
+    if (card.type === 'update_fridge') {
+      serialKey = `fridge|${ctx.storageKey || ''}|${ctx.sessionEpoch}|${ctx.fridgeScope}|${targetRoomCode || ''}`
+    } else if (isSuperseding && targetRoomCode) {
+      serialKey = `menu|${targetKey}`
+    }
+    if (serialKey) {
+      previous = fridgeWrites.get(serialKey)
+      pending = new Promise(resolve => { release = resolve })
+      fridgeWrites.set(serialKey, pending)
+    }
     this._confirming = true
-    this.setData({ [`${baseKey}.applying`]: true, [`${baseKey}.error`]: '' })
     try {
+      this.setData({ [`${baseKey}.applying`]: true, [`${baseKey}.error`]: '' })
+      if (previous) {
+        await previous
+        if (this.ctx !== ctx || getSessionEpoch() !== ctx.sessionEpoch) throw new Error('账号状态已变更，请返回首页后重试。')
+      }
+      if (isSuperseding && latestConfirmByTarget.get(targetKey) !== mySeq) {
+        throw new Error('已有更新的操作，本次旧请求已忽略。')
+      }
       const res = await api.agentApplyAction({
         action_id: card.id,
         type: card.type,
@@ -443,20 +465,37 @@ Page({
         fridge_scope: this.ctx.fridgeScope || 'auto'
       })
       const liveEpoch = getSessionEpoch()
-      if (liveEpoch !== (Number(this.ctx.sessionEpoch) || 0)) {
+      if (this.ctx !== ctx || liveEpoch !== (Number(ctx.sessionEpoch) || 0)) {
         throw new Error('账号状态已变更，本次变更未写入。')
       }
-      if (latestConfirmByTarget.get(targetKey) !== mySeq) {
+      if (isSuperseding && latestConfirmByTarget.get(targetKey) !== mySeq) {
         throw new Error('已有更新的操作，本次旧请求已忽略。')
       }
       let nextLocalFridge = null
       let nextLocalNames = null
       if (res?.applied_to === 'client_local') {
+        const rawExisting = wx.getStorageSync(AGENT_DELTA_KEY)
+        if (rawExisting && !Array.isArray(rawExisting)) {
+          throw new Error('本地变更队列异常，请返回首页重试。')
+        }
+        const queue = Array.isArray(rawExisting) ? rawExisting.slice() : []
         if (card.type === 'update_fridge') {
-          // Pre-check against ALL real local fridge names (including review/household) so limit matches applyAgentDeltaQueue.
-          const allExisting = Array.isArray(this.ctx.localFridgeNames)
+          // Pre-check against ALL real local fridge names PLUS any pending queued deltas from sibling pages.
+          let allExisting = Array.isArray(this.ctx.localFridgeNames)
             ? this.ctx.localFridgeNames.map(name => ({ name }))
             : this.ctx.fridgeItems
+          for (const queued of queue) {
+            if (queued && queued.type === 'update_fridge'
+              && (queued.storageKey || '') === (this.ctx.storageKey || '')
+              && Number(queued.sessionEpoch) === liveEpoch) {
+              allExisting = mergeLocalFridgeItems(
+                allExisting,
+                queued.added || [],
+                queued.removed || [],
+                queued.date || this.ctx.menuDate || this.ctx.todayKey
+              )
+            }
+          }
           const limitCheck = mergeLocalFridgeItems(
             allExisting,
             res?.added || [],
@@ -473,11 +512,6 @@ Page({
             this.ctx.menuDate || this.ctx.todayKey
           )
         }
-        const rawExisting = wx.getStorageSync(AGENT_DELTA_KEY)
-        if (rawExisting && !Array.isArray(rawExisting)) {
-          throw new Error('本地变更队列异常，请返回首页重试。')
-        }
-        const queue = Array.isArray(rawExisting) ? rawExisting.slice() : []
         queue.push({
           storageKey: this.ctx.storageKey || '',
           sessionEpoch: liveEpoch,
@@ -525,6 +559,11 @@ Page({
         })
       }
     } finally {
+      if (pending) {
+        if (fridgeWrites.get(serialKey) === pending) fridgeWrites.delete(serialKey)
+        release()
+      }
+      if (isSuperseding && latestConfirmByTarget.get(targetKey) === mySeq) latestConfirmByTarget.delete(targetKey)
       this._confirming = false
     }
   }

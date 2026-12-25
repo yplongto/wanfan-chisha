@@ -180,9 +180,9 @@ class DishDataset(Dataset):
         root = self.aux_base_dir if is_aux else self.base_dir
         img = cv2.imread(str(root / rel))
         if img is None:
-            rgb = np.zeros((self.res, self.res, 3), dtype=np.uint8)
-        else:
-            rgb = img[:, :, ::-1]
+            # Never feed black images with real supervised labels; zero-mask out label & CLIP target.
+            return torch.zeros((3, self.res, self.res), dtype=torch.float32), -1, -1, (1 if is_aux else 0)
+        rgb = img[:, :, ::-1]
         h, w = rgb.shape[:2]
         if self.train:
             scale = random.uniform(0.62, 1.0)
@@ -318,41 +318,61 @@ def evaluate(model: nn.Module, loader: DataLoader, device: torch.device) -> tupl
 
 
 class MattePool:
-    """Keep one uint8 copy of each image/mask. Materialize only the current batch as floats."""
+    """Keep compact uint8 arrays or encoded JPEG/PNG bytes; materialize only the current batch."""
 
-    def __init__(self, images: list[np.ndarray], masks: list[np.ndarray], clutter_prob: float):
+    def __init__(self, images: list, masks: list, clutter_prob: float):
         if not images or len(images) != len(masks):
             raise ValueError("Matte training needs valid image/mask pairs")
         if not 0.0 <= clutter_prob <= 1.0:
             raise ValueError("--clutter-prob must be in [0, 1]")
         self.images, self.masks = images, masks
         self.prob = clutter_prob
-        self.side = images[0].shape[0]
-        self.res = masks[0].shape[0]
+        self.side = self._get_img(0).shape[0]
+        self.res = self._get_mask(0).shape[0]
         self.boxes = {}
         if clutter_prob and len(images) > 1:
-            for i, mask in enumerate(masks):
+            for i in range(len(masks)):
+                mask = self._get_mask(i)
                 fg = (mask > 127).astype(np.uint8)
                 if 0.03 <= cv2.countNonZero(fg) / fg.size <= 0.76:
                     self.boxes[i] = cv2.boundingRect(fg)
         self.clean = list(self.boxes)
 
+    def _get_img(self, i: int) -> np.ndarray:
+        item = self.images[i]
+        if isinstance(item, np.ndarray):
+            return item
+        bgr = cv2.imdecode(np.frombuffer(item, dtype=np.uint8), cv2.IMREAD_COLOR)
+        return bgr[:, :, ::-1]
+
+    def _get_mask(self, i: int) -> np.ndarray:
+        item = self.masks[i]
+        if isinstance(item, np.ndarray):
+            return item
+        return cv2.imdecode(np.frombuffer(item, dtype=np.uint8), cv2.IMREAD_GRAYSCALE)
+
     def _paste(self, canvas: np.ndarray, i: int, size: float, cx: float, cy: float) -> np.ndarray:
         # Scale the foreground bounding box (long side), preserving its aspect ratio.
+        # Masks are stored at full 224x224 resolution so thin handles & meshes survive compositing!
         x, y, w, h = self.boxes[i]
-        scale = size * self.res / max(w, h)
-        tx = self.side * (cx - scale * (x + w / 2) / self.res)
-        ty = self.side * (cy - scale * (y + h / 2) / self.res)
+        mask_u8 = self._get_mask(i)
+        img_u8 = self._get_img(i)
+        mask_h = mask_u8.shape[0]
+        scale = size * mask_h / max(w, h)
+        tx = self.side * (cx - scale * (x + w / 2) / mask_h)
+        ty = self.side * (cy - scale * (y + h / 2) / mask_h)
         transform = np.array([[scale, 0, tx], [0, scale, ty]], dtype=np.float32)
         shape = (self.side, self.side)
-        alpha = cv2.resize(self.masks[i].astype(np.float32) * (1.0 / 255.0), shape, interpolation=cv2.INTER_LINEAR)
-        alpha = np.clip((alpha - 0.12) / 0.76, 0.0, 1.0)
+        alpha = mask_u8.astype(np.float32) * (1.0 / 255.0)
+        if alpha.shape != shape:
+            alpha = cv2.resize(alpha, shape, interpolation=cv2.INTER_LINEAR)
+        alpha = np.clip((alpha - 0.08) / 0.84, 0.0, 1.0)
         # Warp premultiplied RGB and alpha together so feathering cannot import old background.
         rgba = np.empty((*shape, 4), dtype=np.float32)
-        rgba[:, :, :3] = self.images[i] * (alpha[:, :, None] / 255.0)
+        rgba[:, :, :3] = img_u8 * (alpha[:, :, None] / 255.0)
         rgba[:, :, 3] = alpha
         layer = cv2.warpAffine(rgba, transform, shape, flags=cv2.INTER_LINEAR)
-        layer = cv2.GaussianBlur(layer, (3, 3), 0.55)
+        layer = cv2.GaussianBlur(layer, (3, 3), 0.45)
         canvas *= 1.0 - layer[:, :, 3:4]
         canvas += layer[:, :, :3]
         return layer[:, :, 3]
@@ -360,7 +380,7 @@ class MattePool:
     def _composite(self, i: int) -> tuple[np.ndarray, np.ndarray]:
         bg = random.randrange(len(self.images) - 1)
         bg += int(bg >= i)
-        canvas = self.images[bg].astype(np.float32) / 255.0
+        canvas = self._get_img(bg).astype(np.float32) / 255.0
         if random.random() < 0.70:
             count = random.randint(1, 2)
             # Sample a few spare indices to exclude the subject and background in O(1).
@@ -376,17 +396,33 @@ class MattePool:
         target = cv2.resize(alpha, (self.res, self.res), interpolation=cv2.INTER_AREA)
         return np.clip(canvas, 0.0, 1.0), np.clip(target, 0.0, 1.0)
 
-    def batch(self, indices: np.ndarray, *, flip_vertical: bool = False) -> tuple[torch.Tensor, torch.Tensor]:
-        images = np.stack([self.images[i] for i in indices]).astype(np.float32)
-        masks = np.stack([self.masks[i] for i in indices]).astype(np.float32)
-        images /= 255.0
-        masks /= 255.0
-        for row, i in enumerate(indices):
-            if i in self.boxes and random.random() < self.prob:
-                images[row], masks[row] = self._composite(int(i))
-            elif flip_vertical:
-                images[row], masks[row] = images[row, ::-1].copy(), masks[row, ::-1].copy()
+    def _sample_one(self, i: int, flip_vertical: bool) -> tuple[np.ndarray, np.ndarray]:
+        if i in self.boxes and random.random() < self.prob:
+            return self._composite(int(i))
+        img_f = self._get_img(i).astype(np.float32) / 255.0
+        m_raw = self._get_mask(i).astype(np.float32) / 255.0
+        m_out = cv2.resize(m_raw, (self.res, self.res), interpolation=cv2.INTER_AREA) if m_raw.shape[0] != self.res else m_raw
+        if flip_vertical:
+            img_f, m_out = img_f[::-1].copy(), m_out[::-1].copy()
+        return img_f, m_out
+
+    def batch(self, indices: np.ndarray, *, flip_vertical: bool = False, executor=None) -> tuple[torch.Tensor, torch.Tensor]:
+        idx_list = [int(i) for i in indices]
+        if executor is not None:
+            pairs = list(executor.map(lambda i: self._sample_one(i, flip_vertical), idx_list))
+        else:
+            pairs = [self._sample_one(i, flip_vertical) for i in idx_list]
+        images = np.stack([p[0] for p in pairs])
+        masks = np.stack([p[1] for p in pairs])
         return torch.from_numpy(images).permute(0, 3, 1, 2), torch.from_numpy(masks).unsqueeze(1)
+
+
+def _encode_matte_pair(rgb_224: np.ndarray, mask_224: np.ndarray) -> tuple[bytes, bytes]:
+    ok_i, buf_i = cv2.imencode(".jpg", rgb_224[:, :, ::-1], [cv2.IMWRITE_JPEG_QUALITY, 92])
+    ok_m, buf_m = cv2.imencode(".png", mask_224, [cv2.IMWRITE_PNG_COMPRESSION, 1])
+    if not (ok_i and ok_m):
+        raise RuntimeError("Failed encoding compact matte pair")
+    return buf_i.tobytes(), buf_m.tobytes()
 
 
 def train_matte(model: CloudFoodNet, matte_manifest: Path, teacher_onnx: Path, device: torch.device,
@@ -419,8 +455,12 @@ def train_matte(model: CloudFoodNet, matte_manifest: Path, teacher_onnx: Path, d
         z = np.clip((norm - 0.18) / 0.44, 0.0, 1.0)
         soft = z * z * (3.0 - 2.0 * z)
         if 0.05 < float((soft > 0.5).mean()) < 0.96:
-            imgs_224.append(cv2.resize(rgb, (224, 224), interpolation=cv2.INTER_AREA))
-            masks_out.append(np.rint(cv2.resize(soft, (out_res, out_res), interpolation=cv2.INTER_AREA) * 255.0).astype(np.uint8))
+            ib, mb = _encode_matte_pair(
+                cv2.resize(rgb, (224, 224), interpolation=cv2.INTER_AREA),
+                np.rint(cv2.resize(soft, (224, 224), interpolation=cv2.INTER_AREA) * 255.0).astype(np.uint8),
+            )
+            imgs_224.append(ib)
+            masks_out.append(mb)
         if (i + 1) % 1000 == 0:
             print(f"  [Matte] Teacher masks {i + 1}/{len(rows)} (kept {len(imgs_224)})", flush=True)
 
@@ -442,14 +482,20 @@ def train_matte(model: CloudFoodNet, matte_manifest: Path, teacher_onnx: Path, d
                 continue
             fg = float((msk > 127).mean())
             if 0.025 < fg < 0.94:
-                imgs_224.append(cv2.resize(bgr[:, :, ::-1], (224, 224), interpolation=cv2.INTER_AREA))
-                masks_out.append(cv2.resize(msk, (out_res, out_res), interpolation=cv2.INTER_AREA))
+                ib, mb = _encode_matte_pair(
+                    cv2.resize(bgr[:, :, ::-1], (224, 224), interpolation=cv2.INTER_AREA),
+                    cv2.resize(msk, (224, 224), interpolation=cv2.INTER_AREA),
+                )
+                imgs_224.append(ib)
+                masks_out.append(mb)
                 h_kept += 1
         print(f"[Matte] Added {h_kept} human foreground masks from {hm.name}", flush=True)
 
     pool = MattePool(imgs_224, masks_out, clutter_prob)
+    pool.res = out_res
     n = len(imgs_224)
-    print(f"[Matte] Training {out_res}x{out_res} FPN matte head on {n} masks ({epochs} epochs)...", flush=True)
+    mem_mb = sum(len(x) for x in imgs_224) / 1048576 + sum(len(x) for x in masks_out) / 1048576
+    print(f"[Matte] Training {out_res}x{out_res} FPN matte head on {n} masks ({mem_mb:.1f} MB compact RAM, {epochs} epochs)...", flush=True)
 
     for p in model.parameters():
         p.requires_grad_(False)
@@ -458,48 +504,51 @@ def train_matte(model: CloudFoodNet, matte_manifest: Path, teacher_onnx: Path, d
     model.eval()
     model.matte_head.train()
 
-    opt = torch.optim.AdamW(model.matte_head.parameters(), lr=3.5e-3, weight_decay=1e-2)
-    for epoch in range(epochs):
-        lr = 3.5e-3 * (0.05 + 0.95 * math.cos(epoch / epochs * math.pi / 2) ** 2)
-        for g in opt.param_groups:
-            g["lr"] = lr
-        perm = np.random.permutation(n)
-        total_loss = 0.0
-        steps = 0
-        for start in range(0, n, 64):
-            idx = perm[start:start + 64]
-            bx, by = pool.batch(idx, flip_vertical=random.random() < 0.25)
-            bx, by = bx.to(device), by.to(device)
-            if random.random() < 0.5:
-                bx, by = bx.flip(3), by.flip(3)
-            with torch.no_grad():
-                xn = (bx - model.img_mean) / model.img_std
-                with torch.autocast(device_type=device.type, dtype=torch.float16, enabled=device.type in ("mps", "cuda")):
-                    f0, f1, f2, f3 = model.backbone(xn)
-            opt.zero_grad(set_to_none=True)
-            pred_logits = model.matte_head(f0.float(), f1.float(), f2.float(), f3.float(), xn.float())
-            prob = pred_logits.sigmoid()
-            # Edge-aware boundary weight (3.5x on outline pixels) + solid-interior hole guard
-            avg_by = F.avg_pool2d(by, kernel_size=5, stride=1, padding=2)
-            edge_w = 1.0 + 2.6 * (by - avg_by).abs() + 0.5 * ((by > 0.85).float() * (1.0 - prob.detach()))
-            bce = (F.binary_cross_entropy_with_logits(pred_logits, by, reduction="none") * edge_w).mean()
-            dice = 1.0 - (2.0 * (prob * by).sum((2, 3)) + 1.0) / (prob.sum((2, 3)) + by.sum((2, 3)) + 1.0)
-            # Boundary gradient L1 loss sharpens edge transitions directly
-            gx_p = (prob[:, :, :, 1:] - prob[:, :, :, :-1]).abs()
-            gx_t = (by[:, :, :, 1:] - by[:, :, :, :-1]).abs()
-            gy_p = (prob[:, :, 1:, :] - prob[:, :, :-1, :]).abs()
-            gy_t = (by[:, :, 1:, :] - by[:, :, :-1, :]).abs()
-            grad_loss = F.l1_loss(gx_p, gx_t) + F.l1_loss(gy_p, gy_t)
-            loss = bce + dice.mean() + 0.6 * grad_loss
-            loss_value = loss.item()
-            if not math.isfinite(loss_value):
-                raise FloatingPointError("Non-finite cloud matte loss")
-            loss.backward()
-            opt.step()
-            total_loss += loss_value
-            steps += 1
-        if (epoch + 1) % 6 == 0 or epoch == epochs - 1:
-            print(f"  [Matte] Epoch {epoch + 1}/{epochs}: loss={total_loss / max(1, steps):.4f}", flush=True)
+    import concurrent.futures as _cf
+    opt = torch.optim.AdamW(model.matte_head.parameters(), lr=4.0e-3, weight_decay=1e-2)
+    t_m0 = time.time()
+    with _cf.ThreadPoolExecutor(max_workers=4) as batch_exec:
+        for epoch in range(epochs):
+            lr = 4.0e-3 * (0.05 + 0.95 * math.cos(epoch / epochs * math.pi / 2) ** 2)
+            for g in opt.param_groups:
+                g["lr"] = lr
+            perm = np.random.permutation(n)
+            total_loss = 0.0
+            steps = 0
+            for start in range(0, n, 128):
+                idx = perm[start:start + 128]
+                bx, by = pool.batch(idx, flip_vertical=random.random() < 0.25, executor=batch_exec)
+                bx, by = bx.to(device), by.to(device)
+                if random.random() < 0.5:
+                    bx, by = bx.flip(3), by.flip(3)
+                with torch.no_grad():
+                    xn = (bx - model.img_mean) / model.img_std
+                    with torch.autocast(device_type=device.type, dtype=torch.float16, enabled=device.type in ("mps", "cuda")):
+                        f0, f1, f2, f3 = model.backbone(xn)
+                opt.zero_grad(set_to_none=True)
+                pred_logits = model.matte_head(f0.float(), f1.float(), f2.float(), f3.float(), xn.float())
+                prob = pred_logits.sigmoid()
+                # Edge-aware boundary weight (3.5x on outline pixels) + solid-interior hole guard
+                avg_by = F.avg_pool2d(by, kernel_size=5, stride=1, padding=2)
+                edge_w = 1.0 + 2.6 * (by - avg_by).abs() + 0.5 * ((by > 0.85).float() * (1.0 - prob.detach()))
+                bce = (F.binary_cross_entropy_with_logits(pred_logits, by, reduction="none") * edge_w).mean()
+                dice = 1.0 - (2.0 * (prob * by).sum((2, 3)) + 1.0) / (prob.sum((2, 3)) + by.sum((2, 3)) + 1.0)
+                # Boundary gradient L1 loss sharpens edge transitions directly
+                gx_p = (prob[:, :, :, 1:] - prob[:, :, :, :-1]).abs()
+                gx_t = (by[:, :, :, 1:] - by[:, :, :, :-1]).abs()
+                gy_p = (prob[:, :, 1:, :] - prob[:, :, :-1, :]).abs()
+                gy_t = (by[:, :, 1:, :] - by[:, :, :-1, :]).abs()
+                grad_loss = F.l1_loss(gx_p, gx_t) + F.l1_loss(gy_p, gy_t)
+                loss = bce + dice.mean() + 0.6 * grad_loss
+                loss_value = loss.item()
+                if not math.isfinite(loss_value):
+                    raise FloatingPointError("Non-finite cloud matte loss")
+                loss.backward()
+                opt.step()
+                total_loss += loss_value
+                steps += 1
+            if (epoch + 1) % 2 == 0 or epoch == epochs - 1:
+                print(f"  [Matte] Epoch {epoch + 1}/{epochs}: loss={total_loss / max(1, steps):.4f} ({time.time() - t_m0:.1f}s)", flush=True)
 
 
 def export_onnx(model: CloudFoodNet, labels: list[str], out_onnx: Path, out_meta: Path, *,
@@ -525,6 +574,7 @@ def export_onnx(model: CloudFoodNet, labels: list[str], out_onnx: Path, out_meta
 
     out_onnx.parent.mkdir(parents=True, exist_ok=True)
     tmp_onnx = out_onnx.with_suffix(".tmp.onnx")
+    stage_onnx = out_onnx.with_suffix(".stage.onnx")
     torch.onnx.export(
         _ExportWrap(model),
         dummy,
@@ -537,24 +587,25 @@ def export_onnx(model: CloudFoodNet, labels: list[str], out_onnx: Path, out_meta
     onnx_model = onnx.load(str(tmp_onnx))
     onnx.checker.check_model(onnx_model)
 
-    # Optimize graph with ORT and verify numerical equivalence
+    # Optimize graph to staged file and verify equivalence BEFORE atomically replacing live files
     opts = ort.SessionOptions()
     opts.intra_op_num_threads = 1
     opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_EXTENDED
-    opts.optimized_model_filepath = str(out_onnx)
+    opts.optimized_model_filepath = str(stage_onnx)
     _ = ort.InferenceSession(str(tmp_onnx), sess_options=opts, providers=["CPUExecutionProvider"])
     tmp_onnx.unlink(missing_ok=True)
 
     check_opts = ort.SessionOptions()
     check_opts.intra_op_num_threads = 3
     check_opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_DISABLE_ALL
-    sess = ort.InferenceSession(str(out_onnx), sess_options=check_opts, providers=["CPUExecutionProvider"])
+    sess = ort.InferenceSession(str(stage_onnx), sess_options=check_opts, providers=["CPUExecutionProvider"])
     o_logits, o_clip, o_alpha = sess.run(None, {"image": dummy.numpy()})
     err_l = float(np.abs(o_logits - ref_logits.numpy()).max())
     err_c = float(np.abs(o_clip - ref_clip.numpy()).max())
     err_a = float(np.abs(o_alpha - ref_alpha.numpy()).max())
-    print(f"[Export] {out_onnx.name}: {out_onnx.stat().st_size / 1e6:.2f} MB | max_err logits={err_l:.2e} clip={err_c:.2e} alpha={err_a:.2e}", flush=True)
-    assert err_l < 1e-3 and err_c < 1e-3 and err_a < 1e-3, "ONNX export mismatch!"
+    print(f"[Export] {out_onnx.name}: {stage_onnx.stat().st_size / 1e6:.2f} MB | max_err logits={err_l:.2e} clip={err_c:.2e} alpha={err_a:.2e}", flush=True)
+    if not (err_l < 1e-3 and err_c < 1e-3 and err_a < 1e-3):
+        raise RuntimeError(f"ONNX export mismatch: logits={err_l:.2e}, clip={err_c:.2e}, alpha={err_a:.2e}")
 
     # Speed benchmark
     ts = []
@@ -564,7 +615,7 @@ def export_onnx(model: CloudFoodNet, labels: list[str], out_onnx: Path, out_meta
         ts.append((time.perf_counter() - t0) * 1000)
     print(f"[Export] 3-thread CPU p50={np.median(ts):.2f}ms", flush=True)
 
-    # Save meta npz (names + prototypes + limits + global_center)
+    # Stage meta npz then swap both ONNX + meta with rollback backup if second swap fails
     save_dict = {"names": np.array(labels)}
     if prototypes is not None:
         save_dict["centers"] = prototypes.astype(np.float16)
@@ -572,8 +623,22 @@ def export_onnx(model: CloudFoodNet, labels: list[str], out_onnx: Path, out_meta
         save_dict["limits"] = limits.astype(np.float32)
     if global_center is not None:
         save_dict["global_center"] = global_center.astype(np.float32)
-    np.savez_compressed(out_meta, **save_dict)
-    print(f"[Export] Meta saved to {out_meta} ({len(labels)} classes)", flush=True)
+    stage_meta = out_meta.with_name(out_meta.stem + ".stage.npz")
+    np.savez_compressed(stage_meta, **save_dict)
+    bak_onnx = out_onnx.with_name(out_onnx.stem + ".prev.onnx")
+    if out_onnx.exists():
+        import shutil as _shutil
+        _shutil.copy2(out_onnx, bak_onnx)
+    stage_onnx.replace(out_onnx)
+    try:
+        stage_meta.replace(out_meta)
+    except OSError:
+        if bak_onnx.exists():
+            bak_onnx.replace(out_onnx)
+        raise
+    finally:
+        bak_onnx.unlink(missing_ok=True)
+    print(f"[Export] Atomically published {out_onnx.name} + {out_meta.name} ({len(labels)} classes)", flush=True)
 
 
 def compute_prototypes(model: CloudFoodNet, base_dir: Path, by_class: dict[int, list], device: torch.device):
@@ -765,7 +830,24 @@ def main():
         for i, rel in enumerate(aux_paths):
             aux_by_class[aux_labels.get(rel, "__aux__")].append((rel, -1, i, True))
         print(f"Loaded {len(aux_paths)} auxiliary open-CLIP photos across {len(aux_by_class)} classes", flush=True)
+    dev_paths = {(args.manifest.parent / rel).resolve() for rel, _, _ in dev_samples}
     aux_clip512 = append_aux_clip_caches(args.aux_clip_npz, aux_clip512, aux_by_class)
+    if aux_by_class:
+        filtered_aux: dict[str, list[tuple]] = {}
+        dropped_dev = 0
+        for gname, rows in aux_by_class.items():
+            kept = []
+            for row in rows:
+                p = Path(row[0]) if Path(row[0]).is_absolute() else (aux_base_dir / row[0])
+                if p.resolve() in dev_paths:
+                    dropped_dev += 1
+                    continue
+                kept.append(row)
+            if kept:
+                filtered_aux[gname] = kept
+        aux_by_class = filtered_aux
+        if dropped_dev:
+            print(f"[Aux] Filtered {dropped_dev} dev-overlapping paths from auxiliary pool", flush=True)
 
     dev_loader = preload_dev_loader(args.manifest.parent, dev_samples, res=224, batch_size=64)
 
@@ -895,27 +977,29 @@ def main():
                 y_cpu, cidx_cpu, is_aux_cpu, clip_targets, teacher_logits, aux_clip512, device,
             )
 
-            # MixUp on 25% of purely supervised slices (never mix aux rows with supervised labels)
+            # Apply MixUp strictly within the supervised subset of the batch so MixUp works even at aux_ratio=0.30!
             sup = has_cls > 0.5
             aux = (~sup) & (has_clip > 0.5)
-            use_mixup = (not aux.any()) and (random.random() < 0.25)
+            sup_idx = torch.nonzero(sup, as_tuple=False).squeeze(1)
+            use_mixup = (len(sup_idx) >= 8) and (random.random() < 0.25)
             if use_mixup:
                 lam = float(np.random.beta(0.25, 0.25))
-                perm = torch.randperm(len(x), device=device)
-                x = lam * x + (1.0 - lam) * x[perm]
-                y2 = y[perm]
+                perm = sup_idx[torch.randperm(len(sup_idx), device=device)]
+                x = x.clone()
+                x[sup_idx] = lam * x[sup_idx] + (1.0 - lam) * x[perm]
+                y2_sup = y[perm]
 
             opt.zero_grad(set_to_none=True)
             with torch.autocast(device_type=device.type, dtype=amp_dtype, enabled=use_amp):
                 logits, emb = model(x, with_matte=False)
             logits = logits.float()
             emb = emb.float()
-            if use_mixup:
-                loss = lam * F.cross_entropy(logits, y, label_smoothing=0.05) + \
-                       (1.0 - lam) * F.cross_entropy(logits, y2, label_smoothing=0.05)
-            else:
-                loss = logits.sum() * 0.0
-                if sup.any():
+            loss = logits.sum() * 0.0
+            if sup.any():
+                if use_mixup:
+                    loss = lam * F.cross_entropy(logits[sup_idx], y[sup_idx], label_smoothing=0.05) + \
+                           (1.0 - lam) * F.cross_entropy(logits[sup_idx], y2_sup, label_smoothing=0.05)
+                else:
                     ce = F.cross_entropy(logits[sup], y[sup], label_smoothing=0.05)
                     if has_kd.sum() > 0:
                         mask = has_kd > 0.5
@@ -924,25 +1008,25 @@ def main():
                         loss = 0.72 * ce + 0.28 * kd
                     else:
                         loss = ce
-                if has_clip.sum() > 0:
-                    # Stronger CLIP alignment + frozen text-prototype ranking KL for unfamiliar dishes & fridge produce
-                    sup_clip = sup & (has_clip > 0.5)
-                    if sup_clip.any():
-                        loss = loss + 2.0 * (1.0 - (emb[sup_clip] * clip_t[sup_clip]).sum(dim=-1)).mean()
-                    if aux.any():
-                        loss = loss + 2.6 * (1.0 - (emb[aux] * clip_t[aux]).sum(dim=-1)).mean()
-                    valid_c = has_clip > 0.5
-                    ev, tv = emb[valid_c], clip_t[valid_c]
-                    if len(ev) >= 4:
-                        if dish_protos is not None:
-                            pt_d = F.softmax((tv @ dish_protos.T) * 20.0, dim=-1)
-                            loss = loss + 0.35 * F.kl_div(F.log_softmax((ev @ dish_protos.T) * 20.0, dim=-1), pt_d, reduction="batchmean")
-                        if pantry_protos is not None:
-                            pt_p = F.softmax((tv @ pantry_protos.T) * 20.0, dim=-1)
-                            loss = loss + 0.45 * F.kl_div(F.log_softmax((ev @ pantry_protos.T) * 20.0, dim=-1), pt_p, reduction="batchmean")
-                    if len(ev) >= 8:
-                        sim_mat = (ev @ tv.T) * 10.0
-                        loss = loss + 0.18 * F.cross_entropy(sim_mat, torch.arange(len(ev), device=device), label_smoothing=0.10)
+            if has_clip.sum() > 0:
+                # Stronger CLIP alignment + frozen text-prototype ranking KL (skip mixed supervised rows for CLIP)
+                sup_clip = sup & (has_clip > 0.5) & (not use_mixup)
+                if sup_clip.any():
+                    loss = loss + 2.0 * (1.0 - (emb[sup_clip] * clip_t[sup_clip]).sum(dim=-1)).mean()
+                if aux.any():
+                    loss = loss + 2.6 * (1.0 - (emb[aux] * clip_t[aux]).sum(dim=-1)).mean()
+                valid_c = aux if use_mixup else (has_clip > 0.5)
+                ev, tv = emb[valid_c], clip_t[valid_c]
+                if len(ev) >= 4:
+                    if dish_protos is not None:
+                        pt_d = F.softmax((tv @ dish_protos.T) * 20.0, dim=-1)
+                        loss = loss + 0.35 * F.kl_div(F.log_softmax((ev @ dish_protos.T) * 20.0, dim=-1), pt_d, reduction="batchmean")
+                    if pantry_protos is not None:
+                        pt_p = F.softmax((tv @ pantry_protos.T) * 20.0, dim=-1)
+                        loss = loss + 0.45 * F.kl_div(F.log_softmax((ev @ pantry_protos.T) * 20.0, dim=-1), pt_p, reduction="batchmean")
+                if len(ev) >= 8:
+                    sim_mat = (ev @ tv.T) * 10.0
+                    loss = loss + 0.18 * F.cross_entropy(sim_mat, torch.arange(len(ev), device=device), label_smoothing=0.10)
             loss.backward()
             torch.nn.utils.clip_grad_norm_(model.parameters(), 2.0)
             opt.step()

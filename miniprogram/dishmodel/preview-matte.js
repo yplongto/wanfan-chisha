@@ -1,6 +1,7 @@
 // Keep topology and subject selection on the model grid. Only edges need
 // RGB guidance at preview resolution. The cached network mask stays immutable.
 const matte = require('../utils/frame-matte')
+const { markStickerShadow } = require('../utils/camera-preview')
 
 // Precomputed 40x40 center-proximity Gaussian weight table
 const CW40 = new Float32Array(1600)
@@ -235,7 +236,7 @@ function fillInteriorHoles40(alpha, view, crop, rawSource) {
       if (p < 1560 && !seen[p + 40] && alpha[p + 40] < 150) { seen[p + 40] = 1; queue[tail++] = p + 40 }
     }
     if (tail > 220) continue
-    const compare = view && tail >= 5
+    const compare = view && tail >= 4
     if (compare && !colors) colors = holeColors(view, crop)
     let rim = 0, strong = 0, count = 0, samples = 0
     let r = 0, g = 0, b = 0, rr = 0, rg = 0, rb = 0
@@ -255,7 +256,7 @@ function fillInteriorHoles40(alpha, view, crop, rawSource) {
         }
       }
     }
-    if (!rim || (tail > 3 && strong < rim * .55)) continue
+    if (!rim || (tail > 3 && strong < rim * (tail <= 16 ? .30 : .55))) continue
     if (count && samples) {
       r /= count; g /= count; b /= count
       const outside = Math.abs(r - colors.r) + Math.abs(g - colors.g) + Math.abs(b - colors.b)
@@ -616,7 +617,10 @@ function render(frame, mask) {
       refineEdgesAndPolish(view)
       const stickerView = flatWhite ? view : addDieCutBorder(view, Math.max(5, Math.round(side * 0.025)))
       const url = encodePng(stickerView)
-      if (url) return url
+      if (url) {
+        if (stickerView !== view) markStickerShadow(url)
+        return url
+      }
     }
     return matte.rejectPreview(frame, mask)
   } catch (_) {
