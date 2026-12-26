@@ -116,13 +116,19 @@ function parseTasteAvoidText(rawText = '') {
     .split(/(?:但是|不过(?!敏)|只是|但|并且|而且|同时|且|[,，。；;!！?？\r\n]+)/)
     .filter(Boolean)
   const rawTokens = []
+  const negAvoidRe = /不过敏|(?:无|没有|不)忌口|(?:无|没有)过敏原/
   for (const clause of clauses) {
-    if (/不过敏|(?:无|没有|不)忌口|(?:无|没有)过敏原/.test(clause)) continue
-    rawTokens.push(...clause.split(/以及|[、\s/／和与及或跟]+/).filter(Boolean))
+    const parts = clause.split(/以及|[、\s/／和与及或跟]+/).filter(Boolean)
+    const hasPositiveAllergy = parts.some(part => /过敏/.test(part) && !negAvoidRe.test(part))
+    if (negAvoidRe.test(clause) && !hasPositiveAllergy) continue
+    for (const part of parts) {
+      if (negAvoidRe.test(part)) continue
+      rawTokens.push(part)
+    }
   }
 
   const subjectPrefixRe = /^(?:(?:我们家的|我们家|我们的|我家的|我家|我们|我的|我|家里的|家里人|家里|家人|宝宝|孩子|小孩|小朋友|儿子|女儿|老公|老婆|爸妈|爸爸|妈妈|老人|孕妇)(?:的)?)+/
-  const actionPrefixRe = /^(?:(?:全都|全部|都|均|全|也|平时|一直)*(?:对|一?吃到|一?碰到|一?吃|不要放|不要加|不要吃|不要|不能吃|不吃|不放|不加|忌吃|忌口|忌|避开|少吃|少放|免放|去(?!皮|骨)|免(?!洗)|讨厌))+|^对+/
+  const actionPrefixRe = /^(?:(?:全都|全部|都|均|全|也|平时|一直)*(?:对|一?吃(?:到|了|过)?|一?碰到|不要放|不要加|不要吃|不要|不能吃|不吃|不放|不加|忌吃|忌口|忌|避开|少吃|少放|免放|去(?!皮|骨)|免(?!洗)|讨厌))+|^对+/
 
   for (const token of rawTokens) {
     if (applyFlavorToken(token)) continue

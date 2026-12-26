@@ -309,6 +309,8 @@ def _blind_hashes(sources, *, require_all_manifests: bool):
             continue
         try:
             rows = json.loads(source.read_text(encoding="utf-8"))
+            if require_all_manifests and (not isinstance(rows, list) or not rows):
+                raise ValueError("empty manifest")
         except (OSError, ValueError) as exc:
             raise _blind_error(source.stem, getattr(exc, "lineno", 0), exc) from None
         for i, row in enumerate(rows, 1):

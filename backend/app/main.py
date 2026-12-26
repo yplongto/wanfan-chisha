@@ -1290,8 +1290,12 @@ async def collab_media_upload(request: Request) -> dict:
     识别成功时，媒体响应同时包含 engine 和 ingredients。显式 remove_bg=false 时保留原图。
     """
     payload = await _read_collab_photo_payload(request)
+    uses_vision = isinstance(payload, dict) and (
+        bool(payload.get("analyze_mode")) or payload.get("remove_bg") is True
+    )
+    runner = _run_local_vision if uses_vision else run_in_threadpool
     try:
-        return await run_in_threadpool(
+        return await runner(
             upload_collab_media, _get_store(request).db_path, request.state.openid, payload, validate_original=True,
         )
     except ValueError as error:

@@ -14,6 +14,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import hashlib
+import http.cookiejar
 import ipaddress
 import json
 import logging
@@ -64,9 +65,14 @@ _MAX_CACHE_ROWS = 250
 # Pricing in USD per 1,000,000 tokens (input, cached_input, output).
 _MODEL_PRICING_PER_1M: dict[str, tuple[float, float, float]] = {
     "gpt-6-luna": (0.10, 0.01, 0.50),
+    "gpt-6.1-sol": (3.00, 0.30, 15.00),
     "gpt-6.2-sol": (2.00, 0.10, 10.00),
     "gpt-6-sol": (2.00, 0.10, 10.00),
-    "gpt-6.3-astra": (8.00, 0.40, 40.00),
+    "gpt-6-astra": (10.00, 0.50, 50.00),
+    "gpt-6.2-astra": (10.00, 0.50, 50.00),
+    "gpt-6.3-astra": (10.00, 0.50, 50.00),
+    "gpt-5.6-sol": (5.00, 0.50, 30.00),
+    "gpt-5.6-terra": (2.00, 0.20, 12.00),
     "gpt-5.4-nano": (0.10, 0.01, 0.40),
     "gpt-5.4-mini": (0.40, 0.04, 1.60),
     "gpt-5.4": (2.00, 0.20, 10.00),
@@ -77,6 +83,25 @@ _MODEL_PRICING_PER_1M: dict[str, tuple[float, float, float]] = {
     "gpt-4o": (2.50, 1.25, 10.00),
 }
 _DEFAULT_PRICING_PER_1M: tuple[float, float, float] = (2.00, 0.50, 8.00)
+_VALID_HEADER_NAME_RE = re.compile(r"^[A-Za-z0-9-]{1,64}$")
+_FORBIDDEN_EXTRA_HEADERS = frozenset({
+    "accept-encoding",
+    "authorization",
+    "connection",
+    "content-length",
+    "content-type",
+    "cookie",
+    "forwarded",
+    "host",
+    "keep-alive",
+    "proxy-authorization",
+    "transfer-encoding",
+    "upgrade",
+    "x-forwarded-for",
+    "x-forwarded-host",
+    "x-forwarded-proto",
+    "x-relay-token",
+})
 
 _AVOID_SYNONYMS: dict[str, tuple[str, ...]] = {
     "辣": ("辣", "辣椒", "小米辣", "小米椒", "干椒", "朝天椒", "泡椒", "剁椒", "麻辣", "香辣", "酸辣", "水煮", "藤椒", "青椒", "尖椒", "线椒"),
@@ -138,6 +163,14 @@ class OpenAIConfigError(RuntimeError):
     """Raised when OpenAI is disabled, unconfigured, or has an invalid base URL."""
 
 
+class _IncompleteOrFailedResponseError(ValueError):
+    """Raised when HTTP 200 Responses payload is incomplete/failed/empty while carrying real usage."""
+
+    def __init__(self, message: str, *, usage: tuple[int, int, int] = (0, 0, 0)):
+        super().__init__(message)
+        self.usage = usage
+
+
 @dataclass(frozen=True)
 class OpenAIAgentConfig:
     enabled: bool
@@ -151,6 +184,8 @@ class OpenAIAgentConfig:
     monthly_budget_usd: float
     daily_user_limit: int
     timeout_seconds: float
+    wire_api: Literal["chat_completions", "responses"] = "chat_completions"
+    extra_headers: tuple[tuple[str, str], ...] = ()
 
     @property
     def configured(self) -> bool:
@@ -162,8 +197,7 @@ class OpenAIAgentConfig:
 
     @property
     def relay_mode(self) -> Literal["official", "custom_relay"]:
-        parsed = urlparse(self.base_url)
-        return "official" if (parsed.hostname or "").lower() == "api.openai.com" else "custom_relay"
+        return "official" if _normalized_host(self.base_url) == "api.openai.com" else "custom_relay"
 
 
 def _parse_bool(value: str | None, default: bool) -> bool:
@@ -202,25 +236,36 @@ def _is_unsafe_ip(address: ipaddress.IPv4Address | ipaddress.IPv6Address) -> boo
     return not address.is_global or address.is_reserved or address.is_multicast
 
 
+def _normalized_host(raw_url: str) -> str:
+    try:
+        raw_host = httpx.URL(raw_url).raw_host
+    except (httpx.InvalidURL, ValueError):
+        raw_host = b""
+    if raw_host:
+        return raw_host.decode("ascii", errors="ignore").strip().rstrip(".").lower()
+    return (urlparse(raw_url).hostname or "").strip().rstrip(".").lower()
+
+
 def _validate_base_url(raw: str) -> str:
     url = (raw or "https://api.openai.com/v1").strip().rstrip("/")
     if any(ch.isspace() or ord(ch) < 32 or ch in "\\?#" for ch in url):
         raise OpenAIConfigError("OPENAI_BASE_URL 包含非法字符。")
     try:
         parsed = urlparse(url)
-        host = (parsed.hostname or "").lower()
+        hx = httpx.URL(url)
+        host = hx.raw_host.decode("ascii").strip().rstrip(".").lower()
         port = parsed.port
-    except ValueError as exc:
+    except (httpx.InvalidURL, ValueError, UnicodeDecodeError) as exc:
         raise OpenAIConfigError("OPENAI_BASE_URL 主机或端口无效。") from exc
     if port == 0:
         raise OpenAIConfigError("OPENAI_BASE_URL 端口无效。")
-    if parsed.username or parsed.password or not host:
+    if parsed.username or parsed.password or not host or "%" in host:
         raise OpenAIConfigError("OPENAI_BASE_URL 必须为合法的 HTTPS 地址（本地调试允许 127.0.0.1/localhost）。")
     if parsed.scheme == "http" and host in {"127.0.0.1", "localhost", "::1"}:
         return url
     if parsed.scheme != "https":
         raise OpenAIConfigError("OPENAI_BASE_URL 必须为合法的 HTTPS 地址（本地调试允许 127.0.0.1/localhost）。")
-    if host.rstrip(".") == "localhost":
+    if host == "localhost":
         raise OpenAIConfigError("OPENAI_BASE_URL HTTPS 仅允许公网地址。")
     try:
         literal_ip = ipaddress.ip_address(host)
@@ -234,7 +279,7 @@ def _validate_base_url(raw: str) -> str:
 def _verify_public_egress(target_url: str) -> None:
     """Verify non-loopback custom relay hostnames resolve exclusively to public IPs before opening a live socket."""
     parsed = urlparse(target_url)
-    host = (parsed.hostname or "").strip().lower()
+    host = _normalized_host(target_url)
     if not host or host in {"api.openai.com", "127.0.0.1", "localhost", "::1"}:
         return
     try:
@@ -257,9 +302,58 @@ def _verify_public_egress(target_url: str) -> None:
             raise OpenAIConfigError("OPENAI_BASE_URL 解析包含内网或保留 IP，已拦截。")
 
 
+def _parse_wire_api(value: str | None) -> Literal["chat_completions", "responses"]:
+    clean = (value or "").strip().lower()
+    if clean in {"responses", "response"}:
+        return "responses"
+    return "chat_completions"
+
+
+def _parse_extra_headers(raw: str | None) -> tuple[tuple[str, str], ...]:
+    text = (raw or "").strip()
+    if not text:
+        return ()
+    pairs: list[tuple[str, str]] = []
+    if text.startswith("{"):
+        try:
+            loaded = json.loads(text)
+        except ValueError:
+            return ()
+        if not isinstance(loaded, dict):
+            return ()
+        for k, v in loaded.items():
+            if isinstance(k, str) and isinstance(v, str):
+                pairs.append((k, v))
+    else:
+        for chunk in re.split(r"[;,]", text):
+            entry = chunk.strip()
+            if not entry or "=" not in entry:
+                continue
+            k, v = entry.split("=", 1)
+            pairs.append((k, v))
+    cleaned: dict[str, tuple[str, str]] = {}
+    for raw_k, raw_v in pairs:
+        k = raw_k.strip()
+        v = raw_v.strip()
+        if not k or not v or len(v) > 512:
+            continue
+        if not _VALID_HEADER_NAME_RE.match(k):
+            continue
+        if k.lower() in _FORBIDDEN_EXTRA_HEADERS:
+            continue
+        if not all(32 <= ord(ch) <= 126 for ch in v):
+            continue
+        cleaned[k.lower()] = (k, v)
+        if len(cleaned) >= 8:
+            break
+    return tuple(cleaned.values())
+
+
 def load_config() -> OpenAIAgentConfig:
     api_key = os.getenv("OPENAI_API_KEY", "").strip()
     relay_token = os.getenv("OPENAI_RELAY_TOKEN", "").strip()
+    extra_headers = _parse_extra_headers(os.getenv("OPENAI_EXTRA_HEADERS"))
+    wire_api = _parse_wire_api(os.getenv("OPENAI_WIRE_API"))
     base_url_raw = os.getenv("OPENAI_BASE_URL", "https://api.openai.com/v1").strip() or "https://api.openai.com/v1"
     try:
         base_url = _validate_base_url(base_url_raw)
@@ -267,6 +361,7 @@ def load_config() -> OpenAIAgentConfig:
         base_url = "https://api.openai.com/v1"
         api_key = ""
         relay_token = ""
+        extra_headers = ()
     return OpenAIAgentConfig(
         enabled=_parse_bool(os.getenv("OPENAI_ENABLED"), True),
         vision_parallel=_parse_bool(os.getenv("OPENAI_VISION_PARALLEL"), True),
@@ -279,6 +374,8 @@ def load_config() -> OpenAIAgentConfig:
         monthly_budget_usd=_parse_float(os.getenv("OPENAI_MONTHLY_BUDGET_USD"), 35.0, minimum=0.0, maximum=40.0),
         daily_user_limit=_parse_int(os.getenv("OPENAI_DAILY_USER_LIMIT"), 60, minimum=1, maximum=10000),
         timeout_seconds=_parse_float(os.getenv("OPENAI_TIMEOUT_SECONDS"), 18.0, minimum=3.0, maximum=60.0),
+        wire_api=wire_api,
+        extra_headers=extra_headers,
     )
 
 
@@ -461,9 +558,9 @@ def _estimate_messages_tokens(messages: list[dict[str, Any]], tools: list[dict[s
         elif isinstance(content, list):
             for part in content:
                 if isinstance(part, dict):
-                    if part.get("type") == "text":
+                    if part.get("type") in {"text", "input_text", "output_text"}:
                         total_chars += len(str(part.get("text") or ""))
-                    elif part.get("type") == "image_url":
+                    elif part.get("type") in {"image_url", "input_image"}:
                         image_count += 1
         tool_calls = msg.get("tool_calls")
         if isinstance(tool_calls, list):
@@ -797,6 +894,8 @@ def get_status(db_path: str | None, openid: str = "") -> dict[str, Any]:
         "configured": cfg.configured,
         "vision_parallel": cfg.vision_enabled,
         "relay_mode": cfg.relay_mode,
+        "wire_api": cfg.wire_api,
+        "extra_headers_count": len(cfg.extra_headers) if cfg.relay_mode == "custom_relay" else 0,
         "models": {
             "main": cfg.model_main,
             "vision": cfg.model_vision,
@@ -828,9 +927,231 @@ def _build_headers(cfg: OpenAIAgentConfig) -> dict[str, str]:
         "Content-Type": "application/json",
         "Accept-Encoding": "identity",
     }
-    if cfg.relay_token and cfg.relay_mode == "custom_relay":
-        headers["X-Relay-Token"] = cfg.relay_token
+    if cfg.relay_mode == "custom_relay":
+        if cfg.relay_token:
+            headers["X-Relay-Token"] = cfg.relay_token
+        for k, v in cfg.extra_headers:
+            if k.lower() not in _FORBIDDEN_EXTRA_HEADERS:
+                headers[k] = v
     return headers
+
+
+def _build_responses_payload(
+    *,
+    model: str,
+    messages: list[dict[str, Any]],
+    max_tokens: int,
+    temperature: float = 0.25,
+    json_schema: dict[str, Any] | None = None,
+    schema_name: str = "structured_response",
+    json_object: bool = False,
+    tools: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    instructions_parts: list[str] = []
+    input_items: list[dict[str, Any]] = []
+    for msg in messages:
+        if not isinstance(msg, dict):
+            continue
+        role = str(msg.get("role") or "user").strip().lower()
+        content = msg.get("content")
+        if role in {"system", "developer"}:
+            if isinstance(content, str) and content.strip():
+                instructions_parts.append(content.strip())
+            elif isinstance(content, list):
+                for part in content:
+                    if isinstance(part, dict) and isinstance(part.get("text"), str) and part["text"].strip():
+                        instructions_parts.append(part["text"].strip())
+            continue
+        if role == "tool":
+            call_id = str(msg.get("tool_call_id") or "").strip()
+            if call_id:
+                input_items.append({
+                    "type": "function_call_output",
+                    "call_id": call_id,
+                    "output": content if isinstance(content, str) else json.dumps(content, ensure_ascii=False),
+                })
+            continue
+        if role == "assistant":
+            raw_reasoning = msg.get("_responses_reasoning_items")
+            if isinstance(raw_reasoning, list):
+                for r_item in raw_reasoning:
+                    if isinstance(r_item, dict) and r_item.get("type") == "reasoning":
+                        input_items.append(deepcopy(r_item))
+            if isinstance(content, str) and content.strip():
+                input_items.append({
+                    "role": "assistant",
+                    "content": [{"type": "output_text", "text": content}],
+                })
+            raw_calls = msg.get("tool_calls")
+            if isinstance(raw_calls, list):
+                for idx, tc in enumerate(raw_calls):
+                    if not isinstance(tc, dict):
+                        continue
+                    fn = tc.get("function") if isinstance(tc.get("function"), dict) else {}
+                    name = str(fn.get("name") or "").strip()
+                    if not name:
+                        continue
+                    call_id = str(tc.get("id") or f"call_{idx + 1}").strip()
+                    args = fn.get("arguments")
+                    args_str = args if isinstance(args, str) else json.dumps(args or {}, ensure_ascii=False)
+                    input_items.append({
+                        "type": "function_call",
+                        "call_id": call_id,
+                        "name": name,
+                        "arguments": args_str,
+                    })
+            continue
+        parts: list[dict[str, Any]] = []
+        if isinstance(content, str):
+            parts.append({"type": "input_text", "text": content})
+        elif isinstance(content, list):
+            for part in content:
+                if not isinstance(part, dict):
+                    continue
+                ptype = str(part.get("type") or "")
+                if ptype in {"text", "input_text"} and isinstance(part.get("text"), str):
+                    parts.append({"type": "input_text", "text": part["text"]})
+                elif ptype == "image_url":
+                    img = part.get("image_url")
+                    url = img.get("url") if isinstance(img, dict) else (img if isinstance(img, str) else None)
+                    if isinstance(url, str) and url:
+                        entry: dict[str, Any] = {"type": "input_image", "image_url": url}
+                        if isinstance(img, dict) and img.get("detail") in {"low", "high", "auto"}:
+                            entry["detail"] = img["detail"]
+                        parts.append(entry)
+                elif ptype == "input_image" and isinstance(part.get("image_url"), str):
+                    parts.append(dict(part))
+        if parts:
+            input_items.append({"role": "user", "content": parts})
+
+    payload: dict[str, Any] = {
+        "model": model,
+        "input": input_items,
+        "max_output_tokens": max_tokens,
+        "stream": False,
+    }
+    if instructions_parts:
+        payload["instructions"] = "\n\n".join(instructions_parts)
+    if not _is_reasoning_model(model):
+        payload["temperature"] = temperature
+    if json_schema is not None:
+        payload["text"] = {
+            "format": {
+                "type": "json_schema",
+                "name": schema_name,
+                "strict": True,
+                "schema": json_schema,
+            }
+        }
+    elif json_object:
+        payload["text"] = {"format": {"type": "json_object"}}
+    if tools:
+        resp_tools: list[dict[str, Any]] = []
+        for tool in tools:
+            if not isinstance(tool, dict):
+                continue
+            fn = tool.get("function") if isinstance(tool.get("function"), dict) else tool
+            name = str(fn.get("name") or "").strip()
+            if not name:
+                continue
+            item: dict[str, Any] = {
+                "type": "function",
+                "name": name,
+                "parameters": fn.get("parameters") if isinstance(fn.get("parameters"), dict) else {"type": "object", "properties": {}},
+            }
+            if fn.get("description"):
+                item["description"] = str(fn["description"])
+            resp_tools.append(item)
+        if resp_tools:
+            payload["tools"] = resp_tools
+            payload["tool_choice"] = "auto"
+    return payload
+
+
+def _normalize_responses_to_chat(data: dict[str, Any]) -> dict[str, Any]:
+    raw_usage = data.get("usage")
+    usage: dict[str, Any] = {}
+    in_t = out_t = cached = 0
+    if isinstance(raw_usage, dict):
+        in_t = _safe_nonneg_int(raw_usage.get("input_tokens"))
+        out_t = _safe_nonneg_int(raw_usage.get("output_tokens"))
+        out_details = raw_usage.get("output_tokens_details")
+        reasoning_t = _safe_nonneg_int(out_details.get("reasoning_tokens")) if isinstance(out_details, dict) else 0
+        if out_t == 0 and reasoning_t > 0:
+            out_t = reasoning_t
+        details = raw_usage.get("input_tokens_details")
+        raw_cached = _safe_nonneg_int(details.get("cached_tokens")) if isinstance(details, dict) else 0
+        cached = raw_cached if raw_cached <= in_t else 0
+        if in_t:
+            usage["prompt_tokens"] = in_t
+        if out_t:
+            usage["completion_tokens"] = out_t
+        if in_t or out_t:
+            usage["total_tokens"] = in_t + out_t
+        if cached:
+            usage["prompt_tokens_details"] = {"cached_tokens": cached}
+    usage_tuple = (in_t, out_t, cached)
+
+    status = str(data.get("status") or "").strip().lower()
+    if status and status != "completed":
+        raise _IncompleteOrFailedResponseError(f"OpenAI responses status={status}", usage=usage_tuple)
+    text_chunks: list[str] = []
+    tool_calls: list[dict[str, Any]] = []
+    reasoning_items: list[dict[str, Any]] = []
+    output = data.get("output")
+    if isinstance(output, list):
+        for idx, item in enumerate(output):
+            if not isinstance(item, dict):
+                continue
+            itype = item.get("type")
+            item_status = str(item.get("status") or "").strip().lower()
+            if itype == "reasoning":
+                if item_status and item_status != "completed":
+                    raise _IncompleteOrFailedResponseError(f"OpenAI responses reasoning status={item_status}", usage=usage_tuple)
+                reasoning_items.append(deepcopy(item))
+            elif itype == "message":
+                if item_status and item_status != "completed":
+                    raise _IncompleteOrFailedResponseError(f"OpenAI responses message status={item_status}", usage=usage_tuple)
+                for part in item.get("content") or ():
+                    if not isinstance(part, dict):
+                        continue
+                    if part.get("type") in {"output_text", "text"} and isinstance(part.get("text"), str):
+                        text_chunks.append(part["text"])
+            elif itype == "function_call":
+                if item_status and item_status != "completed":
+                    raise _IncompleteOrFailedResponseError(f"OpenAI responses function_call status={item_status}", usage=usage_tuple)
+                name = str(item.get("name") or "").strip()
+                if not name:
+                    continue
+                call_id = str(item.get("call_id") or item.get("id") or f"call_{idx + 1}").strip()
+                args = item.get("arguments")
+                args_str = args if isinstance(args, str) else json.dumps(args or {}, ensure_ascii=False)
+                tool_calls.append({
+                    "id": call_id,
+                    "type": "function",
+                    "function": {"name": name, "arguments": args_str},
+                })
+    content = "".join(text_chunks)
+    if not content and isinstance(data.get("output_text"), str):
+        content = data["output_text"]
+    if not content and not tool_calls:
+        raise _IncompleteOrFailedResponseError("Invalid OpenAI responses payload", usage=usage_tuple)
+    msg: dict[str, Any] = {"role": "assistant", "content": content}
+    if tool_calls:
+        msg["tool_calls"] = tool_calls
+    if reasoning_items:
+        msg["_responses_reasoning_items"] = reasoning_items
+    return {
+        "id": data.get("id") or "resp-normalized",
+        "object": "chat.completion",
+        "model": data.get("model") or "",
+        "choices": [{
+            "index": 0,
+            "message": msg,
+            "finish_reason": "tool_calls" if tool_calls else "stop",
+        }],
+        "usage": usage,
+    }
 
 
 def _build_chat_payload(
@@ -844,7 +1165,11 @@ def _build_chat_payload(
     json_object: bool = False,
     tools: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
-    payload: dict[str, Any] = {"model": model, "messages": messages}
+    clean_messages = [
+        {k: v for k, v in msg.items() if not str(k).startswith("_")} if isinstance(msg, dict) else msg
+        for msg in messages
+    ]
+    payload: dict[str, Any] = {"model": model, "messages": clean_messages}
     if _is_reasoning_model(model):
         payload["max_completion_tokens"] = max_tokens
     else:
@@ -883,11 +1208,17 @@ def _extract_usage(data: dict[str, Any]) -> tuple[int, int, int]:
     return prompt, completion, cached if cached <= prompt else 0
 
 
-def _parse_limited_json(raw_bytes: bytes) -> dict[str, Any]:
+def _parse_limited_json(
+    raw_bytes: bytes, *, wire_api: Literal["chat_completions", "responses"] = "chat_completions",
+) -> dict[str, Any]:
     if len(raw_bytes) > _MAX_RESPONSE_BYTES:
         raise ValueError("OpenAI response exceeded byte limit")
     data = json.loads(raw_bytes)
-    if not isinstance(data, dict) or not data.get("choices"):
+    if not isinstance(data, dict):
+        raise ValueError("Invalid OpenAI chat completion response")
+    if wire_api == "responses" and not data.get("choices"):
+        return _normalize_responses_to_chat(data)
+    if not data.get("choices"):
         raise ValueError("Invalid OpenAI chat completion response")
     return data
 
@@ -920,7 +1251,59 @@ def _resolve_env_proxy(target_url: str) -> str | None:
 
 def _chat_url(cfg: OpenAIAgentConfig) -> str:
     url = cfg.base_url.rstrip("/")
-    return url if url.endswith("/chat/completions") else f"{url}/chat/completions"
+    for suffix in ("/chat/completions", "/responses"):
+        if url.endswith(suffix):
+            url = url[: -len(suffix)].rstrip("/")
+            break
+    return f"{url}/responses" if cfg.wire_api == "responses" else f"{url}/chat/completions"
+
+
+_NO_COOKIE_POLICY = http.cookiejar.DefaultCookiePolicy(allowed_domains=[])
+
+
+def _request_timeout(remaining: float) -> httpx.Timeout:
+    bounded = max(0.15, float(remaining))
+    return httpx.Timeout(timeout=bounded, connect=min(5.0, bounded))
+
+
+def _build_wire_payload(
+    cfg: OpenAIAgentConfig,
+    *,
+    model: str,
+    messages: list[dict[str, Any]],
+    max_tokens: int,
+    temperature: float = 0.25,
+    json_schema: dict[str, Any] | None = None,
+    schema_name: str = "structured_response",
+    json_object: bool = False,
+    tools: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    builder = _build_responses_payload if cfg.wire_api == "responses" else _build_chat_payload
+    return builder(
+        model=model,
+        messages=messages,
+        max_tokens=max_tokens,
+        temperature=temperature,
+        json_schema=json_schema,
+        schema_name=schema_name,
+        json_object=json_object,
+        tools=tools,
+    )
+
+
+def _downgrade_json_schema_payload(
+    cfg: OpenAIAgentConfig, payload: dict[str, Any], err_bytes: bytes,
+) -> bool:
+    lower = err_bytes.lower()
+    if cfg.wire_api == "responses":
+        if b"json_schema" in lower or b"text.format" in lower:
+            payload["text"] = {"format": {"type": "json_object"}}
+            return True
+        return False
+    if b"response_format" in lower or b"json_schema" in lower:
+        payload["response_format"] = {"type": "json_object"}
+        return True
+    return False
 
 
 def _get_sync_client(proxy_url: str | None) -> httpx.Client:
@@ -935,6 +1318,7 @@ def _get_sync_client(proxy_url: str | None) -> httpx.Client:
             if proxy_url:
                 kwargs["proxy"] = proxy_url
             client = httpx.Client(**kwargs)
+            client.cookies.jar.set_policy(_NO_COOKIE_POLICY)
             _SYNC_CLIENTS[proxy_url] = client
         return client
 
@@ -958,6 +1342,7 @@ def _get_async_client(proxy_url: str | None) -> httpx.AsyncClient:
             if proxy_url:
                 kwargs["proxy"] = proxy_url
             client = httpx.AsyncClient(**kwargs)
+            client.cookies.jar.set_policy(_NO_COOKIE_POLICY)
             per_loop[proxy_url] = client
         return client
 
@@ -1053,7 +1438,7 @@ async def _read_stream_async(resp: httpx.Response, deadline: float) -> bytes:
 
 def _url_origin(url: str) -> tuple[str, str, int | None]:
     parsed = urlparse(url)
-    return (parsed.scheme.lower(), (parsed.hostname or "").lower(), parsed.port or {"http": 80, "https": 443}.get(parsed.scheme))
+    return (parsed.scheme.lower(), _normalized_host(url), parsed.port or {"http": 80, "https": 443}.get(parsed.scheme))
 
 
 def _key_allowed_for_url(api_key: str, target: str, cfg: OpenAIAgentConfig) -> bool:
@@ -1083,8 +1468,10 @@ def _apply_cfg_overrides(
     api_key = (api_key_override or "").strip() or (cfg.api_key if same_origin else "")
     if not _key_allowed_for_url(api_key, base_url, cfg) or (not same_origin and api_key == cfg.api_key):
         api_key = ""
-    # Never leak Relay A's X-Relay-Token to a different custom host B.
+    # Never leak Relay A's X-Relay-Token or extra headers to a different custom host B.
     relay_token = cfg.relay_token if same_origin else ""
+    extra_headers = cfg.extra_headers if same_origin else ()
+    wire_api = cfg.wire_api if same_origin else "chat_completions"
     return OpenAIAgentConfig(
         enabled=cfg.enabled,
         vision_parallel=cfg.vision_parallel,
@@ -1097,6 +1484,8 @@ def _apply_cfg_overrides(
         monthly_budget_usd=cfg.monthly_budget_usd,
         daily_user_limit=cfg.daily_user_limit,
         timeout_seconds=cfg.timeout_seconds,
+        wire_api=wire_api,
+        extra_headers=extra_headers,
     )
 
 
@@ -1166,7 +1555,8 @@ def call_chat_sync(
         db_path, openid, task=task, model=chosen_model, max_tokens=max_tokens, messages=messages, tools=tools, config=cfg,
     )
     headers = _build_headers(cfg)
-    payload = _build_chat_payload(
+    payload = _build_wire_payload(
+        cfg,
         model=chosen_model,
         messages=messages,
         max_tokens=max_tokens,
@@ -1205,13 +1595,12 @@ def call_chat_sync(
                     break
             rejected = False
             try:
-                with client.stream("POST", url, headers=headers, json=payload, timeout=remaining) as resp:
+                with client.stream("POST", url, headers=headers, json=payload, timeout=_request_timeout(remaining)) as resp:
                     # A 4xx is definitive even if reading or closing its body fails.
                     rejected = 400 <= resp.status_code < 500
                     if resp.status_code == 400 and json_schema is not None and attempt == 0:
                         err_bytes = _read_stream_sync(resp, call_deadline)
-                        if b"response_format" in err_bytes.lower():
-                            payload["response_format"] = {"type": "json_object"}
+                        if _downgrade_json_schema_payload(cfg, payload, err_bytes):
                             continue
                         resp.raise_for_status()
                     is_server_error = resp.status_code >= 500
@@ -1228,7 +1617,7 @@ def call_chat_sync(
                     resp.raise_for_status()
                     got_200 = True
                     raw = _read_stream_sync(resp, call_deadline)
-                data = _parse_limited_json(raw)
+                data = _parse_limited_json(raw, wire_api=cfg.wire_api)
                 latency_ms = (time.perf_counter() - t0) * 1000.0
                 prompt_t, comp_t, cached_t = _usage_or_estimate(data, messages, raw, tools=tools)
                 cost = settle_quota(
@@ -1252,6 +1641,22 @@ def call_chat_sync(
                     "estimated_usd": cost,
                 }
                 return data, meta
+            except _IncompleteOrFailedResponseError as exc:
+                last_error = exc
+                if got_200 and (exc.usage[0] > 0 or exc.usage[1] > 0):
+                    settle_quota(
+                        db_path,
+                        reservation_id,
+                        openid=openid,
+                        task=task,
+                        model=chosen_model,
+                        prompt_tokens=exc.usage[0],
+                        completion_tokens=exc.usage[1],
+                        cached_tokens=exc.usage[2],
+                        latency_ms=(time.perf_counter() - t0) * 1000.0,
+                    )
+                    settled = True
+                break
             except (httpx.HTTPError, ValueError) as exc:
                 last_error = exc
                 if got_200 or rejected:
@@ -1275,7 +1680,10 @@ def call_chat_sync(
             release_quota(
                 db_path, reservation_id, billable_timeout=billable_failure or got_200, latency_ms=(time.perf_counter() - t0) * 1000.0,
             )
-    raise RuntimeError(f"OpenAI request failed ({type(last_error).__name__ if last_error else 'unknown'})") from last_error
+    err = RuntimeError(f"OpenAI request failed ({type(last_error).__name__ if last_error else 'unknown'})")
+    if isinstance(last_error, httpx.HTTPStatusError):
+        setattr(err, "http_status", last_error.response.status_code)
+    raise err from last_error
 
 
 async def call_chat_async(
@@ -1364,7 +1772,8 @@ async def call_chat_async(
             await client.aclose()
         raise
     headers = _build_headers(cfg)
-    payload = _build_chat_payload(
+    payload = _build_wire_payload(
+        cfg,
         model=chosen_model,
         messages=messages,
         max_tokens=max_tokens,
@@ -1406,13 +1815,12 @@ async def call_chat_async(
                     break
             may_have_run = True
             try:
-                async with client.stream("POST", url, headers=headers, json=payload, timeout=remaining) as resp:
+                async with client.stream("POST", url, headers=headers, json=payload, timeout=_request_timeout(remaining)) as resp:
                     # Also protect cancellation while draining a rejected response.
                     may_have_run = not (400 <= resp.status_code < 500)
                     if resp.status_code == 400 and json_schema is not None and attempt == 0:
                         err_bytes = await _read_stream_async(resp, call_deadline)
-                        if b"response_format" in err_bytes.lower():
-                            payload["response_format"] = {"type": "json_object"}
+                        if _downgrade_json_schema_payload(cfg, payload, err_bytes):
                             continue
                         resp.raise_for_status()
                     is_server_error = resp.status_code >= 500
@@ -1435,7 +1843,7 @@ async def call_chat_async(
                     resp.raise_for_status()
                     got_200 = True
                     raw = await _read_stream_async(resp, call_deadline)
-                data = _parse_limited_json(raw)
+                data = _parse_limited_json(raw, wire_api=cfg.wire_api)
                 latency_ms = (time.perf_counter() - t0) * 1000.0
                 prompt_t, comp_t, cached_t = _usage_or_estimate(data, messages, raw, tools=tools)
                 cost = await asyncio.to_thread(
@@ -1460,6 +1868,23 @@ async def call_chat_async(
                     "estimated_usd": cost,
                 }
                 return data, meta
+            except _IncompleteOrFailedResponseError as exc:
+                last_error = exc
+                if got_200 and (exc.usage[0] > 0 or exc.usage[1] > 0):
+                    await asyncio.to_thread(
+                        settle_quota,
+                        db_path,
+                        reservation_id,
+                        openid=openid,
+                        task=task,
+                        model=chosen_model,
+                        prompt_tokens=exc.usage[0],
+                        completion_tokens=exc.usage[1],
+                        cached_tokens=exc.usage[2],
+                        latency_ms=(time.perf_counter() - t0) * 1000.0,
+                    )
+                    settled = True
+                break
             except (httpx.HTTPError, ValueError) as exc:
                 last_error = exc
                 if got_200 or not may_have_run:
@@ -1515,7 +1940,10 @@ async def call_chat_async(
                 await asyncio.to_thread(
                     release_quota, db_path, reservation_id, billable_timeout=billable_failure or got_200, latency_ms=elapsed_ms,
                 )
-    raise RuntimeError(f"OpenAI async request failed ({type(last_error).__name__ if last_error else 'unknown'})") from last_error
+    err = RuntimeError(f"OpenAI async request failed ({type(last_error).__name__ if last_error else 'unknown'})")
+    if isinstance(last_error, httpx.HTTPStatusError):
+        setattr(err, "http_status", last_error.response.status_code)
+    raise err from last_error
 
 
 _IMAGE_DECODE_ERRORS = (OSError, SyntaxError, Image.DecompressionBombError)  # Includes PIL.UnidentifiedImageError.
@@ -1722,7 +2150,7 @@ def analyze_photo_vision(
     clean_note = text.strip()[:300]
     img_hash = hashlib.sha256(image_bytes).hexdigest()
     version = "vision_v6" if mode == "fridge" else "vision_v3"
-    cache_key = hashlib.sha256(f"{version}:{user_hash}:{mode}:{cfg.model_vision}:{img_hash}:{clean_note}".encode("utf-8")).hexdigest()
+    cache_key = hashlib.sha256(f"{version}:{user_hash}:{mode}:{cfg.wire_api}:{cfg.model_vision}:{img_hash}:{clean_note}".encode("utf-8")).hexdigest()
     # Register before the cache read so two concurrent misses cannot race past a completed flight.
     key = (db_path, cache_key)
     with _INFLIGHT_VISION_LOCK:
@@ -2296,7 +2724,7 @@ _AVOID_SUFFIX_RE = re.compile(r"(?:(?:都|均|全|也|全部|全都)*(?:严重|�
 _AVOID_SUBJECT_RE = re.compile(
     r"^(?:我们?(?:家|的)?|家里)?(?:家人|宝宝|孩子|小孩|小朋友|儿子|女儿|老公|老婆|爸妈|爸爸|妈妈|老人|孕妇)?对?"
 )
-_AVOID_VERB_RE = re.compile(r"^(?:吃到?|碰到|放|加(?!州))")
+_AVOID_VERB_RE = re.compile(r"^(?:吃(?:到|了|过)?|碰到|放|加(?!州))")
 _AVOID_PUNCTUATION = " \t\n,，。!！?？:：；;“”‘’「」"
 _POSITIVE_CLAUSE_RE = re.compile(r"(?:想吃|爱吃|喜欢|多放|要吃|偏爱|可以|但是|不过|但|尽量|最好|希望)")
 _AVOID_CLAUSE_SPLIT_RE = re.compile(r"[，,]+|(?:并|而)?且|(?=(?:但是|不过(?!敏)|只是|但))")
@@ -2304,7 +2732,12 @@ _AVOID_CLAUSE_SPLIT_RE = re.compile(r"[，,]+|(?:并|而)?且|(?=(?:但是|不�
 
 def expand_avoid_terms(avoid_keywords: list[str], taste_avoid_text: str = "", *messages: str) -> list[str]:
     terms: list[str] = []
-    raw_items = [part for k in avoid_keywords[:40] for part in _AVOID_CLAUSE_SPLIT_RE.split(str(k))]
+    raw_items = [
+        part
+        for k in avoid_keywords[:40]
+        for clause in _AVOID_CLAUSE_SPLIT_RE.split(str(k))
+        for part in re.split(r"[、\s和与及/]+", clause)
+    ]
     # Each source owns its list state and its own input window. A long earlier
     # preference must never hide an allergy in a later turn.
     for source in (taste_avoid_text, *messages):

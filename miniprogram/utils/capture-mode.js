@@ -227,7 +227,10 @@ const captureModeControls = {
       options.onAnalysis = analysis => {
         if (!current()) return
         rememberHousehold(draft, analysis, this)
-        if (options.analyzeMode) draft.analysis = analysis
+        if (options.analyzeMode) {
+          draft.analysis = analysis
+          draft.safetyText = String(options.analyzeText || '').trim()
+        }
       }
     } else if (draft.recipeScan) {
       options.analyzeMode = 'recipe'
@@ -265,11 +268,14 @@ const captureModeControls = {
     return draft.upload
   },
 
-  ensureFridgeSafetyAnalysis(draft, scope) {
-    if (!draft?.ref || draft.analysis) return null
+  ensureFridgeSafetyAnalysis(draft, scope, text = '') {
+    const cleanText = String(text || '').trim()
+    if (!draft?.ref) return null
+    if (draft.analysis && (!cleanText || draft.safetyText === cleanText)) return null
     if (draft.analyze) return draft.analyze
     const active = () => draft === this.captureDraft && scope === this.fridgeScope
-    const pending = draft.analyze = analyze(draft.ref, 'fridge', '').then(analysis => {
+    draft.safetyText = cleanText
+    const pending = draft.analyze = analyze(draft.ref, 'fridge', cleanText).then(analysis => {
       if (active()) rememberHousehold(draft, analysis, this)
       return analysis
     }).finally(() => { if (draft.analyze === pending) draft.analyze = null })

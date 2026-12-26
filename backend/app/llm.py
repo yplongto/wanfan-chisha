@@ -110,7 +110,7 @@ def build_provider_presets() -> dict[str, LLMProviderPreset]:
         "openai": LLMProviderPreset(
             provider_id="openai",
             name="OpenAI Compatible",
-            base_url=os.getenv("OPENAI_BASE_URL", "").strip() or "https://api.openai.com/v1",
+            base_url=openai_agent.load_config().base_url,
             default_fast_model=os.getenv("OPENAI_MODEL_MAIN", "").strip() or "gpt-4o-mini",
             default_vision_model=os.getenv("OPENAI_MODEL_VISION", "").strip() or "gpt-4o-mini",
         ),
@@ -682,15 +682,38 @@ class LLMOrchestrator:
     def _can_dispatch_live(self) -> bool:
         return any(self._provider_allowed_for_live_egress(pid) for pid in self._ordered_chain())
 
+    @staticmethod
+    def _sanitize_display_url(raw_url: str) -> str:
+        clean = (raw_url or "").strip()
+        if not clean:
+            return ""
+        try:
+            u = httpx.URL(clean)
+            host = u.raw_host.decode("ascii")
+            if not u.scheme or not host:
+                return ""
+            host_out = f"[{host}]" if ":" in host else host
+            port = f":{u.port}" if u.port else ""
+            path = (u.path or "").rstrip("/")
+            if len(path) > 32:
+                path = "/v1"
+            return f"{u.scheme}://{host_out}{port}{path}"
+        except Exception:
+            return ""
+
     def get_status(self) -> LLMConfigStatus:
+        safe_presets = [
+            p.model_copy(update={"base_url": self._sanitize_display_url(p.base_url)})
+            for p in self.presets.values()
+        ]
         return LLMConfigStatus(
             active_provider=self.provider_id,
-            base_url=self.base_url,
+            base_url=self._sanitize_display_url(self.base_url),
             fast_model=self.fast_model,
             vision_model=self.vision_model,
             has_api_key=bool(self.api_key) or any(bool(c.get("api_key")) for c in self.pool_configs.values()),
             dispatch_mode="live_llm" if self._can_dispatch_live() else "smart_fallback",
-            available_providers=list(self.presets.values()),
+            available_providers=safe_presets,
         )
 
     def update_config(self, cfg: LLMConfigUpdate, store: Store | None = None) -> LLMConfigStatus:
@@ -733,7 +756,7 @@ class LLMOrchestrator:
             pools_out[pid] = {
                 "provider_id": pid,
                 "name": preset.name,
-                "base_url": cfg["base_url"],
+                "base_url": self._sanitize_display_url(cfg["base_url"]),
                 "fast_model": cfg["fast_model"],
                 "vision_model": cfg["vision_model"],
                 "configured": self._is_pool_configured(pid),
@@ -872,11 +895,17 @@ class LLMOrchestrator:
                 last_err = exc
             except Exception as exc:
                 from app import openai_agent as _oa
+                http_status = getattr(exc, "http_status", None)
                 if isinstance(exc, _oa.OpenAIQuotaError):
                     # Per-user daily quota or monthly budget guard must never cool down the global pool for other users.
                     last_err = exc
+                elif isinstance(http_status, int) and 400 <= http_status < 500 and http_status != 429 and cooldown_until is None:
+                    with self._pool_lock:
+                        self._pool_metrics[pid]["failures"] += 1
+                        self._pool_metrics[pid]["last_error"] = f"HTTP {http_status}"
+                    last_err = exc
                 else:
-                    self._trip_circuit_breaker(pid, "invalid_response_or_config")
+                    self._trip_circuit_breaker(pid, f"HTTP {http_status}" if isinstance(http_status, int) else "invalid_response_or_config")
                     last_err = exc
             else:
                 with self._pool_lock:
@@ -951,29 +980,59 @@ class LLMOrchestrator:
                 raise ValueError("LLM response content must be a non-empty JSON object")
             tokens = int(meta.get("prompt_tokens") or 0) + int(meta.get("completion_tokens") or 0)
             return parsed, tokens
-        url: httpx.URL | str = f"{cfg['base_url'].rstrip('/')}/chat/completions"
+        same_openai_origin = (
+            pid == "openai"
+            and openai_agent._url_origin(cfg["base_url"]) == openai_agent._url_origin(oa_cfg.base_url)
+        )
+        use_responses = same_openai_origin and oa_cfg.wire_api == "responses"
+        base_clean = cfg["base_url"].rstrip("/")
+        for suffix in ("/chat/completions", "/responses"):
+            if base_clean.endswith(suffix):
+                base_clean = base_clean[: -len(suffix)].rstrip("/")
+                break
+        endpoint_suffix = "/responses" if use_responses else "/chat/completions"
+        url: httpx.URL | str = f"{base_clean}{endpoint_suffix}"
         headers = {
             "Authorization": f"Bearer {cfg['api_key'] or 'ollama'}",
             "Content-Type": "application/json",
             "Accept-Encoding": "identity",
         }
-        if pid == "openai" and oa_cfg.relay_token and openai_agent._url_origin(cfg["base_url"]) == openai_agent._url_origin(oa_cfg.base_url):
-            headers["X-Relay-Token"] = oa_cfg.relay_token
-        payload: dict[str, Any] = {
-            "model": model_name,
-            "messages": [
-                {"role": "system", "content": system_prompt},
-                {"role": "user", "content": user_prompt},
-            ],
-            "response_format": {"type": "json_object"},
-        }
-        if not model_name.strip().lower().startswith(("gpt-5", "gpt-6", "o1", "o3", "o4")):
-            payload["temperature"] = 0.3
+        if same_openai_origin and oa_cfg.relay_mode == "custom_relay":
+            if oa_cfg.relay_token:
+                headers["X-Relay-Token"] = oa_cfg.relay_token
+            for hk, hv in oa_cfg.extra_headers:
+                if hk.lower() not in openai_agent._FORBIDDEN_EXTRA_HEADERS:
+                    headers[hk] = hv
+        req_messages = [
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": user_prompt},
+        ]
+        if use_responses:
+            payload = openai_agent._build_responses_payload(
+                model=model_name,
+                messages=req_messages,
+                max_tokens=1100,
+                temperature=0.3,
+                json_object=True,
+            )
+        else:
+            payload = {
+                "model": model_name,
+                "messages": req_messages,
+                "response_format": {"type": "json_object"},
+            }
+            if not model_name.strip().lower().startswith(("gpt-5", "gpt-6", "o1", "o3", "o4")):
+                payload["temperature"] = 0.3
         extensions = {}
         if custom_base_url:
             base_url, address = _resolve_llm_base_url(cfg["base_url"], pid)
             # Connect to the checked IP and retain the original HTTP Host and TLS identity.
-            url = base_url.copy_with(host=address, raw_path=base_url.raw_path.rstrip(b"/") + b"/chat/completions")
+            raw_path = base_url.raw_path.rstrip(b"/")
+            for raw_suffix in (b"/chat/completions", b"/responses"):
+                if raw_path.endswith(raw_suffix):
+                    raw_path = raw_path[: -len(raw_suffix)].rstrip(b"/")
+                    break
+            url = base_url.copy_with(host=address, raw_path=raw_path + endpoint_suffix.encode("ascii"))
             headers["Host"] = base_url.netloc.decode("ascii")
             extensions["sni_hostname"] = base_url.raw_host.decode("ascii")
         body = bytearray()
@@ -1006,7 +1065,9 @@ class LLMOrchestrator:
                     body.extend(chunk)
         if time.monotonic() >= hop_deadline:
             raise httpx.TimeoutException("LLM pool deadline exceeded")
-        data = json.loads(body)
+        data = openai_agent._parse_limited_json(
+            bytes(body), wire_api="responses" if use_responses else "chat_completions",
+        )
         content = data["choices"][0]["message"]["content"]
         parsed = json.loads(_strip_json_fence(content))
         if not isinstance(parsed, dict) or not parsed:

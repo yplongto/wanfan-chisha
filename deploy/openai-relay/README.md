@@ -19,12 +19,22 @@ npx wrangler deploy
 ### 选项 2：自有海外区域云服务（新加坡 / 日本 / 美西轻量实例或 Serverless）
 直接用 Nginx / Caddy 对 `https://api.openai.com/v1` 做单向 HTTPS 反向代理并校验 `X-Relay-Token`，或在海外区域托管一个极简转发表。
 
+### 选项 3：已有 OpenAI 兼容 HTTPS 中转站（支持 `responses` / `chat_completions` 与自定义请求头）
+如果已有支持 OpenAI `chat/completions` 或 `responses` 协议的 HTTPS 中转站（需公网 HTTPS 域名，后端会做 SSRF 校验）：
+- `OPENAI_BASE_URL=https://<中转站域名>/v1`
+- `OPENAI_API_KEY=<中转站 Bearer Token>`（仅通过云托管环境变量注入，严禁写入代码或镜像）
+- `OPENAI_WIRE_API=responses`（或 `chat_completions`，默认 `chat_completions`）
+- `OPENAI_EXTRA_HEADERS={"x-openai-actor-authorization":"local-image-extension"}`（按需配置，支持 JSON 对象或 `k=v;k2=v2`，仅发往自定义中转域名，禁止覆盖 `Authorization`/`Host` 等受保护请求头）
+- `OPENAI_MODEL_MAIN` / `OPENAI_MODEL_VISION` / `OPENAI_MODEL_FAST` 填入经 `/v1/models` 实测可用的模型名。
+
 ### 云托管环境变量配置
 在微信云托管「版本环境变量」中仅设置：
-- `OPENAI_API_KEY=<你的 OpenAI Key>`
+- `OPENAI_API_KEY=<你的 OpenAI Key 或中转站 Token>`
 - `OPENAI_BASE_URL=https://<你的海外中转域名>/v1`
-- `OPENAI_RELAY_TOKEN=<与 RELAY_TOKEN 一致的随机串>`
+- `OPENAI_RELAY_TOKEN=<与 RELAY_TOKEN 一致的随机串，使用自有 Worker 时填写>`
+- `OPENAI_WIRE_API=chat_completions`（中转站仅用 Responses 协议时填 `responses`）
+- `OPENAI_EXTRA_HEADERS=`（中转站需要额外请求头时填 JSON，如 `{"x-custom":"value"}`）
 - `OPENAI_MONTHLY_BUDGET_USD=35.0`
 - `OPENAI_MODEL_MAIN=gpt-4.1-mini`
 - `OPENAI_MODEL_VISION=gpt-4.1-mini`
-- `OPENAI_MODEL_FAST=gpt-4.1-nano`
+- `OPENAI_MODEL_FAST=gpt-4o-mini`

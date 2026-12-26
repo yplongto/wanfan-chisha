@@ -304,8 +304,8 @@ def _check_version(dish: Json, expected: Any) -> None:
         raise RoomError("DISH_CONFLICT", "这道菜刚被其他成员修改，请关闭编辑后重新打开。")
 
 
-def _check_fridge_revision(current: Json, event: Json) -> None:
-    if "expectedRevision" not in event or event.get("initializeOnly") is True:
+def _check_fridge_revision(current: Json, event: Json, *, allow_initialize_only: bool = False) -> None:
+    if "expectedRevision" not in event or (allow_initialize_only and event.get("initializeOnly") is True):
         return
     expected = event["expectedRevision"]
     if type(expected) is not int or current["revision"] != expected:
@@ -701,7 +701,7 @@ class _Rooms:
         if sum(field in event for field in ("added", "removed", "updated")) != 1:
             raise _invalid("请选择放入、修改或移除食材。")
         current = self._fridge(key)
-        _check_fridge_revision(current, event)
+        _check_fridge_revision(current, event, allow_initialize_only=True)
         if event.get("initializeOnly") is True:
             room, member = self._read_room(_check_code(event.get("code")))
             self._check_owner(room, member)

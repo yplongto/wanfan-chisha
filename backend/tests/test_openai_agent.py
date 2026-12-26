@@ -2703,3 +2703,448 @@ def test_pantry_build_rejects_transitive_blind_matches_and_conflicting_groups(mo
     assert bank["names"].tolist() == ["橙子"] and bank["counts"].tolist() == [8]
     assert bank["vectors"].dtype == bank["global_center"].dtype == np.float32
     np.testing.assert_allclose(np.linalg.norm(bank["vectors"], axis=1), 1, atol=1e-6)
+
+
+def test_expand_avoid_terms_strips_eaten_verb_and_splits_delimited_keywords_and_blind_empty_manifest(tmp_path):
+    terms_verb = openai_agent.expand_avoid_terms([], "我吃了花生会过敏")
+    assert "花生" in terms_verb and "花生酱" in terms_verb
+    terms_delim = openai_agent.expand_avoid_terms(["花生、鸡蛋"])
+    assert "花生" in terms_delim and "花生酱" in terms_delim and "鸡蛋" in terms_delim
+
+    import importlib.util
+    spec = importlib.util.spec_from_file_location(
+        "fit_foodnet_scene", Path(__file__).resolve().parents[2] / "scripts/fit-foodnet-scene.py",
+    )
+    scene_mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(scene_mod)
+    empty_manifest = tmp_path / "empty_val.json"
+    empty_manifest.write_text("[]", encoding="utf-8")
+    with pytest.raises(ValueError):
+        scene_mod._blind_hashes([empty_manifest], require_all_manifests=True)
+
+
+def test_extra_headers_parsing_security_and_status_redaction(agent_client, monkeypatch: pytest.MonkeyPatch) -> None:
+    client, _ = agent_client
+    monkeypatch.setenv(
+        "OPENAI_EXTRA_HEADERS",
+        json.dumps({
+            "x-openai-actor-authorization": "local-image-extension",
+            "Authorization": "Bearer evil-override",
+            "Host": "evil.example.com",
+            "X-Relay-Token": "evil-relay",
+            "X-Bad-CRLF": "ok\r\nInjected: 1",
+            "X-Custom-Group": "family-prod",
+        }),
+    )
+    monkeypatch.setenv("OPENAI_WIRE_API", "responses")
+    cfg = openai_agent.load_config()
+    assert cfg.wire_api == "responses"
+    assert dict(cfg.extra_headers) == {
+        "x-openai-actor-authorization": "local-image-extension",
+        "X-Custom-Group": "family-prod",
+    }
+    headers = openai_agent._build_headers(cfg)
+    assert headers["Authorization"] == "Bearer sk-test-unit-only"
+    assert headers["X-Relay-Token"] == "relay-secret-token"
+    assert headers["x-openai-actor-authorization"] == "local-image-extension"
+    assert headers["X-Custom-Group"] == "family-prod"
+    assert "Host" not in headers and "X-Bad-CRLF" not in headers
+
+    # Status must expose wire_api and count only — never header names or values.
+    status_resp = client.get("/api/v1/agent/status", headers={"X-Wx-Openid": USER_A})
+    assert status_resp.status_code == 200
+    body = status_resp.json()
+    assert body["wire_api"] == "responses"
+    assert body["extra_headers_count"] == 2
+    assert "local-image-extension" not in json.dumps(body)
+
+    # Official endpoint and cross-origin overrides must NEVER receive custom extra headers.
+    cross_cfg = openai_agent._apply_cfg_overrides(
+        cfg, base_url_override="https://other-relay.example.com/v1", api_key_override="sk-other",
+    )
+    assert cross_cfg.extra_headers == ()
+    assert cross_cfg.relay_token == ""
+    assert cross_cfg.wire_api == "chat_completions"
+
+    monkeypatch.setenv("OPENAI_BASE_URL", "https://api.openai.com/v1")
+    official_cfg = openai_agent.load_config()
+    official_headers = openai_agent._build_headers(official_cfg)
+    assert "x-openai-actor-authorization" not in official_headers
+    assert "X-Custom-Group" not in official_headers
+
+    # Key=value fallback format also parses cleanly.
+    assert dict(openai_agent._parse_extra_headers("x-a=1; x-b=two=2, authorization=blocked")) == {
+        "x-a": "1",
+        "x-b": "two=2",
+    }
+
+    # Invalid base URL clears api_key, relay_token, and extra_headers together.
+    monkeypatch.setenv("OPENAI_BASE_URL", "http://169.254.169.254/v1")
+    bad_cfg = openai_agent.load_config()
+    assert bad_cfg.configured is False and bad_cfg.extra_headers == () and bad_cfg.relay_token == ""
+
+
+@pytest.mark.parametrize("use_async", [False, True])
+def test_responses_wire_api_sync_async_schema_tools_vision_and_downgrade(
+    agent_client, monkeypatch: pytest.MonkeyPatch, use_async: bool,
+) -> None:
+    _, db_path = agent_client
+    monkeypatch.setenv("OPENAI_WIRE_API", "responses")
+    monkeypatch.setenv("OPENAI_MODEL_MAIN", "gpt-6.1-sol")
+    monkeypatch.setenv("OPENAI_MODEL_VISION", "gpt-6.2-sol")
+    monkeypatch.setenv("OPENAI_EXTRA_HEADERS", '{"x-openai-actor-authorization":"local-image-extension"}')
+
+    seen: list[dict[str, Any]] = []
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        body = json.loads(req.content.decode("utf-8"))
+        seen.append({"url": str(req.url), "headers": dict(req.headers), "body": body})
+        # First call simulates 400 rejecting strict json_schema -> must downgrade to json_object.
+        if len(seen) == 1:
+            return httpx.Response(400, json={"error": {"message": "unsupported text.format json_schema"}})
+        # Second call succeeds with structured JSON + usage.
+        if len(seen) == 2:
+            return httpx.Response(200, json={
+                "id": "resp_schema_ok",
+                "object": "response",
+                "status": "completed",
+                "model": "gpt-6.1-sol",
+                "output": [{
+                    "type": "message",
+                    "content": [{"type": "output_text", "text": '{"dish":"番茄炒蛋","items":["番茄","鸡蛋"]}'}],
+                }],
+                "usage": {
+                    "input_tokens": 120,
+                    "output_tokens": 35,
+                    "input_tokens_details": {"cached_tokens": 20},
+                },
+            })
+        # Third call returns a Responses API function_call item.
+        return httpx.Response(200, json={
+            "id": "resp_tool_ok",
+            "object": "response",
+            "status": "completed",
+            "model": "gpt-6.1-sol",
+            "output": [{
+                "type": "function_call",
+                "call_id": "call_fridge_1",
+                "name": "get_fridge_inventory",
+                "arguments": "{}",
+            }],
+            "usage": {"input_tokens": 80, "output_tokens": 18},
+        })
+
+    transport = httpx.MockTransport(handler)
+    monkeypatch.setattr(openai_agent, "_TEST_ASYNC_TRANSPORT" if use_async else "_TEST_SYNC_TRANSPORT", transport)
+
+    messages = [
+        {"role": "system", "content": "你是中餐助手"},
+        {
+            "role": "user",
+            "content": [
+                {"type": "text", "text": "识别图片"},
+                {"type": "image_url", "image_url": {"url": "data:image/jpeg;base64,AAAA", "detail": "high"}},
+            ],
+        },
+        {
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [{"id": "call_prev", "type": "function", "function": {"name": "get_fridge", "arguments": "{}"}}],
+        },
+        {"role": "tool", "tool_call_id": "call_prev", "content": '{"items":["番茄"]}'},
+    ]
+    schema = {
+        "type": "object",
+        "properties": {"dish": {"type": "string"}, "items": {"type": "array", "items": {"type": "string"}}},
+        "required": ["dish", "items"],
+        "additionalProperties": False,
+    }
+    call_kwargs = dict(
+        messages=messages,
+        task="responses_schema_test",
+        model="gpt-6.1-sol",
+        max_tokens=300,
+        json_schema=schema,
+        schema_name="dish_test",
+        db_path=db_path,
+        openid=USER_A,
+    )
+    if use_async:
+        data, meta = asyncio.run(openai_agent.call_chat_async(**call_kwargs))
+    else:
+        data, meta = openai_agent.call_chat_sync(**call_kwargs)
+
+    assert len(seen) == 2
+    assert seen[0]["url"] == "https://relay.example.com/v1/responses"
+    assert seen[0]["headers"]["x-openai-actor-authorization"] == "local-image-extension"
+    assert seen[0]["body"]["instructions"] == "你是中餐助手"
+    assert seen[0]["body"]["max_output_tokens"] == 300
+    assert seen[0]["body"]["stream"] is False
+    assert "temperature" not in seen[0]["body"]
+    assert seen[0]["body"]["text"]["format"]["type"] == "json_schema"
+    assert seen[1]["body"]["text"] == {"format": {"type": "json_object"}}
+    # Check multimodal & tool roundtrip input conversion
+    inp = seen[0]["body"]["input"]
+    assert inp[0]["role"] == "user"
+    assert inp[0]["content"][0] == {"type": "input_text", "text": "识别图片"}
+    assert inp[0]["content"][1] == {"type": "input_image", "image_url": "data:image/jpeg;base64,AAAA", "detail": "high"}
+    assert inp[1] == {"type": "function_call", "call_id": "call_prev", "name": "get_fridge", "arguments": "{}"}
+    assert inp[2] == {"type": "function_call_output", "call_id": "call_prev", "output": '{"items":["番茄"]}'}
+    # Check normalized chat completion + ledger usage
+    assert json.loads(data["choices"][0]["message"]["content"]) == {"dish": "番茄炒蛋", "items": ["番茄", "鸡蛋"]}
+    assert meta["prompt_tokens"] == 120 and meta["completion_tokens"] == 35 and meta["cached_tokens"] == 20
+    assert meta["estimated_usd"] > 0
+
+    # Tool-calling conversion & normalization
+    tool_kwargs = dict(
+        messages=[{"role": "system", "content": "查冰箱"}, {"role": "user", "content": "看冰箱"}],
+        task="responses_tool_test",
+        model="gpt-6.1-sol",
+        tools=[{
+            "type": "function",
+            "function": {
+                "name": "get_fridge_inventory",
+                "description": "读冰箱",
+                "parameters": {"type": "object", "properties": {}, "additionalProperties": False},
+            },
+        }],
+        db_path=db_path,
+        openid=USER_A,
+    )
+    if use_async:
+        tool_data, _ = asyncio.run(openai_agent.call_chat_async(**tool_kwargs))
+    else:
+        tool_data, _ = openai_agent.call_chat_sync(**tool_kwargs)
+    assert seen[2]["body"]["tools"][0] == {
+        "type": "function",
+        "name": "get_fridge_inventory",
+        "description": "读冰箱",
+        "parameters": {"type": "object", "properties": {}, "additionalProperties": False},
+    }
+    assert seen[2]["body"]["tool_choice"] == "auto"
+    assert tool_data["choices"][0]["finish_reason"] == "tool_calls"
+    assert tool_data["choices"][0]["message"]["tool_calls"] == [{
+        "id": "call_fridge_1",
+        "type": "function",
+        "function": {"name": "get_fridge_inventory", "arguments": "{}"},
+    }]
+
+
+def test_connect_timeout_uses_short_connect_phase_and_retries_without_billing(
+    agent_client, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _, db_path = agent_client
+    attempts = 0
+    seen_timeouts: list[Any] = []
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        nonlocal attempts
+        attempts += 1
+        seen_timeouts.append(req.extensions.get("timeout"))
+        if attempts == 1:
+            raise httpx.ConnectTimeout("simulated TLS drop")
+        return httpx.Response(200, json=_chat_completion_response("OK"))
+
+    monkeypatch.setattr(openai_agent, "_TEST_SYNC_TRANSPORT", httpx.MockTransport(handler))
+    data, meta = openai_agent.call_chat_sync(
+        messages=[{"role": "user", "content": "ping"}],
+        task="connect_retry_test",
+        timeout_s=18.0,
+        db_path=db_path,
+        openid=USER_A,
+    )
+    assert attempts == 2
+    assert data["choices"][0]["message"]["content"] == "OK"
+    assert seen_timeouts[0]["connect"] <= 5.0
+    assert meta["prompt_tokens"] > 0
+    with closing(sqlite3.connect(db_path)) as db:
+        rows = db.execute("SELECT status FROM openai_usage_ledger").fetchall()
+    assert rows == [("settled",)]
+
+
+def test_audit_hardening_idna_official_isolation_non_ascii_headers_and_url_switch(
+    agent_client, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    client, _ = agent_client
+    # IDNA full-width dot and trailing dot must normalize to official api.openai.com and NEVER leak relay headers.
+    monkeypatch.setenv("OPENAI_EXTRA_HEADERS", '{"x-openai-actor-authorization":"local-image-extension","X-Region":"国内"}')
+    for official_like in ("https://api。openai。com/v1", "https://api.openai.com./v1"):
+        monkeypatch.setenv("OPENAI_BASE_URL", official_like)
+        cfg = openai_agent.load_config()
+        assert cfg.relay_mode == "official"
+        headers = openai_agent._build_headers(cfg)
+        assert "X-Relay-Token" not in headers
+        assert "x-openai-actor-authorization" not in headers
+        assert "X-Region" not in headers
+
+    # Non-ASCII extra header value is dropped at config load instead of crashing httpx.
+    monkeypatch.setenv("OPENAI_BASE_URL", "https://relay.example.com/v1/chat/completions")
+    monkeypatch.setenv("OPENAI_WIRE_API", "responses")
+    cfg = openai_agent.load_config()
+    assert dict(cfg.extra_headers) == {"x-openai-actor-authorization": "local-image-extension"}
+    assert openai_agent._chat_url(cfg) == "https://relay.example.com/v1/responses"
+
+    monkeypatch.setenv("OPENAI_BASE_URL", "https://relay.example.com/v1/responses")
+    monkeypatch.setenv("OPENAI_WIRE_API", "chat_completions")
+    cfg2 = openai_agent.load_config()
+    assert openai_agent._chat_url(cfg2) == "https://relay.example.com/v1/chat/completions"
+
+    # Pricing sanity for newly added models (never drastically under-counted vs official standard rates).
+    assert openai_agent.estimate_cost_usd("gpt-5.6-sol", 1000, 500, 0) >= 0.02
+    assert openai_agent.estimate_cost_usd("gpt-6-astra", 1000, 500, 0) >= 0.035
+    assert openai_agent.estimate_cost_usd("gpt-5.6-terra", 1000, 500, 0) >= 0.008
+
+    # Over-broad 400 "invalid image format" must NOT trigger responses json_schema downgrade.
+    payload = {"text": {"format": {"type": "json_schema"}}}
+    assert openai_agent._downgrade_json_schema_payload(cfg, payload, b'{"error":"invalid image format"}') is False
+    assert payload["text"]["format"]["type"] == "json_schema"
+    assert openai_agent._downgrade_json_schema_payload(cfg, payload, b'{"error":"unsupported text.format"}') is True
+    assert payload["text"] == {"format": {"type": "json_object"}}
+
+    # LLM status endpoints sanitize credential-bearing / query URLs.
+    assert client.get("/api/v1/llm/config").status_code == 200
+    from app.llm import LLMOrchestrator
+    assert LLMOrchestrator._sanitize_display_url("https://user:secret@relay.example.com/v1?token=abc") == "https://relay.example.com/v1"
+
+
+@pytest.mark.parametrize("use_async", [False, True])
+def test_audit_hardening_incomplete_failed_responses_rejected_and_settled_with_real_usage(
+    agent_client, monkeypatch: pytest.MonkeyPatch, use_async: bool,
+) -> None:
+    _, db_path = agent_client
+    monkeypatch.setenv("OPENAI_WIRE_API", "responses")
+    monkeypatch.setenv("OPENAI_MODEL_MAIN", "gpt-6.1-sol")
+
+    # 1. Incomplete response with parsable tool_call must be rejected (no action card) AND settle real usage (not 83x reserve).
+    incomplete_body = {
+        "id": "resp_inc",
+        "object": "response",
+        "status": "incomplete",
+        "model": "gpt-6.1-sol",
+        "output": [{
+            "type": "function_call",
+            "status": "completed",
+            "call_id": "call_1",
+            "name": "propose_fridge_update",
+            "arguments": '{"summary":"add","added":[{"name":"番茄"}]}',
+        }],
+        "usage": {
+            "input_tokens": 100,
+            "output_tokens": 12,
+            "input_tokens_details": {"cached_tokens": 500},  # malformed > input_tokens -> must become 0!
+        },
+    }
+    transport = httpx.MockTransport(lambda req: httpx.Response(200, json=incomplete_body))
+    monkeypatch.setattr(openai_agent, "_TEST_ASYNC_TRANSPORT" if use_async else "_TEST_SYNC_TRANSPORT", transport)
+    kwargs = dict(messages=[{"role": "user", "content": "hi"}], task="incomplete_test", max_tokens=1500, db_path=db_path, openid=USER_A)
+    with pytest.raises(RuntimeError):
+        if use_async:
+            asyncio.run(openai_agent.call_chat_async(**kwargs))
+        else:
+            openai_agent.call_chat_sync(**kwargs)
+
+    with closing(sqlite3.connect(db_path)) as db:
+        rows = db.execute(
+            "SELECT status, prompt_tokens, completion_tokens, cached_tokens, estimated_usd, reserved_usd FROM openai_usage_ledger"
+        ).fetchall()
+    assert len(rows) == 1
+    status, pt, ct, cached_t, est_usd, res_usd = rows[0]
+    assert status == "settled" and pt == 100 and ct == 12 and cached_t == 0 and res_usd == 0.0
+    assert est_usd == openai_agent.estimate_cost_usd("gpt-6.1-sol", 100, 12, 0)
+
+
+def test_audit_hardening_reasoning_items_preserved_across_dining_agent_turns(
+    agent_client, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _, db_path = agent_client
+    monkeypatch.setenv("OPENAI_WIRE_API", "responses")
+    monkeypatch.setenv("OPENAI_MODEL_MAIN", "gpt-6.1-sol")
+    seen_bodies: list[dict[str, Any]] = []
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        body = json.loads(req.content.decode("utf-8"))
+        seen_bodies.append(body)
+        if len(seen_bodies) == 1:
+            return httpx.Response(200, json={
+                "id": "resp_r1",
+                "object": "response",
+                "status": "completed",
+                "model": "gpt-6.1-sol",
+                "output": [
+                    {"type": "reasoning", "id": "rs_1", "summary": [{"type": "summary_text", "text": "check fridge"}]},
+                    {"type": "function_call", "status": "completed", "call_id": "call_r1", "name": "get_fridge_inventory", "arguments": "{}"},
+                ],
+                "usage": {"input_tokens": 50, "output_tokens": 20},
+            })
+        return httpx.Response(200, json={
+            "id": "resp_r2",
+            "object": "response",
+            "status": "completed",
+            "model": "gpt-6.1-sol",
+            "output": [{"type": "message", "status": "completed", "content": [{"type": "output_text", "text": "冰箱里有番茄。"}]}],
+            "usage": {"input_tokens": 90, "output_tokens": 15},
+        })
+
+    monkeypatch.setattr(openai_agent, "_TEST_ASYNC_TRANSPORT", httpx.MockTransport(handler))
+    res = asyncio.run(dining_agent.run_agent_chat_async(
+        db_path=db_path, openid=USER_A, message="看看冰箱有什么",
+        client_context={"fridge": [{"name": "番茄", "amount": 2, "unit": "个"}]},
+    ))
+    assert res["engine"] == "openai_agent"
+    assert "番茄" in res["reply"]
+    assert len(seen_bodies) == 2
+    round2_types = [item.get("type") or item.get("role") for item in seen_bodies[1]["input"]]
+    assert "reasoning" in round2_types
+    assert round2_types.index("reasoning") < round2_types.index("function_call") < round2_types.index("function_call_output")
+
+
+def test_audit_hardening_shared_client_drops_cookies_and_llm_400_skips_global_cooldown(
+    agent_client, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _, db_path = agent_client
+    from app.llm import LLMOrchestrator
+    client = openai_agent._get_sync_client(None)
+    assert client.cookies.jar._policy.allowed_domains() == ()
+    # Prove Set-Cookie from a response is ignored and never echoed on a follow-up request.
+    seen_cookie_headers: list[str | None] = []
+
+    def cookie_handler(req: httpx.Request) -> httpx.Response:
+        seen_cookie_headers.append(req.headers.get("cookie"))
+        return httpx.Response(200, headers={"Set-Cookie": "sid=leakme; Domain=example.com; Path=/"}, text="ok")
+
+    test_client = httpx.Client(transport=httpx.MockTransport(cookie_handler))
+    test_client.cookies.jar.set_policy(openai_agent._NO_COOKIE_POLICY)
+    try:
+        test_client.get("https://a.example.com/1")
+        test_client.get("https://b.example.com/2")
+    finally:
+        test_client.close()
+    assert seen_cookie_headers == [None, None]
+
+    # LLMOrchestrator with http_transport must support OPENAI_WIRE_API=responses cleanly and not trip 60s cooldown on 400.
+    monkeypatch.setenv("OPENAI_WIRE_API", "responses")
+    calls = 0
+
+    def llm_handler(req: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        assert str(req.url).endswith("/responses")
+        if calls == 1:
+            return httpx.Response(400, json={"error": {"message": "bad request"}})
+        return httpx.Response(200, json={
+            "id": "resp_llm",
+            "object": "response",
+            "status": "completed",
+            "output": [{"type": "message", "status": "completed", "content": [{"type": "output_text", "text": '{"ok":true}'}]}],
+            "usage": {"input_tokens": 30, "output_tokens": 10},
+        })
+
+    orch = LLMOrchestrator(http_transport=httpx.MockTransport(llm_handler))
+    orch.provider_id = "openai"
+    orch.failover_chain = ["openai"]
+    with pytest.raises(RuntimeError):
+        orch._dispatch_chat_json("sys", "bad", "fast_intent", db_path=db_path, openid=USER_A)
+    in_cd, _ = orch.is_pool_in_cooldown("openai")
+    assert in_cd is False
+    parsed, pid = orch._dispatch_chat_json("sys", "good", "fast_intent", db_path=db_path, openid=USER_A)
+    assert pid == "openai" and parsed == {"ok": True}

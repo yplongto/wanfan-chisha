@@ -715,11 +715,14 @@ async def run_agent_chat_async(
             if image_bytes and round_idx == 0:
                 # Only the current user turn can contain an image. Keep its text and the model's observations.
                 messages = [*messages[:-1], {"role": "user", "content": f"{clean_msg}\n[已参考首轮用户上传的照片]"}]
-            messages.append({
+            assistant_msg: dict[str, Any] = {
                 "role": "assistant",
                 "content": choice_msg.get("content") or "",
                 "tool_calls": tool_calls,
-            })
+            }
+            if isinstance(choice_msg.get("_responses_reasoning_items"), list) and choice_msg["_responses_reasoning_items"]:
+                assistant_msg["_responses_reasoning_items"] = choice_msg["_responses_reasoning_items"]
+            messages.append(assistant_msg)
             for call in tool_calls:
                 fn = call.get("function") or {}
                 tool_name = str(fn.get("name") or "")
@@ -1097,8 +1100,10 @@ def apply_agent_action(
             if raw.get("remark"):
                 item["remark"] = str(raw["remark"]).strip()[:200]
             added.append(item)
+        if len(raw_removed) > 25:
+            raise ValueError("一次最多移除 25 项冰箱食材，请分批操作。")
         removed: list[str] = []
-        for raw_name in raw_removed[:25]:
+        for raw_name in raw_removed:
             if not isinstance(raw_name, str) or not raw_name.strip():
                 raise ValueError("移除食材列表中包含格式无效的条目。")
             removed.append(raw_name.strip()[:36])
@@ -1170,8 +1175,10 @@ def apply_agent_action(
 
     if action_type == "save_recipes":
         raw_recipe_list = _require_list_field(payload, "recipes", label="菜谱列表")
+        if len(raw_recipe_list) > 5:
+            raise ValueError("一次最多收藏 5 道拿手菜，请分批保存。")
         raw_recipes: list[dict[str, Any]] = []
-        for entry in raw_recipe_list[:5]:
+        for entry in raw_recipe_list:
             if not isinstance(entry, dict) or not str(entry.get("title") or "").strip():
                 raise ValueError("菜谱列表中包含格式无效或缺少菜名的条目。")
             _validate_dish_nested_fields(entry)

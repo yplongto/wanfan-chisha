@@ -212,13 +212,14 @@ const plannerControls = {
           : (this.data.planOptions?.tasteAvoidText || ''))
     const nextTrimmed = String(raw || '').trim().slice(0, 120)
     const prevTrimmed = String(this.data.planOptions?.tasteAvoidText || '').trim()
-    this._hasPendingTasteDraft = false
     if (nextTrimmed === prevTrimmed) {
+      this._hasPendingTasteDraft = false
       if (this.data.planTasteDraft !== null) {
         this.setData({ planTasteDraft: null, planTasteLabel: prevTrimmed || '不限' })
       }
-      return
+      return true
     }
+    this._hasPendingTasteDraft = true
     return this.refreshPlan({ tasteAvoidText: nextTrimmed })
   },
 
@@ -231,7 +232,6 @@ const plannerControls = {
     const baseText = (this._hasPendingTasteDraft && this.data.planTasteDraft !== null && this.data.planTasteDraft !== undefined)
       ? this.data.planTasteDraft
       : (this.data.planOptions.tasteAvoidText || '')
-    this._hasPendingTasteDraft = false
     const nextText = appendChipToTasteText(baseText, chip)
     this.refreshPlan({ tasteAvoidText: nextText })
   },
@@ -329,7 +329,7 @@ const plannerControls = {
 
   async planForMenu(overrides, emptyMessage) {
     if (!this.requireMenuEditor()) return
-    if (this._hasPendingTasteDraft) this.commitPlanTasteText()
+    if (this._hasPendingTasteDraft && !this.commitPlanTasteText()) return
     const { planSaving, roomBusy, saving, deletingDish } = this.data
     if (this.planPending || planSaving || roomBusy || saving || deletingDish) return
     const room = this.currentMenuRoom()
@@ -420,6 +420,7 @@ const plannerControls = {
   },
 
   usePlanDay() {
+    if (this._hasPendingTasteDraft && !this.commitPlanTasteText()) return
     return this.applyMenuPlan(this.data.activePlanDay?.dishes)
   },
 
@@ -462,7 +463,7 @@ const plannerControls = {
   },
 
   useWeekBasket() {
-    if (this._hasPendingTasteDraft) this.commitPlanTasteText()
+    if (this._hasPendingTasteDraft && !this.commitPlanTasteText()) return
     this.weekDishes = this.data.planDays.flatMap((day, index) =>
       day.dishes.map(dish => ({ ...asMenuDish(dish), recipeDay: dish.recipeDay ?? index + 1 }))
     )

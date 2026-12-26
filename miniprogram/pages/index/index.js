@@ -1136,27 +1136,35 @@ Page({
       ...readFridgeText(this.data.fridgeText)
     ]
     const needsManualSafety = Boolean(draft?.manual || this.data.fridgeText.trim())
-    const unverifiedManual = needsManualSafety && candidateItems.some(item => {
+    const hasUnverifiedManual = () => needsManualSafety && candidateItems.some(item => {
       const name = item?.name && String(item.name).trim()
       if (!name || draft?.household?.has(name) || this.householdNames?.has(name)) return false
       if (item.kind === '生活用品' || item.category === '生活用品') return false
       return review.describe(name).kind === '待分类'
     })
-    if (((needsManualSafety && draft?.analyze) || unverifiedManual || (draft?.upload && !draft.ref)) &&
+    const unverifiedManual = hasUnverifiedManual()
+    const manualText = this.data.fridgeText.trim()
+    if (draft && ((needsManualSafety && draft.analyze) || unverifiedManual || (draft.upload && !draft.ref)) &&
         !draft.nameOnly && candidateItems.length) {
       this.setData({ fridgeBusy: true })
       try {
-        if (!draft.ref && draft?.upload) await draft.upload
-        if (current() && unverifiedManual && draft.ref && !draft.analysis && !draft.analyze) {
-          this.ensureFridgeSafetyAnalysis(draft, scope)
-        }
+        if (!draft.ref && draft.upload) await draft.upload
         if (current() && (needsManualSafety || unverifiedManual) && draft.analyze) {
           await photoRequest(draft.analyze, 2000)
+        }
+        if (current() && draft.ref && hasUnverifiedManual()) {
+          const needsTextCheck = Boolean(manualText && draft.safetyText !== manualText)
+          if ((!draft.analysis || needsTextCheck) && !draft.analyze) {
+            this.ensureFridgeSafetyAnalysis(draft, scope, manualText)
+          }
+          if (current() && draft.analyze) {
+            await photoRequest(draft.analyze, 2000)
+          }
         }
       } catch (_) {
         // Keep the draft on a short wait timeout. The original analysis
         // continues, and a retry will share it instead of sending it again.
-        if (current() && (needsManualSafety || unverifiedManual) && draft.analyze) {
+        if (current() && (needsManualSafety || hasUnverifiedManual()) && draft.analyze) {
           return this.setData({ fridgeMessage: '正在核对物品分类，请稍后再保存。' })
         }
         // saveCapturePhoto handles offline storage after a failed upload.
@@ -2073,6 +2081,10 @@ Page({
         photoRef: '',
         ...(!isRecipes && !isPlanner && this.data.tab !== 'menu' ? { tab: 'menu' } : {})
       })
+      if (this.pendingAgentDelta) {
+        this.pendingAgentDelta = false
+        this.applyPendingAgentDelta()
+      }
       toast(isEditing ? '已保存修改' : isRecipes ? '已添加到拿手菜单' : isPlanner ? '已添加到 5 日计划' : '已加入菜单')
     } catch (error) {
       if (session === this.captureDraft) this.setData({ editorMessage: error.message || '保存失败，请稍后重试。' })
@@ -2219,7 +2231,7 @@ Page({
 
   async restoreRoom(code) {
     if (!this.data.signedIn || this.data.roomBusy || this.unloaded) return false
-    const version = this.roomVersion = (this.roomVersion || 0) + 1
+    let version = this.roomVersion = (this.roomVersion || 0) + 1
     this.setData({ roomBusy: true })
     try {
       const room = code ? await rooms.getRoom(code) : await rooms.getOwnedMenu()
@@ -2232,6 +2244,7 @@ Page({
       if (this.unloaded || version !== this.roomVersion) return false
       if (code) {
         this.roomFailure(code, error)
+        version = this.roomVersion
         this.setData({ roomMessage: error.message || '恢复上次的共享菜单失败。' })
       }
     } finally {

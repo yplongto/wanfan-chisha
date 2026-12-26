@@ -1282,3 +1282,66 @@ def test_collab_reanalysis_never_uses_configured_external_vision(client, monkeyp
     result = client.post(ANALYZE_PATH, headers={"X-Wx-Openid": A}, json={**image, "mode": mode, "text": "番茄"})
     assert result.status_code == 200
     assert result.json()["engine"] != "vision_llm"
+
+
+def test_batch_fridge_enforces_expected_revision_even_with_initialize_only_and_rejects_oversize_agent_actions(client):
+    from app import dining_agent
+
+    headers = {"X-Wx-Openid": A}
+    r1 = client.post("/api/v1/collab/room", headers=headers, json={
+        "action": "changeFridge",
+        "added": [{"name": "番茄", "amount": 2, "unit": "个", "storedDate": "2026-12-26"}],
+    })
+    assert r1.status_code == 200 and r1.json()["room"]["revision"] == 1
+    r2 = client.post("/api/v1/collab/room", headers=headers, json={
+        "action": "changeFridge",
+        "added": [{"name": "土豆", "amount": 1, "unit": "个", "storedDate": "2026-12-26"}],
+    })
+    assert r2.status_code == 200 and r2.json()["room"]["revision"] == 2
+    # batchFridge must NEVER allow initializeOnly=True to bypass expectedRevision
+    stale = client.post("/api/v1/collab/room", headers=headers, json={
+        "action": "batchFridge",
+        "expectedRevision": 1,
+        "initializeOnly": True,
+        "removed": ["番茄"],
+    })
+    assert stale.status_code == 200
+    assert stale.json().get("code") == "FRIDGE_CONFLICT"
+
+    # dining_agent rejects >25 removed items and >5 saved recipes rather than silently truncating
+    with pytest.raises(ValueError, match="25"):
+        dining_agent.apply_agent_action(
+            db_path=app.state.store.db_path, openid=A, action_id="act_rem_26",
+            action_type="update_fridge",
+            payload={"added": [], "removed_names": [f"食材{i}" for i in range(26)]},
+        )
+    with pytest.raises(ValueError, match="5"):
+        dining_agent.apply_agent_action(
+            db_path=app.state.store.db_path, openid=A, action_id="act_rec_6",
+            action_type="save_recipes",
+            payload={"recipes": [{"title": f"菜{i}"} for i in range(6)]},
+        )
+
+
+def test_collab_media_upload_with_analyze_mode_uses_vision_admission(client, monkeypatch):
+    from app import main as app_main
+
+    called = []
+    orig = app_main._run_local_vision
+
+    async def spy(func, *args, **kwargs):
+        called.append(func.__name__)
+        return await orig(func, *args, **kwargs)
+
+    monkeypatch.setattr(app_main, "_run_local_vision", spy)
+    monkeypatch.setattr(photo_vision, "_vision_llm", lambda *_: pytest.fail("external vision"))
+    monkeypatch.setattr(photo_vision, "_find_model", lambda _: None)
+    monkeypatch.setattr(photo_vision, "_recognize_package", lambda _: [])
+    image = media_payload("image/png", (ICON_DIR / "tomato.png").read_bytes())
+    res = client.post(
+        "/api/v1/collab/media",
+        headers={"X-Wx-Openid": A},
+        json={**image, "remove_bg": False, "analyze_mode": "fridge", "analyze_text": "番茄"},
+    )
+    assert res.status_code == 200
+    assert "upload_collab_media" in called

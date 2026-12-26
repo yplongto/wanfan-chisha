@@ -246,3 +246,279 @@ test('保留双列插画、手绘引导、底栏图标与 Emoji，按分包目�
     assert.ok(sub < 2 * 1024 * 1024, dir + ' package: ' + sub + ' bytes')
   }
 })
+
+test('轮询增量短路、卸载版本守卫与访客邀请登录拦截', async t => {
+  const rooms = require('../miniprogram/utils/room-client')
+
+  // 1. refreshRoom & refreshFridge send knownRevision and short-circuit on { unchanged: true }
+  const p = menu()
+  p.active = true
+  p.roomVersion = 3
+  p.fridgeScope = {}
+  p.fridgeRevision = 7
+  p.data.signedIn = true
+  p.data.room = { code: 'ABCDEFGH', selfId: 'u1', revision: 5, memberCount: 2, canEdit: true, members: [] }
+  p.data.fridgeStatus = 'ready'
+  p.usesCloudFridge = () => true
+  let roomApplied = 0
+  let fridgeApplied = 0
+  p.applyRoom = () => { roomApplied += 1 }
+  p.applyFridgeSnapshot = () => { fridgeApplied += 1 }
+
+  const roomStub = t.mock.method(rooms, 'getRoom', async (code, extra) => {
+    assert.equal(code, 'ABCDEFGH')
+    assert.equal(extra.knownRevision, 5)
+    assert.equal(extra.knownMemberCount, 2)
+    assert.equal(extra.knownCanEdit, true)
+    return { unchanged: true, code, revision: 5, selfId: 'u1', canEdit: true, memberCount: 2 }
+  })
+  const fridgeStub = t.mock.method(rooms, 'getFridge', async data => {
+    assert.equal(data.code, 'ABCDEFGH')
+    assert.equal(data.knownRevision, 7)
+    return { unchanged: true, revision: 7 }
+  })
+  await p.refreshRoom()
+  await p.refreshFridge()
+  assert.equal(roomStub.mock.callCount(), 1)
+  assert.equal(fridgeStub.mock.callCount(), 1)
+  assert.equal(roomApplied, 0)
+  assert.equal(fridgeApplied, 0)
+
+  // 2. onUnload invalidates roomVersion so a late enterRoom never writes saveLocal or applyRoom
+  const p2 = menu()
+  p2.active = true
+  p2.roomVersion = 1
+  p2.data.signedIn = true
+  let savedLocal = 0
+  let appliedAfterUnload = 0
+  p2.saveLocal = () => { savedLocal += 1; return true }
+  p2.applyRoom = () => { appliedAfterUnload += 1 }
+  let resolveJoin
+  const pendingEnter = p2.enterRoom(() => new Promise(resolve => { resolveJoin = resolve }))
+  const versionBeforeUnload = p2.roomVersion
+  p2.onUnload()
+  assert.ok(p2.roomVersion > versionBeforeUnload)
+  resolveJoin({ code: 'ABCDEFGH', name: '旧房', selfId: 'u1', revision: 1, members: [{ id: 'u1', name: '旧名' }] })
+  assert.equal(await pendingEnter, false)
+  assert.equal(savedLocal, 0)
+  assert.equal(appliedAfterUnload, 0)
+
+  // 3. Guest (signedIn=false) invite link stores pendingJoinInvite instead of calling joinRoom
+  const p3 = menu()
+  p3.data.signedIn = false
+  p3.data.invite = 'ABCDEFGH'
+  p3.data.invitePreview = { code: 'ABCDEFGH', name: '共享菜单', alreadyMember: false }
+  const joinStub = t.mock.method(rooms, 'joinRoom', async () => { throw new Error('guest must not join') })
+  assert.equal(await p3.acceptInviteAndJoin(), false)
+  assert.equal(joinStub.mock.callCount(), 0)
+  assert.equal(p3.pendingJoinInvite, 'ABCDEFGH')
+})
+
+test('移除冰箱照片保留生活用品标签且 ensureFridgeSafetyAnalysis 透传输入文本', async t => {
+  const api = require('../miniprogram/utils/backend-client')
+  const p = menu()
+  p.active = true
+  p.fridgeScope = {}
+  p.data.editor = true
+  p.data.editorTarget = 'fridge'
+  p.data.fridgeText = '漂白剂 2 瓶'
+  p.captureDraft = { ref: 'collab-media://m_1234567890abcdef', household: new Set(['漂白剂']) }
+  p.clearFridgePhoto()
+  assert.ok(p.householdNames?.has('漂白剂'))
+
+  const analyzeStub = t.mock.method(api, 'analyzeCollabPhoto', async payload => {
+    assert.equal(payload.media_id, 'm_1234567890abcdef')
+    assert.equal(payload.mode, 'fridge')
+    assert.equal(payload.text, '漂白剂 2 瓶')
+    return { ingredients: [{ name: '漂白剂', kind: '生活用品' }] }
+  })
+  const draft = { ref: 'collab-media://m_1234567890abcdef' }
+  p.captureDraft = draft
+  await p.ensureFridgeSafetyAnalysis(draft, p.fridgeScope, p.data.fridgeText.trim())
+  assert.equal(analyzeStub.mock.callCount(), 1)
+  assert.ok(draft.household?.has('漂白剂'))
+})
+
+test('hydratePhotoItems 限并发分批渐进回填且 Agent 更新后保留 review 与生活用品过滤', async t => {
+  const api = require('../miniprogram/utils/backend-client')
+  const media = require('../miniprogram/utils/media-sync')
+  const { buildAgentContext, filterAgentFridgeItems } = require('../miniprogram/agent/helper')
+
+  // 1. Progressive flush + max 4 concurrency in hydratePhotoItems
+  const refs = Array.from({ length: 6 }, (_, i) => 'collab-media://m_' + String(i + 1).padStart(16, 'a'))
+  const cached = new Map()
+  let inflight = 0
+  let maxInflight = 0
+  let releaseSlow
+  const slowGate = new Promise(resolve => { releaseSlow = resolve })
+  t.mock.method(api, 'isConfigured', () => true)
+  t.mock.method(api, 'getCollabMedia', async id => {
+    inflight += 1
+    maxInflight = Math.max(maxInflight, inflight)
+    if (id.endsWith('1')) await slowGate
+    inflight -= 1
+    return { mime: 'image/png', data_base64: Buffer.from('png').toString('base64') }
+  })
+  const prevFs = wx.getFileSystemManager
+  const prevEnv = wx.env
+  wx.env = { USER_DATA_PATH: 'wxfile://usr' }
+  wx.getFileSystemManager = () => ({
+    accessSync(path) { if (!cached.has(path)) throw new Error('ENOENT') },
+    writeFileSync(path) { cached.set(path, true) },
+    readdirSync: () => [],
+    unlinkSync(path) { cached.delete(path) }
+  })
+  t.after(() => {
+    wx.getFileSystemManager = prevFs
+    wx.env = prevEnv
+  })
+  const flushes = []
+  let resolveFirstFlush
+  const firstFlush = new Promise(resolve => { resolveFirstFlush = resolve })
+  media.hydratePhotoItems(refs.map((ref, idx) => ({ name: 'i' + idx, photo: ref })), updated => {
+    flushes.push(updated.filter(item => item.photo).length)
+    resolveFirstFlush()
+  })
+  await firstFlush
+  assert.ok(maxInflight <= 4, 'concurrency exceeded 4: ' + maxInflight)
+  assert.ok(flushes[0] >= 1 && flushes[0] < refs.length, 'should flush fast images before slow image finishes')
+  releaseSlow()
+  await new Promise(resolve => setTimeout(resolve, 90))
+  assert.equal(flushes.at(-1), refs.length)
+
+  // 2. Agent context & filter preserve review/household exclusion
+  const ctx = buildAgentContext({
+    rawFridgeItems: [
+      { name: '番茄', amount: 2, unit: '个' },
+      { name: '鸡蛋', amount: 3, unit: '个', status: 'review' },
+      { name: '漂白剂', amount: 1, unit: '瓶', kind: '生活用品' }
+    ]
+  })
+  assert.deepEqual(ctx.fridgeItems.map(i => i.name), ['番茄'])
+  assert.deepEqual(filterAgentFridgeItems([
+    { name: '青菜', amount: 1, unit: '把' },
+    { name: '鸡蛋', amount: 3, unit: '个', status: 'review' },
+    { name: '洗洁精', amount: 1, unit: '瓶' }
+  ]).map(i => i.name), ['青菜'])
+})
+
+test('Codex Ultra 终审回归：混合过敏、无照片待分类保存、删除房间解锁、忌口失败锁、带文字二次核验与 saveDish 消费队列', async t => {
+  const { parseTasteAvoidText } = require('../miniprogram/utils/onboarding')
+  const api = require('../miniprogram/utils/backend-client')
+  const rooms = require('../miniprogram/utils/room-client')
+
+  // 1. Mixed allergy + non-allergy in one clause still extracts the allergen
+  const mixed = parseTasteAvoidText('鸡蛋过敏、牛奶不过敏')
+  assert.ok(mixed.avoidKeywords.includes('鸡蛋'))
+  assert.ok(!mixed.avoidKeywords.includes('牛奶'))
+  assert.ok(parseTasteAvoidText('我吃了花生会过敏').avoidKeywords.includes('花生'))
+
+  // 2. Text-only unclassified ingredient (captureDraft === null) saves without crashing on draft.nameOnly
+  const pText = menu()
+  pText.active = true
+  pText.fridgeScope = {}
+  pText.captureDraft = null
+  pText.data.editor = true
+  pText.data.editorTarget = 'fridge'
+  pText.data.fridgeText = '鸡蛋、藜麦'
+  pText.data.fridgeStoredDate = pText.data.todayKey = '2026-12-26'
+  await pText.persistFridgeCapture()
+  assert.deepEqual(pText.local.fridgeItems.map(i => i.name), ['鸡蛋', '藜麦'])
+
+  // 3. restoreRoom on ROOM_DELETED clears roomBusy and falls back to mainRoom
+  const prevGet = wx.getStorageSync
+  const prevSet = wx.setStorageSync
+  const prevRm = wx.removeStorageSync
+  wx.getStorageSync = () => ''
+  wx.setStorageSync = () => {}
+  wx.removeStorageSync = () => {}
+  t.after(() => {
+    wx.getStorageSync = prevGet
+    wx.setStorageSync = prevSet
+    wx.removeStorageSync = prevRm
+  })
+  const pRoom = menu()
+  pRoom.active = true
+  pRoom.roomVersion = 1
+  pRoom.skippedIngredients = new Set()
+  pRoom.data.signedIn = true
+  pRoom.data.room = { code: 'DELETED1', name: '旧菜单', selfId: 'u1', revision: 1, members: [] }
+  pRoom.data.savedRooms = [
+    { code: 'DELETED1', name: '旧菜单', accountMenu: false },
+    { code: 'MAIN0001', name: '默认菜单', accountMenu: true, owned: true, independent: false }
+  ]
+  pRoom.data.mainRoom = pRoom.data.savedRooms[1]
+  pRoom.local.roomCode = 'DELETED1'
+  pRoom.local.accountCode = 'MAIN0001'
+  t.after(() => pRoom.stopPolling())
+  let calls = []
+  t.mock.method(rooms, 'getRoom', async code => {
+    calls.push(code)
+    if (code === 'DELETED1') {
+      const err = new Error('已删除')
+      err.code = 'ROOM_DELETED'
+      throw err
+    }
+    return { code: 'MAIN0001', name: '默认菜单', selfId: 'u1', ownerId: 'u1', canEdit: true, revision: 1, accountMenu: true, members: [{ id: 'u1', name: '我' }], dishes: [], recipes: [], dayMenus: {} }
+  })
+  await pRoom.restoreRoom('DELETED1')
+  assert.equal(pRoom.data.roomBusy, false)
+  assert.equal(pRoom.data.room?.code, 'MAIN0001')
+  assert.deepEqual(calls, ['DELETED1', 'MAIN0001'])
+
+  // 4. Failed taste-draft persistence retains _hasPendingTasteDraft and blocks stale usePlanDay
+  const pTaste = menu({ mode: 'weekly', seed: 0 })
+  pTaste.refreshPlan({}, true)
+  pTaste.editPlanTasteText({ detail: { value: '鸡蛋过敏' } })
+  let allowSave = false
+  pTaste.saveLocal = patch => { if (!allowSave) return false; Object.assign(pTaste.local, patch); return true }
+  assert.equal(pTaste.commitPlanTasteText(), false)
+  assert.equal(pTaste._hasPendingTasteDraft, true)
+  let appliedPlan = 0
+  pTaste.applyMenuPlan = () => { appliedPlan += 1; return true }
+  pTaste.usePlanDay()
+  assert.equal(appliedPlan, 0)
+  allowSave = true
+  pTaste.usePlanDay()
+  assert.equal(appliedPlan, 1)
+  assert.equal(pTaste._hasPendingTasteDraft, false)
+  assert.ok(pTaste.data.planOptions.avoidKeywords.includes('鸡蛋'))
+
+  // 5. After empty-text analysis returns empty, persistFridgeCapture re-checks with latest typed manual text
+  const pSafety = menu()
+  pSafety.active = true
+  pSafety.fridgeScope = {}
+  pSafety.data.editor = true
+  pSafety.data.editorTarget = 'fridge'
+  pSafety.data.fridgeText = '漂白剂 2 瓶'
+  pSafety.data.fridgeStoredDate = pSafety.data.todayKey = '2026-12-26'
+  pSafety.captureDraft = {
+    ref: 'collab-media://m_9999999999abcdef',
+    manual: true,
+    analysis: { ingredients: [] },
+    safetyText: ''
+  }
+  const analyzeCalls = []
+  t.mock.method(api, 'analyzeCollabPhoto', async payload => {
+    analyzeCalls.push(payload.text)
+    return { ingredients: [{ name: '漂白剂', kind: '生活用品' }] }
+  })
+  await pSafety.persistFridgeCapture()
+  assert.deepEqual(analyzeCalls, ['漂白剂 2 瓶'])
+  assert.equal(pSafety.local.fridgeItems[0].kind, '生活用品')
+
+  // 6. saveDish drains pendingAgentDelta right after closing editor
+  const pDish = menu()
+  pDish.active = true
+  pDish.editorRoomCode = ''
+  pDish.data.editor = true
+  pDish.data.editorTarget = 'menu'
+  pDish.data.draft = { title: '手拍黄瓜', notes: '', remark: '', ingredients: [] }
+  pDish.pendingAgentDelta = true
+  let deltaDrained = 0
+  pDish.applyPendingAgentDelta = () => { deltaDrained += 1 }
+  await pDish.saveDish()
+  assert.equal(pDish.data.editor, false)
+  assert.equal(pDish.pendingAgentDelta, false)
+  assert.equal(deltaDrained, 1)
+})
