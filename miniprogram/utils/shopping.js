@@ -65,7 +65,7 @@ function deductFridgeStock(items, inventory) {
   const stock = new Map()
   const availableNames = new Set()
   for (const item of inventory) {
-    if (item.status === 'review') continue
+    if (!item || item.status === 'review' || item.kind === '生活用品' || item.category === '生活用品') continue
     const name = normalizeIngredients([{ name: item.name }])[0]?.name
     if (!name) continue
     availableNames.add(name)

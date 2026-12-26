@@ -8,6 +8,9 @@ const {
   getSessionEpoch,
   buildAgentContext,
   summarizeActionCard,
+  normalizeAgentFridgeItem,
+  filterAgentFridgeItems,
+  mergeFridgeSafety,
   mergeLocalDishes,
   mergeLocalFridgeItems
 } = require('./helper')
@@ -26,6 +29,23 @@ function currentLocalDateKey() {
   const m = String(d.getMonth() + 1).padStart(2, '0')
   const day = String(d.getDate()).padStart(2, '0')
   return `${y}-${m}-${day}`
+}
+
+function notifyHomeAgentDelta(agentUnloaded = false) {
+  try {
+    const pages = typeof getCurrentPages === 'function' ? getCurrentPages() : []
+    const home = Array.isArray(pages) && pages[0]
+    if (!home || home.unloaded || typeof home.applyPendingAgentDelta !== 'function') return false
+    if (!agentUnloaded && !home.active && pages[pages.length - 1] !== home) return false
+    if (home.data?.editor) {
+      home.pendingAgentDelta = true
+      return false
+    }
+    home.applyPendingAgentDelta()
+    return true
+  } catch (_) {
+    return false
+  }
 }
 
 async function readCompressedJpegBase64(filePath, maxSide = 768) {
@@ -471,7 +491,21 @@ Page({
       if (isSuperseding && latestConfirmByTarget.get(targetKey) !== mySeq) {
         throw new Error('已有更新的操作，本次旧请求已忽略。')
       }
-      let nextLocalFridge = null
+      const payloadAddedByName = new Map(
+        (Array.isArray(cardPayload.added) ? cardPayload.added : [])
+          .filter(item => item?.name)
+          .map(item => [String(item.name).trim(), item])
+      )
+      const addedItems = (Array.isArray(res?.added) ? res.added : []).map(item => {
+        const fromPayload = payloadAddedByName.get(String(item?.name || '').trim())
+        return fromPayload ? { ...item, ...mergeFridgeSafety(fromPayload, item) } : item
+      })
+      const baseRawFridge = Array.isArray(this.ctx.rawFridgeItems) && this.ctx.rawFridgeItems.length
+        ? this.ctx.rawFridgeItems
+        : Array.isArray(this.ctx.localFridgeNames) && this.ctx.localFridgeNames.length
+          ? this.ctx.localFridgeNames.map(name => this.ctx.fridgeItems.find(i => i.name === name) || { name, status: 'review' })
+          : this.ctx.fridgeItems
+      let nextRawFridge = null
       let nextLocalNames = null
       if (res?.applied_to === 'client_local') {
         const rawExisting = wx.getStorageSync(AGENT_DELTA_KEY)
@@ -480,10 +514,8 @@ Page({
         }
         const queue = Array.isArray(rawExisting) ? rawExisting.slice() : []
         if (card.type === 'update_fridge') {
-          // Pre-check against ALL real local fridge names PLUS any pending queued deltas from sibling pages.
-          let allExisting = Array.isArray(this.ctx.localFridgeNames)
-            ? this.ctx.localFridgeNames.map(name => ({ name }))
-            : this.ctx.fridgeItems
+          // Pre-check against ALL real local fridge items PLUS any pending queued deltas from sibling pages.
+          let allExisting = baseRawFridge
           for (const queued of queue) {
             if (queued && queued.type === 'update_fridge'
               && (queued.storageKey || '') === (this.ctx.storageKey || '')
@@ -498,19 +530,19 @@ Page({
           }
           const limitCheck = mergeLocalFridgeItems(
             allExisting,
-            res?.added || [],
+            addedItems,
             res?.removed || [],
             this.ctx.menuDate || this.ctx.todayKey,
             { strictLimit: true }
           )
           if (!limitCheck.ok) throw new Error(limitCheck.error)
           nextLocalNames = limitCheck.items.map(i => i.name)
-          nextLocalFridge = mergeLocalFridgeItems(
-            this.ctx.fridgeItems,
-            res?.added || [],
+          nextRawFridge = mergeLocalFridgeItems(
+            baseRawFridge,
+            addedItems,
             res?.removed || [],
             this.ctx.menuDate || this.ctx.todayKey
-          )
+          ).map(normalizeAgentFridgeItem).filter(Boolean)
         }
         queue.push({
           storageKey: this.ctx.storageKey || '',
@@ -520,10 +552,11 @@ Page({
           date: res.date || this.ctx.menuDate,
           dishes: res.dishes || [],
           recipes: res.recipes || [],
-          added: res.added || [],
+          added: card.type === 'update_fridge' ? addedItems : (res.added || []),
           removed: res.removed || []
         })
         wx.setStorageSync(AGENT_DELTA_KEY, queue)
+        notifyHomeAgentDelta(this._unloaded)
       }
       // Keep in-session context fresh so follow-up chat turns see applied dishes/fridge/recipes.
       if (isMenuAction && Array.isArray(res?.dishes) && res.dishes.length) {
@@ -532,15 +565,25 @@ Page({
           if (!this._unloaded) this.refreshContextMeta()
         }
       } else if (card.type === 'update_fridge') {
+        let updatedRaw
         if (Array.isArray(res?.fridge?.items)) {
-          this.ctx.fridgeItems = res.fridge.items.slice(0, MAX_LOCAL_FRIDGE_ITEMS)
-          this.ctx.localFridgeNames = res.fridge.items.map(i => i.name).filter(Boolean).slice(0, MAX_LOCAL_FRIDGE_ITEMS)
-        } else if (nextLocalFridge) {
-          this.ctx.fridgeItems = nextLocalFridge
-          if (nextLocalNames) this.ctx.localFridgeNames = nextLocalNames
+          const prevByName = new Map(baseRawFridge.map(i => [i.name, i]))
+          updatedRaw = res.fridge.items.slice(0, MAX_LOCAL_FRIDGE_ITEMS).map(item => {
+            const prev = prevByName.get(String(item?.name || '').trim())
+            return normalizeAgentFridgeItem(prev ? { ...item, ...mergeFridgeSafety(prev, item) } : item)
+          }).filter(Boolean)
+          this.ctx.localFridgeNames = updatedRaw.map(i => i.name)
         } else {
-          this.ctx.fridgeItems = mergeLocalFridgeItems(this.ctx.fridgeItems, res?.added || [], res?.removed || [], this.ctx.menuDate)
+          updatedRaw = nextRawFridge || mergeLocalFridgeItems(
+            baseRawFridge,
+            addedItems,
+            res?.removed || [],
+            this.ctx.menuDate || this.ctx.todayKey
+          ).map(normalizeAgentFridgeItem).filter(Boolean)
+          this.ctx.localFridgeNames = nextLocalNames || updatedRaw.map(i => i.name)
         }
+        this.ctx.rawFridgeItems = updatedRaw
+        this.ctx.fridgeItems = filterAgentFridgeItems(updatedRaw)
         if (!this._unloaded) this.refreshContextMeta()
       } else if (card.type === 'save_recipes' && Array.isArray(res?.recipes) && res.recipes.length) {
         this.ctx.recipes = mergeLocalDishes(this.ctx.recipes, res.recipes.map(r => ({ title: r.title })), false)

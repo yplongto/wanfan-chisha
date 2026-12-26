@@ -212,6 +212,9 @@ function callLocalRoom(action, data = {}) {
     const current = fridges[key] || { items: [], revision: 0 }
     if (data.initializeOnly && (current.revision || current.items.length)) return deepCopy(current)
     const canSeed = !current.revision && !data.code && Array.isArray(data.seed)
+    if (action === 'getFridge' && !canSeed && Number.isInteger(data.knownRevision) && data.knownRevision === current.revision) {
+      return { unchanged: true, revision: current.revision }
+    }
     const items = action === 'changeFridge' ? applyFridgeChange(current.items, data) : canSeed ? data.seed : current.items
     if (JSON.stringify(items) === JSON.stringify(current.items)) return deepCopy(current)
     const next = { items, revision: current.revision + 1 }
@@ -312,7 +315,15 @@ function callLocalRoom(action, data = {}) {
   }
 
   if (!member) throw forbidden(mustJoin)
-  if (action === 'get') return pack(room)
+  if (action === 'get') {
+    const edit = canEdit(room, member)
+    const count = room.members.length
+    if (Number.isInteger(data.knownRevision) && data.knownRevision === room.revision &&
+        (data.knownMemberCount ?? count) === count && (data.knownCanEdit ?? edit) === edit) {
+      return { unchanged: true, code: room.code, revision: room.revision, selfId: LOCAL_SELF_ID, canEdit: edit, memberCount: count }
+    }
+    return pack(room)
+  }
 
   const owned = ownerIdOf(room) === LOCAL_SELF_ID
   if (action === 'deleteMenu' || action === 'setMemberPermission') {
@@ -498,7 +509,9 @@ module.exports = {
   joinRoom: data => callRoom('join', data),
   getOwnedMenu: () => callRoom('getOwnedMenu', {}),
   deleteAccount: () => callRoom('deleteAccount', {}),
-  getRoom: code => callRoom('get', { code, distinguishDeleted: true }),
+  getRoom: (code, extra) => callRoom('get', typeof code === 'object' && code
+    ? { distinguishDeleted: true, ...code }
+    : { code, distinguishDeleted: true, ...extra }),
   getFridge: data => callRoom('getFridge', data),
   changeFridge: data => callRoom('changeFridge', data),
   addDish: data => callRoom('add', data),

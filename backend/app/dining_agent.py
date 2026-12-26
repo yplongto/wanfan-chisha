@@ -14,6 +14,7 @@ import asyncio
 import hashlib
 import json
 import logging
+import math
 import os
 import re
 import secrets
@@ -926,6 +927,10 @@ def _atomic_local_idempotency(
     return result
 
 
+class ActionValidationError(ValueError):
+    """Action input exceeds the supported limits (HTTP 422)."""
+
+
 def _require_list_field(payload: dict[str, Any], *keys: str, label: str) -> list[Any]:
     for key in keys:
         if key in payload and payload[key] is not None:
@@ -966,8 +971,10 @@ def apply_agent_action(
         except Exception as exc:
             raise ValueError("日期格式无效，应为 YYYY-MM-DD。") from exc
         raw_dish_list = _require_list_field(payload, "dishes", label="菜品列表")
+        if len(raw_dish_list) > 10:
+            raise ActionValidationError("每次最多提交 10 道菜，请分批提交。")
         raw_dishes: list[dict[str, Any]] = []
-        for entry in raw_dish_list[:10]:
+        for entry in raw_dish_list:
             if not isinstance(entry, dict) or not str(entry.get("title") or "").strip():
                 raise ValueError("菜品列表中包含格式无效或缺少名称的条目。")
             _validate_dish_nested_fields(entry)
@@ -1011,16 +1018,20 @@ def apply_agent_action(
 
         collab_event = (
             {"action": "applyPlan", "code": code, "date": target_day, "dishes": dishes}
-            if action_type == "replace_planned_dishes"
+            if planned
             else {"action": "addBatch", "code": code, "date": target_day, "dishes": dishes}
-        )
-        summary = (
-            f"已将 {len(dishes)} 道推荐菜更新到共享菜单"
-            if action_type == "replace_planned_dishes"
-            else f"已添加 {len(dishes)} 道菜到共享菜单"
         )
 
         def _build_dish_res(out: dict[str, Any]) -> dict[str, Any]:
+            changed, removed = out["changed_dishes"], out["removed_dishes"]
+            if not changed and not removed:
+                summary = "共享菜单中已有这些菜，无需重复添加"
+            elif not planned:
+                summary = f"已添加 {changed} 道菜到共享菜单"
+            else:
+                summary = f"已将 {changed} 道推荐菜更新到共享菜单" if changed else "已更新共享菜单"
+                if removed:
+                    summary += f"，移除 {removed} 道旧推荐菜"
             return {
                 "ok": True,
                 "applied_to": "collab_room",
@@ -1047,16 +1058,26 @@ def apply_agent_action(
     if action_type == "update_fridge":
         raw_added = _require_list_field(payload, "added", label="新增食材列表")
         raw_removed = _require_list_field(payload, "removed_names", "removed", label="移除食材列表")
+        if len(raw_added) > 25:
+            raise ActionValidationError("每次最多放入 25 项食材，请分批提交。")
         added: list[dict[str, Any]] = []
-        for raw in raw_added[:25]:
+        for raw in raw_added:
             if not isinstance(raw, dict) or not isinstance(raw.get("name"), str) or not raw["name"].strip():
                 raise ValueError("新增食材列表中包含格式无效或缺少名称的条目。")
             raw_amt = raw.get("amount")
             clean_amt: int | float | None
             if raw_amt is None or raw_amt == "":
                 clean_amt = None
-            elif type(raw_amt) in (int, float) and 0 < float(raw_amt) <= 1_000_000:
-                clean_amt = int(raw_amt) if float(raw_amt).is_integer() else float(raw_amt)
+            elif type(raw_amt) in (int, float):
+                try:
+                    amount = float(raw_amt)
+                except OverflowError as exc:
+                    raise ActionValidationError("食材数量超出有效范围。") from exc
+                if not math.isfinite(amount) or amount > 1_000_000:
+                    raise ActionValidationError("食材数量超出有效范围。")
+                if amount <= 0:
+                    raise ValueError(f"食材「{raw['name'].strip()[:20]}」的数量格式无效。")
+                clean_amt = int(amount) if amount.is_integer() else amount
             else:
                 raise ValueError(f"食材「{raw['name'].strip()[:20]}」的数量格式无效。")
             raw_date = raw.get("storedDate")
@@ -1118,6 +1139,8 @@ def apply_agent_action(
             return _atomic_local_idempotency(db_path, openid, clean_aid, scope_key, result)
 
         event: dict[str, Any] = {"action": "batchFridge", "added": added, "removed": removed}
+        if "expectedRevision" in payload:
+            event["expectedRevision"] = payload["expectedRevision"]
         if target_code:
             event["code"] = target_code
 

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import base64
 import sqlite3
 from collections.abc import Iterator
 from pathlib import Path
@@ -7,6 +8,7 @@ from pathlib import Path
 import pytest
 from fastapi.testclient import TestClient
 
+from app import dining_agent, main
 from app.engine import get_all_recipes
 from app.main import app
 from app.schemas import MenuCreateRequest, SourceType
@@ -20,6 +22,8 @@ PRICES = "/api/v1/prices/calibrations"
 BASKETS = "/api/v1/baskets"
 RECIPES = "/api/v1/recipes/private"
 CLEAR = "/api/v1/profile/data"
+APPLY_ACTION = "/api/v1/agent/apply-action"
+COLLAB = "/api/v1/collab/room"
 OWNER = {"x-wx-openid": "privacy-owner"}
 MEMBER = {"x-wx-openid": "privacy-member"}
 OUTSIDER = {"x-wx-openid": "privacy-outsider"}
@@ -55,6 +59,102 @@ def _versions(store: Store) -> tuple[int, int, int, int]:
     with store.read_cache_snapshot() as versions:
         assert versions is not None
         return versions.recipe_version, versions.price_version, versions.fridge_version, versions.menu_scope_version
+
+
+def test_local_batch_scan_preserves_safety_flags_through_confirmation(client: TestClient, monkeypatch: pytest.MonkeyPatch) -> None:
+    ingredients = [
+        {"name": "砧板", "kind": "生活用品"},
+        {"name": "洗洁精", "category": "生活用品"},
+        {"name": "青菜", "status": "review"},
+        TOMATO,
+    ]
+    monkeypatch.setattr(main.openai_agent, "is_configured", lambda: False)
+    monkeypatch.setattr(main, "analyze_food_photo", lambda *args, **kwargs: {"ingredients": ingredients})
+    image = Path(__file__).resolve().parents[1] / "app/data/ingredient_icons/tomato.png"
+    scan = _post(client, "/api/v1/agent/scan-fridge-batch", {
+        "mime": "image/png", "data_base64": base64.b64encode(image.read_bytes()).decode("ascii"),
+    })
+    card = scan["action"]
+    assert scan["items"] == card["payload"]["added"]
+    result = _post(client, APPLY_ACTION, {"type": card["type"], "payload": card["payload"], "action_id": card["id"]})
+    for expected, scanned, stored in zip(ingredients, scan["items"], result["fridge"]["items"], strict=True):
+        assert expected.items() <= scanned.items() and expected.items() <= stored.items()
+    context = dining_agent.load_agent_context(app.state.store.db_path, OWNER["x-wx-openid"], fridge_scope="personal_cloud")
+    assert [item["name"] for item in context["fridge"]] == ["番茄"]
+
+
+@pytest.mark.parametrize(("action", "field", "limit"), [
+    ("add_dishes", "dishes", 10), ("replace_planned_dishes", "dishes", 10), ("update_fridge", "added", 25),
+])
+def test_agent_rejects_oversized_batches_before_writing(client: TestClient, action: str, field: str, limit: int) -> None:
+    entry = "name" if field == "added" else "title"
+    items = [{entry: f"菜{i}"} for i in range(limit + 1)]
+    body = {"type": action, "payload": {field: items}, "action_id": "batch_limit"}
+    response = client.post(APPLY_ACTION, headers=OWNER, json=body)
+    assert response.status_code == 422 and "分批" in response.json()["detail"]
+    assert _post(client, COLLAB, {"action": "getFridge"})["room"] == {"revision": 0, "items": []}
+    body["payload"][field] = items[:limit]
+    assert len(_post(client, APPLY_ACTION, body)[field]) == limit
+
+
+@pytest.mark.parametrize("number", ["1" + "0" * 400, "1e500", "-1e500", "NaN", "1000001"])
+def test_agent_rejects_out_of_range_amount_without_writing(client: TestClient, number: str) -> None:
+    body = '{"type":"update_fridge","payload":{"added":[{"name":"rice","amount":' + number + '}]}}'
+    response = client.post(APPLY_ACTION, headers=OWNER, content=body)
+    assert response.status_code == 422 and "数量" in response.json()["detail"]
+    assert _post(client, COLLAB, {"action": "getFridge"})["room"] == {"revision": 0, "items": []}
+
+
+def test_agent_forwards_fridge_revision_and_replays_committed_result(client: TestClient) -> None:
+    created = _post(client, COLLAB, {"action": "create", "hostName": "甲"})["room"]
+    card = {
+        "type": "update_fridge", "room_code": created["code"], "action_id": "fridge_revision",
+        "payload": {"added": [TOMATO], "expectedRevision": 0},
+    }
+    first = _post(client, APPLY_ACTION, card)
+    assert first["fridge"]["revision"] == 1
+    assert _post(client, APPLY_ACTION, card)["idempotent_replay"] is True
+    card["action_id"] = "stale_action"
+    card["payload"]["added"] = [TOFU]
+    stale = client.post(APPLY_ACTION, json=card, headers=OWNER)
+    assert stale.status_code == 400 and "刷新后重试" in stale.json()["detail"]
+    assert _post(client, COLLAB, {"action": "getFridge", "code": created["code"]})["room"] == first["fridge"]
+
+
+@pytest.mark.parametrize("daily", [True, False])
+def test_agent_summary_counts_only_actual_menu_changes(client: TestClient, daily: bool) -> None:
+    day = "2026-12-25"
+    existing = [{"title": "豆腐"}, {"title": "旧推荐", "planned": True}]
+    seed = {"accountMenu": True, "dayMenus": {day: existing, "2026-12-26": [{"title": "青菜"}]}} if daily else {"dishes": existing}
+    created = _post(client, COLLAB, {"action": "create", "hostName": "甲", **seed})["room"]
+    card = {
+        "type": "replace_planned_dishes", "action_id": "no_changes", "room_code": created["code"],
+        "payload": {"date": day, "dishes": [{"title": "豆腐"}]},
+    }
+    skipped = _post(client, APPLY_ACTION, card)
+    assert skipped["room"] == created and "无需重复添加" in skipped["summary"]
+    replay = _post(client, APPLY_ACTION, card)
+    assert replay["idempotent_replay"] and replay["summary"] == skipped["summary"]
+    card.pop("action_id")
+    card["payload"]["dishes"].extend([{"title": "青菜"}, {"title": "青菜"}])
+    changed = _post(client, APPLY_ACTION, card)
+    after = changed["room"]["dayMenus"][day] if daily else changed["room"]["dishes"]
+    assert [d["title"] for d in after] == ["豆腐", "青菜"]
+    assert "1 道推荐菜" in changed["summary"] and "移除 1 道旧推荐菜" in changed["summary"]
+
+
+def test_agent_add_batch_summary_accounts_for_existing_dish_ids(client: TestClient) -> None:
+    created = _post(client, COLLAB, {"action": "create", "hostName": "甲"})["room"]
+    card = {
+        "type": "add_dishes", "action_id": "add_existing", "room_code": created["code"],
+        "payload": {"dishes": [{"title": "蒸蛋"}, {"title": "青菜"}]},
+    }
+    # Recreate a previously stored dish without an idempotency receipt.
+    existing = dining_agent._collab_dish_payload({"title": "蒸蛋"}, stable_seed=f"add_existing:{created['code']}:dish:0")
+    _post(client, COLLAB, {"action": "add", "code": created["code"], "dish": existing})
+    result = _post(client, APPLY_ACTION, card)
+    assert len(result["room"]["dishes"]) == 2 and "1 道" in result["summary"]
+    assert _post(client, APPLY_ACTION, card)["summary"] == result["summary"]
 
 
 def test_personal_batch_returns_current_stock_and_merges_same_lot(client: TestClient) -> None:

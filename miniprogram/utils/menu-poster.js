@@ -13,13 +13,14 @@ let pendingPosterLoad = null
 function loadPosterImpl() {
   if (posterImpl) return Promise.resolve(posterImpl)
   if (pendingPosterLoad) return pendingPosterLoad
-  let failedSync = false
+  let settled = false
+  let failed = false
   let task = null
   task = new Promise((resolve, reject) => {
-    let settled = false
     const onFail = err => {
       if (settled) return
       settled = true
+      failed = true
       if (pendingPosterLoad === task) pendingPosterLoad = null
       reject(err || new Error('海报模块加载失败'))
     }
@@ -34,14 +35,14 @@ function loadPosterImpl() {
       if (!settled && syncMod && typeof syncMod === 'object') {
         settled = true
         posterImpl = syncMod
+        if (pendingPosterLoad === task) pendingPosterLoad = null
         resolve(syncMod)
       }
     } catch (err) {
-      failedSync = true
       onFail(err)
     }
   })
-  if (!failedSync && !posterImpl) pendingPosterLoad = task
+  if (!settled && !failed && !posterImpl) pendingPosterLoad = task
   return task
 }
 

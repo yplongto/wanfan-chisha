@@ -367,4 +367,32 @@ function swapPlanDish(days, dayId, dishId, input) {
   return days.map(entry => entry === day ? withDayCosts({ ...day, dishes }, options) : entry)
 }
 
-module.exports = { generatePlan, swapPlanDish }
+function isDishAllowedByOptions(dish, input) {
+  if (!dish || typeof dish.title !== 'string' || !dish.title.trim()) return false
+  const options = settings(input)
+  const title = dish.title.trim()
+  const rawIngs = Array.isArray(dish.ingredients) && dish.ingredients.length
+    ? dish.ingredients.map(item => String(item?.name || '').trim()).filter(Boolean)
+    : analyzeText(title).map(item => item.name)
+  if (options.avoidSpicy) {
+    if ((dish.tags || []).includes('微辣') || spicyPattern.test(title) ||
+      rawIngs.some(name => spicyPattern.test(name))) return false
+  }
+  const fullText = [title, ...rawIngs.flatMap(name => [name, canonicalName(name), family(name)])].join(' ')
+  if (options.avoidKeywords.length) {
+    for (const keyword of options.avoidKeywords) {
+      if (matchesAvoidKeyword(fullText, keyword)) return false
+    }
+  }
+  if (options.excludeSeafood && matchesAvoidKeyword(fullText, '海鲜')) return false
+  if (options.meatRatio === 0 && /肉|猪|牛|羊|鸡|鸭|鹅|排骨|鱼|虾|蟹|贝|蛤|蚝|鱿|蛋|肝|肚|肠/.test(title)) return false
+  return rawIngs.every(name => {
+    const item = getIngredientInfo(name)
+    const canon = getIngredientInfo(canonicalName(name))
+    const isAnimal = Boolean(item.animal || canon.animal)
+    const isSeafood = Boolean(item.seafood || canon.seafood)
+    return !(options.meatRatio === 0 && isAnimal) && !(options.excludeSeafood && isSeafood)
+  })
+}
+
+module.exports = { generatePlan, swapPlanDish, isDishAllowedByOptions }

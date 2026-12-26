@@ -13,7 +13,7 @@ import logging
 import os
 import sys
 from dataclasses import dataclass
-from functools import lru_cache
+from functools import lru_cache, wraps
 from pathlib import Path
 from zipfile import BadZipFile
 
@@ -41,7 +41,31 @@ class FastPrediction:
     global_center: np.ndarray | None
 
 
-@lru_cache(maxsize=1)
+def _cache_available(load):
+    """Keep successful loads until eviction. A missing dependency can recover on the next call."""
+    class Unavailable(Exception):
+        pass
+
+    @lru_cache(maxsize=1)
+    def cached():
+        value = load()
+        if value is None:
+            raise Unavailable
+        return value
+
+    @wraps(load)
+    def lookup():
+        try:
+            return cached()
+        except Unavailable:
+            return None
+
+    lookup.cache_clear = cached.cache_clear
+    lookup.cache_info = cached.cache_info
+    return lookup
+
+
+@_cache_available
 def _meta():
     path = _DATA_DIR / "dish_fast_meta.npz"
     if not path.is_file():
@@ -67,7 +91,7 @@ def _meta():
         return None
 
 
-@lru_cache(maxsize=1)
+@_cache_available
 def _session():
     path = _DATA_DIR / "dish_fast.onnx"
     if not path.is_file() or _meta() is None:
@@ -135,7 +159,10 @@ def predict(rgb: Image.Image) -> FastPrediction | None:
         _trim_heap()
     logits = logits[0].astype(np.float32)
     clip_emb = clip_emb[0].astype(np.float32)
-    alpha = alpha[0, 0].astype(np.float32)
+    # FPN exports may retain or squeeze the singleton channel dimension.
+    if alpha.ndim < 2 or alpha.shape[:-2] not in ((), (1,), (1, 1)):
+        return None
+    alpha = alpha.reshape(alpha.shape[-2:]).astype(np.float32)
     if not (np.isfinite(logits).all() and np.isfinite(clip_emb).all()):
         return None
     norm = float(np.linalg.norm(clip_emb))
@@ -162,17 +189,41 @@ def _reliable_mask(mask: np.ndarray, *, plated: bool = True) -> bool:
     fg = float(np.mean(mask > 0.45))
     core = float(np.mean(mask[c0:c1, c0:c1] > 0.65))
     uncertain = float(np.mean(mask * (1.0 - mask)))
-    if plated:
-        return bool(0.11 < fg < 0.93 and core > 0.68 and uncertain < 0.085)
-    if not (0.03 < fg < 0.94 and uncertain < 0.115):
+    if not (0.03 < fg < (0.93 if plated else 0.94) and uncertain < (0.085 if plated else 0.115)):
         return False
-    if core > 0.35:
+    if (plated and fg > 0.11 and core > 0.68) or (not plated and core > 0.35):
         return True
-    if float(np.percentile(mask, 95)) < 0.80:
+    if not plated and float(np.percentile(mask, 95)) >= .80:
+        # Keep the previous axial support route for diffuse or fragmented subjects.
+        outer = slice(round(s * .18), round(s * .82))
+        inner = slice(round(s * .36), round(s * .64))
+        if (core > .18 and fg > .06) or max(np.mean(mask[outer, inner] > .65),
+                                           np.mean(mask[inner, outer] > .65)) > .32:
+            return True
+    # A ring, a narrow bottle or an off-axis subject can miss every central
+    # window. Require coherent high-confidence support away from the frame
+    # instead, so inverted backgrounds and scattered peaks still fall back.
+    confident = (mask >= 0.80).astype(np.uint8)
+    support = np.count_nonzero(confident)
+    if support < mask.size * fg * 0.35:
         return False
-    col_core = float(np.mean(mask[round(s * 0.18):round(s * 0.82), round(s * 0.36):round(s * 0.64)] > 0.65))
-    row_core = float(np.mean(mask[round(s * 0.36):round(s * 0.64), round(s * 0.18):round(s * 0.82)] > 0.65))
-    return bool(max(col_core, row_core) > 0.32 or (core > 0.18 and fg > 0.06))
+    sides = (confident, confident[::-1], confident.T, confident.T[::-1])
+    coverage = [side[0].mean() for side in sides]
+    if sum(coverage) > 2:
+        return False
+    # A strip of background can span one edge without touching the opposite
+    # edge. Require support extending beyond that side's outer tenth.
+    band = round(s * .10)
+    if any(edge >= .25 and np.count_nonzero(side[:band]) >= .90 * support
+           for edge, side in zip(coverage, sides)):
+        return False
+    try:
+        import cv2
+    except ImportError:
+        return False
+    _, _, stats, _ = cv2.connectedComponentsWithStats(confident, connectivity=8)
+    _, _, width, height, area = stats[1 + np.argmax(stats[1:, cv2.CC_STAT_AREA])]
+    return bool(area >= mask.size * max(.012, fg * .18) and (not plated or max(width, height) >= s * .30))
 
 
 def _can_refine_mask(rgb: Image.Image) -> bool:
@@ -213,7 +264,7 @@ def primary_mask_and_box(
         from app import cutout_polish
 
         guided = cutout_polish.rgb_guided_alpha(rgb, pred.alpha)
-        alpha, box = cutout_polish.isolate_primary_subject(guided)
+        alpha, box = cutout_polish.isolate_primary_subject(guided, rgb=rgb)
         return (alpha, box) if box is not None else (None, None)
     except Exception as error:
         _LOG.warning("Primary subject refinement failed (%s)", type(error).__name__)

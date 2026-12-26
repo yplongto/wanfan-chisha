@@ -62,6 +62,27 @@ def llm(monkeypatch: pytest.MonkeyPatch) -> LLMOrchestrator:
     return gateway
 
 
+def test_dispatch_status_requires_an_egress_allowed_provider(llm: LLMOrchestrator) -> None:
+    assert llm.get_status().has_api_key
+    assert llm.get_status().dispatch_mode == llm.get_stats()["dispatch_mode"] == "smart_fallback"
+
+    llm.failover_chain.append("ollama")
+    llm.configure_pool("ollama", api_key="fixture-key", base_url="http://127.0.0.1:11434/v1")
+    assert llm.get_status().dispatch_mode == llm.get_stats()["dispatch_mode"] == "live_llm"
+
+
+def test_fridge_text_preserves_complete_quantities_and_normalizes_units() -> None:
+    items = LLMOrchestrator.parse_fridge_text(
+        "番茄11斤，土豆0.1斤，鸡胸肉 1斤，五花肉半斤，生菜一斤，昨天买的牛肉1.25 KG，"
+        "大蒜2两，牛奶0.5L，水1升，酸奶250毫升，豆浆300mL，鸡蛋3枚，番茄2颗"
+    )
+    assert [(item.name, item.amount, item.unit) for item in items] == [
+        ("番茄", 5500, "g"), ("土豆", 50, "g"), ("鸡胸肉", 500, "g"), ("五花肉", 250, "g"),
+        ("生菜", 500, "g"), ("牛肉", 1250, "g"), ("大蒜", 100, "g"), ("牛奶", 500, "ml"),
+        ("水", 1000, "ml"), ("酸奶", 250, "ml"), ("豆浆", 300, "ml"), ("鸡蛋", 3, "枚"), ("番茄", 2, "颗"),
+    ]
+
+
 @pytest.fixture
 def chef_api(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, llm: LLMOrchestrator) -> Iterator[tuple[TestClient, Store, str]]:
     db_path = tmp_path / "r73.db"

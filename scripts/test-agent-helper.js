@@ -753,4 +753,315 @@ test('Round-3: storage-failure epoch bump, cross-page out-of-order confirm drop,
   assert.equal(sentCodes[0], undefined)
 })
 
+test('P0-1: parseTasteAvoidText handles conjunctions, family subjects, action verbs, hypernyms, and saveLocal failure guard', () => {
+  const {
+    AVOID_CATEGORY_PATTERNS,
+    parseTasteAvoidText,
+    onboardingControls,
+    onboardingData
+  } = require('../miniprogram/utils/onboarding')
+  const { generatePlan } = require('../miniprogram/utils/meal-planner')
+  const { plannerData, plannerControls } = require('../miniprogram/utils/planner-controls')
+
+  // 1. Conjunction splitting (且/并且/而且/同时) + excludeSeafood
+  const c1 = parseTasteAvoidText('我对鸡蛋过敏且不吃海鲜')
+  assert.deepEqual(c1.avoidKeywords, ['鸡蛋', '海鲜'])
+  assert.equal(c1.excludeSeafood, true)
+
+  const c2 = parseTasteAvoidText('我不吃葱蒜而且对坚果过敏，同时老公不要放香菜，并且牛奶不过敏')
+  assert.deepEqual(c2.avoidKeywords, ['葱蒜', '坚果', '香菜'])
+  assert.ok(!c2.avoidKeywords.includes('牛奶'))
+
+  // 2. Subject & verb stripping with or without "对"
+  const cases = [
+    ['我鸡蛋过敏', ['鸡蛋']],
+    ['我女儿对鸡蛋过敏', ['鸡蛋']],
+    ['我家小朋友吃花生会过敏', ['花生']],
+    ['不要放鸡蛋', ['鸡蛋']],
+    ['我儿子一吃坚果就严重过敏', ['坚果']],
+    ['小孩碰到牛奶就过敏', ['牛奶']],
+    ['宝宝吃到大豆会过敏', ['大豆']],
+    ['家里老人忌口内脏', ['内脏']],
+    ['孕妇不要吃海鲜', ['海鲜']],
+    ['爸妈不吃牛羊，妈妈不放胡萝卜，爸爸免放香菇', ['牛羊', '胡萝卜', '香菇']]
+  ]
+  for (const [raw, expected] of cases) {
+    assert.deepEqual(parseTasteAvoidText(raw).avoidKeywords, expected, raw)
+  }
+
+  // 3. AVOID_CATEGORY_PATTERNS hypernyms (坚果 / 鸡蛋 / 牛奶 / 乳制品 / 大豆)
+  for (const nut of ['花生', '花生酱', '腰果', '核桃', '杏仁', '巴旦木', '开心果', '榛子', '松子', '夏威夷果', '碧根果', '坚果']) {
+    assert.ok(AVOID_CATEGORY_PATTERNS.坚果.test(nut), nut)
+  }
+  for (const eggTerm of ['鸡蛋', '蛋液', '蛋黄', '蛋白', '炒蛋', '煎蛋', '蒸蛋', '卤蛋', '荷包蛋', '蛋花', '蛋汤', '蛋羹']) {
+    assert.ok(AVOID_CATEGORY_PATTERNS.鸡蛋.test(eggTerm), eggTerm)
+  }
+  assert.equal(AVOID_CATEGORY_PATTERNS.鸡蛋.test('皮蛋'), false)
+  assert.equal(AVOID_CATEGORY_PATTERNS.鸡蛋.test('咸鸭蛋'), false)
+  assert.ok(AVOID_CATEGORY_PATTERNS.牛奶.test('奶酪'))
+  assert.ok(AVOID_CATEGORY_PATTERNS.乳制品.test('黄油'))
+  assert.equal(AVOID_CATEGORY_PATTERNS.牛奶.test('椰奶'), false)
+  assert.ok(AVOID_CATEGORY_PATTERNS.大豆.test('老豆腐'))
+  assert.ok(AVOID_CATEGORY_PATTERNS.大豆.test('毛豆'))
+  assert.equal(AVOID_CATEGORY_PATTERNS.大豆.test('土豆'), false)
+
+  const nutFreePlan = generatePlan({ tasteAvoidText: '我对坚果过敏', mode: 'weekly', recipeSource: 'all', seed: 1 })
+  for (const day of nutFreePlan) {
+    for (const dish of day.dishes) {
+      const hay = `${dish.title} ${dish.ingredients.map(i => i.name).join(' ')}`
+      assert.equal(AVOID_CATEGORY_PATTERNS.坚果.test(hay), false, hay)
+    }
+  }
+
+  // 4. finishOnboardingSurvey & skipOnboardingSurvey check saveLocal return value and avoid duplicate writes
+  const toasts = []
+  const origWx = global.wx
+  global.wx = {
+    pageScrollTo() {},
+    showToast: opts => { toasts.push(opts) }
+  }
+  try {
+    let saveCalls = 0
+    let saveOk = false
+    const surveyPage = {
+      ...plannerControls,
+      ...onboardingControls,
+      local: {},
+      data: {
+        ...JSON.parse(JSON.stringify(plannerData)),
+        ...JSON.parse(JSON.stringify(onboardingData)),
+        tab: 'survey',
+        surveyConfirmOpen: true,
+        surveyPeople: '2人',
+        surveyDiet: '偏素',
+        surveyBudget: '20–40元',
+        surveyTasteText: '我女儿对鸡蛋过敏'
+      },
+      setData(patch) { Object.assign(this.data, patch) },
+      saveLocal(changes) {
+        saveCalls++
+        if (!saveOk) return false
+        this.local = { ...this.local, ...changes }
+        return true
+      }
+    }
+
+    assert.equal(surveyPage.finishOnboardingSurvey(), false)
+    assert.equal(saveCalls, 1)
+    assert.equal(surveyPage.data.tab, 'survey')
+    assert.equal(surveyPage.data.surveyConfirmOpen, true)
+    assert.equal(toasts.length, 0)
+
+    assert.equal(surveyPage.skipOnboardingSurvey(), false)
+    assert.equal(surveyPage.data.tab, 'survey')
+
+    saveCalls = 0
+    saveOk = true
+    assert.equal(surveyPage.finishOnboardingSurvey(), true)
+    assert.equal(saveCalls, 1, 'must save once without duplicate write in refreshPlan')
+    assert.equal(surveyPage.data.tab, 'menu')
+    assert.equal(surveyPage.data.surveyConfirmOpen, false)
+    assert.deepEqual(surveyPage.data.planOptions.avoidKeywords, ['鸡蛋'])
+    assert.equal(toasts.length, 1)
+    assert.equal(toasts[0].title, '已记住你的饮食偏好')
+  } finally {
+    global.wx = origWx
+  }
+})
+
+test('P2-4: settings taste input updates draft lightly on bindinput and preserves valid manual/pinned weekly dishes on commit', () => {
+  const fs = require('node:fs')
+  const path = require('node:path')
+  const { plannerData, plannerControls } = require('../miniprogram/utils/planner-controls')
+
+  const wxml = fs.readFileSync(path.join(__dirname, '../miniprogram/pages/index/settings.wxml'), 'utf8')
+  assert.match(wxml, /bindinput="editPlanTasteText"/)
+  assert.match(wxml, /bindblur="commitPlanTasteText"/)
+  assert.match(wxml, /bindconfirm="commitPlanTasteText"/)
+  assert.match(wxml, /planTasteDraft !== null \? planTasteDraft : planOptions\.tasteAvoidText/)
+
+  let saveCount = 0
+  const setDataPatches = []
+  const page = {
+    ...plannerControls,
+    local: {},
+    data: {
+      ...JSON.parse(JSON.stringify(plannerData)),
+      tab: 'settings'
+    },
+    setData(patch) {
+      setDataPatches.push(Object.keys(patch))
+      Object.assign(this.data, patch)
+    },
+    saveLocal(changes) {
+      saveCount++
+      this.local = { ...this.local, ...changes }
+      return true
+    }
+  }
+
+  // Enter weekly mode and add two manual dishes (one clean, one containing 香菜)
+  page.refreshPlan({ mode: 'weekly' }, true)
+  assert.equal(page.data.planDays.length, 5)
+  page.addCustomPlanDish({ id: 'manual-keep', title: '手加清炒时蔬', ingredients: [{ name: '上海青', amount: 300, unit: '克' }] })
+  page.addCustomPlanDish({ id: 'manual-drop', title: '手加香菜牛肉', ingredients: [{ name: '牛肉', amount: 200, unit: '克' }, { name: '香菜', amount: 30, unit: '克' }] })
+  assert.ok(page.data.planDays[0].dishes.some(d => d.id === 'manual-keep'))
+  assert.ok(page.data.planDays[0].dishes.some(d => d.id === 'manual-drop'))
+
+  const baselineSaves = saveCount
+  setDataPatches.length = 0
+
+  // Simulate per-character typing: must not call saveLocal or recompute planDays
+  for (const partial of ['不', '不吃', '不吃香', '不吃香菜']) {
+    page.editPlanTasteText({ detail: { value: partial } })
+  }
+  assert.equal(saveCount, baselineSaves)
+  assert.equal(page.data.planTasteDraft, '不吃香菜')
+  assert.equal(page.data.planTasteLabel, '不吃香菜')
+  for (const keys of setDataPatches) {
+    assert.equal(keys.includes('planDays'), false)
+  }
+  // Manual dishes remain untouched while typing
+  assert.ok(page.data.planDays[0].dishes.some(d => d.id === 'manual-keep'))
+  assert.ok(page.data.planDays[0].dishes.some(d => d.id === 'manual-drop'))
+
+  // Commit on blur: saves once, keeps valid manual dish, drops conflicting manual dish
+  page.commitPlanTasteText()
+  assert.equal(saveCount, baselineSaves + 1)
+  assert.equal(page.data.planTasteDraft, null)
+  assert.equal(page.data.planOptions.tasteAvoidText, '不吃香菜')
+  assert.ok(page.data.planDays[0].dishes.some(d => d.id === 'manual-keep'), 'non-conflicting manual dish must be retained')
+  assert.equal(page.data.planDays[0].dishes.some(d => d.id === 'manual-drop'), false, 'conflicting manual dish must be filtered out')
+})
+
+test('P1-2(2): deductFridgeStock skips household supplies by kind or category alongside review items', () => {
+  const { shoppingList, deductFridgeStock } = require('../miniprogram/utils/shopping')
+  const list = shoppingList([
+    {
+      title: '番茄炒蛋',
+      ingredients: [
+        { name: '番茄', amount: 300, unit: '克' },
+        { name: '鸡蛋', amount: 3, unit: '个' }
+      ]
+    }
+  ])
+  const deducted = deductFridgeStock(list, [
+    { name: '番茄', amount: 300, unit: '克', kind: '生活用品' },
+    { name: '鸡蛋', amount: 3, unit: '个', category: '生活用品' },
+    { name: '番茄', amount: 100, unit: '克', status: 'review' },
+    { name: '番茄', amount: 120, unit: '克', status: 'fresh' }
+  ])
+  const tomato = deducted.find(i => i.name === '番茄')
+  const egg = deducted.find(i => i.name === '鸡蛋')
+  assert.equal(tomato.amount, 180)
+  assert.equal(tomato.deducted, '120克')
+  assert.equal(tomato.stockCovered, false)
+  assert.equal(egg.amount, 3)
+  assert.equal(egg.deducted, '')
+  assert.equal(egg.inFridge, false)
+})
+
+test('P2-1 & P1-7 & P2-9: fullstack-adapter lives in agent subpackage, maps built-in local recipes safely, and retries after sync subpackage load failure', async () => {
+  const fs = require('node:fs')
+  const path = require('node:path')
+  const vm = require('node:vm')
+
+  // 1. P2-1: utils/fullstack-adapter.js removed from main package; agent/fullstack-adapter.js exists
+  const oldPath = path.join(__dirname, '../miniprogram/utils/fullstack-adapter.js')
+  const newPath = path.join(__dirname, '../miniprogram/agent/fullstack-adapter.js')
+  assert.equal(fs.existsSync(oldPath), false)
+  assert.equal(fs.existsSync(newPath), true)
+
+  // 2. P1-7: buildGroceryPayload maps local weekly dishes accurately without fuzzy-matching custom dishes
+  const { buildGroceryPayload, resolveBackendRecipeId } = require(newPath)
+  const { generatePlan } = require('../miniprogram/utils/meal-planner')
+  const { plannerData, plannerControls } = require('../miniprogram/utils/planner-controls')
+
+  assert.equal(resolveBackendRecipeId({ recipeId: 'braised-pork', title: '本帮红烧肉' }), 'oss_hongshaorou')
+  assert.equal(resolveBackendRecipeId({ recipeId: 'tomato-eggs', title: '番茄炒蛋' }), 'oss_fanqiechaodan')
+  assert.equal(resolveBackendRecipeId({ recipeId: 'cola-wings', title: '柠香可乐鸡翅' }), 'priv_kelejichi')
+  assert.equal(resolveBackendRecipeId({ recipeId: 'oss_muxurou', title: '木须肉' }), 'oss_muxurou')
+  assert.equal(resolveBackendRecipeId({ title: '蒜蓉粉丝蒸虾' }), 'oss_suanrongfensixia')
+  assert.equal(resolveBackendRecipeId({ id: 'custom-1', title: '妈妈秘制乱炖', manual: true }), '')
+  assert.equal(resolveBackendRecipeId({ recipeId: 'steamed-pumpkin', title: '清蒸南瓜' }), '')
+
+  const origWx = global.wx
+  global.wx = { pageScrollTo() {} }
+  try {
+    const weeklyPage = {
+      ...plannerControls,
+      local: {},
+      data: { ...JSON.parse(JSON.stringify(plannerData)), planDays: generatePlan({ mode: 'weekly', seed: 7 }) },
+      setData(patch) { Object.assign(this.data, patch) },
+      saveLocal() { return true },
+      activeMenuDishes: () => [],
+      applyDishes() {},
+      loadShoppingOffers() {}
+    }
+    weeklyPage.useWeekBasket()
+    const payload = buildGroceryPayload(weeklyPage.weekDishes, { city: '杭州', servings: 2 })
+    assert.ok(payload.recipe_ids.length > 0)
+    assert.ok(payload.recipe_ids.every(id => /^(?:oss|priv)_/.test(id)))
+    assert.equal(payload.plan_days, 5)
+    assert.equal(payload.recipe_days.length, payload.recipe_ids.length)
+  } finally {
+    global.wx = origWx
+  }
+
+  // 3. P2-9: sync onFail callback in async subpackage require must NOT poison pendingLoad / pendingPosterLoad
+  function loadFacadeWithMockRequire(relFile, mockRequire) {
+    const fullPath = path.join(__dirname, '..', relFile)
+    const code = fs.readFileSync(fullPath, 'utf8')
+    const mod = { exports: {} }
+    const wrapper = vm.runInNewContext(
+      `(function (exports, require, module, __filename, __dirname) {\n${code}\n})`,
+      { Promise, Error, Set, Object, Number, String, JSON, console }
+    )
+    wrapper(mod.exports, mockRequire, mod, fullPath, path.dirname(fullPath))
+    return mod.exports
+  }
+
+  let fcAttempts = 0
+  const fcFacade = loadFacadeWithMockRequire('miniprogram/utils/fullstack-controls.js', (_id, onOk, onFail) => {
+    fcAttempts++
+    if (fcAttempts === 1) {
+      onFail(new Error('sync subpackage failure'))
+      return undefined
+    }
+    onOk({
+      fullstackControls: {
+        openFullstack() { return 'opened-on-retry' }
+      }
+    })
+    return undefined
+  })
+  const fcCtx = { data: {} }
+  await fcFacade.fullstackControls.openFullstack.call(fcCtx)
+  assert.equal(fcAttempts, 1)
+  const retryRes = await fcFacade.fullstackControls.openFullstack.call(fcCtx)
+  assert.equal(fcAttempts, 2, 'must retry require after sync onFail instead of caching rejected pendingLoad')
+  assert.equal(retryRes, 'opened-on-retry')
+
+  let mpAttempts = 0
+  const mpFacade = loadFacadeWithMockRequire('miniprogram/utils/menu-poster.js', (_id, onOk, onFail) => {
+    mpAttempts++
+    if (mpAttempts === 1) {
+      onFail(new Error('sync poster failure'))
+      return undefined
+    }
+    onOk({
+      menuShareControls: {
+        saveMenuImage() { return 'saved-on-retry' }
+      }
+    })
+    return undefined
+  })
+  const mpCtx = { data: { tab: 'recipes' } }
+  await mpFacade.menuShareControls.saveMenuImage.call(mpCtx)
+  assert.equal(mpAttempts, 1)
+  const posterRetryRes = await mpFacade.menuShareControls.saveMenuImage.call(mpCtx)
+  assert.equal(mpAttempts, 2, 'must retry poster require after sync onFail')
+  assert.equal(posterRetryRes, 'saved-on-retry')
+})
+
 

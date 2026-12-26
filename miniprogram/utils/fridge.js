@@ -180,6 +180,7 @@ const fridgeControls = {
 
   resetFridge(snapshot) {
     if (this.data.editorTarget === 'fridge') this.releaseCapture()
+    this.householdNames = null
     this.fridgeScope = {}
     this.fridgeCommit = null
     this.fridgeRead = null
@@ -205,10 +206,20 @@ const fridgeControls = {
     if (fridgeStatus === 'error') this.setData({ fridgeStatus: 'loading' })
     const seed = !room && !this.local.fridgeCloudMigrated && this.local.fridgeItems?.length
       ? this.local.fridgeItems : undefined
+    const shortCircuit = !seed && fridgeStatus === 'ready' && !this.data.roomOffline && Number.isInteger(this.fridgeRevision)
     try {
-      const snapshot = await rooms.getFridge({ ...(room ? { code: room.code } : {}), ...(seed ? { seed } : {}) })
+      const snapshot = await rooms.getFridge({
+        ...(room ? { code: room.code } : {}),
+        ...(seed ? { seed } : {}),
+        ...(shortCircuit ? { knownRevision: this.fridgeRevision } : {})
+      })
       if (this.fridgeRead !== request || this.data.editor) return
       if (seed) this.saveLocal({ fridgeCloudMigrated: true })
+      if (shortCircuit && snapshot?.unchanged === true) {
+        this.fridgePollFailures = 0
+        this.fridgeSyncedAt = Date.now()
+        return
+      }
       this.applyFridgeSnapshot(snapshot)
     } catch (error) {
       if (this.fridgeRead !== request || this.data.editor) return
@@ -331,6 +342,7 @@ const fridgeControls = {
     const ref = item.photoRef || item.photo || ''
     const fridgePhotoRef = mediaSync.isDefaultIconRef(ref) || ref.startsWith('/assets/') ? '' : ref
     this.releaseCapture()
+    this.householdNames = null
     this.setData({
       ...fridgeDraft,
       editor: true, editorTarget: 'fridge', editorMode: 'text', editingFridgeName: item.name,
@@ -444,6 +456,13 @@ const fridgeControls = {
 
   clearFridgePhoto() {
     if (this.data.fridgeBusy) return
+    const names = new Set(this.householdNames || [])
+    this.captureDraft?.household?.forEach(name => names.add(name))
+    if (this.data.subject?.kind === '生活用品' && this.data.subject.name) names.add(this.data.subject.name)
+    for (const row of this.data.fridgeCandidates || []) {
+      if ((row?.kind === '生活用品' || row?.category === '生活用品') && row.name) names.add(row.name)
+    }
+    this.householdNames = names.size ? names : null
     this.releaseCapture({ keepCandidates: true })
     this.photoRemoved = true
     this.setData({ fridgePhoto: '', fridgePhotoRef: '', fridgeMessage: '' })

@@ -2,9 +2,9 @@ name: CI & E2E Verification
 
 on:
   push:
-    branches: ["main"]
+    branches: ["main", "sueyp", "sueyp_agent"]
   pull_request:
-    branches: ["main"]
+    branches: ["main", "sueyp", "sueyp_agent"]
   workflow_dispatch:
 
 jobs:
@@ -43,6 +43,9 @@ jobs:
 
       - name: Validate native WeChat Mini Program integrity
         run: python3 scripts/check_native_miniprogram.py
+
+      - name: Run native Mini Program JavaScript unit tests
+        run: node --test scripts/test-*.js
 
   miniapp-typecheck:
     name: "Job 2: Miniapp Type Check & WeChat Build"

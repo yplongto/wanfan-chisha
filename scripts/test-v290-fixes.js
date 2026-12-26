@@ -677,8 +677,8 @@ test('Wave 1: stale camera session zoom callback cannot pollute new session', t 
 })
 
 test('allergy clauses are filtered individually in local menus and cloud requests', () => {
-  const { parseTasteAvoidText } = require('../miniprogram/utils/onboarding')
-  const { buildGeneratePlanPayload } = require('../miniprogram/utils/fullstack-adapter')
+  const { parseTasteAvoidText, AVOID_CATEGORY_PATTERNS } = require('../miniprogram/utils/onboarding')
+  const { buildGeneratePlanPayload } = require('../miniprogram/agent/fullstack-adapter')
   const { generatePlan } = require('../miniprogram/utils/meal-planner')
   const ingredients = tasteAvoidText => generatePlan({
     tasteAvoidText, recipeSource: 'classic', mode: 'weekly',
@@ -693,7 +693,10 @@ test('allergy clauses are filtered individually in local menus and cloud request
     ['我对鸡蛋及花生、牛奶，宝宝对虾仁过敏!？', ['鸡蛋', '花生', '牛奶', '虾仁']]
   ]) {
     assert.deepEqual(parseTasteAvoidText(text).avoidKeywords, names, text)
-    assert.deepEqual(buildGeneratePlanPayload({ tasteAvoidText: text }).excluded_ingredients, names)
+    const expectedExcluded = [...new Set(names.flatMap(item =>
+      Object.hasOwn(AVOID_CATEGORY_PATTERNS, item) ? AVOID_CATEGORY_PATTERNS[item].source.split('|') : [item]
+    ))]
+    assert.deepEqual(buildGeneratePlanPayload({ tasteAvoidText: text }).excluded_ingredients, expectedExcluded)
     const menu = ingredients(text)
     assert.ok(menu)
     for (const name of names) assert.ok(!menu.includes(name), text)
@@ -1046,4 +1049,656 @@ test('final audit: allergy quantifiers/contrast parsing, shared menu serializati
       assert.ok(!/花生|鸡蛋/.test(hay), `allergic dish leaked: ${dish.title}`)
     }
   }
+})
+
+test('240px contour removes distant, weak and edge islands plus their fringe but keeps pairs and rods', () => {
+  const view = { width: 240, height: 240, data: new Uint8ClampedArray(240 * 240 * 4) }
+  const alpha = (x, y) => view.data[(y * 240 + x) * 4 + 3]
+  const box = (x, y, w, h, a) => {
+    for (let j = y; j < y + h; j++) for (let k = x; k < x + w; k++) {
+      view.data.set([80, 90, 50, a], (j * 240 + k) * 4)
+    }
+  }
+  const raw = rect40(new Uint8Array(1600), 17, 12, 9, 15)
+  rect40(raw, 6, 12, 8, 15)
+  rect40(raw, 27, 13, 5, 1, 90)
+  rect40(raw, 34, 3, 3, 3)
+  rect40(raw, 0, 15, 4, 6)
+  box(102, 72, 54, 90, 255)
+  box(36, 72, 48, 90, 255)
+  box(162, 78, 30, 2, 166)
+  box(200, 14, 26, 26, 75)
+  box(204, 18, 18, 18, 225)
+  box(0, 90, 24, 36, 255)
+  box(160, 108, 12, 12, 180)
+  box(4, 5, 2, 2, 64)
+  box(156, 162, 1, 1, 96)
+  box(157, 162, 2, 1, 55)
+  assert.ok(previewMatte.cleanTopology(view, raw))
+  for (const [x, y] of [[205, 20], [201, 15], [1, 97], [162, 110], [4, 5]]) assert.equal(alpha(x, y), 0)
+  for (const [x, y] of [[120, 90], [50, 90], [180, 78], [156, 162], [158, 162]]) assert.ok(alpha(x, y))
+})
+
+test('second rim closes a weak five-cell toast hole but preserves a background opening and a weak channel', () => {
+  const holes = [820, 819, 821, 780, 860]
+  for (const which of ['toast', 'background', 'channel', 'unsupported']) {
+    const mask = rect40(new Uint8Array(1600), 4, 4, 32, 32)
+    if (which === 'unsupported') rect40(mask, 16, 16, 9, 9, 155)
+    for (const i of holes) for (const d of [-1, 1, -40, 40]) mask[i + d] = 158
+    for (const i of holes) mask[i] = 22
+    if (which === 'channel') rect40(mask, 20, 0, 1, 19, 158)
+    const image = rgbFrame((x, y) => x < 4 || x >= 36 || y < 4 || y >= 36 ||
+      (which === 'background' && holes.includes(y * 40 + x)) ? [32, 25, 21] : [200, 163, 94], 40)
+    const filled = previewMatte.fillInteriorHoles40(mask.slice(), image, null, mask)
+    for (const i of holes) assert.equal(filled[i], which === 'toast' ? 255 : 22, which)
+  }
+})
+
+test('a display-scale cavity takes foreground RGB and a larger handle stays open', () => {
+  const view = rgbFrame(() => [126, 85, 71])
+  for (const x of [118, 119, 120, 121, 122]) view.data.fill(0, (120 * 240 + x) * 4, (120 * 240 + x + 1) * 4)
+  for (let y = 40; y < 80; y++) view.data.fill(0, (y * 240 + 40) * 4, (y * 240 + 80) * 4)
+  const out = previewMatte.addDieCutBorder(view, 6)
+  const pad = (out.width - 240) / 2
+  const at = (x, y) => ((pad + y) * out.width + pad + x) * 4
+  assert.deepEqual([...out.data.slice(at(120, 120), at(120, 120) + 4)], [126, 85, 71, 255])
+  assert.equal(out.data[at(60, 60) + 3], 0)
+})
+
+test('exterior shadow suppression does not erase a weak interior or a one-cell nozzle', () => {
+  const raw = rect40(new Uint8Array(1600), 12, 10, 16, 20)
+  rect40(raw, 8, 14, 4, 8, 145)
+  rect40(raw, 19, 18, 3, 3, 145)
+  rect40(raw, 28, 12, 6, 1, 145)
+  const view = rgbFrame((x, y) => raw[40 * y + x] === 145 ? [132, 131, 130]
+    : raw[40 * y + x] ? [210, 60, 30] : [210, 210, 210], 40)
+  const clean = previewMatte.suppressWeakEdges40(raw.slice(), raw, view)
+  assert.ok(clean[18 * 40 + 10] < 96)
+  assert.equal(clean[19 * 40 + 20], 145)
+  assert.equal(clean[12 * 40 + 31], 145)
+})
+
+function isolatedDeviceModule(path, raw, kernels) {
+  const mod = { exports: {} }
+  require('node:vm').runInNewContext(require('node:fs').readFileSync(require.resolve(path), 'utf8'), {
+    module: mod, setTimeout, clearTimeout,
+    wx: { base64ToArrayBuffer: text => Uint8Array.from(Buffer.from(text, 'base64')).buffer },
+    require(id) {
+      if (id.endsWith('-weights')) return raw
+      if (id === '../utils/vision-kernels') return kernels
+      if (id === '../dishvocab/vocab.js') return { evaluateOpenVocab() {} }
+      assert.fail('unexpected dependency ' + id)
+    }
+  })
+  return mod.exports
+}
+
+const encodedArray = a => Buffer.from(a.buffer, a.byteOffset, a.byteLength).toString('base64')
+
+test('optional INT8 RGB head follows the 40px mask, respects OIHW and fails back independently', () => {
+  const raw = require('../miniprogram/dishmodel/foodnet-weights')
+  const w1 = new Int8Array(288), w2 = new Int8Array(8)
+  w1[4] = 1
+  w2[0] = 2
+  const matte80 = { w1: encodedArray(w1), w2: encodedArray(w2), s1: encodedArray(new Float32Array(8).fill(1)),
+    b1: encodedArray(new Float32Array(8)), s2: encodedArray(Float32Array.of(1)), b2: encodedArray(Float32Array.of(0)) }
+  const alpha = new Uint8Array(1600).fill(128)
+  const kernels = { foodnetRun: () => ({ mask: alpha }) }
+  const model = weights => isolatedDeviceModule('../miniprogram/dishmodel/foodnet', { ...raw, matte80: weights }, kernels)
+  const net = model(matte80)
+  const out = net.infer(new Uint8Array(160 * 160 * 4), true, { wasmOnly: true })
+  const head = net.matte80For(out.mask)
+  assert.equal(head.w1.length, 288)
+  const frame = rgbFrame(x => x >= 120 ? [255, 0, 0] : [0, 255, 0])
+  const refined = previewMatte.refineMask80(frame, alpha, null, head)
+  assert.equal(refined.length, 6400)
+  assert.equal(refined[3200 + 20], 128)
+  assert.ok(refined[3200 + 60] > 215)
+  assert.equal(matte.applyMaskSoft(frame, refined)[120 * 240 + 60], 128)
+  assert.equal(alpha.every(v => v === 128), true)
+  for (const bad of [null, { ...matte80, w1: 'AA==' }, { ...matte80, b1: encodedArray(new Float32Array(8).fill(NaN)) }]) {
+    const fallback = model(bad)
+    assert.equal(fallback.load().matte80, null)
+    assert.equal(previewMatte.refineMask80(frame, alpha, null, fallback.load().matte80), alpha)
+  }
+})
+
+test('pantry uses raw confidence, independent rank beta and only reranks the first five foods', () => {
+  const weights = require('../miniprogram/dishvocab/vocab-weights')
+  const pNames = ['橙子', '苦瓜', '苹果', '土豆', '芹菜', '黄瓜', '水杯']
+  const scores = [.30, .29, .28, .27, .26, .259, .15]
+  const query = new Float32Array(512)
+  query[0] = 1
+  const kernels = { prepareVocab() {}, vocabProject512: () => query, vocabDotPantry: () => scores, vocabDotLabels: () => null }
+  const build = extra => isolatedDeviceModule('../miniprogram/dishvocab/vocab', {
+    ...weights, pNames, pUnits: [], pRankBeta: undefined, pVisIdx: null,
+    pW: encodedArray(new Int8Array(pNames.length * 512)), pS: encodedArray(new Float32Array(pNames.length)),
+    pB: encodedArray(Float32Array.of(.05, 0, 0, 0, 0, 0, 0)), pDebiasBeta: .55, ...extra
+  }, kernels)
+  assert.equal(build({}).evaluatePantry([]).name, '橙子')
+  const adjusted = build({ pRankBeta: .55 }).evaluatePantry([])
+  assert.equal(adjusted.name, '苦瓜')
+  assert.equal(adjusted.score, .29)
+  const w = new Int8Array(512 * 3)
+  w[0] = -1; w[512] = 1; w[1024] = 1
+  const bank = { pVisIdx: [0, 1, 5], pVisW: encodedArray(w), pVisS: encodedArray(Float32Array.of(1, .25, 1)),
+    pVisCenter: encodedArray(new Float32Array(512)) }
+  const reranked = build(bank)
+  const hit = reranked.evaluatePantry([])
+  assert.equal(hit.name, '苦瓜')
+  assert.equal(hit.score, .29)
+  assert.equal(hit.tentative, true)
+  assert.ok(!hit.alternatives.includes('黄瓜'))
+  assert.equal(build({ ...bank, pVisIdx: [0, 1] }).evaluatePantry([]).name, '橙子')
+  scores[6] = .31
+  assert.equal(reranked.evaluatePantry([]).kind, '生活用品')
+  scores[6] = .1
+  scores.fill(.205)
+  assert.equal(reranked.evaluatePantry([]), null)
+})
+
+test('close known rivals only yield to a distinct open dish under supervised uncertainty and food evidence', () => {
+  const first = { names: ['盖饭', '炒饭', '炒面'], logits: Float32Array.of(.5, .4, .2), scene: { nonfood: .05, dish: .90 } }
+  const decide = (fields, input = first) => foodnet.decide(input, null, { vocab: { evaluateOpenVocab: () => ({
+    dim: 512, affinity: .53, protoSim: .52, bestProtoSim: .53, p15: .48, p50: .55, topGroup: '菜品',
+    bestDishSim: .26, bestKSim: .26, bestNonFoodSim: .19, sTextSim: .20, uName: '海南鸡饭',
+    uSim: .255, uRawSim: .254, u2Name: '椰浆饭', u2Sim: .236, itemsFor: () => [], ...fields
+  }) } })
+  const result = decide({})
+  assert.equal(result.name, '海南鸡饭')
+  assert.equal(result.tentative, true)
+  assert.deepEqual(result.items, [])
+  assert.deepEqual(result.alternatives, ['盖饭', '椰浆饭'])
+  assert.equal(decide({ sTextSim: .235 }).name, '盖饭')
+  assert.equal(decide({ bestNonFoodSim: .235 }).name, '盖饭')
+  assert.equal(decide({}, { ...first, scene: { nonfood: .75 } }).needObjectCheck, true)
+  assert.equal(decide({}, { ...first, logits: Float32Array.of(5, .4, .2) }).name, '盖饭')
+})
+
+for (const earlySave of [false, true]) test('typed household safety survives server deduplication' + (earlySave ? ' during quick save' : ''), async t => {
+  const { p } = camera(t, 'fridge', true)
+  const upload = gate()
+  t.mock.method(review, 'subject', async () => null)
+  t.mock.method(media, 'resolveMediaRef', async () => 'cloud.png')
+  t.mock.method(media, 'preparePhotoForSync', async (_, __, options) => {
+    await upload.promise
+    options.onAnalysis({ engine: 'openai_vision', ingredients: [
+      { name: '疑似漂白剂', kind: '生活用品' }, { name: '漂白剂', amount: 9, kind: '食材' },
+      { name: '清洁剂', category: '食材', kind: '生活用品' }
+    ] })
+    return ref
+  })
+  const text = '漂白剂 2 瓶、清洁剂 3 瓶'
+  if (!earlySave) p.data.fridgeText = text
+  const scan = p.captureImage(({ success }) => success(jpeg))
+  if (earlySave) p.editFridgeText({ detail: { value: text } })
+  const saving = earlySave && p.saveFridgeCapture()
+  upload.resolve()
+  await scan
+  assert.equal(p.data.fridgeCandidates.length, 0)
+  await (saving || p.saveFridgeCapture())
+  const rows = p.changeFridge.mock.calls[0].arguments[0].added
+  assert.deepEqual(rows.map(r => [r.name, r.amount, r.kind, r.category]), [
+    ['漂白剂', 2, '生活用品', '生活用品'], ['清洁剂', 3, '生活用品', '生活用品']
+  ])
+})
+
+test('cloud other veto clears local food, ingredients and cached dish even on late local completion', async t => {
+  const { p } = camera(t, 'recipes', true)
+  const pending = gate()
+  const other = { name: '其他', kind: '其他', source: 'openai_vision' }
+  t.mock.method(review, 'subject', () => pending.promise)
+  t.mock.method(media, 'resolveMediaRef', async () => 'cloud.png')
+  t.mock.method(media, 'preparePhotoForSync', async (_, __, options) => {
+    options.onAnalysis({ engine: 'openai_vision', subject: other, ingredients: ['豆腐'] })
+    return ref
+  })
+  const scan = p.captureImage(({ success }) => success(jpeg))
+  await flush()
+  assert.equal(p.data.subject.kind, '其他')
+  pending.resolve({ ...food, items: ['豆腐'] })
+  await scan
+  assert.equal(p.data.subject.kind, '其他')
+  assert.deepEqual(p.data.dishPicks, [])
+  assert.equal(p.captureDraft.dishMatch, null)
+  assert.equal(p.data.localPhoto, false)
+})
+
+for (const reason of ['absolute age', 'center change']) test('stable preview is rechecked on ' + reason, async t => {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 5000 })
+  const { p, watch, takePhoto } = camera(t, 'recipes')
+  const sample = new Uint8Array(768).fill(85), recent = sample.slice()
+  if (reason === 'center change') recent.fill(210, (7 * 16 + 7) * 3, (7 * 16 + 10) * 3)
+  assert.ok(live.same(sample, recent), 'global signature alone would still allow reuse')
+  const stable = { sample, at: Date.now(), started: Date.now() - (reason === 'absolute age' ? 1100 : 180), match: food }
+  const oldSticker = t.mock.fn(() => sticker)
+  watch({ current: () => stable, snapshot: () => ({ ...stable, jpeg, sticker }),
+    grabFresh: () => ({ view: frame, at: Date.now(), sample: recent, verified: true,
+      match: food, sticker: oldSticker, encodeJpeg: () => jpeg }) })
+  p.frameWatch.jpegReady = true
+  p.data.cameraHint = food.name
+  const scan = t.mock.method(review, 'subject', async (_, options) => {
+    assert.equal(options.sensor, frame)
+    assert.ok(!options.preview)
+    return { ...food, name: '青菜' }
+  })
+  const result = p.captureWithCamera()
+  assert.equal(p.data.subject, null)
+  assert.equal(p.data.localSticker, '')
+  t.mock.timers.tick(1)
+  await result
+  await flush()
+  assert.equal(oldSticker.mock.callCount(), 0)
+  assert.equal(takePhoto.mock.callCount(), 0)
+  assert.equal(scan.mock.callCount(), 1)
+  assert.equal(p.data.subject.name, '青菜')
+})
+
+test('interactive still dish and fridge scans require WASM before either crop', t => {
+  const classifier = require('../miniprogram/dishmodel/classifier')
+  t.mock.method(foodnet, 'available', () => true)
+  const infer = t.mock.method(foodnet, 'infer', () => null)
+  for (const scan of [classifier.scanDish, classifier.scanFridge]) {
+    assert.equal(scan(new Uint8Array(160 * 160 * 4), assert.fail, assert.fail, {}), null)
+    assert.equal(infer.mock.calls.at(-1).arguments[2].wasmOnly, true)
+  }
+})
+
+for (const failure of ['absent', 'png', 'throws']) test('native shutter replaces a deferred JPEG encoder when canvas is ' + failure, t => {
+  const { p, watch, takePhoto } = camera(t)
+  const deferredEncode = t.mock.fn()
+  if (failure !== 'absent') wx.createOffscreenCanvas = () => ({
+    getContext: () => ({ createImageData: () => ({}), putImageData() {} }),
+    toDataURL() { if (failure === 'throws') throw Error('unsupported'); return sticker }
+  })
+  const stable = { at: Date.now(), started: Date.now() - 130, match: food }
+  watch({ current: () => stable, snapshot: () => ({ ...stable, deferredEncode }),
+    grabFresh: () => ({ ...stable, encodeJpeg: deferredEncode }) })
+  p.captureWithCamera()
+  assert.equal(takePhoto.mock.callCount(), 1)
+  assert.equal(deferredEncode.mock.callCount(), 0)
+  assert.equal(p.data.photoEncoding, false)
+})
+
+for (const target of ['recipes', 'fridge']) test(target + ' can explicitly keep text after a JPEG failure', async t => {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 5000 })
+  const { p } = camera(t, target)
+  p.data.draft.title = '手填豆腐'
+  p.data.fridgeText = '手填豆腐'
+  const encoded = p.captureFrame({ deferredEncode: () => '', verified: false }, Date.now())
+  t.mock.timers.tick(1)
+  await encoded
+  assert.match(p.data.photoTiming, /放弃照片，仅保存文字/)
+  p.switchEditorMode({ currentTarget: { dataset: { mode: 'text' } } })
+  assert.equal(p.captureDraft.nameOnly, true)
+  if (target === 'fridge') await p.saveFridgeCapture()
+  else await p.saveDish()
+  const item = target === 'fridge' ? p.changeFridge.mock.calls[0].arguments[0].added[0] : p.saveLocal.mock.calls[0].arguments[0].dishes[0]
+  assert.equal(item.name || item.title, '手填豆腐')
+  assert.ok(!item.photo)
+})
+
+test('switching to text releases the fridge crop lock and invalidates the late selector', async t => {
+  const { p, queries, session, result, save } = startFridgeCrop(t)
+  const scan = t.mock.method(review, 'subject', assert.fail)
+  t.mock.method(media, 'savePhoto', async () => 'wxfile://usr/full.jpg')
+  p.switchEditorMode({ currentTarget: { dataset: { mode: 'text' } } })
+  assert.equal((await result).status, 'canceled')
+  assert.equal(session.cropPromise, null)
+  assert.equal(p.data.tablePhoto, false)
+  assert.equal(session.table, false)
+  queries.shift()(rect)
+  await save
+  assert.equal(scan.mock.callCount(), 0)
+  assert.equal(p.changeFridge.mock.callCount(), 0)
+  await p.saveFridgeCapture()
+  assert.equal(p.changeFridge.mock.calls[0].arguments[0].added[0].name, '苹果')
+})
+
+test('the white sticker backing leaves a real 2x2 opening transparent through PNG rendering', t => {
+  const read = readCanvas(t)
+  const raw = rect40(rect40(new Uint8Array(1600), 5, 5, 30, 30), 19, 19, 2, 2, 0)
+  const source = rgbFrame((x, y) => raw[(y / 6 | 0) * 40 + (x / 6 | 0)] ? [206, 145, 99] : [25, 24, 25])
+  assert.equal(previewMatte.render(source, raw), sticker)
+  const { width, height, data } = read()
+  assert.equal(data[((height >> 1) * width + (width >> 1)) * 4 + 3], 0)
+})
+
+test('a changed sensor center refreshes the tracker even between two sampled previews', t => {
+  const { p } = camera(t)
+  const trackers = []
+  let receive
+  const context = { onCameraFrame(fn) { receive = fn; return { start() {}, stop() {} } } }
+  const scene = { tracking(_, update) {
+    const tracker = { stable: null, update, current() { return this.stable },
+      stop() { this.stable = null; update('') }, frame: t.mock.fn() }
+    trackers.push(tracker)
+    return tracker
+  } }
+  const mod = { exports: {} }
+  require('node:vm').runInNewContext(require('node:fs').readFileSync(require.resolve('../miniprogram/utils/camera-preview'), 'utf8'), {
+    module: mod, wx: { createCameraContext: () => context },
+    require(id, ready) { return id === './photo-review' ? review : ready(scene) }
+  })
+  Object.assign(p, mod.exports.cameraPreview)
+  p.onCameraReady()
+  const first = trackers[0]
+  first.stable = { match: food, started: Date.now() - 120, qSig: new Uint8Array(768).fill(90) }
+  first.update(food.name)
+  const view = rgbFrame(() => [90, 90, 90], 160)
+  for (const invalid of [null, {}, { ...view, data: null }, { ...view, width: 0 },
+    { ...view, height: -1 }, { ...view, data: new ArrayBuffer(12) }]) receive(invalid)
+  assert.equal(first.frame.mock.callCount(), 0)
+  assert.equal(trackers.length, 1)
+  receive(view)
+  assert.equal(trackers.length, 1)
+  assert.equal(p.data.cameraHint, food.name)
+  for (const x of [65, 75, 85]) view.data.fill(225, (75 * 160 + x) * 4, (75 * 160 + x) * 4 + 3)
+  receive(view)
+  assert.equal(trackers.length, 2)
+  assert.equal(p.data.cameraHint, '')
+  assert.equal(trackers[1].frame.mock.calls[0].arguments[0], view)
+})
+
+test('matte80 uses the 160px crop, fractional avg_pool2d RGB and the original quantized FPN logits', () => {
+  const digest = bytes => require('node:crypto').createHash('sha256').update(bytes).digest('hex')
+  const rgba = rgbFrame((x, y) => [(7 * x + 13 * y + x * y) % 256, (3 * x + y + 1) % 256,
+    (5 * y + 2 * x + (x % 2) * (y % 2)) % 256], 160).data
+  const original = Uint8Array.from({ length: 1600 }, (_, i) => i * 37 % 220 + 18)
+  const w1 = new Int8Array(288)
+  w1[4] = 1; w1[12] = -1; w1[19] = 2; w1[32] = 1
+  const matte80 = { w1: encodedArray(w1), w2: encodedArray(Int8Array.of(2, 0, 0, 0, 0, 0, 0, 0)),
+    s1: encodedArray(new Float32Array(8).fill(1)), b1: encodedArray(new Float32Array(8)), s2: 1, b2: 0 }
+  const net = isolatedDeviceModule('../miniprogram/dishmodel/foodnet',
+    { ...require('../miniprogram/dishmodel/foodnet-weights'), matte80 }, { foodnetRun: () => ({ mask: original }) })
+  const { mask } = net.infer(rgba, true, { wasmOnly: true })
+  rgba.fill(0) // The sensor buffer can be recycled before the shutter.
+  const { head, rgb80 } = net.matte80InputsFor(mask)
+  assert.equal(net.matte80For(mask), head)
+  assert.equal(rgb80.length, 80 * 80 * 3)
+  assert.equal(rgb80.BYTES_PER_ELEMENT, 1)
+  // Python reference: mean over axes (2,4) of normalized CHW.reshape(3,80,2,80,2).
+  // Round only for the uint8 view. The OIHW convolution below uses the unrounded means.
+  assert.equal(digest(rgb80), '20e970fd814444218cb9650292bd0ac34335f9c9b51f2120933817d081b7eccf')
+  const view = rgbFrame(() => [0, 255, 0], 192)
+  const refine = a => previewMatte.refineMask80(view, a, null, head, original, rgb80)
+  const raw = refine(original)
+  assert.equal(digest(raw), 'aa2599637fba4d784727092d4c756254f1fb2a17821cc3c0599fb445736bc989')
+  const clean = rect40(rect40(rect40(original.slice(), 4, 5, 4, 5, 0), 17, 18, 2, 2, 255), 22, 26, 5, 2, 64)
+  const adjusted = refine(clean)
+  const up = a => matte.applyMaskSoft({ width: 80, height: 80 }, a, true)
+  const before = up(original), after = up(clean)
+  for (let i = 0; i < raw.length; i++) {
+    const expected = after[i] < 8 ? 0 : Math.max(0, Math.min(255, Math.round(raw[i] + after[i] - before[i])))
+    assert.equal(adjusted[i], expected, 'structural correction at ' + i)
+  }
+})
+
+test('legacy matte80 averages a 2x2 patch instead of taking the bright center sample', () => {
+  const head = { w1: new Int8Array(288), w2: new Int8Array(8), s1: new Float32Array(8).fill(1),
+    b1: new Float32Array(8), s2: [1], b2: [0] }
+  head.w1[4] = head.w2[0] = 1
+  const view = rgbFrame((x, y) => [x % 2 && y % 2 ? 255 : 0, 0, 0], 160)
+  const alpha = new Uint8Array(1600).fill(128)
+  assert.ok(previewMatte.refineMask80(view, alpha, null, head).every(a => a === 128))
+})
+
+test('two-cell handles survive at the joint and tip, and unsupported weak bands stay unchanged', () => {
+  const raw = rect40(new Uint8Array(1600), 12, 12, 16, 16)
+  rect40(raw, 28, 16, 9, 2, 132)
+  rect40(raw, 18, 3, 2, 9, 132)
+  rect40(raw, 3, 16, 9, 8, 132)
+  const view = rgbFrame((x, y) => raw[y * 40 + x] === 132 ? [132, 131, 130]
+    : raw[y * 40 + x] ? [210, 60, 30] : [210, 210, 210], 40)
+  const clean = previewMatte.suppressWeakEdges40(raw.slice(), raw, view)
+  for (let i = 0; i < 9; i++) for (let j = 0; j < 2; j++) {
+    assert.equal(clean[(16 + j) * 40 + 28 + i], 132)
+    assert.equal(clean[(3 + i) * 40 + 18 + j], 132)
+  }
+  assert.equal(clean[20 * 40 + 5], 132, 'no nearby foreground color')
+  assert.equal(clean[20 * 40 + 10], 64, 'broad shadow next to foreground')
+})
+
+test('weak 2x2 openings retain a transparent center through isolation, fill and the PNG backing', t => {
+  const read = readCanvas(t)
+  for (const a of [76, 90, 107]) {
+    const raw = rect40(rect40(new Uint8Array(1600), 5, 5, 30, 30), 19, 19, 2, 2, a)
+    const view = rgbFrame((x, y) => raw[(y / 6 | 0) * 40 + (x / 6 | 0)] >= 180 ? [206, 145, 99] : [25, 24, 25])
+    const holes = []
+    const clean = previewMatte.isolateMask40(raw)
+    previewMatte.fillInteriorHoles40(clean, view, null, raw, holes)
+    assert.deepEqual(holes.sort((a, b) => a - b), [779, 780, 819, 820])
+    assert.equal(previewMatte.render(view, raw), sticker)
+    const { width, height, data } = read()
+    assert.equal(data[((height >> 1) * width + (width >> 1)) * 4 + 3], 0)
+    assert.equal(raw[820], a)
+    const solid = rgbFrame(() => [206, 145, 99], 40)
+    assert.equal(previewMatte.fillInteriorHoles40(previewMatte.isolateMask40(raw), solid, null, raw)[820], 255)
+  }
+})
+
+test('commitCrop inherits only retained household names and merges subsequent safety classifications', async t => {
+  const { p } = camera(t, 'fridge', true)
+  p.data.fridgeText = '漂白剂 2 瓶、果汁 1 瓶'
+  p.data.fridgeCandidates = [{ name: '清洁剂', amount: '3', unit: '瓶' }]
+  p.captureDraft = { path: jpeg, manual: true, household: new Set(['漂白剂', '清洁剂', '已删除']) }
+  t.mock.method(media, 'resolveMediaRef', async () => 'cloud.png')
+  t.mock.method(media, 'preparePhotoForSync', async (_, __, options) => {
+    options.onAnalysis?.({ ingredients: [{ name: '漂白剂', kind: '食物' }, { name: '果汁', kind: '生活用品' }] })
+    return ref
+  })
+  p.chooseDishArea()
+  await p.commitCrop(crop)
+  assert.deepEqual(p.captureDraft.household, new Set(['漂白剂', '清洁剂', '果汁']))
+  await p.saveFridgeCapture()
+  const rows = p.changeFridge.mock.calls[0].arguments[0].added
+  assert.deepEqual(rows.map(r => [r.name, r.amount]), [['清洁剂', 3], ['漂白剂', 2], ['果汁', 1]])
+  assert.ok(rows.every(r => r.kind === '生活用品' && r.category === '生活用品'))
+})
+
+for (const change of ['none', 'scope', 'draft']) test('ID-only upload waits for independent safety analysis on save, change=' + change, async t => {
+  const { p } = camera(t, 'fridge', true)
+  const pending = gate()
+  t.mock.method(review, 'subject', async () => null)
+  t.mock.method(media, 'resolveMediaRef', async () => 'cloud.png')
+  t.mock.method(media, 'preparePhotoForSync', async () => ref)
+  const analyze = t.mock.method(api, 'analyzeCollabPhoto', () => pending.promise)
+  const scan = p.captureImage(({ success }) => success(jpeg))
+  await flush()
+  assert.equal(analyze.mock.callCount(), 1)
+  p.editFridgeText({ detail: { value: '漂白剂 2 瓶' } })
+  const saving = p.saveFridgeCapture()
+  await flush()
+  const early = p.changeFridge.mock.callCount()
+  if (change === 'scope') p.fridgeScope = {}
+  if (change === 'draft') p.captureDraft = { path: crop }
+  pending.resolve({ ingredients: [{ name: '漂白剂', kind: '生活用品' }, { name: '不应恢复' }] })
+  await Promise.all([scan, saving])
+  assert.equal(early, 0)
+  assert.equal(p.changeFridge.mock.callCount(), change === 'none' ? 1 : 0)
+  if (change === 'none') {
+    const rows = p.changeFridge.mock.calls[0].arguments[0].added
+    assert.deepEqual(rows.map(r => [r.name, r.amount, r.kind, r.category]), [['漂白剂', 2, '生活用品', '生活用品']])
+  }
+})
+
+for (const reason of ['1030ms', 'missing', 'changed', 'valid']) test('native shutter rechecks center and absolute prediction age at consumption: ' + reason, async t => {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 5000 })
+  const { p, watch, takePhoto } = camera(t)
+  const sample = new Uint8Array(768).fill(90)
+  const stable = { sample, started: Date.now() - 830, at: Date.now(), match: food, verified: true }
+  const recent = sample.slice()
+  if (reason === 'changed') recent.fill(225, (7 * 16 + 7) * 3, (7 * 16 + 10) * 3)
+  const fresh = t.mock.fn(() => reason === 'missing' ? null : { sample: recent, at: Date.now(), encodeJpeg: assert.fail })
+  watch({ current: () => stable, grabFresh: fresh })
+  p.frameWatch.jpegReady = false
+  p.data.cameraHint = food.name
+  const scan = t.mock.method(review, 'subject', async () => null)
+  p.captureWithCamera()
+  assert.equal(takePhoto.mock.callCount(), 1)
+  t.mock.timers.tick(30)
+  await takePhoto.mock.calls[0].arguments[0].success({ tempImagePath: jpeg })
+  assert.equal(fresh.mock.callCount(), 1)
+  const options = scan.mock.calls[0].arguments[1]
+  if (reason === '1030ms') t.mock.timers.tick(170) // Image decoding completes after the 900ms limit.
+  assert.equal(options.preview, reason === 'valid' ? stable : null)
+})
+
+
+test('poolRgb80 composites transparent padding onto white identically to opaque white padding', () => {
+  const rgbaTrans = new Uint8ClampedArray(160 * 160 * 4)
+  const rgbaWhite = new Uint8ClampedArray(160 * 160 * 4)
+  for (let y = 0; y < 160; y++) {
+    for (let x = 0; x < 160; x++) {
+      const p = (y * 160 + x) * 4
+      if (y < 20 || y >= 140) {
+        // Transparent black letterbox bar vs opaque white bar
+        rgbaTrans[p] = 0; rgbaTrans[p + 1] = 0; rgbaTrans[p + 2] = 0; rgbaTrans[p + 3] = 0
+        rgbaWhite[p] = 255; rgbaWhite[p + 1] = 255; rgbaWhite[p + 2] = 255; rgbaWhite[p + 3] = 255
+      } else if (y === 20) {
+        // Semi-transparent edge pixel (alpha = 128)
+        rgbaTrans[p] = 60; rgbaTrans[p + 1] = 100; rgbaTrans[p + 2] = 180; rgbaTrans[p + 3] = 128
+        rgbaWhite[p] = 255 + Math.trunc(((60 - 255) * 128) / 255)
+        rgbaWhite[p + 1] = 255 + Math.trunc(((100 - 255) * 128) / 255)
+        rgbaWhite[p + 2] = 255 + Math.trunc(((180 - 255) * 128) / 255)
+        rgbaWhite[p + 3] = 255
+      } else {
+        rgbaTrans[p] = rgbaWhite[p] = (x * 7 + y) % 256
+        rgbaTrans[p + 1] = rgbaWhite[p + 1] = (x + y * 5) % 256
+        rgbaTrans[p + 2] = rgbaWhite[p + 2] = (x * 3 + y * 2) % 256
+        rgbaTrans[p + 3] = rgbaWhite[p + 3] = 255
+      }
+    }
+  }
+  const origA = new Uint8Array(1600).fill(180)
+  const origB = new Uint8Array(1600).fill(180)
+  const w1 = new Int8Array(288); w1[4] = 1
+  const matte80 = { w1: encodedArray(w1), w2: encodedArray(Int8Array.of(1, 0, 0, 0, 0, 0, 0, 0)),
+    s1: encodedArray(new Float32Array(8).fill(1)), b1: encodedArray(new Float32Array(8)), s2: 1, b2: 0 }
+  let call = 0
+  const net = isolatedDeviceModule('../miniprogram/dishmodel/foodnet',
+    { ...require('../miniprogram/dishmodel/foodnet-weights'), matte80 },
+    { foodnetRun: () => ({ mask: call++ === 0 ? origA : origB }) })
+  const outA = net.infer(rgbaTrans, true, { wasmOnly: true })
+  const outB = net.infer(rgbaWhite, true, { wasmOnly: true })
+  const inA = net.matte80InputsFor(outA.mask)
+  const inB = net.matte80InputsFor(outB.mask)
+  assert.deepEqual([...inA.rgb80], [...inB.rgb80])
+  assert.deepEqual([...inA.rgb80.quarters], [...inB.rgb80.quarters])
+})
+
+test('mixed weak-alpha 2x2 openings [75,90,90,90] stay open regardless of traversal order', () => {
+  const perms = [[75, 90, 90, 90], [90, 75, 90, 90], [90, 90, 75, 90], [90, 90, 90, 75]]
+  for (const vals of perms) {
+    const raw = rect40(new Uint8Array(1600), 5, 5, 30, 30)
+    raw[19 * 40 + 19] = vals[0]; raw[19 * 40 + 20] = vals[1]
+    raw[20 * 40 + 19] = vals[2]; raw[20 * 40 + 20] = vals[3]
+    const view = rgbFrame((x, y) => {
+      const gx = (x / 6) | 0, gy = (y / 6) | 0
+      return raw[gy * 40 + gx] >= 180 ? [206, 145, 99] : [55, 54, 55]
+    })
+    const holes = []
+    const clean = previewMatte.isolateMask40(raw)
+    previewMatte.fillInteriorHoles40(clean, view, null, raw, holes)
+    assert.deepEqual(holes.sort((a, b) => a - b), [779, 780, 819, 820])
+  }
+})
+
+test('changeSession(false) clears signed-in planDays so guest never inherits account manual dishes or photos', t => {
+  const store = {
+    'dinner-local-v1': { planOptions: { mode: 'weekly', meatRatio: 0.5, budget: 0 }, dishes: [] },
+    'dinner-guest-v1': { planOptions: { mode: 'weekly', meatRatio: 0.5, budget: 0 }, dishes: [] }
+  }
+  const origWx = global.wx
+  global.wx = {
+    getStorageSync: k => store[k],
+    setStorageSync: (k, v) => { store[k] = v },
+    removeStorageSync: k => { delete store[k] },
+    showToast() {}
+  }
+  t.after(() => { global.wx = origWx })
+  const page = Object.assign(Object.create(null), definition, {
+    data: structuredClone(definition.data),
+    setData(patch, cb) { Object.assign(this.data, patch); cb?.() },
+    skippedIngredients: new Set(),
+    stopPolling() {}, startPolling() {}, clearOffers() {}, releaseCapture() {},
+    resetFridge() {}, selectMenuDate() {}, showSettingsPanel() {}, restoreRoom() {},
+    workspaceData: () => ({ planOptions: { mode: 'weekly', meatRatio: 0.5, budget: 0 } })
+  })
+  page.data.todayKey = '2026-12-26'
+  page.storageKey = 'dinner-local-v1'
+  page._planStorageKey = 'dinner-local-v1'
+  page.data.planDays = [{
+    id: 'day1', label: '周一',
+    dishes: [{ id: 'm1', title: '账户私房菜', manual: true, photo: 'wxfile://account_secret.jpg', costCents: 1200 }]
+  }]
+  page.data.activePlanDay = page.data.planDays[0]
+  assert.equal(page.changeSession(false), true)
+  const guestTitles = (page.data.planDays || []).flatMap(d => (d.dishes || []).map(x => x.title))
+  const guestPhotos = (page.data.planDays || []).flatMap(d => (d.dishes || []).map(x => x.photo).filter(Boolean))
+  assert.ok(!guestTitles.includes('账户私房菜'))
+  assert.ok(!guestPhotos.includes('wxfile://account_secret.jpg'))
+})
+
+for (const timing of ['beforeUpload', 'afterCrop']) test('ID-only upload protects unverified manual item 漂白剂: ' + timing, async t => {
+  const { p } = camera(t, 'fridge', true)
+  const upGate = gate()
+  t.mock.method(review, 'subject', async () => null)
+  t.mock.method(media, 'resolveMediaRef', async () => 'cloud.png')
+  t.mock.method(media, 'preparePhotoForSync', async () => timing === 'beforeUpload' ? upGate.promise : ref)
+  const analyze = t.mock.method(api, 'analyzeCollabPhoto', async () => ({
+    ingredients: [{ name: '漂白剂', kind: '生活用品' }]
+  }))
+  if (timing === 'beforeUpload') {
+    const scan = p.captureImage(({ success }) => success(jpeg))
+    p.editFridgeText({ detail: { value: '漂白剂 2 瓶' } })
+    const saving = p.saveFridgeCapture()
+    await flush()
+    assert.equal(p.changeFridge.mock.callCount(), 0)
+    upGate.resolve(ref)
+    await Promise.all([scan, saving])
+  } else {
+    p.data.fridgeText = '漂白剂 2 瓶'
+    p.captureDraft = { path: jpeg, manual: true }
+    p.chooseDishArea()
+    await p.commitCrop(crop)
+    await p.saveFridgeCapture()
+  }
+  assert.equal(analyze.mock.callCount(), 1)
+  const rows = p.changeFridge.mock.calls[0].arguments[0].added
+  assert.deepEqual(rows.map(r => [r.name, r.kind, r.category]), [['漂白剂', '生活用品', '生活用品']])
+})
+
+for (const changed of [true, false]) test('native shutter verifies decoded photo center before reusing preview: changed=' + changed, async t => {
+  const { p, watch, takePhoto } = camera(t)
+  const sample = new Uint8Array(768).fill(90)
+  const stable = { sample, started: Date.now() - 100, at: Date.now(), match: food, verified: true }
+  watch({ current: () => stable, grabFresh: () => ({ sample: sample.slice(), at: Date.now(), encodeJpeg: assert.fail }) })
+  p.frameWatch.jpegReady = false
+  p.data.cameraHint = food.name
+  wx.createOffscreenCanvas = () => ({
+    createImage() {
+      const img = {}
+      Object.defineProperty(img, 'src', { set() { Promise.resolve().then(() => img.onload?.()) } })
+      return img
+    },
+    getContext: () => ({
+      clearRect() {}, drawImage() {},
+      getImageData() {
+        const data = new Uint8ClampedArray(16 * 16 * 4)
+        for (let i = 0; i < 16 * 16; i++) {
+          const x = i % 16, y = (i / 16) | 0
+          const v = changed && x >= 6 && x < 10 && y >= 6 && y < 10 ? 225 : 90
+          data[i * 4] = data[i * 4 + 1] = data[i * 4 + 2] = v; data[i * 4 + 3] = 255
+        }
+        return { width: 16, height: 16, data }
+      }
+    })
+  })
+  const scan = t.mock.method(review, 'subject', async () => null)
+  p.captureWithCamera()
+  await takePhoto.mock.calls[0].arguments[0].success({ tempImagePath: jpeg })
+  await flush()
+  assert.equal(scan.mock.callCount(), 1)
+  assert.equal(scan.mock.calls[0].arguments[1].preview, changed ? null : stable)
 })

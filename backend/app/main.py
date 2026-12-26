@@ -12,7 +12,7 @@ import sqlite3
 import threading
 import time
 from collections import Counter, defaultdict
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -20,6 +20,8 @@ from types import SimpleNamespace
 from typing import Any
 from unicodedata import category
 
+from anyio import CapacityLimiter, fail_after
+from anyio.lowlevel import RunVar
 from fastapi import APIRouter, Body, Depends, FastAPI, HTTPException, Query, Request, Response
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
@@ -1241,6 +1243,25 @@ def collab_room(request: Request, payload: Any = Body(default=None)) -> Response
 
 
 _MAX_COLLAB_MEDIA_REQUEST_BYTES = 768 * 1024
+_VISION_WAIT_SECONDS = 15.0
+_VISION_SLOTS: RunVar[CapacityLimiter] = RunVar("local_vision_slots")
+
+
+async def _run_local_vision(func: Callable[..., dict], *args: Any, **kwargs: Any) -> dict:
+    # Share admission across routes on this event loop, before borrowing a Starlette worker.
+    slots = _VISION_SLOTS.get(None)
+    if slots is None:
+        slots = CapacityLimiter(4)
+        _VISION_SLOTS.set(slots)
+    try:
+        with fail_after(_VISION_WAIT_SECONDS):
+            await slots.acquire()
+    except TimeoutError as error:
+        raise HTTPException(status_code=429, detail="识图请求繁忙，请稍后重试") from error
+    try:
+        return await run_in_threadpool(func, *args, **kwargs)
+    finally:
+        slots.release()
 
 
 async def _read_collab_photo_payload(request: Request) -> Any:
@@ -1295,7 +1316,7 @@ async def collab_recipe_preview(request: Request) -> dict:
     try:
         data = decode_collab_image(payload.get("mime"), encoded)
         with openai_agent.image_decode_errors():
-            return await run_in_threadpool(preview_recipe, data)
+            return await _run_local_vision(preview_recipe, data)
     except ValueError as error:
         raise HTTPException(status_code=422, detail=str(error)) from error
 
@@ -1320,7 +1341,7 @@ async def collab_analyze_photo(request: Request) -> dict:
         # Legacy general-purpose external providers stay disabled on collab routes;
         # only the authorized sueyp_agent OpenAI vision integration may run here.
         with openai_agent.image_decode_errors():
-            return await run_in_threadpool(
+            return await _run_local_vision(
                 analyze_food_photo,
                 data,
                 mode=mode,
@@ -1866,12 +1887,16 @@ async def api_agent_scan_fridge_batch(request: Request) -> dict[str, Any]:
     note = str(payload.get("note") or "")[:300]
     if not openai_agent.is_configured():
         try:
-            local = await run_in_threadpool(analyze_food_photo, image_bytes, mode="fridge", text=note, allow_external=False)
+            local = await _run_local_vision(analyze_food_photo, image_bytes, mode="fridge", text=note, allow_external=False)
         except ValueError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
+        today = datetime.now(_CHINA_TIME).date().isoformat()
         items = [
-            {"name": i["name"], "amount": i.get("amount"), "unit": i.get("unit") or "", "storedDate": datetime.now(_CHINA_TIME).date().isoformat()}
-            for i in (local.get("ingredients") or [])
+            {
+                "name": item["name"], "amount": item.get("amount"), "unit": item.get("unit") or "",
+                "storedDate": today, **dining_agent._fridge_flags(item),
+            }
+            for item in (local.get("ingredients") or [])
         ]
         return {
             "engine": local.get("engine", "fallback"),
@@ -1970,6 +1995,8 @@ async def api_agent_apply_action(request: Request) -> dict[str, Any]:
             action_id=req.action_id,
             fridge_scope=req.fridge_scope,  # type: ignore[arg-type]
         )
+    except dining_agent.ActionValidationError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except Exception as exc:

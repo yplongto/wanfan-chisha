@@ -1,3 +1,4 @@
+const review = require('../utils/photo-review')
 const {
   AGENT_EPOCH_KEY,
   MAX_LOCAL_FRIDGE_ITEMS,
@@ -5,9 +6,48 @@ const {
   bumpSessionEpoch,
   deltaTargetKey,
   mergeLocalDishes,
+  mergeFridgeSafety,
   mergeLocalFridgeItems,
   applyAgentDeltaQueue
 } = require('../utils/agent-delta')
+
+function isHouseholdFridgeItem(item) {
+  if (!item || typeof item !== 'object') return false
+  const name = String(item.name || '').trim()
+  return item.kind === '生活用品' || item.category === '生活用品' || (Boolean(name) && review.category(name) === '生活用品')
+}
+
+function isEligibleAgentFridgeItem(item) {
+  if (!item || typeof item !== 'object' || !String(item.name || '').trim()) return false
+  return item.status !== 'review' && !isHouseholdFridgeItem(item)
+}
+
+function normalizeAgentFridgeItem(item) {
+  if (!item || typeof item !== 'object') return null
+  const name = String(item.name || '').trim()
+  if (!name) return null
+  const safety = mergeFridgeSafety({}, item)
+  if (isHouseholdFridgeItem(item)) {
+    safety.kind = '生活用品'
+    safety.category = '生活用品'
+  }
+  return {
+    name,
+    amount: item.amount ?? null,
+    unit: String(item.unit || ''),
+    storedDate: String(item.storedDate || ''),
+    remark: String(item.remark || ''),
+    ...safety
+  }
+}
+
+function filterAgentFridgeItems(items) {
+  return (Array.isArray(items) ? items : [])
+    .slice(0, MAX_LOCAL_FRIDGE_ITEMS)
+    .map(normalizeAgentFridgeItem)
+    .filter(item => item && isEligibleAgentFridgeItem(item))
+    .map(({ status: _s, kind: _k, category: _c, ...clean }) => clean)
+}
 
 const AGENT_CTX_KEY = 'wanfan_agent_ctx'
 const AGENT_DELTA_KEY = 'wanfan_agent_delta'
@@ -28,18 +68,29 @@ function buildAgentContext(raw = {}) {
   const fridgeScope = ['local', 'personal_cloud', 'room'].includes(raw.fridgeScope)
     ? raw.fridgeScope
     : (roomCode ? 'room' : 'local')
-  const fridgeItems = Array.isArray(raw.fridgeItems)
-    ? raw.fridgeItems.slice(0, MAX_LOCAL_FRIDGE_ITEMS).map(item => ({
-      name: String(item.name || '').trim(),
-      amount: item.amount ?? null,
-      unit: String(item.unit || ''),
-      storedDate: String(item.storedDate || ''),
-      remark: String(item.remark || '')
-    })).filter(item => item.name)
-    : []
-  const localFridgeNames = Array.isArray(raw.localFridgeNames)
-    ? [...new Set(raw.localFridgeNames.map(n => String(n || '').trim()).filter(Boolean))].slice(0, MAX_LOCAL_FRIDGE_ITEMS)
-    : fridgeItems.map(item => item.name)
+  const baseRaw = Array.isArray(raw.rawFridgeItems)
+    ? raw.rawFridgeItems
+    : Array.isArray(raw.fridgeItems)
+      ? raw.fridgeItems
+      : []
+  const rawByName = new Map()
+  for (const entry of baseRaw) {
+    const normalized = normalizeAgentFridgeItem(entry)
+    if (normalized && !rawByName.has(normalized.name) && rawByName.size < MAX_LOCAL_FRIDGE_ITEMS) {
+      rawByName.set(normalized.name, normalized)
+    }
+  }
+  if (Array.isArray(raw.localFridgeNames)) {
+    for (const rawName of raw.localFridgeNames) {
+      const name = String(rawName || '').trim()
+      if (name && !rawByName.has(name) && rawByName.size < MAX_LOCAL_FRIDGE_ITEMS) {
+        rawByName.set(name, normalizeAgentFridgeItem({ name, status: 'review' }))
+      }
+    }
+  }
+  const rawFridgeItems = [...rawByName.values()]
+  const fridgeItems = filterAgentFridgeItems(rawFridgeItems)
+  const localFridgeNames = rawFridgeItems.map(item => item.name)
   return {
     storageKey: typeof raw.storageKey === 'string' ? raw.storageKey.trim() : '',
     sessionEpoch: Number.isFinite(Number(raw.sessionEpoch)) ? Number(raw.sessionEpoch) : 0,
@@ -59,6 +110,7 @@ function buildAgentContext(raw = {}) {
       avoidKeywords: Array.isArray(planOptions.avoidKeywords) ? planOptions.avoidKeywords : []
     },
     fridgeItems,
+    rawFridgeItems,
     localFridgeNames,
     dishes: Array.isArray(raw.dishes)
       ? raw.dishes.slice(0, 25).map(dish => ({
@@ -147,6 +199,11 @@ module.exports = {
   deltaTargetKey,
   buildAgentContext,
   summarizeActionCard,
+  isHouseholdFridgeItem,
+  isEligibleAgentFridgeItem,
+  normalizeAgentFridgeItem,
+  filterAgentFridgeItems,
+  mergeFridgeSafety,
   mergeLocalDishes,
   mergeLocalFridgeItems,
   applyAgentDeltaQueue

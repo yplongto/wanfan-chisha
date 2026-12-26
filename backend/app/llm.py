@@ -19,7 +19,7 @@ import httpx
 from app import openai_agent
 from app.collector import _AMOUNT, _FUZZY_AMOUNT, _LEAFY_GREENS, _SERVINGS, _open_recipe, _parse_ingredient, _quantity, _recipe_steps
 from app.engine import _STOCK_GRAMS_PER_PIECE, generate_plan, get_all_recipes, merge_grocery, scale_recipe
-from app.pricing import RETAIL_PACK_SPECS, SHOPPING_PLATFORMS, AffiliatePriceAdapter, _DISH_SUBSTITUTES, ingredient_key
+from app.pricing import RETAIL_PACK_SPECS, SHOPPING_PLATFORMS, AffiliatePriceAdapter, _DISH_SUBSTITUTES, _unit_info, ingredient_key
 from app.schemas import (
     AIChefAskRequest,
     AIChefAskResponse,
@@ -300,6 +300,12 @@ def _infer_ing_profile(name: str) -> tuple[str, float, str, float]:
     if any(k in name for k in ("豆腐", "菇", "木耳", "腐竹", "紫菜", "粉丝")):
         return "豆制品与菌菇", 220.0, "g", 0.014
     return "新鲜蔬菜", 250.0, "g", 0.011
+
+
+_FRIDGE_NUMBER = r"\d+(?:\.\d+)?|\.\d+"
+_FRIDGE_QUANTITY = re.compile(
+    rf"({_FRIDGE_NUMBER})\s*(kg|千克|公斤|斤|两|g|克|ml|毫升|l|升|颗|个|只|枚|盒|把|根|块|袋|份)(?![a-z])", re.IGNORECASE,
+)
 
 
 _NOTE_SOURCE_LABELS = {
@@ -674,7 +680,7 @@ class LLMOrchestrator:
         return configured
 
     def _can_dispatch_live(self) -> bool:
-        return len(self._ordered_chain()) > 0
+        return any(self._provider_allowed_for_live_egress(pid) for pid in self._ordered_chain())
 
     def get_status(self) -> LLMConfigStatus:
         return LLMConfigStatus(
@@ -1752,28 +1758,17 @@ class LLMOrchestrator:
 
             amount = 1.0
             unit = ""
-            if "半斤" in cleaned:
-                amount, unit = 250.0, "g"
-                cleaned = cleaned.replace("半斤", "")
-            elif "一斤" in cleaned or "1斤" in cleaned:
-                amount, unit = 500.0, "g"
-                cleaned = re.sub(r"(一斤|1斤)", "", cleaned)
-            else:
-                m_qty = re.search(r"(\d+(?:\.\d+)?)\s*(kg|千克|斤|g|克|ml|毫升|颗|个|盒|把|根|块|袋|份)?", cleaned, re.IGNORECASE)
-                if m_qty:
-                    val = float(m_qty.group(1))
-                    raw_u = (m_qty.group(2) or "").lower()
-                    if raw_u in ("kg", "千克"):
-                        amount, unit = val * 1000.0, "g"
-                    elif raw_u == "斤":
-                        amount, unit = val * 500.0, "g"
-                    elif raw_u == "克":
-                        amount, unit = val, "g"
-                    elif raw_u == "毫升":
-                        amount, unit = val, "ml"
-                    else:
-                        amount, unit = val, (m_qty.group(2) or "")
-                    cleaned = (cleaned[:m_qty.start()] + cleaned[m_qty.end():]).strip()
+            if m_qty := _FRIDGE_QUANTITY.search(cleaned):
+                raw_unit = m_qty.group(2)
+                base, factor = _unit_info(raw_unit)
+                amount = float(m_qty.group(1)) * factor
+                unit = base if base in {"g", "ml"} else raw_unit
+            elif m_qty := re.search(r"(半|一)\s*斤", cleaned):
+                amount, unit = (250.0 if m_qty.group(1) == "半" else 500.0), "g"
+            elif m_qty := re.search(_FRIDGE_NUMBER, cleaned):
+                amount = float(m_qty.group())
+            if m_qty:
+                cleaned = (cleaned[:m_qty.start()] + cleaned[m_qty.end():]).strip()
 
             name = re.sub(r"[的剩买存有:\s]+$", "", cleaned).strip(" -·*:")[:40].strip()
             if not name:

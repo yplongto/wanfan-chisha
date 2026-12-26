@@ -15,6 +15,27 @@ function unpackLayer(raw, input, output) {
   return { w, s, b, inDim: input, outDim: output, res: raw.res === true }
 }
 
+// Optional sparse row -> pantry index mapping. Keep prototypes JS-side,
+// outside the fixed WASM vocabulary arena.
+function unpackVisual(raw) {
+  if (!raw.pVisIdx || !raw.pVisW || !raw.pVisS) return null
+  try {
+    const indices = Array.isArray(raw.pVisIdx) ? raw.pVisIdx : new Uint16Array(decode(raw.pVisIdx))
+    const w = new Int8Array(decode(raw.pVisW)), s = new Float32Array(decode(raw.pVisS))
+    const dim = w.length / indices.length
+    const center = raw.pVisCenter ? new Float32Array(decode(raw.pVisCenter)) : null
+    if (![512, 1024].includes(dim) || s.length !== indices.length || !s.every(Number.isFinite) ||
+        (center && (center.length !== dim || !center.every(Number.isFinite)))) return null
+    const rows = new Map()
+    for (let i = 0; i < indices.length; i++) {
+      const idx = indices[i]
+      if (!Number.isInteger(idx) || idx < 0 || idx >= raw.pNames.length || rows.has(idx)) return null
+      rows.set(idx, i)
+    }
+    return { w, s, center, dim, rows }
+  } catch (_) { return null }
+}
+
 function load() {
   if (cache) {
     if (kernels) kernels.prepareVocab(cache)
@@ -59,6 +80,8 @@ function load() {
           adapter.pS = pS
           adapter.pB = pB
           adapter.pDebiasBeta = pDebiasBeta
+          adapter.pRankBeta = Number.isFinite(raw.pRankBeta) && raw.pRankBeta >= 0 && raw.pRankBeta <= 1 ? raw.pRankBeta : 0
+          adapter.pVisual = unpackVisual(raw)
         }
       }
       kernels = require('../utils/vision-kernels')
@@ -117,7 +140,7 @@ function evaluateOpenVocab(clip, topIdx, topName, expectedNames, gap) {
   let sTextSim = -1, sRawSim = -1
   const sIdx = voc.vIndex.get(topName)
   let bestU = -1, bestUSim = -2, secU = -1, secUSim = -2
-  let bestDishSim = -2, bestKSim = -2, bestNonFoodSim = -2
+  let bestDishSim = -2, bestKSim = -2, bestKName = '', bestNonFoodSim = -2
   let bestRawKSim = -2, bestRawUSim = -2, uRawSim = -2
   const nVoc = voc.vNames.length
   const debiased = Boolean(voc.vB && voc.debiasBeta)
@@ -136,7 +159,7 @@ function evaluateOpenVocab(clip, topIdx, topName, expectedNames, gap) {
         else if (s > secUSim) { secUSim = s; secU = i }
       } else {
         if (raw > bestRawKSim) bestRawKSim = raw
-        if (s > bestKSim) bestKSim = s
+        if (s > bestKSim) { bestKSim = s; bestKName = voc.vNames[i] }
       }
     } else if (raw > bestNonFoodSim) {
       bestNonFoodSim = raw
@@ -148,7 +171,7 @@ function evaluateOpenVocab(clip, topIdx, topName, expectedNames, gap) {
     topName: topV >= 0 ? voc.vNames[topV] : '',
     topGroup: topV >= 0 ? voc.vGroups[topV] : '',
     topSim, topGap: topSim - secSim,
-    bestDishSim, bestKSim, bestNonFoodSim, sTextSim, sRawSim,
+    bestDishSim, bestKSim, bestKName, bestNonFoodSim, sTextSim, sRawSim,
     bestRawKSim, bestRawUSim, uRawSim,
     uName: bestU >= 0 ? voc.vNames[bestU] : '',
     uSim: bestUSim,
@@ -180,6 +203,30 @@ function pantryPenalty(name) {
   return 0
 }
 
+function rerankFoods(foods, head, vec, gap) {
+  if (!head || foods.length < 2) return false
+  const { w, s, rows, center, dim } = head
+  const source = dim === 512 ? vec : gap
+  if (source?.length !== dim) return false
+  const input = new Float32Array(dim)
+  let norm = 0
+  for (let j = 0; j < dim; j++) {
+    input[j] = source[j] - (center ? center[j] : 0)
+    norm += input[j] * input[j]
+  }
+  if (!(norm > 0)) return false
+  const inv = 1 / Math.sqrt(norm), first = foods[0]
+  for (const candidate of foods) {
+    const row = rows.get(candidate.i)
+    if (row == null) continue
+    let dot = 0
+    for (let j = 0, k = row * dim; j < dim; j++, k++) dot += input[j] * w[k]
+    candidate.rank += .05 * Math.max(-1, Math.min(1, dot * s[row] * inv))
+  }
+  foods.sort((a, b) => b.rank - a.rank)
+  return first !== foods[0]
+}
+
 function evaluatePantry(gap, scene) {
   const voc = cache || load()
   if (!voc || voc.dim !== 512 || !voc.pW || !voc.pNames?.length) return null
@@ -187,18 +234,28 @@ function evaluatePantry(gap, scene) {
   if (!vec) return null
   const pSims = kernels.vocabDotPantry(vec, voc)
   if (!pSims) return null
-  let b1 = -1, s1 = -2, b2 = -1, s2 = -2, b3 = -1, s3 = -2, raw1 = -2
+  const foods = []
+  let household = null, bestFood = -2, raw1 = -2, raw2 = -2, rawIndex = -1
   const n = voc.pNames.length
   for (let i = 0; i < n; i++) {
     const name = voc.pNames[i]
     const raw = pSims[i]
-    const bias = voc.pB && !PANTRY_HOUSEHOLD.has(name) ? voc.pDebiasBeta * voc.pB[i] : 0
-    const score = raw - bias - pantryPenalty(name)
-    if (score > s1) { s3 = s2; b3 = b2; s2 = s1; b2 = b1; s1 = score; b1 = i; raw1 = raw }
-    else if (score > s2) { s3 = s2; b3 = b2; s2 = score; b2 = i }
-    else if (score > s3) { s3 = score; b3 = i }
+    if (!Number.isFinite(raw)) continue
+    if (raw > raw1) { raw2 = raw1; raw1 = raw; rawIndex = i }
+    else if (raw > raw2) raw2 = raw
+    const prior = raw - pantryPenalty(name)
+    if (PANTRY_HOUSEHOLD.has(name)) {
+      if (!household || prior > household.rank) household = { i, rank: prior }
+      continue
+    }
+    bestFood = Math.max(bestFood, raw)
+    const rank = prior - (voc.pB ? voc.pRankBeta * voc.pB[i] : 0)
+    if (foods.length === 5 && rank <= foods[4].rank) continue
+    foods.push({ i, rank })
+    foods.sort((a, b) => b.rank - a.rank)
+    if (foods.length > 5) foods.pop()
   }
-  if (b1 < 0) return null
+  if (rawIndex < 0) return null
   // Cross-check non-food/pet subjects via the shared recipe_subjects CLIP bank (skip unneeded 203-class dots!)
   const vSims = kernels.vocabDotLabels ? kernels.vocabDotLabels(vec, voc) : kernels.vocabDotAll(vec, voc, 0)?.vSims
   if (vSims) {
@@ -213,23 +270,25 @@ function evaluatePantry(gap, scene) {
       return { name: voc.vNames[topV], kind: grp, source: 'semantic', score: topSim, margin: topSim - secSim }
     }
   }
-  const margin = s1 - s2
-  if (s1 < 0.215 || (s1 < 0.242 && margin < 0.007)) return null
+  if (raw1 < .215 || (raw1 < .242 && raw1 - raw2 < .007)) return null
+  const isHousehold = !!household && household.rank >= bestFood
+  const changed = !isHousehold && rerankFoods(foods, voc.pVisual, vec, gap)
+  const b1 = isHousehold ? household.i : foods[0].i
+  const score = pSims[b1], margin = score - (b1 === rawIndex ? raw2 : raw1)
+  if (score < .215) return null
   const name = voc.pNames[b1]
-  const isHousehold = PANTRY_HOUSEHOLD.has(name)
   // A conflicting scene can offer a food candidate for review only with support from both heads.
-  const conflict = !isHousehold && scene?.nonfood >= 0.72 && s1 < 0.268
-  if (conflict && !(s1 >= 0.22 && (scene.produce || 0) + (scene.grocery || 0) >= 0.12)) return null
-  const alts = [b2 >= 0 ? voc.pNames[b2] : '', b3 >= 0 ? voc.pNames[b3] : '']
-    .filter((v, i, a) => v && v !== name && !PANTRY_HOUSEHOLD.has(v) && a.indexOf(v) === i)
+  const conflict = !isHousehold && scene?.nonfood >= .72 && score < .268
+  if (conflict && !(score >= .235 && (scene.produce || 0) + (scene.grocery || 0) >= .12)) return null
+  const alts = foods.slice(1, 3).map(row => voc.pNames[row.i])
   return {
     name,
     unit: voc.pUnits?.[b1] || '',
     kind: isHousehold ? '生活用品' : '食物',
     source: 'pantry',
-    score: s1,
+    score,
     margin,
-    tentative: conflict || s1 < 0.275 || margin < 0.024,
+    tentative: changed || conflict || score < 0.275 || margin < 0.024,
     alternatives: isHousehold ? [] : alts,
     tip: isHousehold ? '可以记录为生活用品，不参与做菜推荐。' : '这是按实拍外观识别的食材，请核对名称。'
   }

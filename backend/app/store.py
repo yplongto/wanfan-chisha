@@ -13,6 +13,7 @@ from dataclasses import dataclass
 from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import Any, NamedTuple
+from unicodedata import normalize
 from uuid import uuid4
 
 from pydantic import ValidationError
@@ -139,6 +140,20 @@ def _utc_now_iso() -> str:
 
 def _today_str() -> str:
     return datetime.now().strftime("%Y-%m-%d")
+
+
+# Retail aliases can group raw and prepared products, which must stay separate when deducting stock.
+_FRIDGE_SYNONYMS = {
+    "西红柿": "番茄", "马铃薯": "土豆", "圆白菜": "包菜", "卷心菜": "包菜",
+    "小葱": "葱", "香葱": "葱", "生姜": "姜", "大蒜": "蒜", "大蒜子": "蒜",
+    "土鸡蛋": "鸡蛋", "鲜鸡蛋": "鸡蛋",
+    "带皮五花肉": "五花肉", "去皮五花肉": "五花肉", "猪五花肉": "五花肉",
+}
+
+
+def _fridge_name_key(name: str) -> str:
+    key = "".join(normalize("NFKC", name).split()).casefold()
+    return _FRIDGE_SYNONYMS.get(key, key)
 
 
 def infer_fridge_defaults(name: str) -> tuple[FridgeCategory, str, int]:
@@ -1204,37 +1219,38 @@ class Store:
 
     def consume_fridge_ingredients(self, openid: str, usages: list[tuple[str, float, str]], menu_id: str | None = None) -> None:
         """做完打卡后按临期优先顺序自动扣减冰箱对应食材库存"""
-        synonyms = {"西红柿": "番茄", "马铃薯": "土豆", "圆白菜": "包菜"}
         with self._menu_transaction(join_existing=True):
             menu = self._resolve_fridge_menu(openid, menu_id)
-            items = self._fridge_items(openid, menu) if usages else []
+            if not usages:
+                return
+            batches: dict[str, list[FridgeItem]] = {}
+            for item in self._fridge_items(openid, menu):
+                batches.setdefault(_fridge_name_key(item.name), []).append(item)
             changed = False
             for ing_name, used_amt, used_unit in usages:
-                norm = synonyms.get(ing_name, ing_name)
                 rem = used_amt
-                for f in items:
+                for f in batches.get(_fridge_name_key(ing_name), []):
                     if rem <= 0:
                         break
                     if f.amount <= 0:
                         continue
-                    fn = synonyms.get(f.name, f.name)
-                    if fn in norm or norm in fn:
-                        same_unit = (f.unit == used_unit) or ({f.unit, used_unit} <= {"个", "颗"})
-                        if same_unit:
-                            deduct = min(f.amount, rem)
-                            left = round(f.amount - deduct, 1)
-                            if left == f.amount:
-                                continue
-                            changed = True
-                            f.amount = left
-                            rem = round(rem - deduct, 1)
-                            if left <= 0:
-                                self._conn.execute("DELETE FROM fridge_items WHERE id = ?", (f.id,))
-                            else:
-                                self._conn.execute(
-                                    "UPDATE fridge_items SET amount = ?, updated_at = ?, version = version + 1 WHERE id = ?",
-                                    (left, _utc_now_iso(), f.id),
-                                )
+                    factor = convert_amount(1, f.unit, used_unit)
+                    if factor is None:
+                        continue
+                    deduct = min(rem, f.amount * factor)
+                    left = round(f.amount - deduct / factor, 9)
+                    if left == f.amount:
+                        continue
+                    changed = True
+                    f.amount = left
+                    rem = round(rem - deduct, 9)
+                    if left <= 0:
+                        self._conn.execute("DELETE FROM fridge_items WHERE id = ?", (f.id,))
+                    else:
+                        self._conn.execute(
+                            "UPDATE fridge_items SET amount = ?, updated_at = ?, version = version + 1 WHERE id = ?",
+                            (left, _utc_now_iso(), f.id),
+                        )
             if changed:
                 self._record_fridge_edit(menu, openid, "", "下厨打卡消耗了冰箱食材")
 

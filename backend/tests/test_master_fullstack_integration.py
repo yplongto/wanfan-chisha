@@ -16,7 +16,7 @@ from app.main import app
 
 ROOT = Path(__file__).resolve().parents[2]
 NATIVE = ROOT / "miniprogram"
-ADAPTER = NATIVE / "utils/fullstack-adapter.js"
+ADAPTER = NATIVE / "agent/fullstack-adapter.js"
 RECIPE = "oss_fanqiechaodan"
 MENU = ["oss_qingzhengluyu", "priv_yumipaigutang", "oss_xiangweixiaochaohuangniurou"]
 PLATFORMS = {"xiaoxiang", "dingdong", "hema", "pupu", "qixian", "duoduo"}

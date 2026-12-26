@@ -12,6 +12,85 @@ function stickerData(png) {
   return { localSticker: png || '', stickerHasShadow: !!png && png === shadowPng }
 }
 
+function canEncodeJpeg() {
+  try {
+    const canvas = wx.createOffscreenCanvas({ type: '2d', width: 2, height: 2 })
+    const ctx = canvas.getContext('2d')
+    const image = ctx.createImageData ? ctx.createImageData(2, 2) : ctx.getImageData(0, 0, 2, 2)
+    ctx.putImageData(image, 0, 0)
+    return canvas.toDataURL('image/jpeg', .76)?.startsWith('data:image/jpeg;base64,/9j/') === true
+  } catch (_) { return false }
+}
+
+// live.touch refreshes at even when inference was skipped. started and the
+// first 16x16 signature are stable for the entire lifetime of a prediction.
+function reusablePreview(stable, recent, now = Date.now()) {
+  if (!stable) return false
+  const start = stable.started ?? stable.at
+  if (start != null && (!(now >= start) || now - start > 900)) return false
+  const a = stable.sample, b = recent?.sample
+  if (!a || !b || a === b) return true
+  if (a.length !== 768 || b.length !== 768) return false
+  return sameCenter(a, b)
+}
+
+function validFrame(frame) {
+  const w = frame?.width, h = frame?.height
+  return w > 0 && h > 0 && frame.data?.byteLength === w * h * 4
+}
+
+// Also check sensor frames that the tracker's sampling interval can skip.
+// Read the native bytes synchronously and keep only the changed flag.
+function sameCenter(a, b, frame) {
+  if (!a || a.length !== 768) return false
+  const w = frame?.width, h = frame?.height
+  if (frame !== undefined) {
+    if (!validFrame(frame)) return false
+    const d = frame.data
+    b = ArrayBuffer.isView(d) ? new Uint8Array(d.buffer, d.byteOffset, d.byteLength) : new Uint8Array(d)
+  } else if (!b || b.length !== 768) {
+    return false
+  }
+  let sum = 0, changed = 0
+  for (let y = 5; y < 11; y++) for (let x = 5; x < 11; x++) {
+    const i = (y * 16 + x) * 3
+    const j = frame ? (Math.floor((y + .5) * h / 16) * w + Math.floor((x + .5) * w / 16)) * 4 : i
+    const delta = Math.abs(a[i] - b[j]) + Math.abs(a[i + 1] - b[j + 1]) + Math.abs(a[i + 2] - b[j + 2])
+    sum += delta
+    if (delta > 90 && ++changed >= 3) return false
+  }
+  return sum < 36 * 3 * 12
+}
+
+// Verify the actual still photo center against the viewfinder signature before
+// reusing a native-shutter preview, without modifying miniprogram/vision/.
+function verifyPhotoCenter(photo, sample) {
+  if (!photo || !sample || sample.length !== 768) return Promise.resolve(false)
+  if (typeof wx === 'undefined' || typeof wx.createOffscreenCanvas !== 'function') return Promise.resolve(false)
+  try {
+    const canvas = wx.createOffscreenCanvas({ type: '2d', width: 16, height: 16 })
+    const ctx = canvas?.getContext?.('2d')
+    if (!ctx || typeof canvas.createImage !== 'function') return Promise.resolve(false)
+    return new Promise(resolve => {
+      const img = canvas.createImage()
+      let settled = false
+      const done = ok => { if (!settled) { settled = true; resolve(Boolean(ok)) } }
+      img.onload = () => {
+        try {
+          ctx.clearRect?.(0, 0, 16, 16)
+          ctx.drawImage(img, 0, 0, 16, 16)
+          const frame = ctx.getImageData(0, 0, 16, 16)
+          done(sameCenter(sample, null, { width: frame?.width || 16, height: frame?.height || 16, data: frame?.data }))
+        } catch (_) { done(false) }
+      }
+      img.onerror = () => done(false)
+      img.src = photo
+    })
+  } catch (_) {
+    return Promise.resolve(false)
+  }
+}
+
 function wantsPreview(page) {
   const d = page.data
   const empty = d.editorTarget === 'fridge' ? !d.fridgePhoto && !d.fridgePhotoRef && !d.editingFridgeName
@@ -144,7 +223,7 @@ const cameraPreview = {
     const scope = this.fridgeScope
     const target = this.data.editorTarget
     const dish = target !== 'fridge'
-    const watch = this.frameWatch = { scope, target }
+    const watch = this.frameWatch = { scope, target, jpegReady: canEncodeJpeg() }
     if (wx.loadSubpackage) {
       try { wx.loadSubpackage({ name: 'dishmodel', fail() {} }) } catch (_) {}
       try { wx.loadSubpackage({ name: 'dishvocab', fail() {} }) } catch (_) {}
@@ -158,15 +237,27 @@ const cameraPreview = {
           const camera = wx.createCameraContext()
           if (!camera?.onCameraFrame || !scene.tracking) return fail()
           try { scene.warmup?.(dish) } catch (_) {}
-          watch.tracker = scene.tracking(scope, name => {
+          const newTracker = () => scene.tracking(scope, name => {
             if (!active()) return
-            const match = watch.tracker?.current?.()?.match
+            const stable = watch.tracker?.current?.()
+            watch.initialSig = stable?.qSig
+            const match = stable?.match
             const kind = name && (dish ? match?.kind : describe(name).kind)
             const label = name && kind !== '生活用品' && kind !== '宠物' ? name : ''
             if (this.data.cameraHint !== label) this.setData({ cameraHint: label })
           }, dish, dish ? this.data.recipeLibrary : null)
+          watch.tracker = newTracker()
           watch.listener = camera.onCameraFrame(frame => {
-            if (active()) watch.tracker.frame(frame)
+            if (!active() || !validFrame(frame)) return
+            const stable = watch.tracker.current?.()
+            if (stable && (!reusablePreview(stable) || (watch.initialSig && !sameCenter(watch.initialSig, null, frame)))) {
+              // Refresh the hint as well as the shutter cache. Otherwise a
+              // stationary subject could leave an expired quick-fill button.
+              watch.tracker.stop()
+              watch.initialSig = null
+              watch.tracker = newTracker()
+            }
+            watch.tracker.frame(frame)
           })
           watch.listener.start({ fail })
           if (!dish && this.data.fridgeItems?.length) {
@@ -204,6 +295,7 @@ const cameraPreview = {
   // Quick-fill from stable viewfinder suggestion without saving a photo.
   takeNameOnly() {
     const preview = this.frameWatch?.tracker?.current()
+    if (!reusablePreview(preview, this.frameWatch?.tracker?.grabFresh?.(260))) return
     if (this.zoomPending || (this.zoomSettledAt != null && !(preview?.at > this.zoomSettledAt + 120))) return
     const name = preview?.match?.name
     if (!wantsPreview(this) || !name || name !== this.data.cameraHint || this.frameWatch.scope !== this.fridgeScope ||
@@ -222,4 +314,4 @@ const cameraPreview = {
   }
 }
 
-module.exports = { cameraPreview, zoomStepsFor, markStickerShadow, stickerData }
+module.exports = { cameraPreview, zoomStepsFor, markStickerShadow, stickerData, canEncodeJpeg, reusablePreview, sameCenter, verifyPhotoCenter }

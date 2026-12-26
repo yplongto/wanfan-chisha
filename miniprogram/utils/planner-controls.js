@@ -1,4 +1,4 @@
-const { generatePlan, swapPlanDish } = require('./meal-planner')
+const { generatePlan, swapPlanDish, isDishAllowedByOptions } = require('./meal-planner')
 const { money, readCents } = require('./shopping')
 const rooms = require('./room-client')
 const api = require('./backend-client')
@@ -56,9 +56,12 @@ function normalizePlanOptions(raw = {}) {
 }
 
 function asMenuDish(dish) {
-  const { title, remark, notes, ingredients, steps, quickPack, backendRecipeId } = dish
+  const { title, remark, notes, ingredients, steps, quickPack, backendRecipeId, recipeId } = dish
   const photo = dish.photoRef || dish.photo
-  const identity = backendRecipeId ? { backendRecipeId } : {}
+  const identity = {
+    ...(backendRecipeId ? { backendRecipeId } : {}),
+    ...(recipeId ? { recipeId } : {})
+  }
   if (!quickPack?.selected) return { title, ...identity, ...(photo ? { photo } : {}), ...(remark ? { remark } : {}), notes, ingredients, steps }
   const instruction = '核对净菜包的配料和有效期，按包装说明烹饪。'
   return {
@@ -79,8 +82,28 @@ function pricePlanWithPacks(day, budget) {
   return { ...day, costCents, costText: '¥' + money(costCents), overBudget: Number(budget) > 0 && costCents > budget * 100 }
 }
 
+function mergeRetainedPlanDays(generatedDays, prevDays, planOptions) {
+  if (!Array.isArray(prevDays) || !prevDays.length) return generatedDays
+  return generatedDays.map(day => {
+    const prev = prevDays.find(item => item && item.id === day.id)
+    const kept = (prev?.dishes || []).filter(dish =>
+      (dish?.manual === true || dish?.pinned === true) && isDishAllowedByOptions(dish, planOptions)
+    )
+    if (!kept.length) return day
+    const keptTitles = new Set(kept.map(dish => dish.title))
+    const pinnedKept = kept.filter(dish => dish.pinned === true && !dish.manual)
+    const manualKept = kept.filter(dish => dish.manual === true)
+    const autoDishes = day.dishes.filter(dish => !keptTitles.has(dish.title))
+    return pricePlanWithPacks({
+      ...day,
+      dishes: [...pinnedKept, ...autoDishes, ...manualKept]
+    }, planOptions.budget)
+  })
+}
+
 const plannerData = {
   planOptions: defaultOptions,
+  planTasteDraft: null,
   planBudgetLabel: '不限',
   budgetChoices: BUDGET_CHOICES,
   planMeatLabel: '均衡',
@@ -95,20 +118,39 @@ const plannerData = {
 }
 
 const plannerControls = {
-  refreshPlan(changes = {}, forceFirst = false, explicitSurveyPrefs = null) {
-    const planOptions = normalizePlanOptions({ ...this.data.planOptions, ...changes })
-    const hasChanges = Object.keys(changes).length > 0
-    if (hasChanges) {
-      const surveyPrefs = explicitSurveyPrefs || syncSurveyPrefsFromPlan(planOptions, this.local?.surveyPrefs || {})
-      if (!this.saveLocal({ planOptions, surveyPrefs })) return
+  refreshPlan(changes = {}, forceFirst = false, explicitSurveyPrefs = null, options = {}) {
+    if (this._planTasteTimer) {
+      clearTimeout(this._planTasteTimer)
+      this._planTasteTimer = null
     }
-    const planDays = planOptions.mode === 'weekly' ? generatePlan(planOptions) : []
+    const effectiveChanges = (
+      this._hasPendingTasteDraft &&
+      !Object.hasOwn(changes, 'tasteAvoidText') &&
+      this.data.planTasteDraft !== null &&
+      this.data.planTasteDraft !== undefined
+    )
+      ? { tasteAvoidText: this.data.planTasteDraft, ...changes }
+      : changes
+    const planOptions = normalizePlanOptions({ ...this.data.planOptions, ...effectiveChanges })
+    const hasChanges = Object.keys(effectiveChanges).length > 0
+    if (hasChanges && !options?.saved) {
+      const surveyPrefs = explicitSurveyPrefs || syncSurveyPrefsFromPlan(planOptions, this.local?.surveyPrefs || {})
+      if (!this.saveLocal({ planOptions, surveyPrefs })) return false
+    }
+    this._hasPendingTasteDraft = false
+    const sameIdentity = this._planStorageKey === this.storageKey
+    this._planStorageKey = this.storageKey
+    const prevDays = !options?.resetPlan && sameIdentity && Array.isArray(this.data.planDays) ? this.data.planDays : []
+    const planDays = planOptions.mode === 'weekly'
+      ? mergeRetainedPlanDays(generatePlan(planOptions), prevDays, planOptions)
+      : []
     const oldId = this.data.activePlanDay?.id
     const activePlanDay = (!forceFirst && planDays.find(day => day.id === oldId)) || planDays[0] || null
     const tasteLabel = planOptions.tasteAvoidText || '不限'
     const surveySync = hasChanges && this.data.tab !== 'survey' ? surveyFromLocal(this.local) : {}
     this.setData({
       planOptions,
+      planTasteDraft: null,
       planBudgetLabel: planOptions.budgetTier || '不限',
       planMeatLabel: meatLabelForRatio(planOptions.meatRatio),
       planTasteLabel: tasteLabel,
@@ -118,6 +160,7 @@ const plannerControls = {
       planMessage: '',
       ...surveySync
     })
+    return true
   },
 
   adjustPlanNumber(event) {
@@ -138,13 +181,58 @@ const plannerControls = {
   },
 
   editPlanTasteText(event) {
-    const value = event.detail.value
-    this.refreshPlan({ tasteAvoidText: value })
+    const value = String(event?.detail?.value ?? '').slice(0, 120)
+    if (this._planTasteTimer) clearTimeout(this._planTasteTimer)
+    this._hasPendingTasteDraft = true
+    this.setData({
+      planTasteDraft: value,
+      planTasteLabel: value.trim() || '不限'
+    })
+    const timer = setTimeout(() => {
+      this._planTasteTimer = null
+      if (!this.unloaded && this._hasPendingTasteDraft) {
+        this.commitPlanTasteText()
+      }
+    }, 600)
+    if (timer && typeof timer.unref === 'function') timer.unref()
+    this._planTasteTimer = timer
+  },
+
+  commitPlanTasteText(event) {
+    if (this._planTasteTimer) {
+      clearTimeout(this._planTasteTimer)
+      this._planTasteTimer = null
+    }
+    const hasEventVal = Boolean(event?.detail && typeof event.detail.value === 'string')
+    if (!hasEventVal && !this._hasPendingTasteDraft) return
+    const raw = hasEventVal
+      ? event.detail.value
+      : (this.data.planTasteDraft !== null && this.data.planTasteDraft !== undefined
+          ? this.data.planTasteDraft
+          : (this.data.planOptions?.tasteAvoidText || ''))
+    const nextTrimmed = String(raw || '').trim().slice(0, 120)
+    const prevTrimmed = String(this.data.planOptions?.tasteAvoidText || '').trim()
+    this._hasPendingTasteDraft = false
+    if (nextTrimmed === prevTrimmed) {
+      if (this.data.planTasteDraft !== null) {
+        this.setData({ planTasteDraft: null, planTasteLabel: prevTrimmed || '不限' })
+      }
+      return
+    }
+    return this.refreshPlan({ tasteAvoidText: nextTrimmed })
   },
 
   appendPlanTasteChip(event) {
+    if (this._planTasteTimer) {
+      clearTimeout(this._planTasteTimer)
+      this._planTasteTimer = null
+    }
     const chip = event.currentTarget.dataset.chip
-    const nextText = appendChipToTasteText(this.data.planOptions.tasteAvoidText || '', chip)
+    const baseText = (this._hasPendingTasteDraft && this.data.planTasteDraft !== null && this.data.planTasteDraft !== undefined)
+      ? this.data.planTasteDraft
+      : (this.data.planOptions.tasteAvoidText || '')
+    this._hasPendingTasteDraft = false
+    const nextText = appendChipToTasteText(baseText, chip)
     this.refreshPlan({ tasteAvoidText: nextText })
   },
 
@@ -241,6 +329,7 @@ const plannerControls = {
 
   async planForMenu(overrides, emptyMessage) {
     if (!this.requireMenuEditor()) return
+    if (this._hasPendingTasteDraft) this.commitPlanTasteText()
     const { planSaving, roomBusy, saving, deletingDish } = this.data
     if (this.planPending || planSaving || roomBusy || saving || deletingDish) return
     const room = this.currentMenuRoom()
@@ -373,7 +462,10 @@ const plannerControls = {
   },
 
   useWeekBasket() {
-    this.weekDishes = this.data.planDays.flatMap(day => day.dishes.map(asMenuDish))
+    if (this._hasPendingTasteDraft) this.commitPlanTasteText()
+    this.weekDishes = this.data.planDays.flatMap((day, index) =>
+      day.dishes.map(dish => ({ ...asMenuDish(dish), recipeDay: dish.recipeDay ?? index + 1 }))
+    )
     this.setData({ basketScope: 'week', tab: 'compare' })
     this.applyDishes(this.activeMenuDishes())
     wx.pageScrollTo({ scrollTop: 0, duration: 0 })

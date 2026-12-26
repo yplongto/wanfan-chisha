@@ -25,6 +25,7 @@ import sqlite3
 import threading
 import time
 import weakref
+from collections.abc import Mapping
 from concurrent.futures import Future
 from contextlib import closing, contextmanager
 from copy import deepcopy
@@ -32,12 +33,14 @@ from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
 from io import BytesIO
 from typing import Any, Iterator, Literal
+from unicodedata import category, normalize
 from urllib.parse import urlparse
 
 import httpx
 from PIL import Image, ImageOps
 
 from app.db_sync import schedule_sync
+from app.pricing import convert_amount
 
 _LOG = logging.getLogger(__name__)
 _CHINA_TZ = timezone(timedelta(hours=8))
@@ -84,7 +87,7 @@ _AVOID_SYNONYMS: dict[str, tuple[str, ...]] = {
     "姜": ("姜", "生姜", "老姜", "嫩姜", "姜片", "姜丝", "姜末"),
     "蒜": ("蒜", "大蒜", "蒜末", "蒜片", "蒜蓉", "蒜瓣", "蒜苗", "蒜薹"),
     "花生": ("花生", "花生米", "花生碎", "花生酱", "花生油", "宫保"),
-    "坚果": ("坚果", "花生", "核桃", "腰果", "杏仁", "巴旦木", "松子", "开心果", "榛子", "芝麻"),
+    "坚果": ("坚果", "花生", "花生酱", "核桃", "腰果", "杏仁", "巴旦木", "松子", "开心果", "榛子", "夏威夷果", "碧根果", "芝麻"),
     "牛奶": ("牛奶", "鲜牛奶", "纯牛奶", "淡奶油", "奶油", "黄油", "芝士", "奶酪", "炼乳", "酸奶"),
     "鸡蛋": ("鸡蛋", "鸭蛋", "鹅蛋", "鹌鹑蛋", "皮蛋", "咸蛋", "松花蛋", "变蛋", "卤蛋", "茶叶蛋", "蛋液", "蛋黄", "蛋清", "鸡蛋白", "蛋白液", "滑蛋", "炒蛋", "蒸蛋", "煎蛋", "荷包蛋", "蛋饼", "蛋花"),
     "香菇": ("香菇", "花菇", "冬菇"),
@@ -622,6 +625,7 @@ def release_quota(
         return
     try:
         _ensure_tables(db_path)
+        should_sync = billable_timeout
         with _DB_LOCK, closing(sqlite3.connect(db_path, timeout=5.0)) as db:
             db.execute("PRAGMA busy_timeout = 5000")
             if billable_timeout:
@@ -632,9 +636,11 @@ def release_quota(
                     (round(float(latency_ms), 2), reservation_id),
                 )
             else:
-                db.execute("DELETE FROM openai_usage_ledger WHERE id = ? AND status = 'pending'", (reservation_id,))
+                should_sync = db.execute(
+                    "DELETE FROM openai_usage_ledger WHERE id = ? AND status = 'pending'", (reservation_id,),
+                ).rowcount > 0
             db.commit()
-        if billable_timeout:
+        if should_sync:
             schedule_sync(db_path)
     except sqlite3.Error as error:
         _LOG.warning("Failed to release OpenAI usage reservation (%s)", type(error).__name__)
@@ -1191,10 +1197,17 @@ def call_chat_sync(
                     db_path, openid, task=task, model=chosen_model, max_tokens=max_tokens,
                     messages=messages, tools=tools, config=cfg,
                 )
-            sent_request = False
+                # Ledger contention can consume the retry budget. The finally
+                # block releases this unsent reservation without billing it.
+                remaining = call_deadline - time.monotonic()
+                if remaining <= 0.15:
+                    last_error = httpx.TimeoutException("OpenAI call deadline exceeded")
+                    break
+            rejected = False
             try:
-                sent_request = True
                 with client.stream("POST", url, headers=headers, json=payload, timeout=remaining) as resp:
+                    # A 4xx is definitive even if reading or closing its body fails.
+                    rejected = 400 <= resp.status_code < 500
                     if resp.status_code == 400 and json_schema is not None and attempt == 0:
                         err_bytes = _read_stream_sync(resp, call_deadline)
                         if b"response_format" in err_bytes.lower():
@@ -1241,7 +1254,7 @@ def call_chat_sync(
                 return data, meta
             except (httpx.HTTPError, ValueError) as exc:
                 last_error = exc
-                if got_200:
+                if got_200 or rejected:
                     break
                 if isinstance(exc, (httpx.ReadTimeout, httpx.WriteTimeout, httpx.ReadError, httpx.WriteError, httpx.RemoteProtocolError)):
                     # Request may already have been billed upstream; do not retry blindly.
@@ -1251,7 +1264,7 @@ def call_chat_sync(
                     if attempt == 0 and (call_deadline - time.monotonic()) > 1.0:
                         continue
                     break
-                if isinstance(exc, httpx.TimeoutException) and sent_request and not isinstance(exc, httpx.PoolTimeout):
+                if isinstance(exc, httpx.TimeoutException) and not isinstance(exc, httpx.PoolTimeout):
                     billable_failure = True
                 break
     finally:
@@ -1365,7 +1378,7 @@ async def call_chat_async(
     last_error: Exception | None = None
     billable_failure = False
     got_200 = False
-    sent_upstream = False
+    may_have_run = False
     settled = False
     was_cancelled = False
     sem = _get_async_semaphore()
@@ -1387,12 +1400,16 @@ async def call_chat_async(
                 reservation_id = await asyncio.to_thread(_reserve_guarded)
                 if reservation_id is None:
                     raise asyncio.CancelledError()
-            sent_upstream = False
+                remaining = call_deadline - time.monotonic()
+                if remaining <= 0.15:
+                    last_error = httpx.TimeoutException("OpenAI async deadline exceeded")
+                    break
+            may_have_run = True
             try:
-                sent_upstream = True
                 async with client.stream("POST", url, headers=headers, json=payload, timeout=remaining) as resp:
+                    # Also protect cancellation while draining a rejected response.
+                    may_have_run = not (400 <= resp.status_code < 500)
                     if resp.status_code == 400 and json_schema is not None and attempt == 0:
-                        sent_upstream = False
                         err_bytes = await _read_stream_async(resp, call_deadline)
                         if b"response_format" in err_bytes.lower():
                             payload["response_format"] = {"type": "json_object"}
@@ -1401,10 +1418,6 @@ async def call_chat_async(
                     is_server_error = resp.status_code >= 500
                     if is_server_error:
                         billable_failure = True
-                    elif resp.status_code >= 400:
-                        # Explicit 4xx rejection (e.g. 400/429) was not executed upstream;
-                        # cancellation while draining/closing the response must not charge timeout.
-                        sent_upstream = False
                     if resp.status_code in (429, 500, 502, 503, 504) and attempt == 0 and (call_deadline - time.monotonic()) > 1.0:
                         if is_server_error:
                             cur_res = reservation_id
@@ -1416,7 +1429,7 @@ async def call_chat_async(
                             with reserve_lock:
                                 reserved_holder[0] = None
                             billable_failure = False
-                            sent_upstream = False
+                            may_have_run = False
                         await asyncio.sleep(0.35)
                         continue
                     resp.raise_for_status()
@@ -1449,17 +1462,17 @@ async def call_chat_async(
                 return data, meta
             except (httpx.HTTPError, ValueError) as exc:
                 last_error = exc
-                if got_200:
+                if got_200 or not may_have_run:
                     break
                 if isinstance(exc, (httpx.ReadTimeout, httpx.WriteTimeout, httpx.ReadError, httpx.WriteError, httpx.RemoteProtocolError)):
                     billable_failure = True
                     break
                 if isinstance(exc, (httpx.ConnectError, httpx.ConnectTimeout)):
                     if attempt == 0 and (call_deadline - time.monotonic()) > 1.0:
-                        sent_upstream = False
+                        may_have_run = False
                         continue
                     break
-                if isinstance(exc, httpx.TimeoutException) and sent_upstream and not isinstance(exc, httpx.PoolTimeout):
+                if isinstance(exc, httpx.TimeoutException) and not isinstance(exc, httpx.PoolTimeout):
                     billable_failure = True
                 break
     except asyncio.CancelledError:
@@ -1470,7 +1483,7 @@ async def call_chat_async(
             reserved_holder[0] = None
         if reservation_id is None and orphan_id is not None:
             reservation_id = orphan_id
-        billable_failure = billable_failure or sent_upstream
+        billable_failure = billable_failure or may_have_run
         raise
     finally:
         if acquired:
@@ -1657,6 +1670,40 @@ def _normalize_vision_item_name(name: str, has_amount: bool) -> str:
     return clean
 
 
+_VISION_NAME_ALIASES = {"西红柿": "番茄", "马铃薯": "土豆", "卷心菜": "包菜", "芝士": "奶酪"}
+
+
+def vision_item_key(name: str) -> str:
+    """Only merge spelling variants and exact synonyms, preserving preparation and variety."""
+    folded = normalize("NFKC", name).casefold()
+    key = "".join(c for c in folded if not c.isspace() and not category(c).startswith("P"))
+    return _VISION_NAME_ALIASES.get(key, key or folded)
+
+
+def merge_vision_item(unique: dict, key: str, item: Mapping[str, Any], *, limit: int) -> None:
+    """Cap distinct names only. Later evidence may still disqualify an item as food."""
+    current = unique.get(key)
+    if current is None:
+        if len(unique) >= limit:
+            return
+        current = unique[key] = dict(item)
+    else:
+        amount = item.get("amount")
+        unit = str(item.get("unit") or "").strip()
+        current_unit = str(current.get("unit") or "").strip()
+        if amount is not None and (current.get("amount") is None or (unit and not current_unit)):
+            current.update(amount=amount, unit=unit or current_unit)
+        elif not current_unit:
+            current["unit"] = unit
+        elif amount is not None and unit and convert_amount(1, current_unit, unit) != 1:
+            # Only interchangeable unit names can share the same numeric value.
+            current["status"] = "review"
+    if item.get("kind") == "生活用品" or item.get("category") == "生活用品":
+        current["kind"] = "生活用品"
+    if item.get("status") == "review":
+        current["status"] = "review"
+
+
 def analyze_photo_vision(
     image_bytes: bytes,
     *,
@@ -1674,7 +1721,7 @@ def analyze_photo_vision(
     user_hash = _hash_openid(openid)
     clean_note = text.strip()[:300]
     img_hash = hashlib.sha256(image_bytes).hexdigest()
-    version = "vision_v4" if mode == "fridge" else "vision_v3"
+    version = "vision_v6" if mode == "fridge" else "vision_v3"
     cache_key = hashlib.sha256(f"{version}:{user_hash}:{mode}:{cfg.model_vision}:{img_hash}:{clean_note}".encode("utf-8")).hexdigest()
     # Register before the cache read so two concurrent misses cannot race past a completed flight.
     key = (db_path, cache_key)
@@ -1789,8 +1836,8 @@ def _analyze_photo_once(
     subject_box = _clean_subject_box(parsed.get("subject_box"))
     tip = str(parsed.get("tip") or "").strip()[:60]
     if mode == "fridge":
-        items: list[dict[str, Any]] = []
-        for entry in (parsed.get("items") or [])[:6]:
+        unique: dict[str, dict[str, Any]] = {}
+        for entry in parsed.get("items") or []:
             name = str(entry.get("name") or "").strip()[:36]
             if not name:
                 continue
@@ -1801,16 +1848,16 @@ def _analyze_photo_once(
             name = _normalize_vision_item_name(name, clean_amount is not None)
             conf = entry.get("confidence", 0.9)
             clean_conf = round(max(0.0, min(1.0, float(conf))), 3) if type(conf) in (int, float) else 0.9
-            kind = entry.get("kind") if entry.get("kind") in ("食材", "生活用品") else "食材"
-            if _HOUSEHOLD_NAME_RE.search(name):
-                kind = "生活用品"
-            items.append({
+            household = (entry.get("kind") == "生活用品" or entry.get("category") == "生活用品"
+                         or _HOUSEHOLD_NAME_RE.search(name))
+            merge_vision_item(unique, vision_item_key(name), {
                 "name": name,
                 "amount": clean_amount,
                 "unit": str(entry.get("unit") or "").strip()[:10],
                 "confidence": clean_conf,
-                "kind": kind,
-            })
+                "kind": "生活用品" if household else "食材",
+            }, limit=6)
+        items = list(unique.values())
         result: dict[str, Any] = {"engine": "openai_vision", "ingredients": items}
         if subject_box is not None:
             result["subject_box"] = subject_box
@@ -1827,8 +1874,9 @@ def _analyze_photo_once(
 
     dish_name = str(parsed.get("dish_name") or "").strip()[:40]
     kind = parsed.get("kind") if parsed.get("kind") in ("食物", "生活用品", "宠物", "其他") else "食物"
-    if not dish_name:
+    if not dish_name and kind == "食物":
         return None
+    dish_name = dish_name or kind
     ingredients: list[dict[str, Any]] = []
     if kind == "食物":
         for entry in (parsed.get("ingredients") or [])[:5]:
@@ -1912,7 +1960,7 @@ async def scan_fridge_batch_async(
     user_hash = _hash_openid(openid)
     clean_note = note.strip()[:300]
     img_hash = hashlib.sha256(image_bytes).hexdigest()
-    cache_key = hashlib.sha256(f"fridge_batch_v2:{user_hash}:{cfg.model_vision}:{img_hash}:{clean_note}".encode("utf-8")).hexdigest()
+    cache_key = hashlib.sha256(f"fridge_batch_v4:{user_hash}:{cfg.model_vision}:{img_hash}:{clean_note}".encode("utf-8")).hexdigest()
     today_iso = _now_china().date().isoformat()
     cached = await asyncio.to_thread(_cache_get, db_path, cache_key)
     if cached is not None:
@@ -1955,14 +2003,11 @@ async def scan_fridge_batch_async(
     )
     parsed = json.loads(_strip_json_fence(data["choices"][0]["message"]["content"]))
     today_iso = _now_china().date().isoformat()
-    cleaned_items: list[dict[str, Any]] = []
-    cached_items: list[dict[str, Any]] = []
-    seen_names: set[str] = set()
-    for entry in (parsed.get("items") or [])[:15]:
+    unique: dict[str, dict[str, Any]] = {}
+    for entry in parsed.get("items") or []:
         name = str(entry.get("name") or "").strip()[:36]
-        if not name or name in seen_names:
+        if not name:
             continue
-        seen_names.add(name)
         amount = entry.get("amount")
         clean_amount = float(amount) if type(amount) in (int, float) and 0 < float(amount) <= 1_000_000 else None
         if clean_amount is not None and clean_amount.is_integer():
@@ -1978,8 +2023,9 @@ async def scan_fridge_batch_async(
             "remark": str(entry.get("remark") or "").strip()[:100],
             "kind": entry.get("kind") if entry.get("kind") in ("食材", "生活用品") else "食材",
         }
-        cached_items.append(base_item)
-        cleaned_items.append({**base_item, "storedDate": today_iso})
+        merge_vision_item(unique, vision_item_key(name), base_item, limit=15)
+    cached_items = list(unique.values())
+    cleaned_items = [{**item, "storedDate": today_iso} for item in cached_items]
     result = {
         "engine": "openai_vision",
         "summary": str(parsed.get("summary") or f"共识别出 {len(cleaned_items)} 项食材"),
@@ -2245,17 +2291,20 @@ _MEAL_PLAN_SCHEMA: dict[str, Any] = {
 }
 
 
-_AVOID_PREFIX_RE = re.compile(r"(?:不能吃|不吃|忌口?|不要(?:放|加|吃)?|过敏原?|少放|免放|不放|不加)")
+_AVOID_PREFIX_RE = re.compile(r"(?:不能吃到?|不吃到?|忌口?|不要(?:放|加|吃到?)?|过敏原?|少放|免放|不放|不加)")
 _AVOID_SUFFIX_RE = re.compile(r"(?:(?:都|均|全|也|全部|全都)*(?:严重|重度|极度|轻微|高度|容易|会|很|非常|特别)*过敏(?!原)|不能吃|忌口)(?=$|请|麻烦|帮我|一定|要避开|别放)")
-_AVOID_SUBJECT_RE = re.compile(r"^(?:我们?(?:家|的)?|家里)?(?:家人|宝宝|孩子|小孩|儿子|女儿|老公|老婆)?(?:对)?")
+_AVOID_SUBJECT_RE = re.compile(
+    r"^(?:我们?(?:家|的)?|家里)?(?:家人|宝宝|孩子|小孩|小朋友|儿子|女儿|老公|老婆|爸妈|爸爸|妈妈|老人|孕妇)?对?"
+)
+_AVOID_VERB_RE = re.compile(r"^(?:吃到?|碰到|放|加(?!州))")
 _AVOID_PUNCTUATION = " \t\n,，。!！?？:：；;“”‘’「」"
 _POSITIVE_CLAUSE_RE = re.compile(r"(?:想吃|爱吃|喜欢|多放|要吃|偏爱|可以|但是|不过|但|尽量|最好|希望)")
-_CONTRAST_SPLIT_RE = re.compile(r"[，,]+|(?=(?:但是|不过(?!敏)|只是|但))")
+_AVOID_CLAUSE_SPLIT_RE = re.compile(r"[，,]+|(?:并|而)?且|(?=(?:但是|不过(?!敏)|只是|但))")
 
 
 def expand_avoid_terms(avoid_keywords: list[str], taste_avoid_text: str = "", *messages: str) -> list[str]:
     terms: list[str] = []
-    raw_items = [str(k) for k in avoid_keywords[:40]]
+    raw_items = [part for k in avoid_keywords[:40] for part in _AVOID_CLAUSE_SPLIT_RE.split(str(k))]
     # Each source owns its list state and its own input window. A long earlier
     # preference must never hide an allergy in a later turn.
     for source in (taste_avoid_text, *messages):
@@ -2263,7 +2312,7 @@ def expand_avoid_terms(avoid_keywords: list[str], taste_avoid_text: str = "", *m
         for sentence in re.split(r"[。；;!！?？\n]+", text):
             in_avoid_list = False
             pending_nouns: list[str] = []
-            for clause in _CONTRAST_SPLIT_RE.split(sentence):
+            for clause in _AVOID_CLAUSE_SPLIT_RE.split(sentence):
                 seg = re.sub(r"^(?:但是|不过|只是|但)", "", clause.strip(_AVOID_PUNCTUATION)).strip(_AVOID_PUNCTUATION)
                 if not seg:
                     continue
@@ -2289,12 +2338,13 @@ def expand_avoid_terms(avoid_keywords: list[str], taste_avoid_text: str = "", *m
                         raw_items.extend(re.split(r"[、\s和与及/]+", tail))
                     in_avoid_list = True
                     continue
+                noun_length = len(_AVOID_SUBJECT_RE.sub("", seg))
                 if in_avoid_list:
-                    if _POSITIVE_CLAUSE_RE.search(seg) or len(seg) > 10:
+                    if _POSITIVE_CLAUSE_RE.search(seg) or noun_length > 10:
                         in_avoid_list = False
                     else:
                         raw_items.extend(re.split(r"[、\s和与及/]+", seg))
-                elif not _POSITIVE_CLAUSE_RE.search(seg) and len(seg) <= 8:
+                elif not _POSITIVE_CLAUSE_RE.search(seg) and noun_length <= 8:
                     # Capture comma-separated allergy subjects like "花生，牛奶过敏".
                     pending_nouns.extend(re.split(r"[、\s和与及/]+", seg))
                 else:
@@ -2305,6 +2355,7 @@ def expand_avoid_terms(avoid_keywords: list[str], taste_avoid_text: str = "", *m
     for raw in raw_items:
         clean = _AVOID_SUBJECT_RE.sub("", str(raw or "").strip(_AVOID_PUNCTUATION))
         clean = re.sub(r"^(?:请)?(?:" + _AVOID_PREFIX_RE.pattern + r"|免)", "", clean)
+        clean = _AVOID_VERB_RE.sub("", clean)
         clean = _AVOID_SUFFIX_RE.split(clean, maxsplit=1)[0].strip(_AVOID_PUNCTUATION)
         clean = re.sub(r"(?:全都|全部|都|均|全|也)+$", "", clean).strip(_AVOID_PUNCTUATION)
         if not clean or clean in {"无", "无忌口", "都可以"}:
@@ -2525,9 +2576,12 @@ async def generate_smart_plan_async(
         dishes.append(dish)
     if not dishes:
         raise RuntimeError("AI meal plan returned no compliant dishes")
+    headline = str(parsed.get("headline") or "为你挑好了今晚的搭配")
+    if filtered or _dish_violates_avoids({"title": headline}, avoids, all_veg=all_veg):
+        headline = "、".join(d["title"] for d in dishes)
     return {
         "engine": "openai_agent",
-        "headline": "、".join(d["title"] for d in dishes) if filtered else str(parsed.get("headline") or "为你挑好了今晚的搭配"),
+        "headline": headline,
         "dishes": dishes,
         "meta": meta,
     }

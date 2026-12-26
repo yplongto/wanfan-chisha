@@ -2,7 +2,7 @@
 """Fit a compact 4-class INT8 scene/reject head on DeviceFoodNet's 1024-d GAP
 and inject it into miniprogram/dishmodel/foodnet-weights.js (~5.6 KB Base64).
 
-Classes (strictly trained on ZERO-LEAKAGE training pools only — NEVER reads any blind val or user photo!):
+Classes (blind validation and user photos are read only for exclusion fingerprints):
   0: dish       (prepared / plated dishes: round10-all-train + round10-open-clip-20k + r12/r13/r14/r15 dishes)
   1: produce    (raw fruits/vegetables/meat: r12/r13 fresh foods + r15 produce)
   2: grocery    (packaged groceries/beverages/dairy: r12/r13 packaged foods)
@@ -19,9 +19,12 @@ import json
 import random
 import re
 import subprocess
+import tempfile
 import threading
 from collections import Counter, defaultdict
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from zipfile import BadZipFile
 
 import cv2
 import numpy as np
@@ -29,6 +32,7 @@ import numpy as np
 ROOT = Path(__file__).resolve().parents[1]
 VR = Path.home() / "Library/Application Support/wanfan-chisha/vision-research"
 OLD_SCRATCH = Path.home() / ".gemini/antigravity/brain/690b5200-ab32-48b4-b651-2a383e7c1582/scratch"
+R14_SCRATCH = OLD_SCRATCH.parents[1] / "7c745088-bcf2-459c-b7f5-ad60169aa1f5/scratch"
 DEFAULT_WEIGHTS = ROOT / "miniprogram/dishmodel/foodnet-weights.js"
 DEFAULT_WASM = ROOT / "miniprogram/utils/vision-kernels.wasm"
 DEFAULT_KERNELS_JS = ROOT / "miniprogram/utils/vision-kernels.js"
@@ -222,52 +226,141 @@ def _phashes(bgr: np.ndarray) -> set[int]:
     return hashes
 
 
-def _load_forbidden_blind_hashes() -> tuple[set[bytes], list[defaultdict[int, list[int]]]]:
-    """Load SHA-256 + 8-orientation pHash <= 6 exclusion table for ALL locked blind val & user photos."""
-    forbid_sha: set[bytes] = set()
-    forbid_bands: list[defaultdict[int, list[int]]] = [defaultdict(list) for _ in range(7)]
-
-    def _add_hash(h: int):
-        h_int = int(h)
-        for band, index in enumerate(forbid_bands):
-            key = (h_int >> (9 * band)) & (0x3ff if band == 6 else 0x1ff)
-            index[key].append(h_int)
-
-    bh_path = OLD_SCRATCH / "blind_val_2636_hashes.npz"
-    if bh_path.is_file():
-        with np.load(bh_path, allow_pickle=False) as bh:
-            for hx in bh["sha256_hex"].tolist():
-                forbid_sha.add(bytes.fromhex(str(hx)))
-            for h in np.unique(bh["phash"].reshape(-1).astype(np.uint64)).tolist():
-                _add_hash(h)
-
-    r14_scratch = Path.home() / ".gemini/antigravity/brain/7c745088-bcf2-459c-b7f5-ad60169aa1f5/scratch"
-    manifests = [
+def _blind_manifests():
+    return (
+        OLD_SCRATCH / "blind_val_2636_hashes.npz",
         VR / "2026-12-20-user-photos/user_eval_manifest.json",
         VR / "2026-12-20-r12-expanded/fridge_produce_val.json",
         VR / "2026-12-21-r13-expanded/duts_matte_val.json",
         VR / "2026-12-21-r13-expanded/dis_matte_val.json",
         VR / "2026-12-21-r13-expanded/grocery_store_val.json",
         VR / "2026-12-21-r14-expanded/dut_omron_val.json",
-        r14_scratch / "grocery_store_val_clean.json",
-    ]
-    seen_files: set[Path] = set()
-    for mp in manifests:
-        if not mp.is_file():
+        R14_SCRATCH / "grocery_store_val_clean.json",
+    )
+
+
+def _feedback_dirs(sources):
+    # Restrict discovery to the known feedback locations and relocated copies of these splits.
+    user_roots = {VR / "2026-12-20-user-photos"}
+    scratch_roots = {R14_SCRATCH}
+    user_roots.update(p.parent for p in sources if p.name == "user_eval_manifest.json")
+    scratch_roots.update(p.parent for p in sources if p.name == "grocery_store_val_clean.json")
+    for root in sorted(user_roots):
+        yield root / "raw_jpg"
+    for root in sorted(scratch_roots):
+        for name in ("user_heic", "r13_heic", "r13_diag", "r14_inspect"):
+            yield root / name
+        yield root.parent / ".user_uploaded"
+    yield Path.home() / "Desktop/nosh"
+
+
+def _legacy_blind_hashes(path: Path):
+    try:
+        with np.load(path, allow_pickle=False) as data:
+            sha, ph = data["sha256_hex"], data["phash"]
+    except (OSError, KeyError, ValueError, TypeError, EOFError, BadZipFile) as exc:
+        raise ValueError(f"Invalid legacy blind hash table ({type(exc).__name__})") from None
+    if sha.shape != (2636,) or sha.dtype.kind not in "US":
+        raise ValueError("Invalid legacy blind sha256_hex: expected 2636 hex strings")
+    if ph.shape != (2636, 8) or ph.dtype != np.uint64:
+        raise ValueError("Invalid legacy blind phash: expected uint64 (2636, 8)")
+    digests = set()
+    for i, value in enumerate(sha.tolist(), 1):
+        if isinstance(value, bytes):
+            value = value.decode("ascii", errors="replace")
+        if not re.fullmatch(r"[0-9a-fA-F]{64}", value):
+            raise ValueError(f"Invalid legacy blind sha256_hex at row {i}")
+        digests.add(bytes.fromhex(value))
+    return digests, set(ph.ravel().tolist())
+
+
+def _blind_error(category, row, exc):
+    error = FileNotFoundError if isinstance(exc, FileNotFoundError) else ValueError
+    return error(f"{category} row {row}: {type(exc).__name__}")
+
+
+def _blind_photo_hashes(path: Path):
+    if not path.is_file():
+        raise FileNotFoundError
+    photo = _read_photo(path)
+    if photo is None and path.suffix.lower() in {".heic", ".heif"}:
+        # Same offline fallback as the pantry prototypes. SHA-256 always covers the original file.
+        with tempfile.TemporaryDirectory() as folder:
+            target = Path(folder) / "decoded.bmp"
+            subprocess.run(["sips", "-s", "format", "bmp", str(path), "--out", str(target)],
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=30, check=True)
+            if decoded := _read_photo(target):
+                photo = path.read_bytes(), decoded[1]
+    if photo is None:
+        raise ValueError
+    payload, bgr = photo
+    return hashlib.sha256(payload).digest(), _phashes(bgr)
+
+
+def _blind_hashes(sources, *, require_all_manifests: bool):
+    """Shared by the cloud, device and scene trainers. Never expose private photo names."""
+    digests, hashes = set(), set()
+    photos = {}
+    for source in sources:
+        if source.suffix == ".npz":
+            sha, ph = _legacy_blind_hashes(source)
+            digests.update(sha)
+            hashes.update(ph)
             continue
-        for row in json.loads(mp.read_text(encoding="utf-8")):
-            rel = row["path"] if isinstance(row, dict) else row[0]
-            p = Path(rel) if Path(rel).is_absolute() else (mp.parent / rel)
-            if p in seen_files or not p.is_file():
+        try:
+            rows = json.loads(source.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            raise _blind_error(source.stem, getattr(exc, "lineno", 0), exc) from None
+        for i, row in enumerate(rows, 1):
+            try:
+                rel = row["path"] if isinstance(row, dict) else row[0]
+                photos.setdefault((source.parent / rel).resolve(), (source.stem, i))
+            except Exception as exc:
+                raise _blind_error(source.stem, i, exc) from None
+    extensions = {".jpg", ".jpeg", ".png", ".webp", ".heic", ".heif", ".bmp", ".tiff"}
+    for folder in _feedback_dirs(sources):
+        i = 0
+        try:
+            if not folder.is_dir():
                 continue
-            seen_files.add(p)
-            photo = _read_photo(p)
-            if photo is None:
-                continue
-            payload, bgr = photo
-            forbid_sha.add(hashlib.sha256(payload).digest())
-            for h in _phashes(bgr):
-                _add_hash(h)
+            for i, path in enumerate(sorted(folder.rglob("*")), 1):
+                # Empty upload placeholders are optional. Manifest entries remain mandatory.
+                if path.suffix.lower() in extensions and path.is_file() and path.stat().st_size:
+                    photos.setdefault(path.resolve(), (folder.name, i))
+        except Exception as exc:
+            raise _blind_error(folder.name, i, exc) from None
+
+    def fingerprint(path):
+        try:
+            return _blind_photo_hashes(path)
+        except Exception as exc:
+            if require_all_manifests:
+                raise _blind_error(*photos[path], exc) from None
+            return None
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        for result in pool.map(fingerprint, photos):
+            if result is not None:
+                digest, ph = result
+                digests.add(digest)
+                hashes.update(ph)
+    return digests, hashes
+
+
+def _load_forbidden_blind_hashes(*, require_all_manifests: bool = True) -> tuple[set[bytes], list[defaultdict[int, list[int]]]]:
+    """Load SHA-256 + 8-orientation pHash <= 6 exclusion table for ALL locked blind val & user photos."""
+    sources = []
+    for source in _blind_manifests():
+        if source.is_file():
+            sources.append(source)
+        elif require_all_manifests:
+            raise FileNotFoundError(f"Missing required blind-eval manifest: {source.name}")
+    forbid_sha, hashes = _blind_hashes(sources, require_all_manifests=require_all_manifests)
+    forbid_bands: list[defaultdict[int, list[int]]] = [defaultdict(list) for _ in range(7)]
+    for h in hashes:
+        for band, index in enumerate(forbid_bands):
+            key = (h >> (9 * band)) & (0x3ff if band == 6 else 0x1ff)
+            index[key].append(h)
     return forbid_sha, forbid_bands
 
 

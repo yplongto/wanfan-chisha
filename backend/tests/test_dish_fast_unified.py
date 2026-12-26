@@ -98,6 +98,26 @@ def test_reliable_mask_accepts_centered_plate_and_rejects_degenerate_masks() -> 
     assert not dish_fast._reliable_mask(good * 0.70)
 
 
+@pytest.mark.parametrize("thickness", [8, 20])
+@pytest.mark.parametrize("turns", range(4))
+def test_reliable_mask_rejects_a_strip_clinging_to_one_edge(thickness, turns):
+    alpha = np.zeros((224, 224), np.float32)
+    alpha[:thickness] = .99
+    alpha[100:103, 100:103] = .99  # isolated specks do not support the strip
+    for plated in (False, True):
+        assert not dish_fast._reliable_mask(np.rot90(alpha, turns), plated=plated)
+
+
+def test_reliable_mask_keeps_a_thin_off_axis_subject_and_one_extending_inward():
+    alpha = np.zeros((224, 224), np.float32)
+    alpha[28:196, 8:22] = .99
+    for plated in (False, True):
+        assert dish_fast._reliable_mask(alpha, plated=plated)
+    alpha[28:196, :48] = .99
+    for plated in (False, True):
+        assert dish_fast._reliable_mask(alpha, plated=plated)
+
+
 def test_mask_from_prediction_refines_plate_and_rejects_invalid_inputs() -> None:
     rgb = _synthetic_plate_rgb((240, 240), with_rim=True)
     pred = _make_fast_pred(
@@ -799,6 +819,38 @@ def test_linux_u2net_releases_cached_sessions_and_trims_heap(monkeypatch: pytest
     photo_vision._U2NET_SESSION = photo_vision._U2NET_PATH = None
     photo_vision._package_reader.cache_clear()
     dish_fast._session.cache_clear()
+
+
+def test_session_retries_after_transient_load_failure_and_only_caches_success(monkeypatch, tmp_path):
+    import onnxruntime as ort
+
+    (tmp_path / "dish_fast.onnx").write_bytes(b"fake")
+    monkeypatch.setattr(dish_fast, "_DATA_DIR", tmp_path)
+    session = object()
+    attempts = []
+
+    def load(path, **kwargs):
+        attempts.append(path)
+        if len(attempts) == 1:
+            raise RuntimeError("transient load failure")
+        return session
+
+    monkeypatch.setattr(ort, "InferenceSession", load)
+    dish_fast._session.cache_clear()
+    dish_fast._meta.cache_clear()
+    try:
+        assert dish_fast._session() is None  # metadata not available yet
+        assert not attempts and not dish_fast.release()
+        np.savez(tmp_path / "dish_fast_meta.npz", names=["A", "B", "C"])
+        assert not dish_fast.available()
+        assert len(attempts) == 1 and dish_fast._session.cache_info().currsize == 0
+        assert dish_fast.available() and dish_fast._session() is session
+        assert len(attempts) == 2 and dish_fast._session.cache_info().currsize == 1
+        assert dish_fast.release() and not dish_fast.release()
+        assert dish_fast._session() is session and len(attempts) == 3
+    finally:
+        dish_fast._session.cache_clear()
+        dish_fast._meta.cache_clear()
 
 
 def test_dish_fast_release_handles_monkeypatched_session(monkeypatch: pytest.MonkeyPatch) -> None:

@@ -1859,6 +1859,32 @@ def test_wave1_natural_allergy_phrases(text):
     assert not openai_agent.expand_avoid_terms([], "我对花生不过敏，喜欢牛奶")
 
 
+@pytest.mark.parametrize("text, expected", [
+    ("我吃花生会过敏", ["花生"]),
+    ("孩子吃鸡蛋过敏", ["鸡蛋"]),
+    ("小朋友对花生过敏且不要放鸡蛋", ["花生", "鸡蛋"]),
+    ("儿子吃到鸡蛋过敏并且女儿碰到花生会过敏", ["鸡蛋", "花生"]),
+    ("爸妈对花生而且鸡蛋都过敏", ["花生", "鸡蛋"]),
+    ("我家小朋友对夏威夷果且鸡蛋都过敏", ["夏威夷果", "鸡蛋"]),
+    ("爸爸不吃花生且妈妈不要加鸡蛋", ["花生", "鸡蛋"]),
+    ("老人对花生过敏并且孕妇对鸡蛋不过敏", ["花生"]),
+    ("不要放鸡蛋而且加花生会过敏", ["鸡蛋", "花生"]),
+    ("不吃花生且鸡蛋", ["花生", "鸡蛋"]),
+])
+def test_allergy_subjects_verbs_and_conjunctions(text, expected):
+    assert openai_agent.expand_avoid_terms([], text) == openai_agent.expand_avoid_terms(expected)
+
+
+def test_avoid_keywords_split_parallel_foods():
+    assert openai_agent.expand_avoid_terms(["花生并且鸡蛋"]) == openai_agent.expand_avoid_terms(["花生", "鸡蛋"])
+
+
+def test_nut_avoid_covers_named_nuts_and_peanut_butter():
+    terms = openai_agent.expand_avoid_terms([], "小朋友对坚果过敏")
+    assert {"坚果", "花生", "花生酱", "腰果", "核桃", "杏仁", "巴旦木", "开心果",
+            "榛子", "松子", "夏威夷果", "碧根果"} <= set(terms)
+
+
 @pytest.mark.parametrize(("name", "field"), [("propose_menu_dishes", "dishes"), ("propose_save_recipe", "recipes")])
 def test_wave1_chat_uses_visible_user_history_and_rebuilds_filtered_text(agent_client, monkeypatch, name, field):
     client, _ = agent_client
@@ -1912,6 +1938,25 @@ def test_wave1_plan_long_preference_and_prompt_filter_matched_items(agent_client
     body = res.json()
     assert [d["title"] for d in body["dishes"]] == ["清炒青菜"]
     assert "清炒青菜" in body["headline"] and "凉面" not in body["headline"] and "牛奶" not in body["headline"]
+
+
+@pytest.mark.parametrize("options, headline, expected", [
+    ({"prompt": "我吃花生会过敏"}, "搭配花生酱更香", "清炒青菜、凉拌黄瓜"),
+    ({"avoid_keywords": ["坚果"]}, "撒上碧根果", "清炒青菜、凉拌黄瓜"),
+    ({"meat_ratio": 0}, "搭配鸡汤暖胃", "清炒青菜、凉拌黄瓜"),
+    ({"meat_ratio": 0}, "补充植物蛋白", "补充植物蛋白"),
+])
+def test_plan_rechecks_headline_when_all_dishes_pass(agent_client, monkeypatch, options, headline, expected):
+    client, _ = agent_client
+    plan = {"headline": headline, "dishes": [{"title": "清炒青菜"}, {"title": "凉拌黄瓜"}]}
+    monkeypatch.setattr(openai_agent, "_TEST_ASYNC_TRANSPORT", httpx.MockTransport(
+        lambda _: httpx.Response(200, json=_chat_completion_response(json.dumps(plan))),
+    ))
+    res = client.post("/api/v1/agent/plan", headers={"X-Wx-Openid": USER_A}, json=options)
+    assert res.status_code == 200
+    body = res.json()
+    assert [d["title"] for d in body["dishes"]] == ["清炒青菜", "凉拌黄瓜"]
+    assert body["headline"] == expected
 
 
 @pytest.mark.parametrize("base, target", [
@@ -2192,3 +2237,469 @@ def test_final_audit_allergy_quantifiers_contrast_prose_and_household_update(age
     monkeypatch.setattr(photo_vision, "_MOBILECLIP_PATH", Path("dummy"))
     photo_vision._evict_for("u2net")
     assert photo_vision._MOBILECLIP_SESSION is None
+
+
+@pytest.mark.parametrize("use_async", [False, True])
+def test_retry_reservation_consumes_deadline_without_second_request(agent_client, monkeypatch, use_async):
+    from types import SimpleNamespace
+
+    _, db_path = agent_client
+    clock = SimpleNamespace(now=100.0, perf_counter=time.perf_counter, sleep=lambda _: None)
+    clock.monotonic = lambda: clock.now
+    reservations = []
+    requests = []
+    reserve = openai_agent.reserve_quota
+
+    def slow_retry(*args, **kwargs):
+        rid = reserve(*args, **kwargs)
+        reservations.append(rid)
+        if len(reservations) == 2:
+            clock.now = 104.9
+        return rid
+
+    def upstream(request):
+        requests.append(request.method)
+        return httpx.Response(503)
+
+    async def backoff(_):
+        pass
+
+    monkeypatch.setattr(openai_agent, "time", clock)
+    monkeypatch.setattr(asyncio, "sleep", backoff)
+    monkeypatch.setattr(openai_agent, "reserve_quota", slow_retry)
+    monkeypatch.setattr(openai_agent, "_TEST_ASYNC_TRANSPORT" if use_async else "_TEST_SYNC_TRANSPORT",
+                        httpx.MockTransport(upstream))
+    kwargs = dict(messages=[], task="retry_deadline", db_path=db_path, openid=USER_A, deadline=105.0)
+    with pytest.raises(RuntimeError, match="request failed") as caught:
+        if use_async:
+            asyncio.run(openai_agent.call_chat_async(**kwargs))
+        else:
+            openai_agent.call_chat_sync(**kwargs)
+    assert len(reservations) == 2 and requests == ["POST"]
+    assert isinstance(caught.value.__cause__, httpx.TimeoutException)
+    row, = _wave1_ledger(db_path, "retry_deadline")
+    assert row[0] == "timeout" and row[1] > 0 and row[2] == 0
+
+
+@pytest.mark.parametrize("use_async", [False, True])
+@pytest.mark.parametrize("status, error", [(400, httpx.ReadTimeout), (403, httpx.ReadError)])
+def test_rejected_response_stream_failure_releases_quota(agent_client, monkeypatch, use_async, status, error):
+    _, db_path = agent_client
+    synced = []
+    monkeypatch.setattr(openai_agent, "schedule_sync", synced.append)
+
+    class RejectedBody(httpx.SyncByteStream, httpx.AsyncByteStream):
+        def __iter__(self):
+            yield b'{"error":'
+            raise httpx.ReadTimeout("reading rejection")
+
+        async def __aiter__(self):
+            for chunk in self:
+                yield chunk
+
+        def close(self):
+            if status == 403:
+                raise httpx.ReadError("closing rejection")
+
+        async def aclose(self):
+            self.close()
+
+    transport = httpx.MockTransport(lambda _: httpx.Response(status, stream=RejectedBody()))
+    monkeypatch.setattr(openai_agent, "_TEST_ASYNC_TRANSPORT" if use_async else "_TEST_SYNC_TRANSPORT", transport)
+    kwargs = dict(messages=[{"role": "user", "content": "hi"}], task="rejected_stream",
+                  json_schema={"type": "object"}, db_path=db_path)
+    with pytest.raises(RuntimeError, match="request failed") as caught:
+        if use_async:
+            asyncio.run(openai_agent.call_chat_async(**kwargs))
+        else:
+            openai_agent.call_chat_sync(**kwargs)
+    assert isinstance(caught.value.__cause__, error)
+    assert _wave1_ledger(db_path, "rejected_stream") == []
+    assert synced == [db_path]
+
+
+def test_release_quota_syncs_committed_deletion_once(agent_client, monkeypatch):
+    _, db_path = agent_client
+    reservation = openai_agent.reserve_quota(
+        db_path, USER_A, task="release_once", model="gpt-4.1-mini", max_tokens=64, messages=[],
+    )
+    snapshots = []
+    monkeypatch.setattr(openai_agent, "schedule_sync", lambda path: snapshots.append(_wave1_ledger(path, "release_once")))
+    for _ in range(2):
+        openai_agent.release_quota(db_path, reservation, billable_timeout=False, latency_ms=1)
+    assert snapshots == [[]]
+
+
+@pytest.mark.parametrize("first, second, expected, review", [
+    ((None, "瓶"), (500, "毫升"), (500, "毫升"), False),
+    ((None, "瓶"), (2, ""), (2, "瓶"), False),
+    ((2, ""), (500, "毫升"), (500, "毫升"), False),
+    ((2, "瓶"), (500, "毫升"), (2, "瓶"), True),
+    ((500, "毫升"), (None, "瓶"), (500, "毫升"), False),
+    ((2, "g"), (3, "克"), (2, "g"), False),
+    ((2, "mL"), (3, "毫升"), (2, "mL"), False),
+    ((2, "kg"), (3, "千克"), (2, "kg"), False),
+    ((2, "个"), (3, "颗"), (2, "个"), False),
+    ((2, "颗"), (3, "只"), (2, "颗"), False),
+])
+def test_merge_vision_item_keeps_quantity_and_unit_together(first, second, expected, review):
+    unique = {}
+    for amount, unit in (first, second):
+        openai_agent.merge_vision_item(unique, "牛奶", {"name": "牛奶", "amount": amount, "unit": unit}, limit=1)
+    item = unique["牛奶"]
+    assert (item["amount"], item["unit"]) == expected
+    assert (item.get("status") == "review") is review
+
+
+def test_merge_vision_item_keeps_later_review_and_household_flags():
+    unique = {}
+    first = {"name": "干燥剂", "amount": 1, "unit": "袋", "kind": "食材"}
+    flagged = {**first, "category": "生活用品", "status": "review"}
+    for item in (first, flagged, first):
+        openai_agent.merge_vision_item(unique, "干燥剂", item, limit=1)
+    assert unique["干燥剂"]["status"] == "review"
+    assert unique["干燥剂"]["kind"] == "生活用品"
+
+
+@pytest.mark.parametrize("mode", ["fridge", "recipe"])
+def test_openai_distinct_cuts_and_varieties_survive_normalized_merge(mode):
+    items = [{"name": name, "amount": None, "unit": "", "confidence": .92}
+             for name in ("牛腩", "肥牛", "番茄", "圣女果", " 牛腩 ")]
+    result = photo_vision._merge_openai_vision_result({"ingredients": items}, mode=mode, text="西红柿")
+    assert [item["name"] for item in result["ingredients"]] == ["牛腩", "肥牛", "番茄", "圣女果"]
+    local = photo_vision._merge_ingredients(items, mode=mode)
+    assert [item["name"] for item in local] == ["牛腩", "肥牛", "番茄", "圣女果"]
+
+
+@pytest.mark.parametrize("batch", [False, True])
+def test_vision_preserves_preparation_variety_and_shelf_life(agent_client, monkeypatch, batch):
+    _, db_path = agent_client
+    products = [("鹌鹑蛋", 12, "个", 14), ("熟鹌鹑蛋", 4, "个", 3),
+                ("基围虾", 3, "只", 1), ("罗氏虾", 6, "只", 2)]
+    entries = [{"name": name, "amount": amount, "unit": unit, "shelf_life_days": days,
+                "kind": "食材", "confidence": .95} for name, amount, unit, days in products]
+    payload = {"items": entries, "summary": "盘点结果", "subject_kind": "食材"}
+    transport = httpx.MockTransport(lambda _: httpx.Response(
+        200, json=_chat_completion_response(json.dumps(payload)),
+    ))
+    monkeypatch.setattr(openai_agent, "_TEST_ASYNC_TRANSPORT" if batch else "_TEST_SYNC_TRANSPORT", transport)
+    image = _sample_jpeg_bytes()
+    if batch:
+        items = asyncio.run(openai_agent.scan_fridge_batch_async(image, db_path=db_path))["items"]
+        assert [(i["name"], i["amount"], i["unit"], i["shelf_life_days"]) for i in items] == products
+    else:
+        raw = openai_agent.analyze_photo_vision(image, mode="fridge", db_path=db_path)
+        items = photo_vision._merge_openai_vision_result(raw, mode="fridge", text="")["ingredients"]
+        assert [(i["name"], i["amount"], i["unit"]) for i in items] == [p[:3] for p in products]
+
+
+@pytest.mark.parametrize("mode", ["fridge", "recipe"])
+def test_vision_normalizes_only_equivalent_product_names(mode):
+    items = [{"name": name, "amount": None, "unit": "", "confidence": .95}
+             for name in ("番茄", "西· 红柿", "Ａ-奶", "a_奶", "基围虾", "罗氏虾", "熟基围虾")]
+    result = photo_vision._merge_openai_vision_result({"ingredients": items}, mode=mode, text="")
+    assert [i["name"] for i in result["ingredients"]] == ["番茄", "Ａ-奶", "基围虾", "罗氏虾", "熟基围虾"]
+
+
+@pytest.mark.parametrize("field, household_first", [("kind", False), ("category", False), ("kind", True)])
+def test_fridge_merge_preserves_household_after_limit(field, household_first):
+    first = {"name": "干燥剂", "amount": 2, "unit": "", "kind": "食材", "confidence": .95}
+    last = {**first, "name": " 干 燥剂 ", "amount": None, "unit": "包"}
+    (first if household_first else last)[field] = "生活用品"
+    extras = [{**first, "name": name, "kind": "食材"} for name in ("番茄", "牛奶", "香菇", "土豆", "苹果", "梨")]
+    entries = [first, *extras, last]
+    result = photo_vision._merge_openai_vision_result({"ingredients": entries}, mode="fridge", text="")
+    assert [i["name"] for i in result["ingredients"]] == ["干燥剂", "番茄", "牛奶", "香菇", "土豆", "苹果"]
+    item = result["ingredients"][0]
+    assert (item["kind"], item["amount"], item["unit"]) == ("生活用品", 2, "包")
+    assert first["unit"] == "" and first["kind"] == ("生活用品" if household_first else "食材")
+
+
+@pytest.mark.parametrize("limit", [6, 15])
+def test_fridge_vision_upgrades_duplicate_before_caching(agent_client, monkeypatch, limit):
+    _, db_path = agent_client
+    first = {"name": "除湿剂", "amount": None, "unit": "袋", "kind": "食材"}
+    if limit == 6:
+        first["confidence"] = .91
+    else:
+        first.update(category="其他", shelf_life_days=7, remark="")
+    entries = [first, {**first, "name": " 除 湿剂 ", "amount": 3, "unit": "", "kind": "生活用品"}]
+    entries.extend({**first, "name": f"食材{i}"} for i in range(1, limit))
+    entries.extend([{**first, "name": "超限"}, {**first, "name": "食材1", "kind": "生活用品"}])
+    payload = {"items": entries}
+    if limit == 6:
+        payload.update(subject_kind="食材", pet_name=None, subject_box=None, tip="")
+    else:
+        payload["summary"] = "盘点结果"
+    requests = []
+
+    def upstream(request):
+        requests.append(request.method)
+        return httpx.Response(200, json=_chat_completion_response(json.dumps(payload)))
+
+    monkeypatch.setattr(openai_agent, "_TEST_SYNC_TRANSPORT" if limit == 6 else "_TEST_ASYNC_TRANSPORT",
+                        httpx.MockTransport(upstream))
+    image = _sample_jpeg_bytes()
+    for _ in range(2):
+        if limit == 6:
+            items = openai_agent.analyze_photo_vision(image, mode="fridge", db_path=db_path)["ingredients"]
+        else:
+            items = asyncio.run(openai_agent.scan_fridge_batch_async(image, db_path=db_path))["items"]
+        assert [item["name"] for item in items] == ["除湿剂", *(f"食材{i}" for i in range(1, limit))]
+        assert [item["kind"] for item in items] == ["生活用品"] * 2 + ["食材"] * (limit - 2)
+        assert (items[0]["amount"], items[0]["unit"]) == (3, "袋")
+    assert requests == ["POST"]
+
+
+@pytest.mark.parametrize("kind", ["其他", "宠物", "生活用品", "食物", None])
+def test_recipe_empty_name_only_keeps_explicit_nonfood(agent_client, monkeypatch, kind):
+    payload = {"dish_name": "", "tentative": False, "alternatives": [], "tip": "", "subject_box": None,
+               "ingredients": [{"name": "番茄", "amount": 1, "unit": "个", "confidence": .9}]}
+    if kind is not None:
+        payload["kind"] = kind
+    body = _chat_completion_response(json.dumps(payload))
+    monkeypatch.setattr(openai_agent, "_TEST_SYNC_TRANSPORT", httpx.MockTransport(lambda _: httpx.Response(200, json=body)))
+    raw = openai_agent.analyze_photo_vision(_sample_jpeg_bytes(), mode="recipe", db_path=agent_client[1])
+    if kind in (None, "食物"):
+        assert raw is None
+    else:
+        result = photo_vision._merge_openai_vision_result(raw, mode="recipe", text="")
+        assert result["subject"] == {"name": kind, "kind": kind, "source": "openai_vision", "items": []}
+        assert result["ingredients"] == []
+
+
+@pytest.mark.parametrize("side", [112, 224])
+@pytest.mark.parametrize("shape", ["off_center", "thin", "hollow"])
+def test_fast_prediction_retains_confident_noncentral_alpha(monkeypatch, side, shape):
+    import numpy as np
+    from app import dish_fast
+
+    alpha = np.zeros((side, side), np.float32)
+    if shape == "off_center":
+        alpha[side // 8:side * 7 // 8, side // 14:side // 4] = .97
+    elif shape == "thin":
+        alpha[side // 12:side * 11 // 12, side // 2:side // 2 + side // 16] = .97
+    else:
+        y, x = np.ogrid[:side, :side]
+        radius = np.hypot(x - side / 2, y - side / 2)
+        alpha[(radius > side * .29) & (radius < side * .37)] = .97
+
+    class Session:
+        def run(self, outputs, inputs):
+            return np.zeros((1, 3)), np.ones((1, 512)), alpha[None, None]
+
+    monkeypatch.setattr(dish_fast, "_session", Session)
+    monkeypatch.setattr(dish_fast, "_meta", lambda: (["A", "B", "C"], None, None, None))
+    rgb = Image.new("RGB", (320, 320), "gray")
+    pred = dish_fast.predict(rgb)
+    assert pred.alpha.shape == alpha.shape
+    mask, box = dish_fast.primary_mask_and_box(rgb, pred)
+    assert box is not None and mask.shape == (320, 320)
+    assert dish_fast._reliable_mask(alpha, plated=True)
+    assert not dish_fast._reliable_mask(alpha * .65, plated=False)
+
+
+def test_fridge_food_ranking_uses_separate_bias_and_preserves_rejection(monkeypatch):
+    import numpy as np
+
+    names = ["金桔", "橙子", "水杯"]
+    embeddings = np.eye(3, 512, dtype=np.float32)
+    catalog = (names, ["个"] * 3, embeddings)
+    shift = np.array([-.02, .02, 0], dtype=np.float32)
+    monkeypatch.setattr(photo_vision, "_ingredient_embeddings", lambda: catalog)
+    monkeypatch.setattr(photo_vision, "_ingredient_embeddings_full", lambda: (*catalog, shift))
+    monkeypatch.setattr(photo_vision, "_grocery_match", lambda *a, **kw: None)
+    monkeypatch.setenv("VISION_PANTRY_VISUAL_RERANK", "0")
+    monkeypatch.delenv("VISION_PANTRY_RANK_BETA", raising=False)
+    view = np.zeros((1, 512), np.float32)
+    view[0, :3] = [.27, .29, .11]
+    view[0, 3] = np.sqrt(1 - (view ** 2).sum())
+    gate = photo_vision._pantry_scores(view)
+    items = photo_vision._rank_ingredients(view, single_subject=True)
+    assert [item["name"] for item in items] == ["橙子", "金桔"]
+    assert items[0]["confidence"] == .27 and items.gate_confidence == .29
+    monkeypatch.setenv("VISION_PANTRY_RANK_BETA", ".55")
+    assert photo_vision._rank_ingredients(view, single_subject=True)[0]["name"] == "金桔"
+    np.testing.assert_array_equal(photo_vision._pantry_scores(view), gate)
+    monkeypatch.setenv("VISION_PANTRY_RANK_BETA", "0")
+    view[0, :3] = [.19, .23, .1]
+    assert not photo_vision._rank_ingredients(view, single_subject=True)
+    view[0, :3] = [.25, .28, .275]
+    assert photo_vision._rank_ingredients(view, single_subject=True)[0]["name"] == "水杯"
+
+
+@pytest.mark.parametrize("fault", ["valid", "missing", "wrong_index", "bad_count", "nonfinite", "corrupt"])
+def test_pantry_visual_rerank_only_changes_top_five_and_can_be_disabled(tmp_path, monkeypatch, fault):
+    import numpy as np
+
+    names = ["秋葵", "苦瓜", "黄瓜", "南瓜", "丝瓜", "冬瓜"]
+    view = np.eye(1, 512, dtype=np.float32)
+    text = np.zeros((6, 512), dtype=np.float32)
+    text[:, 0] = [.28, .276, .272, .268, .264, .26]
+    text[:, 1] = np.sqrt(1 - text[:, 0] ** 2)
+    catalog = (names, ["根"] * 6, text)
+    monkeypatch.setattr(photo_vision, "_ingredient_embeddings", lambda: catalog)
+    monkeypatch.setattr(photo_vision, "_ingredient_embeddings_full", lambda: (*catalog, None))
+    monkeypatch.setattr(photo_vision, "_grocery_match", lambda *a, **kw: None)
+    monkeypatch.setattr(photo_vision, "_EMBEDDINGS_PATH", tmp_path / "ingredient_embeddings.npz")
+    monkeypatch.setenv("VISION_PANTRY_VISUAL_RERANK", "1")
+    path = tmp_path / "pantry_visual_prototypes.npz"
+    vectors = np.eye(3, 512, dtype=np.float32)[[1, 2, 0]]
+    vectors[1, :3] = [.8, .6, 0]
+    if fault == "nonfinite":
+        vectors[0, 0] = np.nan
+    if fault == "corrupt":
+        path.write_bytes(b"broken")
+    elif fault != "missing":
+        np.savez(path, names=np.array(names)[[0, 1, 5]], indices=[0, 2 if fault == "wrong_index" else 1, 5],
+                 vectors=vectors, counts=[8, 7 if fault == "bad_count" else 10, 8],
+                 global_center=np.zeros(512, np.float32), version=1)
+    for single in (True, False):
+        items = photo_vision._rank_ingredients(view, single_subject=single, allow_examples=True)
+        assert items[0]["name"] == ("苦瓜" if fault == "valid" else "秋葵")
+        assert items[0]["confidence"] == (.276 if fault == "valid" else .28)
+    monkeypatch.setenv("VISION_PANTRY_VISUAL_RERANK", "0")
+    assert photo_vision._rank_ingredients(view, single_subject=True)[0]["name"] == "秋葵"
+
+
+@pytest.mark.parametrize("mode", ["fridge", "recipe"])
+@pytest.mark.parametrize("remote_hit", [True, False])
+def test_unboxed_cutout_reuses_u2net_after_empty_fpn(monkeypatch, mode, remote_hit):
+    import numpy as np
+    from types import SimpleNamespace
+
+    pred = SimpleNamespace(alpha=np.zeros((112, 112), np.float32), clip_emb=np.zeros(512, np.float32))
+    calls, classified = [], []
+
+    def model_mask(rgb, path):
+        calls.append("u2net")
+        mask = Image.new("L", rgb.size)
+        ImageDraw.Draw(mask).ellipse((70, 40, 250, 200), fill=255)
+        return mask
+
+    def classify(prediction):
+        classified.append(prediction)
+        return {"engine": "fastnet", "ingredients": [{"name": "香蕉", "unit": "根"}]}
+
+    remote = {"ingredients": []} if remote_hit else None
+    monkeypatch.setattr(openai_agent, "is_vision_enabled", lambda: True)
+    monkeypatch.setattr(openai_agent, "analyze_photo_vision", lambda *a, **kw: remote)
+    monkeypatch.setattr(photo_vision.dish_fast, "predict", lambda _: calls.append("predict") or pred)
+    monkeypatch.setattr(photo_vision, "_find_model", lambda _: Path("u2netp.onnx"))
+    monkeypatch.setattr(photo_vision, "_recipe_mask", lambda *_: None)
+    monkeypatch.setattr(photo_vision, "_model_mask", model_mask)
+    monkeypatch.setattr(photo_vision, "fast_matte", lambda _: None)
+    monkeypatch.setattr(photo_vision, "closeup_mask", lambda *a, **kw: None)
+    monkeypatch.setattr(photo_vision.plate_matte, "predict", lambda _: None)
+    monkeypatch.setattr(photo_vision, "_dish_suggestion", lambda *_: None)
+    monkeypatch.setattr(photo_vision, "_recipe_analysis", lambda *a, **kw: classify(kw["fast_pred"]))
+    monkeypatch.setattr(photo_vision, "_fast_subject", lambda _: None)
+    monkeypatch.setattr(photo_vision, "_fast_fridge_analysis", lambda p, _: classify(p))
+    monkeypatch.setattr(photo_vision, "_may_have_label", lambda _: False)
+    monkeypatch.setattr(photo_vision, "_prefer_pet", lambda *_: None)
+
+    png, applied, result = photo_vision.cutout_and_analyze_photo(_sample_jpeg_bytes(), mode=mode, db_path="mock")
+    assert calls == ["predict", "u2net"]
+    assert applied and Image.open(BytesIO(png)).getchannel("A").getextrema() == (0, 255)
+    assert result["engine"] == ("openai_vision" if remote_hit else "fastnet")
+    assert classified == ([] if remote_hit else [pred])
+
+
+@pytest.mark.parametrize("transition", [255, 216])
+@pytest.mark.parametrize("width", [18, 32, 48])
+@pytest.mark.parametrize("vertical", [False, True])
+def test_primary_isolation_preserves_bicolor_strip(width, vertical, transition):
+    import numpy as np
+    from app import cutout_polish
+
+    alpha = np.zeros((320, 320), np.uint8)
+    alpha[160 - width // 2:160 + width // 2, 32:298] = 255
+    alpha[160 - width // 2:160 + width // 2, 230:234] = transition
+    rgb = np.empty((320, 320, 3), np.uint8)
+    rgb[:, :232] = (180, 70, 35)
+    rgb[:, 232:] = (80, 40, 160)
+    if vertical:
+        alpha, rgb = np.rot90(alpha), np.rot90(rgb)
+    cleaned, _ = cutout_polish.isolate_primary_subject(alpha, rgb=rgb)
+    np.testing.assert_array_equal(cleaned, alpha)
+
+
+@pytest.mark.parametrize("bridge", [136, 190, 255])
+def test_primary_isolation_separates_wide_bridges_without_clipping_the_main_subject(bridge):
+    import numpy as np
+    from app import cutout_polish
+
+    rgb = np.full((320, 320, 3), 220, np.uint8)
+    alpha = np.zeros((320, 320), np.uint8)
+    alpha[45:285, 104:200] = 255
+    rgb[45:285, 104:200] = (180, 70, 35)
+    alpha[100:230, 200:257] = bridge
+    alpha[75:255, 257:317] = 255
+    rgb[100:230, 200:257] = rgb[75:255, 257:317] = (80, 40, 160)
+    alpha[100:250, 45:104] = 132
+    rgb[100:250, 45:104] = 185
+    # The same neutral color on a solid label must be preserved.
+    rgb[100:250, 125:180] = 185
+    clean, box = cutout_polish.isolate_primary_subject(alpha, rgb=rgb)
+    assert np.all(clean[45:285, 104:200] == 255)
+    assert not np.any(clean[:, :100]) and not np.any(clean[:, 204:])
+    assert 100 <= box[0] <= 104 and 200 <= box[2] <= 204
+    if bridge < 255:
+        # Confidence alone must split both a 40-65% and a 65-85% bridge.
+        without_rgb, _ = cutout_polish.isolate_primary_subject(alpha)
+        assert not np.any(without_rgb[:, 257:])
+    _, multi, _ = cutout_polish.polish_cutout(
+        Image.fromarray(rgb), Image.fromarray(alpha), single_subject=False, enhance=False,
+    )
+    assert multi.getpixel((280, 160)) == 255 and multi.getpixel((60, 160)) == 0
+
+
+def test_general_cutout_keeps_separate_confident_foregrounds_and_uses_hd_renderer(monkeypatch):
+    import numpy as np
+    from app import cutout_polish
+
+    rgb = np.random.default_rng(83).integers(50, 205, (800, 800, 3), dtype=np.uint8)
+    alpha = np.zeros((800, 800), np.uint8)
+    alpha[100:700, 200:500] = alpha[210:590, 615:755] = 255
+    _, mask, box = cutout_polish.polish_cutout(
+        Image.fromarray(rgb), Image.fromarray(alpha), single_subject=False, enhance=False,
+    )
+    assert box == (200, 100, 755, 700) and mask.getpixel((670, 360)) == 255
+    called = []
+    render = cutout_polish.add_nosh_pro_sticker
+
+    def sticker(canvas, **options):
+        called.append(options)
+        return render(canvas, **options)
+
+    monkeypatch.setattr(cutout_polish, "add_nosh_pro_sticker", sticker)
+    png, applied, canvas = photo_vision._cutout_png(Image.fromarray(rgb), allow_fast=True, isolated_alpha=alpha)
+    assert called and all(opts == {"border_ratio": .03, "shadow": True} for opts in called)
+    assert applied and len(png) <= 360 * 1024
+    assert Image.open(BytesIO(png)).tobytes() == canvas.tobytes()
+    assert np.count_nonzero(np.all(np.asarray(canvas) == 255, axis=-1)) > 1000
+
+
+def test_pantry_build_rejects_transitive_blind_matches_and_conflicting_groups(monkeypatch):
+    import importlib.util
+    import numpy as np
+
+    path = Path(__file__).resolve().parents[2] / "scripts/build-pantry-visual-prototypes.py"
+    spec = importlib.util.spec_from_file_location("pantry_builder", path)
+    builder = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(builder)
+    # A is six bits from a locked orientation. B is six bits from A but
+    # twelve from the blind photo. Neither may survive. C/D disagree.
+    hashes = [0x3F, 0xFFF, 0xFFFF0000, 0xFFFF0001, 0xFFFFFFFFFFFF, 0xFFFFFFFFFFFF, 0xFF00000000000000]
+    records = [(i, label) for i, label in enumerate([0, 0, 1, 2, 0, 0, 1])]
+    monkeypatch.setattr(builder, "_locked_fingerprints", lambda: [(bytes(32), {0})])
+    monkeypatch.setattr(builder, "_fingerprint", lambda i: (bytes([i + 1]) * 32, {hashes[i]}))
+    assert builder.deduplicate(records) == [4, 6]
+    assert builder._label("Orange/Orange_14.jpg", filename=True) == "橙子"
+    assert builder._label("orange juice") != "橙子"
+    assert not builder._label("Okra/Orange_14.jpg", filename=True)
+    features = np.eye(15, 512, dtype=np.float32)
+    bank = builder.prototypes(["橙子", "苦瓜"], [(i, int(i >= 8)) for i in range(15)], features)
+    assert bank["names"].tolist() == ["橙子"] and bank["counts"].tolist() == [8]
+    assert bank["vectors"].dtype == bank["global_center"].dtype == np.float32
+    np.testing.assert_allclose(np.linalg.norm(bank["vectors"], axis=1), 1, atol=1e-6)

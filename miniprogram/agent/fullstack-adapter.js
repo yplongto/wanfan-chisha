@@ -1,6 +1,122 @@
-const { ingredientSummary } = require('./ingredients')
-const { AVOID_CATEGORY_PATTERNS, parseTasteAvoidText } = require('./onboarding')
-const { checkoutTarget, money } = require('./shopping')
+const { ingredientSummary } = require('../utils/ingredients')
+const { AVOID_CATEGORY_PATTERNS, parseTasteAvoidText } = require('../utils/onboarding')
+const { checkoutTarget, money } = require('../utils/shopping')
+const homeRows = require('../utils/home-recipes')
+
+const SEED_TITLE_TO_BACKEND_ID = {
+  "本帮红烧肉": "oss_hongshaorou", "番茄土豆炖牛腩": "oss_tudouniunan", "家常宫保鸡丁": "oss_gongbaojiding",
+  "广式清蒸鲈鱼": "oss_qingzhengluyu", "私房柠香可乐鸡翅": "priv_kelejichi", "黑椒杏鲍菇牛肉粒": "oss_heizhaoniuliu",
+  "蒜蓉粉丝蒸开背虾": "oss_suanrongfensixia", "国民番茄炒蛋": "oss_fanqiechaodan", "农家辣椒小炒肉": "oss_qingjiaorousi",
+  "蒜香西兰花炒虾仁": "oss_xilanhuaxiaren", "地道家常木须肉": "oss_muxurou", "私房包菜鸡蛋火腿快手焖饭": "priv_huotuichaofan",
+  "蒜蓉蚝油白灼生菜": "oss_suanrongshengcai", "干锅风味手撕包菜": "oss_shousibaocai", "鲜香家常麻婆豆腐": "oss_mapodoufu",
+  "脆爽酸辣土豆丝": "oss_suanlatudousi", "清甜荷塘小炒": "oss_\u8377\u5858\u5c0f\u7092", "私房甜玉米胡萝卜排骨汤": "priv_yumipaigutang",
+  "番茄白玉菇嫩豆腐汤": "oss_fanqiedoufujuntang", "虾皮紫菜蛋花汤": "oss_zicaidanhuatang", "农家一碗香": "oss_nongjiayiwxiang",
+  "快手鱼香肉丝": "oss_yuxiangrousi", "西红柿炒花菜": "oss_fanqiehuacai", "虎皮青椒": "oss_hupiqingjiao",
+  "蚂蚁上树·肉末粉条": "oss_mayishangshu", "干煸杏鲍菇": "oss_ganbianxingbaogu", "咖喱土豆鸡腿块": "oss_galijituikuai",
+  "蒜蓉粉丝娃娃菜": "oss_suanrongwawacai", "少油酱茄子煲": "oss_shaoyouqiezi", "韭菜炒鸡蛋": "oss_jiucaichaodan",
+  "酸汤金针菇肥牛": "oss_suantangfeiniu", "番茄滑蛋肥牛盖饭": "oss_fanqiehuadanfeiniu", "蚝油香菇油菜": "oss_haoyouxiangguyoucai",
+  "茄汁脆皮嫩豆腐": "oss_qiezhidoufu", "葱油拌面": "oss_congyoubanmian", "电饭煲香菇滑鸡焖饭": "oss_menjifan",
+  "肉末嫩蒸蛋": "oss_roumozhengdan", "冬瓜虾仁丸子汤": "oss_dongguatang", "泡菜五花肉豆腐汤": "oss_paocaidoufutang",
+  "蒜蓉快炒油麦菜": "oss_youmaicai", "粤式滑蛋虾仁": "oss_huadanxiaren", "香煎黑椒鸡胸肉配时蔬": "oss_heijiaojixiong",
+  "家常少油地三鲜": "oss_disanxian", "韩式辣白菜炒五花肉": "oss_labaicaiwuhuarou", "蒜香黄油煎口蘑": "oss_jiankoumo",
+  "肉末豆角焖面": "oss_doujiaomenmian", "香煎柠檬巴沙鱼柳": "oss_bashayuliu", "白萝卜玉米排骨汤": "oss_luobupaigutang",
+  "葱爆洋葱肥牛": "oss_yangcongfeiniu", "豉油皇白灼菜心": "oss_baizhuocaixin", "咸蛋黄嫩豆腐煲": "oss_xiandanhuangdoufu",
+  "蒜蓉蒸金针菇": "oss_zhengjinzhengu", "青椒炒香干丝": "oss_qingjiaoxianggan", "番茄鸡蛋龙须汤面": "oss_fanqiejidanmian",
+  "皮蛋瘦肉暖胃粥": "oss_pidanshourouzhou", "外婆菜炒散鸡蛋": "oss_waipocaichaodan", "嫩煎椒盐杏鲍菇鸡丁": "oss_jidingxingbaogu",
+  "清炒丝瓜鸡蛋汤": "oss_siguadantang", "酱爆鸡腿肉洋葱盖饭": "oss_jituigaifan", "蚝油焖冬瓜虾皮": "oss_haoyoudonggua",
+  "砂锅白菜豆腐煲": "oss_shaguobaicaidoufubao", "肉末粉丝豆腐煲": "oss_roumofensidoufubao", "番茄金针菇肥牛砂锅": "oss_fanqiejinzhengufeiniushaguo",
+  "香菇滑鸡砂锅煲": "oss_xiangguhuajishaguobao", "榨菜肉丝粉丝煲": "oss_zhacairousifensibao", "山药枸杞排骨汤": "oss_shanyaogouqipaigutang",
+  "萝卜丝奶白鲫鱼汤": "oss_luobosinaibaijiyutang", "广式腊肠砂锅煲仔饭": "oss_guangshilachangshaguobaozaifan", "虾皮煎老豆腐": "oss_xiapijianlaodoufu",
+  "洋葱黑椒嫩炒鸡胸肉": "oss_yangcongheijiaojixiong", "黄瓜木耳炒虾仁": "oss_huangguamuerchaoxiaren", "洋葱黑椒炒牛肉": "oss_yangcongheijiaoniurou",
+  "魔芋结烧鸡腿肉": "oss_moyujieshaojituirou", "番茄巴沙鱼嫩豆腐锅": "oss_fanqiebashayunendoufuguo", "金沙咸蛋黄豆腐": "oss_jinshaxiandanhuangdoufu",
+  "韩式泡菜五花肉豆腐汤": "oss_hanshipaocaiwuhuaroudoufutang", "冬瓜海带小排煲": "oss_dongguahaidaixiaopaibao", "莲藕肉丸砂锅": "oss_lianourouwanshaguo",
+  "青椒嫩炒鸡蛋干": "oss_qingjiaonenchaojidangan", "潮汕瘦肉干贝砂锅粥": "oss_chaoshanshourouganbeishaguozhou", "湘味擂辣椒皮蛋": "oss_leilajiaopidan",
+  "湘味小炒黄牛肉": "oss_xiangweixiaochaohuangniurou", "湘式干锅花菜": "oss_xiangshiganguohuacai", "酸豆角炒肉末": "oss_suandoujiaoroumo",
+  "家常剁椒蒸鱼块": "oss_duojiaozhengyukuai", "东北小鸡炖蘑菇": "oss_dongbeixiaojidunmogu", "尖椒焖干豆腐": "oss_jianjiaomengandoufu",
+  "东北酸菜白肉砂锅": "oss_dongbeisuancaibairoushaguo", "糖醋脆皮锅包肉": "oss_tangcucuipiguobaorou", "蒜香溜肉段": "oss_suanxiangliurouduan",
+  "杭式油焖春笋": "oss_hangshiyoumenchunsun", "本帮糖醋小排": "oss_benbangtangcuxiaopai", "雪菜炒毛豆": "oss_xuecaichaomaodou",
+  "葱烤鲫鱼": "oss_congkaojiyu", "江南油爆虾": "oss_jiangnanyoubaoxia", "凉瓜炒牛肉": "oss_liangguachaoniurou",
+  "广式梅菜蒸肉饼": "oss_guangshimeicaizhengroubing", "广式豉油皇炒面": "oss_guangshichiyouhuangchaomian", "豉汁排骨蒸芋头": "oss_chizhiyutouzhengpaigu",
+  "广式啫啫鸡煲": "oss_guangshizhezhejibao", "虎皮青椒炒蛋": "oss_hupiqingjiaochaodan", "洋葱火腿炒香干": "oss_yangconghuotuichaoxianggan",
+  "葱烧嫩豆腐": "oss_congshaonendoufu", "肉末茄子煲": "oss_roumoqiezibao", "酸辣手撕白菜": "oss_suanlashousibaicai",
+  "萝卜丝煎蛋汤": "oss_luobosijiandantang", "榨菜肉丝蛋花汤": "oss_zhacairousidanhuatang", "青椒炒土豆片": "oss_qingjiaochaotudoupian",
+  "酱爆鸡丁": "oss_jiangbaojiding", "鸡蛋炒黑木耳": "oss_jidanchaomuer", "蒜香鸡翅": "oss_suanxiangjichi",
+  "凉拌拍黄瓜": "oss_liangbanpaihuanggua", "韭菜炒豆芽": "oss_jiucaichaodouya", "豉汁蒸鸡腿肉": "oss_chizhizhengjituirou",
+  "香菇炒肉片": "oss_xiangguchaoroupian", "口蘑豆腐汤": "oss_koumodoufutang", "炝拌西兰花": "oss_qiangbanxilanhua",
+  "酸辣凉拌海带结": "oss_suanlaliangbanhaidaijie", "蚝油杏鲍菇": "oss_haoyouxingbaogu", "冬瓜蒸肉末": "oss_dongguazhengroumo",
+  "姜葱白萝卜鸡腿汤": "oss_jiangcongbailuobojituitang", "莲藕胡萝卜排骨汤": "oss_lianouhuluobopaigutang", "冬瓜白玉菇猪肉丸汤": "oss_dongguabaiyuguzhurouwantang",
+  "海带白菜牛肉汤": "oss_haidaibaicainiuroutang", "山药玉米瘦肉汤": "oss_shanyaoyumishouroutang", "金针菇肥牛蒸豆腐": "oss_jinzhengufeiniuzhengdoufu",
+  "蒜蓉粉丝蒸丝瓜": "oss_suanrongfensizhengsigua", "香菇蒸滑鸡": "oss_xiangguzhenghuaji", "虾仁蒸水蛋": "oss_xiarenzhengshuidan",
+  "豆豉蒜香蒸排骨": "oss_chisuanzhengpaigu", "姜葱白菜巴沙鱼汤": "oss_jiangcongbaicaibashayutang", "虾仁滑蛋嫩豆腐": "oss_xiarenhuadannendoufu",
+  "醋溜青椒鸡胸丝": "oss_culiuqingjiaojixiongsi", "蒜香口蘑煎鸡胸": "oss_suanxiangkoumojianjixiong", "清炒荷兰豆虾仁": "oss_qingchaohelandouxiaren",
+  "凉拌手撕鸡胸黄瓜": "oss_liangbanshousijixionghuanggua", "蒜蓉西兰花炒鸡胸丁": "oss_suanrongxilanhuachaojixiongding", "白玉菇嫩豆腐里脊汤": "oss_baiyugunendoufulijitang",
+  "黑椒菜心炒牛里脊": "oss_heijiaocaixinchaoniuliji", "清鲜丝瓜炒虾仁": "oss_siguachaoxiaren", "洋葱红烧老豆腐": "oss_yangconghongshaolaodoufu",
+  "鸡蛋抱嫩豆腐": "oss_jidanbaonendoufu", "白菜酱爆香干": "oss_baicaijiangbaoxianggan", "蒜香生菜炒杏鲍菇": "oss_suanxiangshengcaichaoxingbaogu",
+  "豆豉油麦菜炒豆芽": "oss_douchiyoumaicaichaodouya", "香菇素干煸四季豆": "oss_suganbiansijidou", "鱼香茄子（素版）": "oss_suyuxiangqiezi",
+  "酸辣脆藕丁": "oss_suanlacuouding", "香菇青菜炒豆腐": "oss_xiangguqingcaichaodoufu", "番茄白玉菇炒蛋": "oss_fanqiebaiyuguchaodan",
+  "家常香煎红烧鲈鱼": "oss_xiangjianhongshaoluyu", "金沙咸蛋黄虾仁": "oss_jinshaxiandanhuangxiaren", "家常水煮嫩牛肉": "oss_shuizhunenniurou",
+  "香菇土豆焖鸡腿": "oss_xianggutudoumenjitui", "蒜香椒盐排骨": "oss_suanxiangjiaoyanpaigu", "家常薄切梅菜扣肉": "oss_baoqiemeicaikourou",
+  "剁椒洋葱焖鸡翅": "oss_duojiaoyangcongmenjichi", "家常金黄煎藕夹": "oss_xiangjianlianoujia", "家常酸菜巴沙鱼片": "oss_suancaibashayupian",
+  "家常京酱肉丝卷": "oss_jingjiangrousijuan", "滑蛋洋葱肥牛盖饭": "oss_huadanyangcongfeiniugaifan", "葱油肉丝拌面": "oss_congyourousibanmian",
+  "番茄鸡蛋打卤面": "oss_fanqiejidandalumian", "照烧鸡腿盖饭": "oss_zhaoshaojituigaifan", "青椒肉丝炒面": "oss_qingjiaorousichaomian",
+  "腊肠香菇焖饭": "oss_lachangxianggumenfan", "榨菜火腿蛋炒饭": "oss_zhacaihuotuijidanchaofan", "家常肉末炸酱拌面": "oss_roumozhajiangbanmian",
+  "蒜香虾仁蛋炒饭": "oss_suanxiangxiarendanchaofan", "玉米鸡丁焖饭": "oss_yumijidingmenfan", "凉拌黄瓜香干": "oss_liangbanhuangguaxianggan",
+  "酸辣凉拌金针菇": "oss_suanlaliangbanjinzhengu", "醋拌脆土豆丝": "oss_cubancuitudousi", "糖醋凉拌藕片": "oss_tangculiangbanoupian",
+  "皮蛋拌嫩豆腐": "oss_pidanbannendoufu", "蒜香手撕茄子": "oss_suanxiangshousiqiezi", "香菜凉拌牛肉": "oss_xiangcailiangbanniurou",
+  "柠香凉拌虾仁": "oss_ningxiangliangbanxiaren", "酸辣凉拌豆芽": "oss_suanlaliangbandouya", "糖醋白萝卜丝": "oss_tangcubailuobosi",
+  "鱼香鸡蛋抱豆腐": "oss_yuxiangjidanbaodoufu", "丝瓜炒鸡蛋": "oss_siguachaojidan", "青椒洋葱炒鸡蛋": "oss_qingjiaoyangcongchaojidan",
+  "香菇肉末烧老豆腐": "oss_xiangguroumoshaolaodoufu", "酸辣金针菇烩嫩豆腐": "oss_suanlajinzhenguhuinendoufu", "韭菜香干炒鸡蛋": "oss_jiucaixianganchaojidan",
+  "葱烧虎皮鹌鹑蛋": "oss_congshaohupianchundan", "包菜炒鸡蛋": "oss_baocaichaojidan", "尖椒肉丝炒香干": "oss_jianjiaorousichaoxianggan",
+  "番茄毛豆烩豆腐": "oss_fanqiemaodouhuidoufu", "白灼鲜基围虾配菜心": "oss_baizhuoxianjiweixia", "姜葱清炒河虾": "oss_jiangcongqingchaohexia",
+  "蒜蓉金针菇蒸巴沙鱼片": "oss_suanrongjinzhenguzhengbashayupian", "干贝冬瓜蒸蛋": "oss_ganbeidongguazhengdan", "葱油清蒸草鱼块": "oss_congyouqingzhengcaoyukuai",
+  "椒盐香煎基围虾": "oss_jiaoyanxiangjianjiweixia", "番茄玉米巴沙鱼汤": "oss_fanqieyumibashayutang", "家常红烧鲫鱼": "oss_jiachanghongshaojiyu",
+  "干贝丝瓜滚汤": "oss_ganbeisiguaguntang", "青椒炒大虾仁": "oss_qingjiaochaodaxiaren", "蒜香蚝油杏鲍菇炒山药": "oss_suanxiangxingbaoguchaoshanyao",
+  "青椒土豆片炒里脊": "oss_qingjiaotudoupianchaoliji", "黑椒蚝油杏鲍菇鸡丁": "oss_heijiaohaoyouxingbaogujiding", "香菇胡萝卜烧土豆": "oss_xianggu_huluobo_shaotudou",
+  "姜香白玉菇炒肉丝": "oss_baiyuguchaorousi", "醋溜胡萝卜藕片": "oss_xiangcuhuluobochaooupian", "豉香白萝卜焖肉片": "oss_chixiangbailuobomenroupian",
+  "芋头胡萝卜焖鸡丁": "oss_yutouhuluobomenjiding", "金针菇蚝油炒肉片": "oss_jinzhenguhaoyouchaoroupian", "春笋香菇烧香干": "oss_chunsunxianggu_shaoxianggan",
+  "黑椒照烧嫩煎鸡胸配菜心": "oss_heijiaozhaoshaojixiongcaixin", "春笋胡萝卜炒牛里脊": "oss_chunsunhuluobochaoniuliji", "黑椒口蘑洋葱牛柳": "oss_heijiaokoumoyangcongniuliu",
+  "荷兰豆滑炒鸡胸片": "oss_helandouhuachaojixiongpian", "香菇大葱滑炒鸡腿肉": "oss_xianggudaconghuachaojitui", "蒜香西兰花毛豆鸡胸丁": "oss_suanxiangxilanhuamaodoujixiongding",
+  "番茄金针菇炒肥牛": "oss_fanqiejinzhenguchaofeiniu", "青椒杏鲍菇炒牛柳": "oss_qingjiaoxingbaoguchaoniuliu", "胡萝卜黄瓜少油宫保鸡丁": "oss_shaoyougongbaohuluobohuangguajiding",
+  "白玉菇蚝油嫩炒鸡胸片": "oss_baiyuguhaoyouchaojixiongpian", "香菇嫩豆腐瘦肉蛋花汤": "oss_xianggunendoufushouroudanhuatang", "冬瓜海带虾皮汤": "oss_dongguahaidaixiapitang",
+  "番茄金针菇鸡蛋汤": "oss_fanqiejinzhengujidantang", "口蘑鲜虾仁滚汤": "oss_koumoxianxiarenguntang", "山药胡萝卜鸡胸清汤": "oss_shanyaohuluobojixiongqingtang",
+  "白萝卜丸子粉丝汤": "oss_bailuobowanzifensitang", "丝瓜白玉菇蛋花汤": "oss_siguabaiyugudanhuatang", "上海青嫩豆腐丸子砂锅": "oss_shanghaiqingnendoufuwanzishaguo",
+  "干贝白萝卜清润汤": "oss_ganbeibailuoboqingruntang", "紫菜虾仁蛋花鲜汤": "oss_zicaixiarendanhuaxiantang", "川味水煮里脊嫩肉片": "oss_chuanweishuizhuliji",
+  "川味鱼香杏鲍菇肉丝": "oss_chuanweiyuxiangxingbaogurousi", "家常宫保虾仁丁": "oss_jiachanggongbaoxiarending", "麻辣豆豉干煸四季豆": "oss_maladouchiganbiansijidou",
+  "湘味小炒里脊肉片": "oss_xiangweixiaochaojiliroupian", "湘式剁椒蒸芋头肉片": "oss_xiangshiduojiaozhengyutouroupian", "湘味韭菜香干炒肉丝": "oss_xiangweijiucaixiangganrousi",
+  "广式豉汁粉丝蒸牛柳": "oss_guangshichizhifensizhengniuliu", "粤式姜葱滑炒鸡腿肉": "oss_yueshijiangconghuachaojituirou", "广式蒜蓉蚝油生菜虾仁": "oss_guangshisuanronghaoyoushengcaixiaren",
+  "本帮葱油焖河虾": "oss_benbangcongyoumenhexia", "江南糖醋里脊炒脆藕": "oss_jiangnantangculijicuiou", "本帮油焖春笋香菇": "oss_benbangyoumenchunsunxianggu",
+  "葱油嫩豆腐鸡丝": "oss_congyounendoufujisi", "本帮青菜香干炒肉丝": "oss_benbangqingcaixiangganrousi", "东北蒜蓉烧茄子土豆": "oss_dongbeisuanrongshaoqiezitudou",
+  "东北酱香豆角焖土豆": "oss_dongbeijiangxiangdoujiaomentudou", "东北酸菜粉丝炖丸子": "oss_dongbeisuancaifensidunwanzi", "东北尖椒干豆腐炒肉片": "oss_dongbeijianjiaogandoufuchaoroupian",
+  "东北蒜香醋溜白菜木耳": "oss_dongbeisuanxiangculiubaicaimuer"
+}
+const SEED_RECIPE_IDS = new Set(Object.values(SEED_TITLE_TO_BACKEND_ID))
+const LOCAL_CLASSIC_ID_MAP = {
+  'braised-pork': 'oss_hongshaorou',
+  'kung-pao-chicken': 'oss_gongbaojiding',
+  'steamed-fish': 'oss_qingzhengluyu',
+  'cola-wings': 'priv_kelejichi',
+  'pepper-pork': 'oss_qingjiaorousi',
+  'tomato-eggs': 'oss_fanqiechaodan',
+  'broccoli-shrimp': 'oss_xilanhuaxiaren',
+  'torn-cabbage': 'oss_shousibaocai',
+  'corn-ribs-soup': 'priv_yumipaigutang',
+  'egg-drop-soup': 'oss_zicaidanhuatang',
+  'spicy-potato': 'oss_suanlatudousi'
+}
+const EXACT_TITLE_TO_BACKEND_ID = Object.assign(Object.create(null), {
+  '柠香可乐鸡翅': 'priv_kelejichi',
+  '青椒农家小炒肉': 'oss_qingjiaorousi',
+  '番茄炒蛋': 'oss_fanqiechaodan',
+  '手撕包菜': 'oss_shousibaocai',
+  '玉米胡萝卜排骨汤': 'priv_yumipaigutang',
+  '酸辣土豆丝': 'oss_suanlatudousi'
+})
+for (const row of Array.isArray(homeRows) ? homeRows : []) {
+  const id = typeof row?.[0] === 'string' ? row[0].trim() : ''
+  const title = typeof row?.[1] === 'string' ? row[1].trim() : ''
+  if (id && title && SEED_RECIPE_IDS.has(id)) EXACT_TITLE_TO_BACKEND_ID[title] = id
+}
+Object.assign(EXACT_TITLE_TO_BACKEND_ID, SEED_TITLE_TO_BACKEND_ID)
 
 const categoryLabels = { meat: '荤菜', mixed: '荤素搭配', veg: '素菜', soup: '汤煲', staple: '主食' }
 const shoppingPlatforms = new Set(['xiaoxiang', 'dingdong', 'hema', 'pupu', 'qixian', 'duoduo'])
@@ -415,11 +531,32 @@ function buildGeneratePlanPayload(plannerState = {}, options = {}) {
   }
 }
 
+function resolveBackendRecipeId(dish) {
+  if (!dish || typeof dish !== 'object') return ''
+  const direct = text(dish.backendRecipeId)
+  if (direct) return direct
+  const localId = text(dish.recipeId)
+  if (localId) {
+    if (Object.hasOwn(LOCAL_CLASSIC_ID_MAP, localId)) return LOCAL_CLASSIC_ID_MAP[localId]
+    if (SEED_RECIPE_IDS.has(localId)) return localId
+  }
+  const title = text(dish.title)
+  if (title && Object.hasOwn(EXACT_TITLE_TO_BACKEND_ID, title)) return EXACT_TITLE_TO_BACKEND_ID[title]
+  return ''
+}
+
 function buildGroceryPayload(dishes, options = {}) {
-  const selected = list(dishes).map((dish, index) => ({ dish, index, id: text(dish?.backendRecipeId) })).filter(entry => entry.id)
+  const selected = list(dishes).map((dish, index) => ({ dish, index, id: resolveBackendRecipeId(dish) })).filter(entry => entry.id)
   const recipeIds = selected.map(entry => entry.id)
-  const readyIds = new Set(list(options.readyToCookRecipeIds))
-  const recipeDays = selected.map(({ dish, index, id }) => boundedInt(options.recipeDays?.[index] ?? options.recipeDayMap?.[id] ?? dish.recipeDay, 1, 7, 1))
+  const readyIds = new Set(list(options.readyToCookRecipeIds).map(item => {
+    const id = text(item)
+    return Object.hasOwn(LOCAL_CLASSIC_ID_MAP, id) ? LOCAL_CLASSIC_ID_MAP[id] : id
+  }))
+  const recipeDays = selected.map(({ dish, index, id }) => {
+    const localId = text(dish?.recipeId)
+    const rawDay = options.recipeDays?.[index] ?? options.recipeDayMap?.[id] ?? (localId ? options.recipeDayMap?.[localId] : undefined) ?? dish.recipeDay
+    return boundedInt(rawDay, 1, 7, 1)
+  })
   const planDays = boundedInt(options.planDays, 1, 7, Math.max(1, ...recipeDays))
   const coupons = platformValues(options.platformCoupons, value => number(value, NaN))
   return {
@@ -449,6 +586,7 @@ module.exports = {
   adaptPriceRadar,
   adaptTimelineResponse,
   adaptSavingsReport,
+  resolveBackendRecipeId,
   buildGeneratePlanPayload,
   buildGroceryPayload
 }

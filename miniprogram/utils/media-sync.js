@@ -433,10 +433,26 @@ function hydratePhotoItems(items, onResolved) {
     return { ...item, photoRef: ref, photo }
   })
   if (refs.size && api.isConfigured()) {
-    Promise.all([...refs].map(ref => resolveMediaRef(ref).catch(() => ''))).then(paths => {
-      if (paths.some(Boolean)) onResolved?.(result.map(item => isMediaRef(item?.photoRef)
+    const queue = [...refs]
+    let cursor = 0, left = queue.length, dirty = false, timer = null
+    const flush = () => {
+      if (timer) { clearTimeout(timer); timer = null }
+      if (!dirty) return
+      dirty = false
+      onResolved?.(result.map(item => isMediaRef(item?.photoRef)
         ? { ...item, photo: getCachedPath(item.photoRef) } : item))
-    })
+    }
+    const worker = async () => {
+      while (cursor < queue.length) {
+        const path = await resolveMediaRef(queue[cursor++]).catch(() => '')
+        left -= 1
+        if (path) {
+          dirty = true
+          if (left > 0 && !timer) timer = setTimeout(flush, 60)
+        }
+      }
+    }
+    Promise.all(Array.from({ length: Math.min(4, queue.length) }, worker)).then(flush)
   }
   return result
 }

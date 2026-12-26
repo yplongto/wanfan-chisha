@@ -7,6 +7,8 @@ Single WASM SIMD128 pass (~8-10 ms) outputs:
   2. clip128 [128]   PCA-128 CLIP-aligned open-vocabulary embedding (distilled from MobileCLIP2-S0)
   3. matte   [40x40] Semantic foreground dish/plate segmentation mask (FPN distilled from U2NetP)
 
+An optional RGB residual refines the FPN mask to 80x80 outside WASM.
+
 Zero paid APIs, zero photos serialized into weights.
 """
 from __future__ import annotations
@@ -43,6 +45,11 @@ def _cloud_training():
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
+
+
+# Use the same exclusion table, hash implementation and path bans throughout both trainers.
+BlindFilter = _cloud_training().BlindFilter
+FOOD101_FORBIDDEN_NAMES = _cloud_training().FOOD101_FORBIDDEN_NAMES
 
 
 def fake_quant_u8(x: torch.Tensor, clip_max: float) -> torch.Tensor:
@@ -133,6 +140,31 @@ class DeviceFPNMatte(nn.Module):
         p0 = self.lat0(s0) + F.interpolate(p1, scale_factor=2.0, mode="nearest")
         coords = self.coords.expand(p0.shape[0], -1, -1, -1).to(dtype=p0.dtype)
         return self.out(self.smooth(torch.cat([p0, coords], dim=1)))
+
+
+class MatteRefine80(nn.Module):
+    """Independent RGB boundary correction. The original 40px WASM output stays intact."""
+
+    def __init__(self):
+        super().__init__()
+        self.conv1 = nn.Conv2d(4, 8, 3, padding=1)
+        self.conv2 = nn.Conv2d(8, 1, 1)
+        nn.init.zeros_(self.conv2.weight)
+        nn.init.zeros_(self.conv2.bias)
+        self.qat = False
+
+    def forward(self, logits_40: torch.Tensor, rgb80: torch.Tensor) -> torch.Tensor:
+        # Accept either the network's normalized 160px input or RGB80 already in [-1, 1].
+        if rgb80.shape[-2:] == (160, 160):
+            rgb80 = (F.avg_pool2d(rgb80, 2) + 1.0) * (128.0 / 127.5) - 1.0
+        base = F.interpolate(logits_40, size=(80, 80), mode="bilinear", align_corners=False)
+        x = torch.cat([rgb80, base], dim=1)  # preview-matte.js consumes R, G, B, logit in OIHW order
+        if self.qat:
+            x = F.conv2d(x, fake_quant_w8_per_channel(self.conv1.weight), self.conv1.bias, padding=1)
+            delta = F.conv2d(F.relu(x), fake_quant_w8_per_channel(self.conv2.weight), self.conv2.bias)
+        else:
+            delta = self.conv2(F.relu(self.conv1(x)))
+        return base + delta.clamp(-3.0, 3.0)
 
 
 class ClipAdapter512(nn.Module):
@@ -283,11 +315,21 @@ class DeviceFoodNet(nn.Module):
             self.cls_head.load_state_dict(from_train.cls_head.cpu().state_dict())
             self.clip_head.load_state_dict(from_train.clip_head.cpu().state_dict())
         self.matte_head = DeviceFPNMatte(16)
+        self.matte80 = MatteRefine80()
         self.matte_uninitialized = True
         self.qat = False
 
+    def load_state_dict(self, state_dict, strict=True, assign=False):
+        # Only legacy snapshots lack the *entire* optional residual. Partial heads still fail strict loading.
+        if "matte_head.out.weight" in state_dict and not any(k.startswith("matte80.") for k in state_dict):
+            nn.init.zeros_(self.matte80.conv2.weight)
+            nn.init.zeros_(self.matte80.conv2.bias)
+            state_dict = {**state_dict, **self.matte80.state_dict(prefix="matte80.")}
+        return super().load_state_dict(state_dict, strict=strict, assign=assign)
+
     def set_qat(self, enabled: bool):
         self.qat = enabled
+        self.matte80.qat = enabled
         for layer in self.layers:
             layer.qat = enabled
 
@@ -299,7 +341,7 @@ class DeviceFoodNet(nn.Module):
                 taps[idx] = x
         return x, taps[4], taps[20], taps[40]
 
-    def forward(self, x: torch.Tensor, *, with_matte: bool = False):
+    def forward(self, x: torch.Tensor, *, with_matte: bool = False, matte_res: int = 40):
         feat_map, s0, s1, s2 = self.forward_features(x)
         gap = feat_map.mean(dim=(2, 3))
         if self.qat:
@@ -316,6 +358,14 @@ class DeviceFoodNet(nn.Module):
         if not with_matte:
             return logits, clip_emb
         alpha_logits = self.matte_head(s0, s1, s2)
+        if matte_res == 80:
+            base40 = alpha_logits
+            if self.qat:
+                alpha_u8 = (alpha_logits.sigmoid() * 255.0).round()
+                base40 = torch.log((alpha_u8 + 0.5) / (255.5 - alpha_u8))
+            alpha_logits = self.matte80(base40, x)
+        elif matte_res != 40:
+            raise ValueError("Device matte_res must be 40 or 80")
         return logits, clip_emb, alpha_logits
 
 
@@ -383,23 +433,41 @@ def _require_image(path: Path) -> np.ndarray:
     return img
 
 
-def split_device_samples(records: list, labels: list[str], base_dir: Path, rng: random.Random):
+def split_device_samples(records: list, labels: list[str], base_dir: Path, rng: random.Random, *,
+                         blind: BlindFilter | None = None):
     """Validate once before splitting, so aliases of a dev photo cannot enter training."""
+    cloud = _cloud_training()
+    forbidden_classes = [label for label in labels if cloud._label(label) in cloud.FORBIDDEN_LABELS]
+    if forbidden_classes:
+        raise ValueError(f"Forbidden zero-shot blind labels in device training manifest: {forbidden_classes}")
     label_to_id = {label: i for i, label in enumerate(labels)}
     by_class = defaultdict(list)
     seen = set()
-    unreadable = duplicates = 0
-    for rel, label in records:
-        path = (base_dir / rel).resolve()
+    seen_digests = set()
+    blind = blind or BlindFilter([base_dir / "manifest.json"])
+    paths = [(base_dir / rel).resolve() for rel, _ in records]
+    blind.excluded_paths.update(
+        path for (_, label), path in zip(records, paths)
+        if cloud._label(label) in cloud.FORBIDDEN_LABELS
+    )
+    duplicates = 0
+    for (rel, label), path, ok in zip(records, paths, blind.allowed(paths)):
+        if not ok or label not in label_to_id:
+            continue
         if path in seen:
             duplicates += 1
             continue
-        if _read_image(path) is None:
-            unreadable += 1
+        try:
+            digest = hashlib.sha256(path.read_bytes()).digest()
+        except OSError:
+            continue
+        if digest in seen_digests:
+            duplicates += 1
             continue
         seen.add(path)
+        seen_digests.add(digest)
         by_class[label_to_id[label]].append(rel)
-    print(f"[Split] Skipped {unreadable} unreadable and {duplicates} duplicate photos", flush=True)
+    print(f"[Split] Skipped {duplicates} duplicate photos", flush=True)
     empty = [label for cid, label in enumerate(labels) if not by_class[cid]]
     if empty:
         raise ValueError(f"No readable training photos for classes: {empty[:6]}")
@@ -414,41 +482,23 @@ def split_device_samples(records: list, labels: list[str], base_dir: Path, rng: 
     return train_paths, dev_samples
 
 
-def _fast_valid_image(path: Path) -> bool:
-    """Fast header check for standard JPEG/PNG/WebP; falls back to OpenCV decode for unknown headers."""
-    try:
-        st = path.stat()
-        if st.st_size < 128:
-            return False
-        with path.open("rb") as f:
-            hdr = f.read(12)
-        if hdr.startswith(b"\xff\xd8\xff") or hdr.startswith(b"\x89PNG\r\n\x1a\n") or (hdr[:4] == b"RIFF" and hdr[8:12] == b"WEBP"):
-            return True
-    except OSError:
-        return False
-    return _read_image(path) is not None
-
-
-def filter_aux_samples(groups: dict, vectors: np.ndarray | None, base_dir: Path, dev_paths: set[Path]):
+def filter_aux_samples(groups: dict, vectors: np.ndarray | None, base_dir: Path, dev_paths: set[Path], *,
+                       blind: BlindFilter | None = None):
     """Keep the original vector index, including offsets from earlier NPZ files."""
-    kept = {}
-    unreadable = held_out = 0
-    for key, rows in groups.items():
-        valid = []
-        for row in rows:
-            path = (base_dir / row[0]).resolve()
-            if path in dev_paths:
-                held_out += 1
-            elif not _fast_valid_image(path):
-                unreadable += 1
-            elif vectors is None or not 0 <= row[2] < len(vectors):
+    blind = blind or BlindFilter([base_dir / "manifest.json"])
+    blind.excluded_paths.update(p.resolve() for p in dev_paths)
+    rows = [(key, row) for key, items in groups.items() for row in items]
+    paths = [(base_dir / row[0]).resolve() for _, row in rows]
+    cloud = _cloud_training()
+    blind.excluded_paths.update(p for (key, _), p in zip(rows, paths)
+                                if cloud._label(key) in cloud.FORBIDDEN_LABELS)
+    kept = defaultdict(list)
+    for (key, row), ok in zip(rows, blind.allowed(paths)):
+        if ok:
+            if vectors is None or not 0 <= row[2] < len(vectors):
                 raise ValueError(f"Invalid auxiliary CLIP index: {row[2]}")
-            else:
-                valid.append(row)
-        if valid:
-            kept[key] = valid
-    print(f"[Aux] Skipped {unreadable} unreadable and {held_out} held-out photos", flush=True)
-    return kept
+            kept[key].append(row)
+    return dict(kept)
 
 
 def _eval_crop(rgb: np.ndarray, res: int) -> np.ndarray:
@@ -631,6 +681,54 @@ def _check_cloud_ckpt(cloud_ckpt: Path | None):
         raise FileNotFoundError(f"--cloud-ckpt not found: {cloud_ckpt}")
 
 
+def _select_aux_clip(cache_path: Path, manifest: Path | None, dev_paths: set[Path], limit: int, *,
+                     blind=None):
+    """Resolve photos against the manifest first and keep the NPZ row as the vector index."""
+    if not cache_path.is_file():
+        raise RuntimeError("--aux-clip-cache does not exist or is not a file")
+    if limit <= 0:
+        raise ValueError("--max-aux-photos must be positive when using --aux-clip-cache")
+    bcf = _cloud_training()
+    blind = blind or bcf.BlindFilter([manifest, cache_path])
+    blind.excluded_paths.update(p.resolve() for p in dev_paths)
+    try:
+        with np.load(cache_path, allow_pickle=False) as data:
+            count = len(data["paths"])
+            if not count:
+                raise RuntimeError("--aux-clip-cache yielded 0 valid photos (empty paths)")
+            clip = data["clip512"]
+            rows = bcf.primary_aux_rows(data, cache_path, manifest, blind)
+    except (OSError, ValueError, EOFError, KeyError, BadZipFile) as exc:
+        raise RuntimeError("Cannot read paths and clip512 from --aux-clip-cache") from exc
+    if clip.shape != (count, 512):
+        raise ValueError(f"Expected ({count}, 512) auxiliary CLIP vectors, got {clip.shape}")
+
+    groups = defaultdict(list)
+    for i, rel, label in rows:
+        groups[label].append((i, rel, label))
+    if not groups:
+        raise RuntimeError("--aux-clip-cache yielded 0 valid photos after path, label and blind filtering")
+
+    # Round-robin without replacement. Keep every valid row when below the cap,
+    # even when the smallest class has only one readable photo.
+    rng = random.Random(2026)
+    pools = list(groups.values())
+    for pool in pools:
+        rng.shuffle(pool)
+    selected = []
+    while pools and len(selected) < limit:
+        for pool in pools:
+            selected.append(pool.pop())
+            if len(selected) == limit:
+                break
+        pools = [pool for pool in pools if pool]
+    selected.sort()
+    indices, paths, labels = zip(*selected)
+    print(f"[Teacher] Auxiliary CLIP: {len(rows)} valid, {count - len(rows)} excluded, "
+          f"selected {len(indices)} across {len(groups)} classes", flush=True)
+    return list(paths), list(labels), clip[list(indices)].astype(np.float32)
+
+
 def compute_teacher_cache(cloud_onnx: Path, manifest: Path, clip_pca_out: Path,
                           teacher_cache: Path, recipe_subjects_npz: Path, per_class: int = 300, *,
                           labels: list[str] | None = None, train_paths: dict[int, list[str]] | None = None,
@@ -641,16 +739,28 @@ def compute_teacher_cache(cloud_onnx: Path, manifest: Path, clip_pca_out: Path,
                           aux_clip_npz: list[Path] | None = None,
                           dev_paths: set[Path] | None = None,
                           clip_dim: int = 128,
-                          max_aux_photos: int = 6000):
+                          max_aux_photos: int = 6000,
+                          blind=None):
     """Run our trained CloudFoodNet (explicit checkpoint on MPS/CPU, otherwise ONNX) on balanced
     training photos and ENSEMBLE with MobileCLIP2-S0 unified head + TRUE MobileCLIP2 clip512
     to generate super-strong soft teacher logits + 128-d/512-d CLIP targets!
     """
     _check_cloud_ckpt(cloud_ckpt)
+    bcf = _cloud_training()
+    blind = blind or bcf.BlindFilter([manifest, aux_clip_manifest, aux_clip_cache, *(aux_clip_npz or [])])
     manifest_records = json.loads(manifest.read_text())
+    blind.register_training_sources(manifest, aux_clip_manifest, aux_clip_cache, aux_clip_npz or [],
+                                    records=manifest_records)
     if labels is None or train_paths is None:
         labels = sorted({lbl for _, lbl in manifest_records})
-        train_paths, _ = split_device_samples(manifest_records, labels, manifest.parent, random.Random(2026))
+        train_paths, held_out = split_device_samples(manifest_records, labels, manifest.parent, random.Random(2026), blind=blind)
+        dev_paths = (dev_paths or set()) | {(manifest.parent / rel).resolve() for rel, _ in held_out}
+    blind.excluded_paths.update(p.resolve() for p in dev_paths or ())
+    if any(bcf._label(label) in bcf.FORBIDDEN_LABELS for label in labels):
+        raise ValueError("Forbidden zero-shot blind labels in teacher classes")
+    train_rels = {rel for pool in train_paths.values() for rel in pool}
+    if not all(blind.allowed([(manifest.parent / rel).resolve() for rel in train_rels])):
+        raise ValueError("Teacher training split contains excluded or unreadable photos")
     use_mps = cloud_ckpt is not None and torch.backends.mps.is_available()
     teacher_path = cloud_ckpt if cloud_ckpt is not None else cloud_onnx
     with teacher_path.open("rb") as source:
@@ -668,10 +778,13 @@ def compute_teacher_cache(cloud_onnx: Path, manifest: Path, clip_pca_out: Path,
                 with np.load(aux_path, allow_pickle=False) as aux_data:
                     if "paths" in aux_data.files:
                         aux_path_lists.append([str(p) for p in aux_data["paths"].tolist()])
-            except (OSError, ValueError, BadZipFile):
+            except (OSError, ValueError, EOFError, BadZipFile):
                 aux_path_lists.append([])
     fingerprint = {
-        "version": 2, "clip_dim": clip_dim, "per_class": per_class, "max_aux_photos": max_aux_photos,
+        "version": 5, "clip_dim": clip_dim, "per_class": per_class, "max_aux_photos": max_aux_photos,
+        "blind_filter": blind.fingerprint,
+        "forbidden_labels": sorted(bcf.FORBIDDEN_LABELS),
+        "excluded_paths_hash": _json_hash(sorted(map(str, blind.excluded_paths))),
         "teacher_sha256": teacher_sha256, "teacher_labels": list(labels),
         "teacher": _file_stamp(teacher_path), "use_checkpoint": cloud_ckpt is not None, "use_mps": use_mps,
         "labels_hash": _json_hash(labels), "manifest": _file_stamp(manifest), "train_hash": _json_hash(train_paths),
@@ -683,16 +796,34 @@ def compute_teacher_cache(cloud_onnx: Path, manifest: Path, clip_pca_out: Path,
         "aux_cache": _file_stamp(aux_clip_cache), "aux_clip_npz": [_file_stamp(p) for p in aux_clip_npz or []],
     }
     teacher_keys = {"paths", "logits", f"clip{clip_dim}"}
-    if aux_clip_cache and aux_clip_cache.exists():
-        teacher_keys.update({"aux_paths", f"aux_clip{clip_dim}"})
+    if aux_clip_cache:
+        teacher_keys.update({"aux_paths", "aux_labels", f"aux_clip{clip_dim}"})
     teacher_ok = _cache_matches(teacher_cache, fingerprint, teacher_keys)
     pca_keys = {"clip_dim"} if clip_dim == 512 else {
         "mean", "proj", "vocab_names", "vocab_groups", "vocab_items", "vocab_vec128",
     }
     pca_ok = _cache_matches(clip_pca_out, fingerprint, pca_keys)
     if teacher_ok and pca_ok:
+        with np.load(teacher_cache, allow_pickle=False) as data:
+            teacher_ok = train_rels.issuperset(data["paths"].astype(str).tolist())
+            if aux_clip_cache:
+                root = aux_clip_manifest.parent if aux_clip_manifest else aux_clip_cache.parent
+                paths = [(root / rel).resolve() for rel in data["aux_paths"].astype(str)]
+                cached_labels = [bcf._label(label) for label in data["aux_labels"].astype(str)]
+                teacher_ok = (teacher_ok and bool(paths) and len(paths) == len(cached_labels)
+                              and all(label and label not in bcf.FORBIDDEN_LABELS for label in cached_labels)
+                              and all(blind.allowed(paths)))
+            elif "aux_paths" in data.files:
+                teacher_ok = False
+    if teacher_ok and pca_ok:
         print(f"Loading existing teacher distillation cache: {teacher_cache}", flush=True)
         return
+
+    if aux_clip_cache:
+        aux_selected_paths, aux_selected_labels, aux_selected_clip512 = _select_aux_clip(
+            aux_clip_cache, aux_clip_manifest, dev_paths or set(), max_aux_photos, blind=blind)
+    elif aux_clip_manifest:
+        print("[Teacher] Auxiliary manifest supplied without --aux-clip-cache", flush=True)
 
     rng = random.Random(2026)
     rels = []
@@ -737,62 +868,7 @@ def compute_teacher_cache(cloud_onnx: Path, manifest: Path, clip_pca_out: Path,
     rels.extend(rel for pool in train_paths.values() for rel in pool if rel in clip_vec_map and rel not in selected)
     t0 = time.time()
 
-    # Load the Food-101 auxiliary cache independently of the Chinese teacher
-    # inference.  The manifest supplies class names for balanced selection,
-    # while the NPZ remains the source of truth for path/feature alignment.
-    aux_selected_paths: list[str] = []
-    aux_selected_clip512: np.ndarray | None = None
-    aux_labels: dict[str, str] = {}
-    if aux_clip_cache and aux_clip_cache.exists():
-        aux_data = np.load(aux_clip_cache, allow_pickle=False)
-        aux_cache_paths = [str(p) for p in aux_data["paths"].tolist()]
-        aux_cache_clip = aux_data["clip512"].astype(np.float32)
-        if len(aux_cache_paths) != len(aux_cache_clip):
-            raise ValueError(f"aux CLIP cache has {len(aux_cache_paths)} paths but {len(aux_cache_clip)} vectors")
-        if aux_cache_clip.ndim != 2 or aux_cache_clip.shape[1] != 512:
-            raise ValueError(f"aux CLIP cache must contain [N, 512] clip512 vectors, got {aux_cache_clip.shape}")
-        valid_aux = []
-        skipped_aux = 0
-        for i, aux_path in enumerate(aux_cache_paths):
-            image_path = Path(aux_path)
-            if not image_path.is_absolute():
-                image_path = aux_clip_cache.parent / image_path
-            if image_path.resolve() in (dev_paths or set()):
-                skipped_aux += 1
-            elif _read_image(image_path) is None:
-                skipped_aux += 1
-            else:
-                valid_aux.append(i)
-        if skipped_aux:
-            print(f"[Teacher] Skipped {skipped_aux} unreadable auxiliary photos", flush=True)
-        aux_cache_paths = [aux_cache_paths[i] for i in valid_aux]
-        aux_cache_clip = aux_cache_clip[valid_aux]
-        if aux_clip_manifest and aux_clip_manifest.exists():
-            aux_records = json.loads(aux_clip_manifest.read_text())
-            aux_labels = {str(row[0]): str(row[1]) for row in aux_records if isinstance(row, (list, tuple)) and len(row) >= 2}
-        # Without a manifest, all auxiliary photos form one training bucket.
-        by_aux_class: dict[str, list[int]] = defaultdict(list)
-        for i, path in enumerate(aux_cache_paths):
-            by_aux_class[aux_labels.get(path, "__aux_clip__")].append(i)
-        if by_aux_class:
-            rng_aux = random.Random(2026)
-            # Keep training bounded while retaining equal representation
-            # from every Food-101 class (up to 6,000 photos total).
-            per_aux_class = min(min(len(v) for v in by_aux_class.values()),
-                                max(1, max_aux_photos // len(by_aux_class)))
-            aux_indices = []
-            for pool in by_aux_class.values():
-                aux_indices.extend(rng_aux.sample(pool, per_aux_class))
-            aux_indices.sort()
-            aux_selected_paths = [aux_cache_paths[i] for i in aux_indices]
-            aux_selected_clip512 = aux_cache_clip[aux_indices]
-            print(f"[Teacher] Loaded balanced auxiliary CLIP cache {len(aux_selected_paths)} photos "
-                  f"across {len(by_aux_class)} classes", flush=True)
-    elif aux_clip_manifest:
-        print(f"[Teacher] Auxiliary manifest supplied without a readable cache: {aux_clip_cache}", flush=True)
-
     if cloud_ckpt is not None:
-        bcf = _cloud_training()
         device = torch.device("mps" if use_mps else "cpu")
         ckpt = torch.load(cloud_ckpt, map_location="cpu", weights_only=False)
         if ckpt["names"] != labels:
@@ -860,16 +936,15 @@ def compute_teacher_cache(cloud_onnx: Path, manifest: Path, clip_pca_out: Path,
         "fingerprint": metadata, "paths": np.array(rels),
         "logits": logits_f32.astype(np.float16), "clip512": clip512.astype(np.float16),
     }
-    if aux_clip_cache and aux_clip_cache.exists():
-        aux_selected_clip512 = (aux_selected_clip512 if aux_selected_clip512 is not None
-                                else np.empty((0, 512), dtype=np.float32))
+    if aux_clip_cache:
         cache_arrays["aux_paths"] = np.array(aux_selected_paths)
+        cache_arrays["aux_labels"] = np.array(aux_selected_labels)
         cache_arrays["aux_clip512"] = aux_selected_clip512.astype(np.float16)
     if clip_dim == 128:
         # Only supervised TRAIN images fit the projection. Text and auxiliary vectors use it frozen.
         mean, proj = _fit_train_pca(clip512)
         cache_arrays["clip128"] = _project_clip(clip512, mean, proj).astype(np.float16)
-        if aux_clip_cache and aux_clip_cache.exists():
+        if aux_clip_cache:
             cache_arrays["aux_clip128"] = _project_clip(aux_selected_clip512, mean, proj).astype(np.float16)
         clip_pca_out.parent.mkdir(parents=True, exist_ok=True)
         with np.load(recipe_subjects_npz, allow_pickle=False) as rs:
@@ -884,6 +959,24 @@ def compute_teacher_cache(cloud_onnx: Path, manifest: Path, clip_pca_out: Path,
     teacher_cache.parent.mkdir(parents=True, exist_ok=True)
     np.savez(teacher_cache, **cache_arrays)
     print(f"[Teacher] Saved distillation cache ({len(rels)} training samples, clip{clip_dim})", flush=True)
+
+
+def _prototype_ranking_kl(student: torch.Tensor, teacher: torch.Tensor, protos: torch.Tensor) -> torch.Tensor:
+    """Match the full bank and sharpen the teacher's best match against its nearest rivals."""
+    t_scores = teacher.detach() @ protos.T
+    s_scores = student @ protos.T
+    global_kl = F.kl_div(F.log_softmax(s_scores * 22.0, dim=1),
+                         F.softmax(t_scores * 22.0, dim=1), reduction="batchmean")
+    k = min(12, protos.shape[0])
+    if k < 2:
+        return global_kl
+    top_scores, top_indices = t_scores.topk(k, dim=1)
+    local_teacher = F.softmax(top_scores * 36.0, dim=1)
+    local_student = F.log_softmax(s_scores.gather(1, top_indices) * 36.0, dim=1)
+    # An ambiguous or flat teacher should not force an arbitrary local ordering.
+    confidence = ((local_teacher[:, 0] - 1.0 / k) / (1.0 - 1.0 / k)).clamp(0.0, 1.0)
+    local_kl = F.kl_div(local_student, local_teacher, reduction="none").sum(dim=1)
+    return global_kl + 0.5 * (confidence * local_kl).mean()
 
 
 def foodnet_distillation_loss(logits: torch.Tensor, emb: torch.Tensor, y: torch.Tensor,
@@ -928,16 +1021,14 @@ def foodnet_distillation_loss(logits: torch.Tensor, emb: torch.Tensor, y: torch.
         return logits.sum() * 0.0
     total = sum(term * weight for term, weight in zip(terms, weights)) / torch.stack(weights).sum()
     # Batch contrastive + frozen text-prototype ranking KL sharply boosts open-vocab dishes & fridge produce
-    valid_clip = has_clip > 0.5
-    if emb.shape[-1] == 512 and int(valid_clip.sum().item()) >= 4:
+    valid_clip = supervised_clip | auxiliary
+    if emb.shape[-1] == 512 and valid_clip.any():
         ev = emb[valid_clip]
         tv = teacher_clip[valid_clip]
-        if dish_protos is not None:
-            pt_d = F.softmax((tv @ dish_protos.T) * 22.0, dim=-1)
-            total = total + 0.48 * F.kl_div(F.log_softmax((ev @ dish_protos.T) * 22.0, dim=-1), pt_d, reduction="batchmean")
-        if pantry_protos is not None:
-            pt_p = F.softmax((tv @ pantry_protos.T) * 22.0, dim=-1)
-            total = total + 0.62 * F.kl_div(F.log_softmax((ev @ pantry_protos.T) * 22.0, dim=-1), pt_p, reduction="batchmean")
+        if dish_protos is not None and len(dish_protos):
+            total = total + 0.48 * _prototype_ranking_kl(ev, tv, dish_protos)
+        if pantry_protos is not None and len(pantry_protos):
+            total = total + 0.62 * _prototype_ranking_kl(ev, tv, pantry_protos)
         if len(ev) >= 8:
             sim_mat = (ev @ tv.T) * 10.0
             target_idx = torch.arange(len(ev), device=ev.device)
@@ -1019,7 +1110,7 @@ def device_cutout(rgb: np.ndarray, mask: np.ndarray, side: int = 160) -> np.ndar
 def device_matte_pool(images: list, masks: list, cutouts: dict, clutter_prob: float):
     """Reuse the cloud sampler and distractor placement with device-specific source layers."""
     class DeviceMattePool(_cloud_training().MattePool):
-        def _paste(self, canvas, i, size, cx, cy):
+        def _warp_layer(self, i, size, cx, cy):
             layer = cutouts[i].astype(np.float32) / 255.0
             h, w = layer.shape[:2]
             scale = size * self.side / max(w, h)
@@ -1027,17 +1118,16 @@ def device_matte_pool(images: list, masks: list, cutouts: dict, clutter_prob: fl
             ty = cy * self.side - scale * h / 2
             transform = np.array([[scale, 0, tx], [0, scale, ty]], dtype=np.float32)
             layer = cv2.warpAffine(layer, transform, (self.side, self.side), flags=cv2.INTER_LINEAR)
-            layer = cv2.GaussianBlur(layer, (3, 3), 0.8)
-            canvas *= 1.0 - layer[:, :, 3:4]
-            canvas += layer[:, :, :3]
-            return layer[:, :, 3]
+            return cv2.GaussianBlur(layer, (3, 3), 0.8)
 
-        def _composite(self, i):
-            image, target = super()._composite(i)
+        def _composite(self, i, *, with_negatives=False):
+            sample = super()._composite(i, with_negatives=with_negatives)
             # Random shifts can move even a good donor away from the center.
-            if not _covers_center(target > 0.5):
-                return self.images[i].astype(np.float32) / 255.0, self.masks[i].astype(np.float32) / 255.0
-            return image, target
+            if not _covers_center(sample[1] > 0.5):
+                image = self._get_img(i).astype(np.float32) / 255.0
+                target = self._get_mask(i).astype(np.float32) / 255.0
+                return (image, target, np.zeros_like(target)) if with_negatives else (image, target)
+            return sample
 
     pool = DeviceMattePool(images, masks, 0.0)
     pool.prob = clutter_prob
@@ -1046,18 +1136,10 @@ def device_matte_pool(images: list, masks: list, cutouts: dict, clutter_prob: fl
     return pool
 
 
-def train_device_matte(model: DeviceFoodNet, matte_manifest: Path, teacher_onnx: Path, device: torch.device,
-                       epochs: int = 24, human_matte_manifests: list[Path] | None = None,
-                       max_human_masks: int = 30000, clutter_prob: float = 0.38):
-    import onnxruntime as ort
-
-    opts = ort.SessionOptions()
-    opts.intra_op_num_threads = 3
-    sess = ort.InferenceSession(str(teacher_onnx), sess_options=opts, providers=["CPUExecutionProvider"])
-    inp = sess.get_inputs()[0].name
-    mean = np.array([0.485, 0.456, 0.406], np.float32)
-    std = np.array([0.229, 0.224, 0.225], np.float32)
-    rows = json.loads(matte_manifest.read_text())
+def train_device_matte(model: DeviceFoodNet, matte_manifest: Path | None, teacher_onnx: Path | None,
+                       device: torch.device, epochs: int = 24, human_matte_manifests: list[Path] | None = None,
+                       max_human_masks: int = 30000, clutter_prob: float = 0.38, *, blind=None):
+    blind = blind or _cloud_training().BlindFilter([matte_manifest, *(human_matte_manifests or [])])
     imgs, masks, cutouts = [], [], {}
 
     def add_pair(rgb, mask):
@@ -1078,34 +1160,47 @@ def train_device_matte(model: DeviceFoodNet, matte_manifest: Path, teacher_onnx:
             canvas_img[y0:y0 + nh] = cv2.resize(rgb, (160, nh), interpolation=cv2.INTER_AREA)
             canvas_msk[y0:y0 + nh] = cv2.resize(mask, (160, nh), interpolation=cv2.INTER_AREA)
             imgs.append(canvas_img)
-            masks.append(cv2.resize(canvas_msk, (40, 40), interpolation=cv2.INTER_AREA))
+            mask = canvas_msk
         else:
             side = max(1, round(min(w, h) * 0.94))
             x0, y0 = (w - side) // 2, (h - side) // 2
             imgs.append(cv2.resize(rgb[y0:y0 + side, x0:x0 + side], (160, 160), interpolation=cv2.INTER_AREA))
-            masks.append(cv2.resize(mask[y0:y0 + side, x0:x0 + side], (40, 40), interpolation=cv2.INTER_AREA))
+            mask = mask[y0:y0 + side, x0:x0 + side]
+        # Keep only 6,400 uint8 bytes per target. Derive 40px supervision in the batch
+        # after compositing/flipping so both losses always see exactly the same scene.
+        masks.append(cv2.resize(mask, (80, 80), interpolation=cv2.INTER_AREA))
 
-    for rel, _ in rows:
-        bgr = cv2.imread(str(matte_manifest.parent / rel))
-        if bgr is None:
-            continue
-        rgb = bgr[:, :, ::-1]
-        r256 = cv2.resize(rgb, (256, 256), interpolation=cv2.INTER_LINEAR)
-        x = (r256.astype(np.float32) / 255.0 - mean) / std
-        m = sess.run(None, {inp: np.ascontiguousarray(x.transpose(2, 0, 1)[None])})[0][0, 0]
-        lo, hi = float(m.min()), float(m.max())
-        if hi - lo < 1e-5:
-            continue
-        norm = (m - lo) / (hi - lo)
-        z = np.clip((norm - 0.18) / 0.44, 0.0, 1.0)
-        soft = z * z * (3.0 - 2.0 * z)
-        if 0.05 < float((soft > 0.5).mean()) < 0.96:
-            add_pair(rgb, np.rint(soft * 255.0).astype(np.uint8))
+    if matte_manifest and teacher_onnx:
+        import onnxruntime as ort
+
+        opts = ort.SessionOptions()
+        opts.intra_op_num_threads = 3
+        sess = ort.InferenceSession(str(teacher_onnx), sess_options=opts, providers=["CPUExecutionProvider"])
+        inp = sess.get_inputs()[0].name
+        mean = np.array([0.485, 0.456, 0.406], np.float32)
+        std = np.array([0.229, 0.224, 0.225], np.float32)
+        rows = blind.manifest_rows(matte_manifest)
+        for rel, _ in rows:
+            bgr = cv2.imread(str(matte_manifest.parent / rel))
+            if bgr is None:
+                continue
+            rgb = bgr[:, :, ::-1]
+            r256 = cv2.resize(rgb, (256, 256), interpolation=cv2.INTER_LINEAR)
+            x = (r256.astype(np.float32) / 255.0 - mean) / std
+            m = sess.run(None, {inp: np.ascontiguousarray(x.transpose(2, 0, 1)[None])})[0][0, 0]
+            lo, hi = float(m.min()), float(m.max())
+            if hi - lo < 1e-5:
+                continue
+            norm = (m - lo) / (hi - lo)
+            z = np.clip((norm - 0.18) / 0.44, 0.0, 1.0)
+            soft = z * z * (3.0 - 2.0 * z)
+            if 0.05 < float((soft > 0.5).mean()) < 0.96:
+                add_pair(rgb, np.rint(soft * 255.0).astype(np.uint8))
 
     for m_idx, hm in enumerate(human_matte_manifests or []):
         if not hm or not hm.exists():
             continue
-        hrows = json.loads(hm.read_text())
+        hrows = blind.manifest_rows(hm, masks=True)
         hrng = random.Random(2026 + m_idx)
         if len(hrows) > max_human_masks:
             hrows = hrng.sample(hrows, max_human_masks)
@@ -1124,16 +1219,20 @@ def train_device_matte(model: DeviceFoodNet, matte_manifest: Path, teacher_onnx:
                 h_kept += 1
         print(f"[Device Matte] Added {h_kept} human foreground masks from {hm.name}", flush=True)
 
+    if not imgs:
+        raise RuntimeError("No valid training masks collected for device matte training")
+
     pool = device_matte_pool(imgs, masks, cutouts, clutter_prob)
     n = len(imgs)
-    print(f"[Device Matte] Training FPN matte head on {n} masks ({epochs} epochs)...", flush=True)
+    print(f"[Device Matte] Training 40px FPN + 80px RGB residual on {n} masks ({epochs} epochs)...", flush=True)
     for p in model.parameters():
         p.requires_grad_(False)
-    for p in model.matte_head.parameters():
-        p.requires_grad_(True)
     model.eval()
-    model.matte_head.train()
-    opt = torch.optim.AdamW(model.matte_head.parameters(), lr=4.8e-3, weight_decay=1e-2)
+    model.matte_head.train().requires_grad_(True)
+    model.matte80.train().requires_grad_(True)
+    matte_loss = _cloud_training().matte_loss
+    opt = torch.optim.AdamW([*model.matte_head.parameters(), *model.matte80.parameters()],
+                            lr=4.8e-3, weight_decay=1e-2)
     t_dm0 = time.time()
     for ep in range(epochs):
         lr = 4.8e-3 * (0.05 + 0.95 * math.cos(ep / epochs * math.pi / 2) ** 2)
@@ -1144,27 +1243,25 @@ def train_device_matte(model: DeviceFoodNet, matte_manifest: Path, teacher_onnx:
         steps = 0
         for s in range(0, n, 128):
             idx = perm[s:s + 128]
-            bx, by = pool.batch(idx)
+            bx, by80, bg80 = pool.batch(idx, with_negatives=True)
             bx = bx.mul_(255.0).sub_(128.0).div_(128.0).to(device)
-            by = by.to(device)
+            by80, bg80 = by80.to(device), bg80.to(device)
             if random.random() < 0.5:
-                bx, by = bx.flip(3), by.flip(3)
+                bx, by80, bg80 = bx.flip(3), by80.flip(3), bg80.flip(3)
             with torch.no_grad():
                 _, s0, s1, s2 = model.forward_features(bx)
             opt.zero_grad(set_to_none=True)
-            pred = model.matte_head(s0.float(), s1.float(), s2.float())
-            prob = pred.sigmoid()
-            avg_by = F.avg_pool2d(by, kernel_size=3, stride=1, padding=1)
-            # Edge focus + solid-interior hole guard (prevents punching holes inside white toast/bowls!)
-            edge_w = 1.0 + 2.2 * (by - avg_by).abs() + 0.65 * ((by > 0.85).float() * (1.0 - prob.detach()))
-            bce = (F.binary_cross_entropy_with_logits(pred, by, reduction="none") * edge_w).mean()
-            dice = 1.0 - (2.0 * (prob * by).sum((2, 3)) + 1.0) / (prob.sum((2, 3)) + by.sum((2, 3)) + 1.0)
-            gx_p = (prob[:, :, :, 1:] - prob[:, :, :, :-1]).abs()
-            gx_t = (by[:, :, :, 1:] - by[:, :, :, :-1]).abs()
-            gy_p = (prob[:, :, 1:, :] - prob[:, :, :-1, :]).abs()
-            gy_t = (by[:, :, 1:, :] - by[:, :, :-1, :]).abs()
-            grad_loss = F.l1_loss(gx_p, gx_t) + F.l1_loss(gy_p, gy_t)
-            loss = bce + dice.mean() + 0.50 * grad_loss
+            pred40 = model.matte_head(s0.float(), s1.float(), s2.float())
+            loss40 = matte_loss(pred40, F.avg_pool2d(by80, 2), F.avg_pool2d(bg80, 2),
+                                kernel=3, edge_weight=2.2, grad_weight=0.50)
+            base40 = pred40
+            if model.qat:
+                # JS reconstructs logits from the quantized WASM alpha. Use STE for joint training.
+                alpha_u8 = (pred40.detach().sigmoid() * 255.0).round()
+                recovered = torch.log((alpha_u8 + 0.5) / (255.5 - alpha_u8))
+                base40 = pred40 + (recovered - pred40.detach())
+            pred80 = model.matte80(base40, bx)
+            loss = loss40 + 0.75 * matte_loss(pred80, by80, bg80, kernel=3, grad_weight=0.85)
             loss_value = loss.item()
             if not math.isfinite(loss_value):
                 raise FloatingPointError("Non-finite device matte loss")
@@ -1175,6 +1272,8 @@ def train_device_matte(model: DeviceFoodNet, matte_manifest: Path, teacher_onnx:
         if (ep + 1) % 4 == 0 or ep == epochs - 1:
             print(f"  [Device Matte] ep {ep + 1}/{epochs}: loss={tot / max(1, steps):.4f} ({time.time() - t_dm0:.1f}s)", flush=True)
     if epochs > 0 and n > 0:
+        if not (torch.count_nonzero(model.matte80.conv2.weight) or torch.count_nonzero(model.matte80.conv2.bias)):
+            raise RuntimeError("matte80.conv2 remained all-zero after device matte training")
         model.matte_uninitialized = False
 
 
@@ -1255,8 +1354,9 @@ def export_miniprogram(model: DeviceFoodNet, labels: list[str], pca_npz: Path,
 
     last_s_in = s_in  # scale of layer 42 uint8 outputs (6.0 / 255.0)
 
-    def pack_linear_i8(lin: nn.Linear):
-        w = lin.weight.detach().contiguous().numpy()  # [out, in]
+    def pack_i8(lin: nn.Linear | nn.Conv2d):
+        # Flatten per output channel, keeping the RGB residual convolutions in OIHW.
+        w = lin.weight.detach().flatten(1).contiguous().numpy()
         b = lin.bias.detach().contiguous().numpy()
         s_w = np.maximum(np.abs(w).max(axis=1), 1e-6) / 127.0
         w_q = np.clip(np.rint(w / s_w[:, None]), -127, 127).astype(np.int8)
@@ -1305,10 +1405,17 @@ def export_miniprogram(model: DeviceFoodNet, labels: list[str], pca_npz: Path,
         "w": base64.b64encode(w_bin).decode("ascii"),
         "b": base64.b64encode(b_bin).decode("ascii"),
         "s": base64.b64encode(s_bin).decode("ascii"),
-        "cls": pack_linear_i8(model.cls_head),
-        "clip": None if is_v3 else pack_linear_i8(model.clip_head),
+        "cls": pack_i8(model.cls_head),
+        "clip": None if is_v3 else pack_i8(model.clip_head),
         "matte": matte_blob,
     }
+    # A legacy checkpoint's zero residual is exactly the 40px path and needs no extension.
+    if torch.count_nonzero(model.matte80.conv2.weight) or torch.count_nonzero(model.matte80.conv2.bias):
+        model_payload["matte80"] = {
+            f"{key}{i}": value
+            for i, conv in enumerate((model.matte80.conv1, model.matte80.conv2), 1)
+            for key, value in pack_i8(conv).items()
+        }
     js_model = ("// Generated by scripts/build-device-foodnet.py\nmodule.exports=" +
                 json.dumps(model_payload, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
     out_model_js.parent.mkdir(parents=True, exist_ok=True)
@@ -1351,6 +1458,7 @@ def export_miniprogram(model: DeviceFoodNet, labels: list[str], pca_npz: Path,
     items_map = {n: it for n, it in zip(v_names, v_items) if it}
     vocab_payload = {
         "v": 3 if is_v3 else 2,
+        "pRankBeta": 0.0,
         "dim": int(v_vec.shape[1]),
         "names": labels,
         "items": items_map,
@@ -1363,9 +1471,9 @@ def export_miniprogram(model: DeviceFoodNet, labels: list[str], pca_npz: Path,
         "cLim": base64.b64encode(np.ascontiguousarray(class_limits, dtype="<f4").tobytes()).decode("ascii"),
     }
     if is_v3:
-        mlp1 = pack_linear_i8(model.clip_head.fc1)
+        mlp1 = pack_i8(model.clip_head.fc1)
         mlp1.update({"inDim": int(model.clip_head.fc1.in_features), "outDim": int(model.clip_head.fc1.out_features)})
-        mlp2 = pack_linear_i8(model.clip_head.fc2)
+        mlp2 = pack_i8(model.clip_head.fc2)
         mlp2.update({"inDim": int(model.clip_head.fc2.in_features), "outDim": int(model.clip_head.fc2.out_features), "res": True})
         vocab_payload["mlp1"] = mlp1
         vocab_payload["mlp2"] = mlp2
@@ -1463,9 +1571,15 @@ def main():
     parser.add_argument("--resume-train", nargs="?", const="__SAVE__", default=None, metavar="CHECKPOINT",
                         help="Resume Stage-1 weights from CHECKPOINT, or from --save when supplied without a path")
     args = parser.parse_args()
+    if args.teacher_cache.suffix != ".npz":
+        args.teacher_cache = args.teacher_cache.with_name(args.teacher_cache.name + ".npz")
+    if args.pca_cache.suffix != ".npz":
+        args.pca_cache = args.pca_cache.with_name(args.pca_cache.name + ".npz")
     _check_cloud_ckpt(args.cloud_ckpt)
     if not 0.0 <= args.clutter_prob <= 1.0:
         parser.error("--clutter-prob must be in [0, 1]")
+    if bool(args.matte_manifest) ^ bool(args.teacher_matte):
+        parser.error("--matte-manifest and --teacher-matte must be supplied together")
 
     torch.manual_seed(2026)
     random.seed(2026)
@@ -1477,7 +1591,7 @@ def main():
     resume_arg = args.resume_train
     resume_path = args.save if resume_arg == "__SAVE__" else (Path(resume_arg) if resume_arg else None)
     best_top1 = 0.0
-    best_state = matte_state = None
+    best_state = matte_state = matte80_state = None
     if resume_path:
         if not resume_path.is_file():
             raise ValueError(f"Resume checkpoint not found: {resume_path}")
@@ -1486,20 +1600,28 @@ def main():
         best_top1 = load_stage1_checkpoint(train_model, payload, labels)
         best_state = {k: v.detach().clone() for k, v in train_model.state_dict().items()}
         matte_state = trained_matte_state(payload)
+        if matte_state is not None:
+            matte80_state = payload.get("matte80_state_dict") or {
+                k.removeprefix("matte80."): v for k, v in payload.get("state_dict", {}).items()
+                if k.startswith("matte80.")
+            }
         del payload
         print(f"[Resume] Loaded Stage-1 checkpoint {resume_path}, best_top1={best_top1}", flush=True)
-    if not (args.matte_manifest and args.teacher_matte):
+    has_matte_src = bool((args.matte_manifest and args.teacher_matte) or args.human_matte_manifest)
+    if not (has_matte_src and args.matte_epochs > 0):
         require_trained_matte(matte_state is None)
 
+    blind = _cloud_training().training_filter(args, records=records)
     rng = random.Random(2026)
-    train_paths, dev_samples = split_device_samples(records, labels, args.manifest.parent, rng)
+    train_paths, dev_samples = split_device_samples(records, labels, args.manifest.parent, rng, blind=blind)
     dev_paths = {(args.manifest.parent / rel).resolve() for rel, _ in dev_samples}
+    blind.excluded_paths.update(dev_paths)
     compute_teacher_cache(
         args.cloud_onnx, args.manifest, args.pca_cache, args.teacher_cache, args.recipe_subjects,
         labels=labels, train_paths=train_paths, aux_clip_npz=args.aux_clip_npz, dev_paths=dev_paths,
         per_class=args.per_class, cloud_ckpt=args.cloud_ckpt, clip_cache=args.clip_cache, unified_clip=args.unified_clip,
         aux_clip_manifest=args.aux_clip_manifest, aux_clip_cache=args.aux_clip_cache,
-        clip_dim=args.clip_dim, max_aux_photos=args.max_aux_photos,
+        clip_dim=args.clip_dim, max_aux_photos=args.max_aux_photos, blind=blind,
     )
 
     with np.load(args.teacher_cache, allow_pickle=False) as tcache:
@@ -1508,6 +1630,7 @@ def main():
         path_to_t = {p: i for i, p in enumerate(tcache["paths"].tolist())}
         aux_key = f"aux_clip{args.clip_dim}"
         aux_paths = tcache["aux_paths"].tolist() if "aux_paths" in tcache.files else []
+        aux_labels = tcache["aux_labels"].tolist() if "aux_labels" in tcache.files else []
         aux_clip = tcache[aux_key] if aux_key in tcache.files else None
     if t_logits.shape != (len(path_to_t), len(labels)) or t_clip.shape != (len(path_to_t), args.clip_dim):
         raise ValueError("Teacher cache paths, logits and CLIP vectors are misaligned")
@@ -1516,25 +1639,25 @@ def main():
 
     aux_base_dir = (args.aux_clip_manifest.parent if args.aux_clip_manifest
                     else (args.aux_clip_cache.parent if args.aux_clip_cache else args.manifest.parent))
-    aux_label_by_path = {}
-    if args.aux_clip_manifest and args.aux_clip_manifest.exists():
-        aux_rows = json.loads(args.aux_clip_manifest.read_text())
-        aux_label_by_path = {str(row[0]): str(row[1]) for row in aux_rows
-                             if isinstance(row, (list, tuple)) and len(row) >= 2}
+    if args.aux_clip_cache and not aux_paths:
+        raise RuntimeError("--aux-clip-cache yielded 0 valid photos")
+    if aux_paths and (len(aux_labels) != len(aux_paths) or aux_clip is None or
+                      aux_clip.shape != (len(aux_paths), args.clip_dim)):
+        raise ValueError(f"Teacher cache aux_paths, aux_labels and {aux_key} vectors are misaligned")
     aux_by_class = defaultdict(list)
-    for aux_idx, aux_rel in enumerate(aux_paths):
-        # Auxiliary labels are retained only for balanced sampling.  They are
-        # deliberately emitted as -1 so the loss can never apply CE/KD to them.
-        aux_by_class[aux_label_by_path.get(aux_rel, "__aux_clip__")].append((aux_rel, -1, aux_idx, True))
-    if aux_paths and (aux_clip is None or aux_clip.shape != (len(aux_paths), args.clip_dim)):
-        raise ValueError(f"Teacher cache aux_paths and {aux_key} vectors are misaligned")
+    for aux_idx, (aux_rel, label) in enumerate(zip(aux_paths, aux_labels)):
+        # Labels balance sampling only. No auxiliary row receives supervised CE/KD.
+        aux_by_class[label].append((aux_rel, -1, aux_idx, True))
     if args.aux_clip_npz:
         aux_clip = _cloud_training().append_aux_clip_caches(
             args.aux_clip_npz, aux_clip, aux_by_class, bucket_size=150, max_buckets=12,
-            pca_cache=args.pca_cache if args.clip_dim == 128 else None,
+            pca_cache=args.pca_cache if args.clip_dim == 128 else None, blind=blind,
         )
     if aux_by_class:
-        aux_by_class = filter_aux_samples(aux_by_class, aux_clip, aux_base_dir, dev_paths)
+        aux_by_class = filter_aux_samples(aux_by_class, aux_clip, aux_base_dir, dev_paths, blind=blind)
+        if args.aux_clip_cache and not any(row[2] < len(aux_paths)
+                                           for group in aux_by_class.values() for row in group):
+            raise RuntimeError("--aux-clip-cache yielded 0 valid photos at training time")
         kept = sum(map(len, aux_by_class.values()))
         print(f"[Train] Auxiliary open-CLIP pool: {kept} photos across {len(aux_by_class)} classes", flush=True)
 
@@ -1685,7 +1808,7 @@ def main():
             args.save.parent.mkdir(parents=True, exist_ok=True)
             torch.save({"names": labels, "clip_dim": args.clip_dim, "train_state_dict": best_state,
                         "best_top1": best_top1, "epoch": ep + 1, "matte_state_dict": matte_state,
-                        "matte_uninitialized": matte_state is None}, stage1_ckpt)
+                        "matte80_state_dict": matte80_state, "matte_uninitialized": matte_state is None}, stage1_ckpt)
 
     # Phase 2: Collapse single-branch Conv+BN MobileOne-S0 -> exact 43 Conv2d layers + Calibrate + QAT!
     if best_state is not None:
@@ -1694,6 +1817,8 @@ def main():
     model = DeviceFoodNet(len(labels), clip_dim=args.clip_dim, pretrained=False, from_train=train_model).to(device, memory_format=torch.channels_last)
     if matte_state is not None:
         model.matte_head.load_state_dict(matte_state)
+        if matte80_state:
+            model.matte80.load_state_dict(matte80_state)
         model.matte_uninitialized = False
     # Verify exact mathematical reparameterization equivalence before QAT
     with torch.no_grad():
@@ -1710,8 +1835,8 @@ def main():
     q1, q3 = evaluate(model, dev_loader, device)
     print(f"[QAT Init (PTQ)] dev top1={q1*100:.2f}% top3={q3*100:.2f}%", flush=True)
 
-    for p in model.matte_head.parameters():
-        p.requires_grad_(False)
+    model.matte_head.requires_grad_(False)
+    model.matte80.requires_grad_(False)
     qopt = torch.optim.AdamW([
         {"params": model.layers.parameters(), "lr": 1.2e-4, "weight_decay": 0.01},
         {"params": list(model.cls_head.parameters()) + list(model.clip_head.parameters()), "lr": 3.5e-4, "weight_decay": 0.01},
@@ -1778,10 +1903,12 @@ def main():
     model.set_qat(True)
 
     # Train Device FPN Matte Head (backbone frozen, QAT active so features match WASM!)
-    if args.matte_manifest and args.teacher_matte:
+    if has_matte_src and args.matte_epochs > 0:
         train_device_matte(model, args.matte_manifest, args.teacher_matte, device, epochs=args.matte_epochs,
                            human_matte_manifests=args.human_matte_manifest,
-                           max_human_masks=args.max_masks_per_manifest, clutter_prob=args.clutter_prob)
+                           max_human_masks=args.max_masks_per_manifest, clutter_prob=args.clutter_prob, blind=blind)
+        if not (torch.count_nonzero(model.matte80.conv2.weight) or torch.count_nonzero(model.matte80.conv2.bias)):
+            raise RuntimeError("Refusing to export v9: matte80.conv2 is all-zero after matte training")
 
     require_trained_matte(model.matte_uninitialized)
     args.save.parent.mkdir(parents=True, exist_ok=True)

@@ -11,7 +11,7 @@ from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 from functools import cached_property, lru_cache
 from hashlib import blake2b
-from itertools import combinations, islice
+from itertools import combinations
 from os import fstat
 from pathlib import Path
 from random import randrange
@@ -929,7 +929,8 @@ def _take_fridge_stock(
 
 
 def _candidate_gain(
-    c: _Candidate, ctx: _RecommendationContext, remaining: dict[int, float], budget: float | None, *, evaluate_value: bool = False,
+    c: _Candidate, ctx: _RecommendationContext, remaining: dict[int, float], budget: float | None, *,
+    evaluate_value: bool = False, days_until_use: int = 0,
 ) -> tuple[int, float, dict[int, float], PlannedDish]:
     stock = remaining.copy()
     urgency = total_weight = net_cost = market_savings = 0.0
@@ -945,7 +946,7 @@ def _candidate_gain(
         matched = 0.0
         if not ing.is_pantry_staple and needed > 0:
             weight = ing.estimated_cost or 1.0
-            matched, batches = _take_fridge_stock(ing, ctx.fridge, stock, ctx.pantry)
+            matched, batches = _take_fridge_stock(ing, ctx.fridge, stock, ctx.pantry, days_until_use=days_until_use)
             fraction = matched / needed
             if not ing.is_optional:
                 total_weight += weight
@@ -1068,13 +1069,16 @@ def _dish_group(category: DishCategory) -> str:
 def _choose_table(
     candidates: list[_Candidate], slots: dict[str, int], target: int, ctx: _RecommendationContext, budget: float | None,
     used_across_days: set[str], seed: int | None, day: int, existing: list[_Candidate] | None = None,
+    stock: dict[int, float] | None = None,
 ) -> tuple[list[_Candidate], list[PlannedDish]]:
     chosen = list(existing or [])
     existing_count = len(chosen)
     dishes: list[PlannedDish] = []
-    stock = {item.id: item.amount for item in ctx.fridge}
+    if stock is None:
+        stock = {item.id: item.amount for item in ctx.fridge}
     for candidate in chosen:
-        _, _, stock, dish = _candidate_gain(candidate, ctx, stock, budget)
+        _, _, remaining, dish = _candidate_gain(candidate, ctx, stock, budget, days_until_use=day)
+        stock.update(remaining)
         dishes.append(dish)
     available = {c.dish.recipe_id: c for c in candidates}
     variation = seed
@@ -1088,7 +1092,9 @@ def _choose_table(
         ranked = []
         pool = available.values() if ctx.fridge_only else needed or available.values()
         for candidate in pool:
-            tier, score, remaining, dish = _candidate_gain(candidate, ctx, stock, budget, evaluate_value=ctx.prefer_value)
+            tier, score, remaining, dish = _candidate_gain(
+                candidate, ctx, stock, budget, evaluate_value=ctx.prefer_value, days_until_use=day,
+            )
             if ctx.fridge_only and dish.fridge_coverage_ratio <= 0:
                 continue
             score += _marginal_gain(candidate, chosen, has_balance, overlap)
@@ -1114,8 +1120,8 @@ def _choose_table(
                 option = alternatives[index - 1]
         _, _, recipe_id, candidate, remaining, dish = option
         if not ctx.prefer_value:
-            _, _, _, dish = _candidate_gain(candidate, ctx, stock, budget, evaluate_value=True)
-        stock = remaining
+            _, _, _, dish = _candidate_gain(candidate, ctx, stock, budget, evaluate_value=True, days_until_use=day)
+        stock.update(remaining)
         del available[recipe_id]
         chosen.append(candidate)
         dishes.append(dish)
@@ -1156,13 +1162,16 @@ def generate_plan(req: MealPlanRequest, store: Store | None = None, openid: str 
 
     days_count = req.days if (req.mode == PlanMode.DAILY or req.days > 1) else 5
     used_across_days: set[str] = set()
+    stock = {item.id: item.amount for item in ctx.fridge}
     daily_plans: list[DailyMealPlan] = []
 
     for day_idx in range(days_count):
         slots = {
             "soup": soup_slots, "meat": min(meat_slots, group_counts["meat"]), "veg": min(main_slots - meat_slots, group_counts["veg"]),
         }
-        chosen, dishes = _choose_table(candidates, slots, dish_target, ctx, budget, used_across_days, req.variation_seed, day_idx)
+        chosen, dishes = _choose_table(
+            candidates, slots, dish_target, ctx, budget, used_across_days, req.variation_seed, day_idx, stock=stock,
+        )
         used_across_days.update(c.dish.recipe_id for c in chosen)
         tl = None
         if dishes:
@@ -1231,16 +1240,18 @@ def _weekly_budget_summary(
     per_meal = round(checkout.payable / len(days), 2)
     per_person = round(checkout.payable / (len(days) * servings), 2)
 
-    # Grocery breakdowns follow recipe order and apply the fridge stock once across the week.
+    # Use the same per-dish allocation of merged costs (including rounding) on cards and in the budget.
     breakdowns = iter(grocery.dish_cost_breakdowns)
-    daily_estimates = [
-        WeeklyDayEstimate(
+    daily_estimates = []
+    for index, day in enumerate(days, start=1):
+        for dish in day.dishes:
+            dish.estimated_dish_cost = next(breakdowns).usage_cost
+        day.total_estimated_cost = round(sum(dish.estimated_dish_cost for dish in day.dishes), 2)
+        day.cost_per_person = round(day.total_estimated_cost / servings, 2)
+        daily_estimates.append(WeeklyDayEstimate(
             day_index=index, day_label=day.day_label, dish_names=[dish.name for dish in day.dishes],
-            estimated_cost=round(sum(dish.usage_cost for dish in islice(breakdowns, len(day.dishes))), 2),
-            total_minutes=round(day.orchestrated_time_minutes),
-        )
-        for index, day in enumerate(days, start=1)
-    ]
+            estimated_cost=day.total_estimated_cost, total_minutes=round(day.orchestrated_time_minutes),
+        ))
     cuisines = {dish.cuisine.strip() for day in days for dish in day.dishes if dish.cuisine.strip()}
     variety_label = f"{len(days)}天菜单"
     if all(day.dishes for day in days) and len(recipe_ids) == len(recipe_day_map):

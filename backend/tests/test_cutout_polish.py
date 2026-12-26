@@ -248,6 +248,42 @@ def test_first_ocr_pass_keeps_narrow_label_readable(monkeypatch, size):
     assert [(i["name"], i["amount"], i["unit"]) for i in items] == [("牛奶", 250, "毫升")]
 
 
+@pytest.mark.parametrize(("gap", "single", "keep"), [(18, True, True), (46, True, False), (46, False, True)])
+def test_confident_pair_requires_a_close_neighbor_in_single_subject_mode(gap, single, keep):
+    alpha = np.zeros((320, 320), np.uint8)
+    alpha[75:245, 100:190] = 255
+    alpha[110:210, 190 + gap:240 + gap] = 245
+    cleaned, box = cutout_polish.isolate_primary_subject(alpha, single_subject=single)
+    assert box == (100, 75, 240 + gap if keep else 190, 245)
+    assert np.all(cleaned[75:245, 100:190] == 255)
+    assert np.all(cleaned[110:210, 190 + gap:240 + gap] == (245 if keep else 0))
+
+
+@pytest.mark.parametrize("vertical", [False, True])
+@pytest.mark.parametrize("opacity", [140, 190])
+def test_confidence_dip_alone_does_not_split_a_continuous_strip(vertical, opacity):
+    alpha = np.zeros((320, 320), np.uint8)
+    alpha[138:182, 28:302] = 255
+    alpha[138:182, 224:242] = opacity
+    if vertical:
+        alpha = alpha.T
+    rgb = np.full((*alpha.shape, 3), 225, np.uint8)
+    rgb[alpha > 0] = (180, 70, 35)
+    cleaned, _ = cutout_polish.isolate_primary_subject(alpha, rgb=rgb)
+    np.testing.assert_array_equal(cleaned, alpha)
+
+
+@pytest.mark.parametrize("opacity", [140, 190])
+def test_confidence_dip_across_a_narrower_bridge_still_detaches_a_rival(opacity):
+    alpha = np.zeros((320, 320), np.uint8)
+    alpha[45:285, 104:200] = 255
+    alpha[100:230, 200:257] = opacity
+    alpha[75:255, 257:317] = 255
+    cleaned, _ = cutout_polish.isolate_primary_subject(alpha)
+    assert np.all(cleaned[45:285, 104:200] == 255)
+    assert not cleaned[:, 257:].any()
+
+
 def test_isolate_primary_subject_preserves_multipack_tumbler_lid_and_skewer() -> None:
     pytest.importorskip("cv2")
     # 1. Side-by-side equal-sized centered multi-pack (4px gap) -> BOTH retained

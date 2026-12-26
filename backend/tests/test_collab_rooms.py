@@ -11,14 +11,14 @@ from contextlib import closing
 from datetime import datetime, timedelta, timezone
 from io import BytesIO
 from pathlib import Path
-from threading import Barrier
+from threading import Barrier, Event
 
 import numpy as np
 import pytest
 from fastapi.testclient import TestClient
 from PIL import Image, ImageDraw
 
-from app import photo_vision
+from app import main, photo_vision
 from app.collab_rooms import upload_collab_media
 from app.ingredient_icons import _KEYWORDS_BY_SLUG, load_ingredient_icon_b64, match_ingredient_slug
 from app.main import app
@@ -349,6 +349,41 @@ def test_legacy_members_keep_edit_access_and_owner_ignores_stored_false(client: 
     assert room(client, A, "setMemberPermission", code=code, memberId=joined["selfId"], canEdit=False)["canEdit"] is True
 
 
+def test_room_poll_checks_membership_revision_and_permissions(client: TestClient) -> None:
+    created = room(client, A, "create", hostName="甲", dishes=[{"title": "豆腐"}])
+    code = created["code"]
+    error(client, B, "get", "ROOM_FORBIDDEN", code=code, knownRevision=1)
+    assert room(client, A, "get", code=code, knownRevision=True) == created
+    guest = room(client, B, "join", code=code, name="乙")
+    room(client, A, "setMemberPermission", code=code, memberId=guest["selfId"], canEdit=False)
+    current = room(client, B, "get", code=code)
+    poll = {"code": code, "knownRevision": current["revision"]}
+    expected = {
+        "unchanged": True, "revision": current["revision"], "code": code,
+        "selfId": guest["selfId"], "canEdit": False, "memberCount": 2,
+    }
+    assert room(client, B, "get", **poll) == expected
+    assert room(client, B, "get", **poll, knownMemberCount=2, knownCanEdit=False) == expected
+    assert room(client, B, "get", **poll, knownMemberCount=1) == current
+    assert room(client, B, "get", **poll, knownCanEdit=True) == current
+    assert room(client, B, "get", code=code, knownRevision=guest["revision"]) == current
+    room(client, A, "deleteMenu", code=code)
+    error(client, B, "get", "ROOM_DELETED", **poll, distinguishDeleted=True)
+    error(client, B, "get", "ROOM_NOT_FOUND", **poll)
+
+
+def test_fridge_poll_never_skips_seed_or_membership(client: TestClient) -> None:
+    code = room(client, A, "create", hostName="甲")["code"]
+    error(client, B, "getFridge", "ROOM_FORBIDDEN", code=code, knownRevision=0)
+    assert room(client, A, "getFridge", code=code, knownRevision=0) == {"unchanged": True, "revision": 0}
+    seeded = room(client, A, "getFridge", knownRevision=0, seed=[{"name": "米"}])
+    assert seeded["revision"] == 1 and seeded["items"][0]["name"] == "米"
+    assert room(client, A, "getFridge", knownRevision=1, seed=[{"name": "葱"}]) == {"unchanged": True, "revision": 1}
+    assert room(client, A, "getFridge", knownRevision=0) == seeded
+    assert room(client, A, "getFridge", knownRevision=True) == seeded
+    assert room(client, A, "getFridge") == seeded
+
+
 def test_shared_fridge_merge_validation_and_personal_seed(client: TestClient) -> None:
     code = room(client, A, "create", hostName="甲")["code"]
     empty = {"items": [], "revision": 0}
@@ -438,6 +473,31 @@ def test_concurrent_edits_and_fridge_writes_use_latest_snapshot(client: TestClie
     snapshot = room(client, B, "getFridge", code=code)
     assert {item["name"] for item in snapshot["items"]} == {"米", "菜"}
     assert snapshot["revision"] == 2
+
+
+def test_fridge_revision_guards_single_and_batch_writes_atomically(client: TestClient) -> None:
+    code = room(client, A, "create", hostName="甲")["code"]
+    room(client, B, "join", code=code, name="乙")
+    ready = Barrier(2, timeout=10)
+
+    def write(user: str, action: str, name: str) -> dict:
+        ready.wait()
+        return call(client, user, action, code=code, expectedRevision=0, added=[{"name": name, "storedDate": DAY}])
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        first = pool.submit(write, A, "changeFridge", "米")
+        second = pool.submit(write, B, "batchFridge", "葱")
+        results = [first.result(), second.result()]
+    conflict = {"room": None, "code": "FRIDGE_CONFLICT", "error": "冰箱库存已被其他成员更新，请刷新后重试。"}
+    assert results.count(conflict) == 1
+    winner = next(result["room"] for result in results if result["room"])
+    assert winner["revision"] == 1 and len(winner["items"]) == 1
+    name = winner["items"][0]["name"]
+    assert call(client, A, "changeFridge", code=code, removed=name, expectedRevision=0) == conflict
+    assert call(client, B, "batchFridge", code=code, removed=[name], expectedRevision=0) == conflict
+    assert room(client, A, "changeFridge", code=code, added=[], initializeOnly=True, expectedRevision=0) == winner
+    assert room(client, A, "getFridge", code=code) == winner
+    assert room(client, B, "batchFridge", code=code, removed=[name], expectedRevision=1) == {"items": [], "revision": 2}
 
 
 def test_delete_account_removes_author_data_and_transfers_plain_room(client: TestClient) -> None:
@@ -1162,6 +1222,38 @@ def test_media_auth_requires_exact_photo_field_not_remark_text(client: TestClien
     room(client, B, "add", code=code, dish={"id": "spoof", "title": "假装引用", "remark": uploaded["ref"]})
     room(client, B, "changeFridge", code=code, added=[{"name": "胡萝卜", "storedDate": DAY, "remark": uploaded["ref"]}])
     assert client.get(f"{MEDIA_PATH}/{uploaded['media_id']}", headers={"X-Wx-Openid": B}).status_code == 404
+
+
+def test_local_vision_admission_is_shared_and_health_stays_available(client, monkeypatch):
+    thumbnail = ANALYZE_PATH + "/recipe-preview"
+    packet = media_payload("image/png", (ICON_DIR / "tomato.png").read_bytes())
+    headers = {"X-Wx-Openid": A}
+    entered = Barrier(5, timeout=10)
+    release = Event()
+
+    def slow_preview(data):
+        entered.wait()
+        assert release.wait(10)
+        return {"engine": "preview"}
+
+    monkeypatch.setattr(main.openai_agent, "is_configured", lambda: False)
+    monkeypatch.setattr(main, "_VISION_WAIT_SECONDS", 0.05)
+    monkeypatch.setattr(main, "preview_recipe", slow_preview)
+    monkeypatch.setattr(main, "analyze_food_photo", lambda *args, **kwargs: {"ingredients": []})
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        requests = [pool.submit(client.post, thumbnail, headers=headers, json=packet) for _ in range(4)]
+        try:
+            entered.wait()
+            monkeypatch.setattr(main, "preview_recipe", lambda _: {"engine": "preview"})
+            assert client.get("/health").status_code == 200
+            for path in (ANALYZE_PATH, thumbnail, "/api/v1/agent/scan-fridge-batch"):
+                rejected = client.post(path, headers=headers, json=packet)
+                assert rejected.status_code == 429
+                assert rejected.json()["detail"] == "识图请求繁忙，请稍后重试"
+        finally:
+            release.set()
+        assert all(pending.result().status_code == 200 for pending in requests)
+    assert client.post(ANALYZE_PATH, headers=headers, json=packet).status_code == 200
 
 
 def test_recipe_thumbnail_requires_identity_and_does_not_create_media(client, monkeypatch):

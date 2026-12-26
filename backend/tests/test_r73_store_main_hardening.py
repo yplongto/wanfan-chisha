@@ -167,6 +167,61 @@ def test_inventory_version_tracks_restock_expiry_and_automatic_deduction(client:
     assert client.patch(path, headers=OWNER, json={"amount": 2}).json() is None
 
 
+def test_cooking_log_deducts_exact_synonyms_in_original_units_only(client: TestClient) -> None:
+    _post(client, "/api/v1/recipes/private", {
+        "id": PRIVATE_ID, "name": "家常番茄炒蛋", "cuisine": "家常菜", "category": "veg",
+        "ingredients": [
+            {"ingredient_id": "tomato", "name": "番茄", "amount": 500, "unit": "g", "category": "新鲜蔬菜"},
+            {"ingredient_id": "egg", "name": "鸡蛋", "amount": 2, "unit": "个", "category": "肉禽蛋"},
+        ],
+        "steps": [{"step_no": 1, "phase": "active_fry", "instruction": "炒熟食材"}],
+    })
+    for name, amount, unit in (("番茄酱", 200, "g"), ("鸡蛋面", 3, "个"), ("西红柿", 2, "斤"), ("土鸡蛋", 5, "枚")):
+        _post(client, FRIDGE, {"name": name, "amount": amount, "unit": unit})
+    _post(client, LOGS, {"recipe_ids": [PRIVATE_ID], "dish_names": ["家常番茄炒蛋"], "servings": 2})
+    items = client.get(FRIDGE, headers=OWNER).json()
+    assert {item["name"]: (item["amount"], item["unit"], item["version"]) for item in items} == {
+        "番茄酱": (200, "g", 1), "鸡蛋面": (3, "个", 1), "西红柿": (1, "斤", 2), "土鸡蛋": (3, "枚", 2),
+    }
+
+
+@pytest.mark.parametrize(("stock_name", "stock_unit", "used_name", "amount", "unit", "left"), [
+    ("马铃薯", "kg", "土豆", 1, "克", 1.999),
+    ("圆白菜", "千克", "卷心菜", 5, "两", 1.75),
+    ("包菜", "斤", "圆白菜", 0.25, "kg", 1.5),
+    ("香葱", "两", "葱", 25, "g", 1.5),
+    ("葱", "克", "小葱", 1, "g", 1),
+    ("姜", "两", "生姜", 0.1, "斤", 1),
+    ("大蒜", "千克", "蒜", 125, "克", 1.875),
+    ("鲜鸡蛋", "颗", "土鸡蛋", 1, "只", 1),
+    ("五花肉", "斤", "带皮五花肉", 180, "g", 1.64),
+    ("红烧五花肉", "g", "五花肉", 1, "g", 2),
+    ("牛奶", "L", "牛奶", 1, "毫升", 1.999),
+    ("牛奶", "升", "牛奶", 250, "ml", 1.75),
+    ("牛奶", "毫升", "牛奶", 0.001, "l", 1),
+    ("牛奶", "升", "牛奶", 1, "kg", 2),
+    ("番茄", "g", "番茄酱", 1, "g", 2),
+    ("鹌鹑蛋", "个", "熟鹌鹑蛋", 1, "个", 2),
+])
+def test_automatic_deduction_unit_and_name_boundaries(
+    tmp_path: Path, stock_name: str, stock_unit: str, used_name: str, amount: float, unit: str, left: float,
+) -> None:
+    with closing(Store(tmp_path / "inventory.db")) as store:
+        store.upsert_fridge_item("default", FridgeItemCreate(name=stock_name, amount=2, unit=stock_unit))
+        store.consume_fridge_ingredients("default", [(used_name, amount, unit)])
+        item, = store.list_fridge_items()
+        assert (item.amount, item.unit, item.version) == (left, stock_unit, 1 if left == 2 else 2)
+
+
+def test_automatic_deduction_uses_earliest_batch_first_across_units(tmp_path: Path) -> None:
+    with closing(Store(tmp_path / "inventory.db")) as store:
+        store.upsert_fridge_item("default", FridgeItemCreate(name="番茄", amount=1, unit="kg", shelf_life_days=5))
+        store.upsert_fridge_item("default", FridgeItemCreate(name="西红柿", amount=2, unit="两", shelf_life_days=1))
+        store.consume_fridge_ingredients("default", [("番茄", 0.125, "千克"), ("西红柿", 1, "斤")])
+        item, = store.list_fridge_items()
+        assert (item.amount, item.unit, item.version) == (0.475, "kg", 3)
+
+
 def test_legacy_database_adds_inventory_versions_and_cache_owners(tmp_path: Path) -> None:
     db_path = tmp_path / "legacy.db"
     with closing(sqlite3.connect(db_path)) as db, db:

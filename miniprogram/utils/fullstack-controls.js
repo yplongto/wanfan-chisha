@@ -19,13 +19,14 @@ let pendingLoad = null
 function loadControlsImpl() {
   if (controlsImpl) return Promise.resolve(controlsImpl)
   if (pendingLoad) return pendingLoad
-  let failedSync = false
+  let settled = false
+  let failed = false
   let task = null
   task = new Promise((resolve, reject) => {
-    let settled = false
     const onFail = err => {
       if (settled) return
       settled = true
+      failed = true
       if (pendingLoad === task) pendingLoad = null
       reject(err || new Error('后端面板模块加载失败'))
     }
@@ -40,14 +41,14 @@ function loadControlsImpl() {
       if (!settled && syncMod && typeof syncMod === 'object') {
         settled = true
         controlsImpl = syncMod
+        if (pendingLoad === task) pendingLoad = null
         resolve(syncMod)
       }
     } catch (err) {
-      failedSync = true
       onFail(err)
     }
   })
-  if (!failedSync && !controlsImpl) pendingLoad = task
+  if (!settled && !failed && !controlsImpl) pendingLoad = task
   return task
 }
 

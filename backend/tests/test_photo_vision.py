@@ -1422,20 +1422,12 @@ def test_polish_downsampling_does_not_mix_hidden_background_colors():
     np.testing.assert_array_equal(resize(0), resize(255))
 
 
-@pytest.mark.parametrize("mode", ["recipe", "fridge"])
-def test_openai_failure_reuses_one_backbone_and_one_isolation(monkeypatch, mode):
-    alpha = np.zeros((112, 112), np.float32)
-    alpha[14:98, 14:98] = 1
-    pred = _vision_prediction(alpha)
-    calls = []
-    isolate = photo_vision.cutout_polish.isolate_primary_subject
+@pytest.fixture
+def local_vision_fallback(monkeypatch):
     monkeypatch.setattr(photo_vision.openai_agent, "is_vision_enabled", lambda: True)
     monkeypatch.setattr(photo_vision.openai_agent, "analyze_photo_vision", lambda *a, **kw: None)
     monkeypatch.setattr(photo_vision, "_dish_suggestion", lambda *_: None)
     monkeypatch.setattr(photo_vision, "_fast_subject", lambda *_: None)
-    monkeypatch.setattr(photo_vision.dish_fast, "predict", lambda _: calls.append("predict") or pred)
-    monkeypatch.setattr(photo_vision.cutout_polish, "isolate_primary_subject",
-                        lambda *a, **kw: calls.append("isolate") or isolate(*a, **kw))
     monkeypatch.setattr(photo_vision.recipe_subject, "evaluate_fast", lambda p: {
         "name": p.names[0], "kind": "食物", "source": "semantic", "items": [],
     })
@@ -1444,9 +1436,90 @@ def test_openai_failure_reuses_one_backbone_and_one_isolation(monkeypatch, mode)
         "engine": "fastnet", "ingredients": [photo_vision._grocery_item("香蕉", .35)],
     })
     monkeypatch.setattr(photo_vision, "_recognize_package", lambda *a, **kw: pytest.fail("unexpected OCR"))
+
+
+@pytest.mark.parametrize("mode", ["recipe", "fridge"])
+def test_openai_failure_reuses_one_backbone_and_one_isolation(monkeypatch, local_vision_fallback, mode):
+    alpha = np.zeros((112, 112), np.float32)
+    alpha[14:98, 14:98] = 1
+    pred = _vision_prediction(alpha)
+    calls = []
+    isolate = photo_vision.cutout_polish.isolate_primary_subject
+    monkeypatch.setattr(photo_vision.dish_fast, "predict", lambda _: calls.append("predict") or pred)
+    monkeypatch.setattr(photo_vision.cutout_polish, "isolate_primary_subject",
+                        lambda *a, **kw: calls.append("isolate") or isolate(*a, **kw))
     _, applied, result = photo_vision.cutout_and_analyze_photo(image_bytes(_vision_scene()), mode=mode, db_path="mock")
     assert applied and result["engine"] == "fastnet"
     assert calls == ["predict", "isolate"]
+
+
+@pytest.mark.parametrize("mode", ["recipe", "fridge"])
+@pytest.mark.parametrize("fault", ["speck", "strip", "no_box", "isolation_error"])
+def test_remote_failure_rejects_unsafe_precomputed_mattes(monkeypatch, local_vision_fallback, mode, fault):
+    alpha = np.zeros((224, 224), np.float32)
+    if fault == "speck":
+        alpha[:8, :8] = 1
+    elif fault == "strip":
+        alpha[:16] = 1
+    else:
+        alpha[36:188, 36:188] = 1
+    pred = _vision_prediction(alpha)
+    calls = []
+    isolate = photo_vision.cutout_polish.isolate_primary_subject
+
+    def remote(*args, **kwargs):
+        if fault == "speck":
+            raise TimeoutError
+        return {} if fault == "strip" else None
+
+    def first_isolation(raw, **kwargs):
+        if "fallback" not in calls:
+            if fault == "no_box":
+                return raw, None
+            if fault == "isolation_error":
+                raise RuntimeError("shadow extraction failed")
+        return isolate(raw, **kwargs)
+
+    def fallback(rgb):
+        calls.append("fallback")
+        mask = Image.new("L", rgb.size)
+        ImageDraw.Draw(mask).rectangle((100, 100, 300, 300), fill=255)
+        return mask
+
+    monkeypatch.setattr(photo_vision.openai_agent, "analyze_photo_vision", remote)
+    monkeypatch.setattr(photo_vision.dish_fast, "predict", lambda _: calls.append("predict") or pred)
+    monkeypatch.setattr(photo_vision.cutout_polish, "isolate_primary_subject", first_isolation)
+    monkeypatch.setattr(photo_vision.cutout_polish, "masked_ocr_crop",
+                        lambda *a: pytest.fail("unsafe mask leaked into OCR"))
+    monkeypatch.setattr(photo_vision, "fast_matte", fallback)
+    png, applied, result = photo_vision.cutout_and_analyze_photo(image_bytes(_vision_scene()), mode=mode, db_path="mock")
+    assert calls == ["predict", "fallback"]
+    assert applied and result["engine"] == "fastnet"
+    assert np.asarray(Image.open(BytesIO(png)))[180:260, 180:260, :3].std() > 10
+
+
+@pytest.mark.parametrize("fault", ["refine_mask", "rgb_guided_alpha", "add_nosh_pro_sticker", "polish_cutout"])
+def test_optional_matte_failure_keeps_a_usable_cutout(monkeypatch, fault):
+    rgb = _vision_scene()
+    calls = []
+
+    def fail(*args, **kwargs):
+        calls.append(fault)
+        raise RuntimeError("optional step unavailable")
+
+    monkeypatch.setattr(photo_vision.dish_fast, "predict", lambda _: None)
+    monkeypatch.setattr(photo_vision, "_find_model", lambda _: None)
+    monkeypatch.setattr(photo_vision, "fast_matte", lambda _: None)
+    monkeypatch.setattr(photo_vision, "closeup_mask", lambda *a, **kw: None)
+    monkeypatch.setattr(photo_vision if fault == "refine_mask" else photo_vision.cutout_polish, fault, fail)
+    raw, _ = photo_vision._full_context_raw_alpha(rgb, mode="fridge")
+    assert raw is not None and raw[200, 200] > 128
+    png, applied = photo_vision._box_guided_hd_cutout(
+        b"", [125, 125, 875, 875], mode="fridge", precomputed=(rgb, raw),
+    )
+    assert calls and applied and Image.open(BytesIO(png)).getchannel("A").getextrema() == (0, 255)
+    png, applied = photo_vision.remove_background_to_png(image_bytes(rgb))
+    assert applied and Image.open(BytesIO(png)).getchannel("A").getextrema() == (0, 255)
 
 
 @pytest.mark.parametrize(("name", "label", "expected"), [

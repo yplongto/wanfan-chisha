@@ -304,6 +304,14 @@ def _check_version(dish: Json, expected: Any) -> None:
         raise RoomError("DISH_CONFLICT", "这道菜刚被其他成员修改，请关闭编辑后重新打开。")
 
 
+def _check_fridge_revision(current: Json, event: Json) -> None:
+    if "expectedRevision" not in event or event.get("initializeOnly") is True:
+        return
+    expected = event["expectedRevision"]
+    if type(expected) is not int or current["revision"] != expected:
+        raise RoomError("FRIDGE_CONFLICT", "冰箱库存已被其他成员更新，请刷新后重试。")
+
+
 def _check_menu_size(size: int, *, recipes: bool = False) -> None:
     limit, label = (_MAX_RECIPES, "共享拿手菜") if recipes else (_MAX_DISHES, "共享菜单")
     if size > limit:
@@ -323,6 +331,8 @@ class _Rooms:
         self.db = db
         self.openid = openid
         self.identity = hashlib.sha256(f"dinner-member:{openid}".encode()).hexdigest()
+        self.changed_dishes = 0
+        self.removed_dishes = 0
 
     def _room(self, code: str) -> Json | None:
         row = self.db.execute("SELECT payload FROM collab_rooms WHERE code = ?", (code,)).fetchone()
@@ -345,8 +355,10 @@ class _Rooms:
         # Generate once per room membership, as the cloud function does.
         return {"identity": self.identity, "name": name, "id": secrets.token_hex(16), "canEdit": True}
 
-    def _read_room(self, code: str) -> tuple[Json, Json | None]:
+    def _read_room(self, code: str, *, distinguish_deleted: bool = False) -> tuple[Json, Json | None]:
         room = self._room(code)
+        if distinguish_deleted and room and room.get("retired"):
+            raise RoomError("ROOM_DELETED", "管理员已删除这个菜单。")
         if not room or room.get("retired"):
             raise _room_not_found()
         return room, self._member(room)
@@ -632,11 +644,11 @@ class _Rooms:
             self._require_member(member)
         return _fridge_key("menu", code)
 
-    def _fridge(self, key: str) -> Json:
+    def _fridge(self, key: str, *, known_revision: int | None = None) -> Json:
         row = self.db.execute("SELECT payload FROM collab_fridges WHERE fridge_key = ?", (key,)).fetchone()
-        if row is None:
-            return {"items": [], "revision": 0}
-        snapshot = json.loads(row[0])
+        snapshot = json.loads(row[0]) if row else {"items": [], "revision": 0}
+        if type(known_revision) is int and known_revision == snapshot["revision"]:
+            return {"unchanged": True, "revision": snapshot["revision"]}
         snapshot["items"] = [_with_fridge_photo(item) for item in snapshot["items"]]
         return snapshot
 
@@ -651,7 +663,7 @@ class _Rooms:
 
     def _get_fridge(self, event: Json) -> Json:
         key = self._resolve_fridge(event.get("code"), require_edit=False)
-        snapshot = self._fridge(key)
+        snapshot = self._fridge(key, known_revision=event.get("knownRevision"))
         if snapshot["revision"] or not _has_personal_seed(event):
             return snapshot
         cleaned_seed = _clean_fridge_items(event["seed"], require_date=False)
@@ -662,6 +674,8 @@ class _Rooms:
     def _batch_fridge(self, event: Json) -> Json:
         """Atomically apply combined added + removed names to a fridge inside one transaction."""
         key = self._resolve_fridge(event.get("code"), require_edit=True)
+        current = self._fridge(key)
+        _check_fridge_revision(current, event)
         raw_added = event.get("added") or []
         raw_removed = event.get("removed") or []
         if not isinstance(raw_added, list) or not isinstance(raw_removed, list):
@@ -672,7 +686,6 @@ class _Rooms:
         removed = [name for name in removed if name]
         if not added and not removed:
             raise _invalid("请填写要放入或移除的食材。")
-        current = self._fridge(key)
         by_name = {item["name"]: item for item in current["items"]}
         for item, raw in zip(added, raw_added, strict=True):
             by_name[item["name"]] = _merge_fridge_item(by_name.get(item["name"], {}), item, raw)
@@ -688,6 +701,7 @@ class _Rooms:
         if sum(field in event for field in ("added", "removed", "updated")) != 1:
             raise _invalid("请选择放入、修改或移除食材。")
         current = self._fridge(key)
+        _check_fridge_revision(current, event)
         if event.get("initializeOnly") is True:
             room, member = self._read_room(_check_code(event.get("code")))
             self._check_owner(room, member)
@@ -779,7 +793,6 @@ class _Rooms:
                 raise _invalid("批量添加中含有重复的菜品编号。")
             next_dishes = list(dishes)
             by_id = {item["id"]: item for item in next_dishes}
-            changed = False
             for dish in cleaned:
                 existing = by_id.get(dish["id"])
                 if existing:
@@ -788,9 +801,9 @@ class _Rooms:
                     raise RoomError("DISH_EXISTS", "已有相同编号的菜品，请重新添加。")
                 next_dishes.append(_new_dish(dish, member))
                 by_id[dish["id"]] = next_dishes[-1]
-                changed = True
             _check_menu_size(len(next_dishes), recipes=recipes)
-            return next_dishes if changed else None
+            self.changed_dishes = len(next_dishes) - len(dishes)
+            return next_dishes if self.changed_dishes else None
 
         return self._change_dishes(code, event.get("date"), change, recipes=recipes)
 
@@ -864,6 +877,8 @@ class _Rooms:
                 return None
             kept.extend(additions)
             _check_menu_size(len(kept))
+            self.changed_dishes = sum(dish["id"] not in by_id for dish in additions)
+            self.removed_dishes = len(dishes) + self.changed_dishes - len(kept)
             return None if _json(kept) == _json(dishes) else kept
 
         return self._change_dishes(code, event.get("date"), change)
@@ -906,10 +921,19 @@ class _Rooms:
             case "join":
                 return self._join(code, event.get("name"))
             case "get":
-                if event.get("distinguishDeleted") is True and (self._room(code) or {}).get("retired"):
-                    raise RoomError("ROOM_DELETED", "管理员已删除这个菜单。")
-                room, member = self._read_room(code)
-                return self._public_room(code, room, self._require_member(member))
+                room, member = self._read_room(code, distinguish_deleted=event.get("distinguishDeleted") is True)
+                member = self._require_member(member)
+                revision = event.get("knownRevision")
+                if type(revision) is int and revision == room["revision"]:
+                    can_edit = self._member_can_edit(room, member)
+                    count = len(room["members"])
+                    known_count = event.get("knownMemberCount", count)
+                    if type(known_count) is int and known_count == count and event.get("knownCanEdit", can_edit) is can_edit:
+                        return {
+                            "unchanged": True, "code": code, "revision": revision,
+                            "selfId": member["id"], "canEdit": can_edit, "memberCount": count,
+                        }
+                return self._public_room(code, room, member)
             case "renameMenu":
                 return self._rename(code, event)
             case "setMemberPermission":
@@ -1004,8 +1028,12 @@ def handle_collab_action(
                         parsed = json.loads(row[1])
                         if isinstance(parsed, dict):
                             return {"__idempotent_replay__": {**parsed, "idempotent_replay": True}}
-                room_result = _Rooms(db, openid).handle(payload)
+                rooms = _Rooms(db, openid)
+                room_result = rooms.handle(payload)
                 out: dict[str, Any] = {"room": room_result}
+                # The agent and its replay receipt must use the same in-transaction counts.
+                if response_builder is not None and action in ("applyPlan", "addBatch"):
+                    out.update(changed_dishes=rooms.changed_dishes, removed_dishes=rooms.removed_dishes)
                 if idempotency is not None:
                     user_hash, action_id, scope_key = idempotency
                     built = response_builder(out) if response_builder is not None else out

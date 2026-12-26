@@ -56,10 +56,12 @@
     <view wx:if="{{settingsField === 'flavors'}}" class="settings-detail settings-taste-detail">
       <input
         class="settings-taste-input"
-        value="{{planOptions.tasteAvoidText}}"
+        value="{{planTasteDraft !== null ? planTasteDraft : planOptions.tasteAvoidText}}"
         maxlength="120"
         placeholder="如：微辣，不吃香菜、内脏、香菇、胡萝卜"
         bindinput="editPlanTasteText"
+        bindblur="commitPlanTasteText"
+        bindconfirm="commitPlanTasteText"
         aria-label="口味忌口（选填）"
       />
       <view class="settings-taste-chips">

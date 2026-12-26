@@ -146,7 +146,7 @@ function warmup() {
 
 function scanDish(primaryPixels, getSecondaryPixels, previewFrame, options, colorful, allowTable = !options?.focus) {
   if (!foodnet.available()) return null
-  const inferOptions = { wasmOnly: !!options?.sensor || !!options?.wasmOnly }
+  const inferOptions = { wasmOnly: !!options?.sensor || options?.wasmOnly !== false }
   const fnA = foodnet.infer(primaryPixels, true, inferOptions)
   if (options?.cancelled?.()) return null
   const decideOpts = allowTable === false ? { ...options, focus: true } : options
@@ -183,7 +183,7 @@ function scanDish(primaryPixels, getSecondaryPixels, previewFrame, options, colo
 
 function scanFridge(primaryPixels, getSecondaryPixels, previewFrame, options) {
   if (!foodnet.available()) return null
-  const inferOptions = { wasmOnly: !!options?.sensor || !!options?.wasmOnly }
+  const inferOptions = { wasmOnly: !!options?.sensor || options?.wasmOnly !== false }
   const fnA = foodnet.infer(primaryPixels, true, inferOptions)
   if (!fnA || options?.cancelled?.()) return null
   if (fnA.mask && options?.onSticker) {

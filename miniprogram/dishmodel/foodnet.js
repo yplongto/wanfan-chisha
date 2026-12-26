@@ -1,9 +1,27 @@
 // MobileOne-S0 INT8 + FPN Matte. CLIP lives in the v2 head or the v3 vocabulary.
 const kernels = require('../utils/vision-kernels')
 let net, vocabMod, vocabPending
+const refinementInputs = new WeakMap()
 
 function decode(b64) {
   return wx.base64ToArrayBuffer(b64)
+}
+
+// Optional OIHW 3x3 + 1x1 residual head. A malformed extension must not
+// disable classification or the original 40px FPN.
+function unpackMatte80(raw) {
+  if (!raw) return null
+  try {
+    const head = {}
+    for (const [key, size] of [['w1', 288], ['s1', 8], ['b1', 8], ['w2', 8], ['s2', 1], ['b2', 1]]) {
+      const value = raw[key]
+      const array = key[0] === 'w' ? new Int8Array(decode(value))
+        : Number.isFinite(value) ? Float32Array.of(value) : new Float32Array(decode(value))
+      if (array.length !== size || !array.every(Number.isFinite)) return null
+      head[key] = array
+    }
+    return head
+  } catch (_) { return null }
 }
 
 function loadVocab() {
@@ -92,6 +110,7 @@ function load() {
       cls: unpackLinear(raw.cls),
       clip: raw.clip == null ? null : unpackLinear(raw.clip),
       matte,
+      matte80: unpackMatte80(raw.matte80),
       table,
       scene
     }
@@ -258,11 +277,45 @@ function sceneProbs(gap, model = load()) {
   return { dish: probs[0], produce: probs[1], grocery: probs[2], nonfood: probs[3] }
 }
 
+function blendWhite(rgba, p, c) {
+  const a = rgba[p + 3]
+  return a === 255 ? rgba[p + c] : 255 + Math.trunc(((rgba[p + c] - 255) * a) / 255)
+}
+
+// Keep the byte RGB view and pack the three quarter-byte remainders into
+// one extra byte per pixel. Training normalizes the unrounded 2x2 means.
+// Composite non-opaque pixels onto white with the exact WASM fn_run formula.
+function poolRgb80(rgba) {
+  const rgb = new Uint8Array(6400 * 3), quarters = new Uint8Array(6400)
+  for (let y = 0, i = 0, j = 0; y < 160; y += 2) {
+    for (let p = y * 640, end = p + 640; p < end; p += 8) {
+      const p1 = p + 4, p2 = p + 640, p3 = p + 644
+      let r, g, b
+      if ((rgba[p + 3] & rgba[p1 + 3] & rgba[p2 + 3] & rgba[p3 + 3]) === 255) {
+        r = rgba[p] + rgba[p1] + rgba[p2] + rgba[p3] + 2
+        g = rgba[p + 1] + rgba[p1 + 1] + rgba[p2 + 1] + rgba[p3 + 1] + 2
+        b = rgba[p + 2] + rgba[p1 + 2] + rgba[p2 + 2] + rgba[p3 + 2] + 2
+      } else {
+        r = blendWhite(rgba, p, 0) + blendWhite(rgba, p1, 0) + blendWhite(rgba, p2, 0) + blendWhite(rgba, p3, 0) + 2
+        g = blendWhite(rgba, p, 1) + blendWhite(rgba, p1, 1) + blendWhite(rgba, p2, 1) + blendWhite(rgba, p3, 1) + 2
+        b = blendWhite(rgba, p, 2) + blendWhite(rgba, p1, 2) + blendWhite(rgba, p2, 2) + blendWhite(rgba, p3, 2) + 2
+      }
+      rgb[j++] = r >> 2
+      rgb[j++] = g >> 2
+      rgb[j++] = b >> 2
+      quarters[i++] = (r & 3) | ((g & 3) << 2) | ((b & 3) << 4)
+    }
+  }
+  Object.defineProperty(rgb, 'quarters', { value: quarters })
+  return rgb
+}
+
 function infer(rgba, wantMatte = true, options = {}) {
   const model = load()
   if (!model || rgba?.length !== 160 * 160 * 4) return null
   const out = kernels.foodnetRun(rgba, model, wantMatte) || (!options.wasmOnly && runJS(rgba, model))
   if (!out) return null
+  if (model.matte80 && out.mask) refinementInputs.set(out.mask, { head: model.matte80, rgb80: poolRgb80(rgba) })
   return { ...out, names: model.names, table: isTable(out.gap, model), scene: sceneProbs(out.gap, model) }
 }
 
@@ -307,18 +360,25 @@ function promote128(voc, p1, gap) {
 
 // Full-space cosine thresholds follow backend/app/recipe_subject.py,
 // calibrated on internal training pools for INT8 512-d embeddings.
-function promote512(voc, p1, gap, inDistOk) {
+function promote512(voc, p1, gap, inDistOk, protoRankGap, scene) {
   const strong = voc.protoSim >= voc.p50 && p1 >= 0.80 && gap >= 1.8 && voc.sTextSim >= voc.uSim - 0.018
   const confident = inDistOk && p1 >= 0.62 && gap >= 1.45
   const uRaw = voc.uRawSim ?? voc.uSim
   const uRawFloor = voc.debiased ? 0.198 : 0
   const uFloor = confident ? 0.248 : (inDistOk ? 0.235 : 0.228)
   const kMargin = confident ? 0.024 : (inDistOk ? 0.006 : 0.004)
+  // Allow a close known-label rival only when both independent rejection
+  // signals agree with the open dish and the supervised class is uncertain.
+  const ambiguous = p1 < .45 && gap < .85
+  const closeRival = (!inDistOk || protoRankGap > .05 || p1 < .65) &&
+    (!scene || scene.nonfood < .28) && (voc.affinity == null || voc.affinity >= .44) &&
+    voc.uSim > voc.sTextSim + .028 && uRaw >= voc.bestNonFoodSim + .025 &&
+    voc.uSim >= voc.bestKSim - (ambiguous ? .010 : 0)
   return !strong && voc.uSim >= uFloor &&
     uRaw >= uRawFloor &&
     uRaw >= voc.bestNonFoodSim + 0.012 &&
     voc.uSim > voc.sTextSim + (confident ? 0.024 : 0.014) &&
-    voc.uSim >= voc.bestKSim + kMargin &&
+    (voc.uSim >= voc.bestKSim + kMargin || closeRival) &&
     (voc.uSim - (voc.u2Sim ?? -2) >= 0.004 || voc.uSim >= 0.265)
 }
 
@@ -378,13 +438,17 @@ function decide(first, second, options) {
     if (nonFood || weakOod) {
       return { needObjectCheck: true, mask: first.mask }
     }
-    const promote = full ? promote512(voc, p1, gap, inDistOk) : promote128(voc, p1, gap)
+    const promote = full ? promote512(voc, p1, gap, inDistOk, protoRankGap, sc) : promote128(voc, p1, gap)
     if (voc.uName && promote) {
       if (!options?.focus && first.table) return { table: true, source: 'table' }
-      const alts = [sName, voc.u2Name, names[sec]].filter((v, i, a) => v && v !== voc.uName && a.indexOf(v) === i).slice(0, 2)
+      // Preserve a corroborated familiar rival and seek the second crop
+      // when promotion depended on the relaxed known-class margin.
+      const rival = full && (voc.u2Sim < .215 || voc.bestKName === voc.bestProtoName) &&
+        voc.bestKSim > voc.u2Sim ? voc.bestKName : null
+      const alts = [sName, rival, voc.u2Name, names[sec]].filter((v, i, a) => v && v !== voc.uName && a.indexOf(v) === i).slice(0, 2)
       return {
         name: voc.uName, source: 'semantic', kind: '食物',
-        tentative: true, stable: full ? voc.uSim >= 0.280 && voc.uSim - voc.sTextSim >= 0.035
+        tentative: true, stable: full ? voc.uSim >= 0.280 && voc.uSim - voc.sTextSim >= 0.035 && voc.uSim >= voc.bestKSim + .006
           : voc.uSim >= 0.27 && voc.uSim - voc.sTextSim >= 0.055,
         items: [], alternatives: alts, mask: first.mask,
         tip: '按开放菜品外观推测，请核对菜名。'
@@ -402,7 +466,11 @@ function decide(first, second, options) {
     (!!second && p1 >= 0.32 && gap >= 0.55 && softmaxTop(first.logits).top === softmaxTop(second.logits).top))
   const alts = [names[sec], names[third]]
   if (voc?.bestProtoName && voc.bestProtoName !== sName && protoRankGap > 0.04) alts.unshift(voc.bestProtoName)
-  if (voc?.uName && voc.uSim >= (full ? 0.23 : 0.175) && voc.uSim > voc.sTextSim + (full ? 0.005 : 0.01)) alts.unshift(voc.uName)
+  if (voc?.uName && voc.uSim >= (full ? 0.23 : 0.175) && voc.uSim > voc.sTextSim + (full ? 0.005 : 0.01)) {
+    if (full && (!inDistOk || protoRankGap > .05 || p1 < .65) && voc.u2Sim >= .225 && voc.u2Sim >= voc.bestKSim - .015 &&
+        voc.u2Sim > voc.sTextSim + .014 && voc.u2Sim >= voc.uSim - .015) alts.unshift(voc.u2Name)
+    alts.unshift(voc.uName)
+  }
   const uniqueAlts = alts.filter((v, i, a) => v && v !== sName && a.indexOf(v) === i).slice(0, 2)
   const items = !tentative && voc ? voc.itemsFor(sName) : []
   return {
@@ -441,4 +509,6 @@ function available() {
   return !!load()
 }
 
-module.exports = { available, load, loadVocab, warmup, infer, decide, decidePantry, isTable, sceneProbs, runJS }
+module.exports = { available, load, loadVocab, warmup, infer, decide, decidePantry, isTable, sceneProbs, runJS,
+  matte80For: alpha => refinementInputs.get(alpha)?.head,
+  matte80InputsFor: alpha => refinementInputs.get(alpha) }

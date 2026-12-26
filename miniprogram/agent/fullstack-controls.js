@@ -3,7 +3,7 @@ const {
   adaptRecipeListItem, adaptRecipeDetail, adaptBlindBoxResponse, adaptBudgetOptimizeResponse,
   adaptGroceryResponse, adaptCitiesByRegion, adaptPriceRadar, adaptTimelineResponse,
   adaptSavingsReport, buildGroceryPayload, hashSeedToInt
-} = require('../utils/fullstack-adapter')
+} = require('./fullstack-adapter')
 const { deductFridgeStock, money, shoppingList } = require('../utils/shopping')
 const rooms = require('../utils/room-client')
 

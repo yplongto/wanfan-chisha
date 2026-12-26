@@ -21,13 +21,47 @@ function candidates(items, rawByName) {
     const [item] = normalizeIngredients([typeof raw === 'string' ? { name: raw } : raw])
     if (!item || raw.kind === '宠物') continue
     if (raw.kind === '生活用品') item.name = item.name.replace(/^疑似/, '') || item.name
-    const category = review.category(item.name, raw.category || raw.kind)
-    if (!rows.has(item.name) || item.amount) {
+    const previous = rows.get(item.name)
+    const household = raw.kind === '生活用品' || raw.category === '生活用品' || previous?.category === '生活用品'
+    const category = household ? '生活用品' : review.category(item.name, raw.category || raw.kind)
+    if (!previous || item.amount) {
       rows.set(item.name, { ...item, category, rowId: rows.size + '-' + item.name })
       rawByName?.set(item.name, raw)
-    }
+    } else if (household) previous.category = category
   }
   return [...rows.values()]
+}
+
+// Only retain safety flags; server echoes must not restore or alter rows.
+function rememberHousehold(draft, result, page) {
+  const items = result?.ingredients || result?.items
+  const rows = Array.isArray(items) ? items.slice(0, 40) : []
+  if (result?.subject) rows.push(result.subject)
+  for (const raw of rows) {
+    if (raw?.kind !== '生活用品' && raw?.category !== '生活用品') continue
+    const [item] = normalizeIngredients([raw])
+    if (!item) continue
+    const name = item.name.replace(/^疑似/, '') || item.name
+    if (!draft.household) draft.household = new Set()
+    draft.household.add(name)
+    if (page) {
+      if (!page.householdNames) page.householdNames = new Set()
+      page.householdNames.add(name)
+    }
+  }
+}
+
+// Cropping replaces the photo, but the retained manual entries still refer
+// to the same items. Never share a safety set with the discarded draft.
+function retainedHousehold(draft, { fridgeText, fridgeCandidates }) {
+  const kept = new Set()
+  for (const row of [...fridgeCandidates, ...readFridgeText(fridgeText)]) {
+    const [item] = normalizeIngredients([row])
+    if (item && (draft?.household?.has(item.name) || row.kind === '生活用品' || row.category === '生活用品')) {
+      kept.add(item.name)
+    }
+  }
+  return kept
 }
 
 async function analyze(ref, mode, text) {
@@ -60,8 +94,9 @@ function dishAlternative(name) {
 // Older on-device classifiers return just a name and kind. Remote titles
 // must come from a recognized subject, never from the first ingredient.
 function recipeSubject(raw, local = false) {
-  const name = recipeName(raw?.name)
-  if (!name || !['食物', '生活用品', '宠物'].includes(raw.kind)) return null
+  const other = !local && raw?.kind === '其他'
+  const name = recipeName(raw?.name) || (other ? '其他' : '')
+  if (!name || (!other && !['食物', '生活用品', '宠物'].includes(raw.kind))) return null
   if (!(local && !raw.source) && !['dish', 'semantic', 'package', 'openai_vision'].includes(raw.source)) return null
   // Typed recipe titles can contain utensil words or end in 盒、锅、盘; reject vessels/household nouns on semantic/vision food subjects.
   if (raw.kind === '食物' && raw.source !== 'dish' && !dishAlternative(name)) return null
@@ -184,11 +219,17 @@ const captureModeControls = {
     // Keep results on this draft: the same media ID can be analyzed with different text.
     const unpackaged = fridge && draft.preview?.match?.source === 'vegetable'
     const options = { removeBg: true, current, onCutout, dishCover: !fridge, unpackaged }
-    if (fridge && draft.fridgeScan) {
-      options.analyzeMode = 'fridge'
-      options.analyzeText = draft.fridgeScan.text
-      options.onAnalysis = analysis => { if (current()) draft.analysis = analysis }
-    } else if (!fridge && draft.recipeScan) {
+    if (fridge) {
+      if (draft.fridgeScan) {
+        options.analyzeMode = 'fridge'
+        options.analyzeText = draft.fridgeScan.text
+      }
+      options.onAnalysis = analysis => {
+        if (!current()) return
+        rememberHousehold(draft, analysis, this)
+        if (options.analyzeMode) draft.analysis = analysis
+      }
+    } else if (draft.recipeScan) {
       options.analyzeMode = 'recipe'
       options.analyzeText = draft.recipeScan.text
       options.onAnalysis = analysis => {
@@ -224,6 +265,18 @@ const captureModeControls = {
     return draft.upload
   },
 
+  ensureFridgeSafetyAnalysis(draft, scope) {
+    if (!draft?.ref || draft.analysis) return null
+    if (draft.analyze) return draft.analyze
+    const active = () => draft === this.captureDraft && scope === this.fridgeScope
+    const pending = draft.analyze = analyze(draft.ref, 'fridge', '').then(analysis => {
+      if (active()) rememberHousehold(draft, analysis, this)
+      return analysis
+    }).finally(() => { if (draft.analyze === pending) draft.analyze = null })
+    pending.catch(() => {})
+    return pending
+  },
+
   // Stop automatic suggestions, but let the same upload finish for preview and persistence.
   keepFridgeEdits({ manual = true } = {}) {
     const draft = this.captureDraft
@@ -255,7 +308,8 @@ const captureModeControls = {
         confirmed: draft.precomputedSource === 'confirmed'
       } : {})
     }
-    const current = () => draft === this.captureDraft && draft.fridgeScan === scan && scope === this.fridgeScope
+    const active = () => draft === this.captureDraft && scope === this.fridgeScope
+    const current = () => active() && draft.fridgeScan === scan
     if (!precomputedLocal) {
       this.setData({ processingPhoto: true, photoTiming: '正在识别物品，云端同步抠图，可先手动填写' })
     }
@@ -266,7 +320,17 @@ const captureModeControls = {
       const ref = await upload
       if (!current()) return
       // Older servers only return a media ID. A combined response, even an empty one, is final.
-      result = draft.analysis || await analyze(ref, 'fridge', scan.text)
+      result = draft.analysis
+      if (!result) {
+        // Editing cancels suggestions, but a save must still observe the
+        // safety labels from this already-started request.
+        const pending = draft.analyze = analyze(ref, 'fridge', scan.text).then(analysis => {
+          if (active()) rememberHousehold(draft, analysis, this)
+          return analysis
+        })
+        try { result = await pending }
+        finally { if (draft.analyze === pending) draft.analyze = null }
+      }
     } catch (_) {
       // The local scan is already in flight. Never run it a second time.
     }
@@ -348,7 +412,8 @@ const captureModeControls = {
 
   dishSuggestions(local, result) {
     const cloud = recipeSubject(result?.subject)
-    if (cloud && cloud.kind !== '食物' && local?.kind === '食物') {
+    if (cloud && cloud.kind !== '食物' && (cloud.kind === '其他' || local?.kind === '食物')) {
+      if (this.captureDraft) this.captureDraft.dishMatch = this.captureDraft.remember = null
       return { subject: cloud, localPhoto: false, dishPicks: [] }
     }
     // A coarse ImageNet guess (e.g. a plate or corn) must not hide
@@ -578,6 +643,9 @@ const captureModeControls = {
     const choice = event?.currentTarget?.dataset?.food
     const row = this.data.fridgeCandidates?.[0] || subject
     const name = subject.alternatives?.includes(choice) ? choice : row.name
+    if (subject.kind === '生活用品' || row.category === '生活用品') {
+      rememberHousehold(this.captureDraft || {}, { subject: { name, kind: '生活用品' } }, this)
+    }
     const quantity = row.amount ? ' ' + row.amount + (row.unit || '') : ''
     this.setData({ fridgeText: name + quantity, fridgeMessage: '' })
     this.dismissSubject()
@@ -612,4 +680,4 @@ const captureModeControls = {
   }
 }
 
-module.exports = { captureModeData, captureModeControls, candidates, photoDuration, recipeSubject }
+module.exports = { captureModeData, captureModeControls, candidates, photoDuration, recipeSubject, retainedHousehold }

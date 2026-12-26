@@ -217,30 +217,33 @@ function usable(mask, centerSupport) {
 
 // Interpolate probabilities without thresholding or touching source RGBA.
 // Callers validate either the raw network mask or the isolated subject.
-function applyMaskSoft({ width, height }, mask) {
-  if ((mask?.alpha || mask)?.length !== 1600) return null
+function applyMaskSoft({ width, height }, mask, logits = false) {
+  const size = (mask?.alpha || mask)?.length
+  const side = size === 1600 ? 40 : size === 6400 ? 80 : 0
+  if (!side) return null
   const [left, top, mw, mh] = maskBox(mask, width, height)
   if (!(mw > 0 && mh > 0) || !Number.isFinite(mw + mh + left + top)) return null
   mask = mask.alpha || mask
-  const sxScale = 40 / mw, syScale = 40 / mh
-  const soft = new Uint8Array(width * height)
+  const sxScale = side / mw, syScale = side / mh
+  const soft = logits ? new Float32Array(width * height) : new Uint8Array(width * height)
   const start = Math.max(0, Math.ceil(left - .5)), end = Math.min(width, Math.ceil(left + mw - .5))
   const cols = new Uint8Array(width), weights = new Float32Array(width)
   for (let x = start; x < end; x++) {
-    const sx = Math.max(0, Math.min(39, (x + .5 - left) * sxScale - .5))
-    cols[x] = Math.min(38, sx | 0)
+    const sx = Math.max(0, Math.min(side - 1, (x + .5 - left) * sxScale - .5))
+    cols[x] = Math.min(side - 2, sx | 0)
     weights[x] = sx - cols[x]
   }
-  const row = new Float32Array(40)
+  const row = new Float32Array(side)
   for (let y = 0; y < height; y++) {
     const py = y + .5
     if (py < top || py >= top + mh) continue
-    const sy = Math.max(0, Math.min(39, (py - top) * syScale - .5))
-    const r0 = (sy | 0) * 40, r1 = Math.min(1560, r0 + 40), fy = sy - (sy | 0)
-    for (let k = 0; k < 40; k++) row[k] = mask[r0 + k] * (1 - fy) + mask[r1 + k] * fy
+    const sy = Math.max(0, Math.min(side - 1, (py - top) * syScale - .5))
+    const r0 = (sy | 0) * side, r1 = Math.min(size - side, r0 + side), fy = sy - (sy | 0)
+    for (let k = 0; k < side; k++) row[k] = mask[r0 + k] * (1 - fy) + mask[r1 + k] * fy
     for (let x = start, i = y * width + start; x < end; x++, i++) {
       const k = cols[x]
-      soft[i] = (row[k] + (row[k + 1] - row[k]) * weights[x] + .5) | 0
+      const value = row[k] + (row[k + 1] - row[k]) * weights[x]
+      soft[i] = logits ? value : (value + .5) | 0
     }
   }
   return soft

@@ -84,7 +84,11 @@ def test_weekly_plan_includes_five_daily_estimates_and_cuisine_count(weekly_plan
     for day, estimate in zip(days, estimates, strict=True):
         assert estimate["dish_names"] == [dish["name"] for dish in day["dishes"]]
         assert estimate["total_minutes"] == round(day["orchestrated_time_minutes"])
-        assert estimate["estimated_cost"] == round(sum(next(breakdowns)["usage_cost"] for _ in day["dishes"]), 2)
+        costs = [next(breakdowns)["usage_cost"] for _ in day["dishes"]]
+        assert [dish["estimated_dish_cost"] for dish in day["dishes"]] == costs
+        assert estimate["estimated_cost"] == day["total_estimated_cost"] == round(sum(costs), 2)
+        assert day["cost_per_person"] == round(day["total_estimated_cost"] / weekly_plan["servings"], 2)
+    assert weekly_plan["total_estimated_cost"] == round(sum(day["estimated_cost"] for day in estimates), 2)
 
 
 def test_weekly_checkout_matches_best_eligible_grocery_quote(weekly_plan: dict, weekly_grocery: dict) -> None:
@@ -161,7 +165,8 @@ def test_weekly_preset_servings_change_portions_and_per_person_cost(client: Test
 def test_repeated_fresh_recipe_is_ordered_for_first_use_and_stock_is_deducted_once(client: TestClient) -> None:
     before = _post(client, PLAN, mode="weekly", city="上海")["weekly_budget_summary"]
     _post(client, "/api/v1/fridge", name="生菜", amount=200, unit="g")
-    after = _post(client, PLAN, mode="weekly", city="上海")["weekly_budget_summary"]
+    plan = _post(client, PLAN, mode="weekly", city="上海")
+    after = plan["weekly_budget_summary"]
     assert after["total_dishes"] == 5 and "不重样" not in after["cuisine_variety_label"]
     assert after["buy_now_count"] == 1 and after["buy_now_preview"] == ["生菜"]
     assert after["midweek_topup_count"] == 1 and after["midweek_topup_preview"] == ["生菜"]
@@ -169,6 +174,27 @@ def test_repeated_fresh_recipe_is_ordered_for_first_use_and_stock_is_deducted_on
     assert before["daily_estimates"][0]["estimated_cost"] > after["daily_estimates"][0]["estimated_cost"] == 0
     assert before["daily_estimates"][1:] == after["daily_estimates"][1:]
     assert after["estimated_week_checkout_total"] < before["estimated_week_checkout_total"]
+    for index, (day, estimate) in enumerate(zip(plan["days"], after["daily_estimates"], strict=True)):
+        dish, = day["dishes"]
+        assert day["fridge_hits"] == dish["fridge_matched_items"] == (["生菜"] if index == 0 else [])
+        assert dish["ingredients"][0]["in_fridge"] is (index == 0)
+        assert day["total_estimated_cost"] == dish["estimated_dish_cost"] == estimate["estimated_cost"]
+    assert client.get("/api/v1/fridge", headers=HEADERS).json()[0]["amount"] == 200
+
+
+@pytest.mark.usefixtures("lettuce_catalog")
+def test_daily_plan_carries_partial_stock_and_skips_expired_batches(client: TestClient) -> None:
+    _post(client, "/api/v1/fridge", name="生菜", amount=300, unit="g", shelf_life_days=1)
+    plan = _post(client, PLAN, mode="daily", days=3)
+    first, second, third = [day["dishes"][0] for day in plan["days"]]
+    assert [dish["fridge_coverage_ratio"] for dish in (first, second, third)] == [1, 0.5, 0]
+    assert first["estimated_dish_cost"] == 0 < second["estimated_dish_cost"] < third["estimated_dish_cost"]
+
+    _post(client, "/api/v1/fridge", name="生菜", amount=300, unit="g", shelf_life_days=1)
+    plan = _post(client, PLAN, mode="weekly", days=3)
+    assert [day["fridge_hits"] for day in plan["days"]] == [["生菜"], ["生菜"], []]
+    estimates = plan["weekly_budget_summary"]["daily_estimates"]
+    assert [day["total_estimated_cost"] for day in plan["days"]] == [day["estimated_cost"] for day in estimates]
 
 
 @pytest.mark.usefixtures("lettuce_catalog")

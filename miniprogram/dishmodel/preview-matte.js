@@ -1,5 +1,5 @@
-// Keep topology and subject selection on the model grid. Only edges need
-// RGB guidance at preview resolution. The cached network mask stays immutable.
+// Isolate on the model grid, then check the actual contour after RGB guidance.
+// The cached network mask stays immutable.
 const matte = require('../utils/frame-matte')
 const { markStickerShadow } = require('../utils/camera-preview')
 
@@ -155,6 +155,9 @@ function isolateMask40(mask) {
     if (raw[i] >= 76) { weak[i] = 1; hasWeak = true }
   }
   if (hasWeak) {
+    // Elevate exterior filaments only. Enclosed weak cells need the RGB
+    // comparison in fillInteriorHoles40 before we can call them foreground.
+    const outside = exterior40(binary, null, 1)
     const faint = components40(weak, raw)
     const attached = new Uint8Array(faint.comps.length + 1)
     const rejected = new Uint8Array(faint.comps.length + 1)
@@ -174,7 +177,7 @@ function isolateMask40(mask) {
           (Math.min(c.x1 - c.x0, c.y1 - c.y0) > 3 && c.area > 24)) attached[c.id] = 0
     }
     for (let i = 0; i < 1600; i++) {
-      if (attached[faint.labels[i]]) out[i] = 166
+      if (outside[i] && attached[faint.labels[i]]) out[i] = 166
     }
   }
   return result
@@ -203,10 +206,10 @@ function holeColors(view, crop) {
 // Mutates only the owned isolated copy. Four-connected exterior background
 // includes even a one-cell channel to any edge. Eight-connected foreground
 // remains intact across diagonals.
-function fillInteriorHoles40(alpha, view, crop, rawSource) {
+function exterior40(alpha, rawSource, threshold) {
   const seen = new Uint8Array(1600), queue = new Int16Array(1600)
-  let tail = 0, colors
-  const isBg = i => alpha[i] < 150 || (rawSource && rawSource[i] < 150)
+  let tail = 0
+  const isBg = i => alpha[i] < threshold || (rawSource && rawSource[i] < threshold)
   function visit(i) {
     if (!seen[i] && isBg(i)) { seen[i] = 1; queue[tail++] = i }
   }
@@ -223,6 +226,45 @@ function fillInteriorHoles40(alpha, view, crop, rawSource) {
     visit(i); visit(1560 + i); visit(40 * i); visit(40 * i + 39)
   }
   flood()
+  return seen
+}
+
+// Count distinct cells at Manhattan distance two. A low-confidence ring
+// alone is insufficient evidence to close an opening in a handle.
+function secondRing40(queue, tail, alpha, raw, colors, data, r, g, b) {
+  const depth = new Uint8Array(1600)
+  const cells = new Int16Array(1600)
+  cells.set(queue.subarray(0, tail))
+  let end = tail
+  for (let k = 0; k < tail; k++) depth[cells[k]] = 1
+  let count = 0, strong = 0, rr = 0, gg = 0, bb = 0
+  for (let k = 0; k < end; k++) {
+    const i = cells[k]
+    if (depth[i] === 3) {
+      count++
+      if (alpha[i] < 180 || (raw && raw[i] < 180)) continue
+      const j = colors.pixel(i)
+      if (j < 0) continue
+      rr += data[j]; gg += data[j + 1]; bb += data[j + 2]
+      strong++
+      continue
+    }
+    if (i < 40 || i >= 1560 || i % 40 === 0 || i % 40 === 39) return false
+    for (const q of [i - 1, i + 1, i - 40, i + 40]) {
+      if (depth[q]) continue
+      depth[q] = depth[i] + 1
+      cells[end++] = q
+    }
+  }
+  if (strong < 4 || strong < count * .45) return false
+  const inside = Math.abs(r - rr / strong) + Math.abs(g - gg / strong) + Math.abs(b - bb / strong)
+  const outside = Math.abs(r - colors.r) + Math.abs(g - colors.g) + Math.abs(b - colors.b)
+  return inside <= 105 && inside + 12 < outside && (strong >= count * .60 || inside * 3 < outside)
+}
+
+function fillInteriorHoles40(alpha, view, crop, rawSource, openings) {
+  const seen = exterior40(alpha, rawSource, 150), queue = new Int16Array(1600)
+  let tail, colors, weakExterior
   for (let i = 41; i < 1559; i++) {
     if (seen[i] || alpha[i] >= 150) continue
     tail = 0
@@ -256,14 +298,82 @@ function fillInteriorHoles40(alpha, view, crop, rawSource) {
         }
       }
     }
-    if (!rim || (tail > 3 && strong < rim * (tail <= 16 ? .30 : .55))) continue
+    if (!rim) continue
     if (count && samples) {
       r /= count; g /= count; b /= count
       const outside = Math.abs(r - colors.r) + Math.abs(g - colors.g) + Math.abs(b - colors.b)
       const inside = Math.abs(r - rr / samples) + Math.abs(g - rg / samples) + Math.abs(b - rb / samples)
-      if (outside < 72 && outside + 24 < inside) continue
+      let weakCells = 0
+      if (rawSource) for (let k = 0; k < tail; k++) if (rawSource[queue[k]] >= 76 && rawSource[queue[k]] < 108) weakCells++
+      const weakHole = weakCells > 0
+      if ((outside < 72 && outside + 24 < inside) ||
+          (weakHole && tail <= 16 && strong >= rim * .75 && inside > 180 && outside < inside)) {
+        for (let k = 0; k < tail; k++) {
+          const p = queue[k]
+          if (rawSource && rawSource[p] >= 76 && rawSource[p] < 108) alpha[p] = 0
+          if (openings) openings.push(p)
+        }
+        continue
+      }
+    }
+    if (tail > 16 && strong < rim * .55) continue
+    if (tail >= 4 && tail <= 16 && strong < rim * .30) {
+      if (!count || !samples) continue
+      if (!weakExterior) weakExterior = exterior40(alpha, rawSource, 175)
+      if (weakExterior[i] || !secondRing40(queue, tail, alpha, rawSource, colors, view.data, r, g, b)) continue
     }
     for (let k = 0; k < tail; k++) alpha[queue[k]] = 255
+  }
+  return alpha
+}
+
+// Three consecutive cross-sections through this cell, each at most two
+// cells wide. Check both directions so the joint and the tip also qualify.
+function thinRun40(raw, x, y, dx, dy) {
+  const present = (x, y) => x >= 0 && x < 40 && y >= 0 && y < 40 && raw[y * 40 + x] >= 108
+  let run = 0
+  for (let k = -2; k <= 2; k++) {
+    const u = x + k * dx, v = y + k * dy
+    if (!present(u, v)) { run = 0; continue }
+    const left = present(u - dy, v + dx), right = present(u + dy, v - dx)
+    if ((left && right) || (left && present(u - 2 * dy, v + 2 * dx)) ||
+        (right && present(u + 2 * dy, v - 2 * dx))) run = 0
+    else if (++run >= 3) return true
+  }
+  return false
+}
+
+// Only an exterior-connected, broad weak band is eligible. A pale rod, a
+// high-confidence dark object and the interior of a slice stay untouched.
+function suppressWeakEdges40(alpha, raw, view, crop) {
+  const outside = exterior40(alpha, raw, 161)
+  let colors
+  const data = view.data
+  for (let i = 0; i < 1600; i++) {
+    if (!outside[i] || raw[i] < 108 || raw[i] > 160 || !alpha[i]) continue
+    if (!colors) colors = holeColors(view, crop)
+    const p = colors.pixel(i)
+    if (p < 0) continue
+    const x = i % 40, y = (i / 40) | 0
+    let count = 0, wide = 0, sr = 0, sg = 0, sb = 0
+    for (let yy = Math.max(0, y - 3); yy <= Math.min(39, y + 3); yy++) {
+      for (let xx = Math.max(0, x - 3); xx <= Math.min(39, x + 3); xx++) {
+        const q = yy * 40 + xx
+        if (raw[q] >= 108 && Math.abs(xx - x) <= 1 && Math.abs(yy - y) <= 1) wide++
+        if (raw[q] < 185 || !alpha[q]) continue
+        const j = colors.pixel(q)
+        if (j < 0) continue
+        sr += data[j]; sg += data[j + 1]; sb += data[j + 2]; count++
+      }
+    }
+    if (!count || wide < 5 || thinRun40(raw, x, y, 1, 0) || thinRun40(raw, x, y, 0, 1) ||
+        thinRun40(raw, x, y, 1, 1) || thinRun40(raw, x, y, 1, -1)) continue
+    const r = data[p], g = data[p + 1], b = data[p + 2]
+    const bg = Math.abs(r - colors.r) + Math.abs(g - colors.g) + Math.abs(b - colors.b)
+    const fg = Math.abs(r - sr / count) + Math.abs(g - sg / count) + Math.abs(b - sb / count)
+    const dark = colors.r + 2 * colors.g + colors.b - r - 2 * g - b
+    const shade = Math.max(r, g, b) - Math.min(r, g, b) < 32 && dark > 52 && dark < 390
+    if ((shade && fg > 82) || (fg > 104 && bg * 1.4 < fg)) alpha[i] = 64
   }
   return alpha
 }
@@ -297,11 +407,76 @@ function usableIsolated(mask, rawMask) {
 
 const colorWeight = new Float32Array(766)
 const smoothAlpha = new Uint8Array(256), spillWeight = new Float32Array(242)
+const logit = new Float32Array(256)
 for (let d = 0; d < colorWeight.length; d++) colorWeight[d] = Math.exp(-d * d / (2 * 63 * 63))
 for (let i = 0; i < 256; i++) {
+  logit[i] = Math.log((i + .5) / (255.5 - i))
   const t = Math.max(0, Math.min(1, (i - 76) / 104))
   smoothAlpha[i] = Math.round(255 * t * t * (3 - 2 * t))
   if (i < 242) spillWeight[i] = Math.pow(1 - i / 242, .75)
+}
+
+// Legacy callers have no network crop. Sample the four subcell centers,
+// including white padding outside the preview, instead of one aliased pixel.
+function previewRgb80({ width, height, data }, crop) {
+  const [left, top, w, h] = crop || [0, 0, 1, 1]
+  const rgb = new Float32Array(6400 * 3)
+  for (let y = 0; y < 160; y++) {
+    const sy = Math.floor((top + (y + .5) * h / 160) * height)
+    for (let x = 0; x < 160; x++) {
+      const sx = Math.floor((left + (x + .5) * w / 160) * width)
+      const j = ((y >> 1) * 80 + (x >> 1)) * 3
+      const p = (sy * width + sx) * 4
+      const pad = sx < 0 || sx >= width || sy < 0 || sy >= height
+      for (let c = 0; c < 3; c++) rgb[j + c] += (pad ? 255 : data[p + c]) * .25
+    }
+  }
+  return rgb
+}
+
+// Only the raw quantized FPN logits and the original network RGB feed the
+// OIHW head. Apply structural changes in probability space after inference.
+function refineMask80(view, filledAlpha, crop, head, origAlpha, rgb80) {
+  if (!head) return filledAlpha
+  const source = origAlpha || filledAlpha
+  const logits = new Float32Array(1600)
+  for (let i = 0; i < 1600; i++) logits[i] = logit[source[i]]
+  const up = a => matte.applyMaskSoft({ width: 80, height: 80 }, a, true)
+  const base = up(logits)
+  const origUp = origAlpha && up(origAlpha), filledUp = origAlpha && up(filledAlpha)
+  const rgb = rgb80 || previewRgb80(view, crop)
+  const plane = 82 * 82, input = new Float32Array(4 * plane)
+  for (let y = 0; y < 80; y++) {
+    for (let x = 0; x < 80; x++) {
+      const i = (y + 1) * 82 + x + 1
+      const p = y * 80 + x
+      input[3 * plane + i] = base[p]
+      const q = rgb.quarters ? rgb.quarters[p] : 42 // three packed zero offsets (10 10 10)
+      for (let c = 0; c < 3; c++) {
+        const mean = rgb[p * 3 + c] + (((q >> (2 * c)) & 3) - 2) * .25
+        input[c * plane + i] = mean / 127.5 - 1
+      }
+    }
+  }
+  const { w1, s1, b1, w2, s2, b2 } = head
+  const out = new Uint8Array(6400)
+  for (let y = 0, i = 0; y < 80; y++) for (let x = 0; x < 80; x++, i++) {
+    if (filledUp && filledUp[i] < 8) continue
+    let delta = 0
+    for (let k = 0; k < 8; k++) {
+      let acc = 0
+      for (let c = 0, j = y * 82 + x, a = k * 36; c < 4; c++, j += plane, a += 9) {
+        acc += input[j] * w1[a] + input[j + 1] * w1[a + 1] + input[j + 2] * w1[a + 2] +
+          input[j + 82] * w1[a + 3] + input[j + 83] * w1[a + 4] + input[j + 84] * w1[a + 5] +
+          input[j + 164] * w1[a + 6] + input[j + 165] * w1[a + 7] + input[j + 166] * w1[a + 8]
+      }
+      delta += Math.max(0, acc * s1[k] + b1[k]) * w2[k]
+    }
+    const corrected = base[i] + Math.max(-3, Math.min(3, delta * s2[0] + b2[0]))
+    const raw = Math.round(255 / (1 + Math.exp(-corrected)))
+    out[i] = filledUp ? Math.max(0, Math.min(255, Math.round(raw + filledUp[i] - origUp[i]))) : raw
+  }
+  return out
 }
 
 // Joint bilateral filter on the uncertain band only. The guide is immutable
@@ -435,8 +610,156 @@ function refineEdgesAndPolish(view) {
   return true
 }
 
-// Fast 2-pass Chamfer (10/14) die-cut white sticker border (#FFFFFF) + soft warm offset shadow (~2ms on 240px)
-function addDieCutBorder(view, borderPx = 6) {
+// Eight-connected scanline flood. Score the visible silhouette against
+// original (never filled or boosted) model cells in the same crop.
+function cleanTopology(view, mask) {
+  const { width: w, height: h, data } = view
+  const raw = mask.alpha || mask
+  const [left, top, mw, mh] = mask.crop || [0, 0, 1, 1]
+  const n = w * h, labels = new Uint16Array(n)
+  const queue = n < 65536 ? new Uint16Array(n + h) : new Uint32Array(n + h)
+  const cols = new Int16Array(w), rows = new Int16Array(h)
+  for (let x = 0; x < w; x++) cols[x] = Math.floor(((x + .5) / w - left) * 40 / mw)
+  for (let y = 0; y < h; y++) rows[y] = Math.floor(((y + .5) / h - top) * 40 / mh) * 40
+  const parts = []
+  let primary, part, tail
+  function run(i, y) {
+    const row = y * w, end = row + w
+    while (i > row && data[4 * i - 1] >= 96) i--
+    const start = i
+    const modelRow = rows[y]
+    do {
+      labels[i] = part.id
+      const x = cols[i - row]
+      if (x >= 0 && x < 40 && modelRow >= 0 && modelRow < 1600) {
+        const cell = modelRow + x
+        part.center += CW40[cell]
+        if (raw[cell] >= 192) part.core++
+        if (raw[cell] >= 76) part.support++
+      }
+      i++
+    } while (i < end && data[i * 4 + 3] >= 96)
+    part.area += i - start
+    part.x0 = Math.min(part.x0, start - row)
+    part.x1 = Math.max(part.x1, i - row - 1)
+    part.y0 = Math.min(part.y0, y)
+    part.y1 = Math.max(part.y1, y)
+    queue[tail++] = start
+    queue[tail++] = i
+    return i
+  }
+  for (let i = 0; i < n; i++) {
+    if (labels[i] || data[4 * i + 3] < 96) continue
+    part = { id: parts.length + 1, area: 0, center: 0, core: 0, support: 0, x0: w, y0: h, x1: 0, y1: 0 }
+    parts.push(part)
+    tail = 0
+    run(i, (i / w) | 0)
+    for (let head = 0; head < tail;) {
+      const start = queue[head++], end = queue[head++], y = (start / w) | 0
+      const lo = Math.max(y * w, start - 1), hi = Math.min((y + 1) * w, end + 1)
+      for (let dy = -1; dy <= 1; dy += 2) {
+        if (y + dy < 0 || y + dy >= h) continue
+        for (let j = lo + dy * w; j < hi + dy * w; j++) {
+          if (!labels[j] && data[4 * j + 3] >= 96) j = run(j, y + dy) - 1
+        }
+      }
+    }
+    part.score = (.15 * part.area + part.center) * (.25 + part.core / part.area)
+    if (!primary || part.score > primary.score) primary = part
+  }
+  if (!primary) return false
+  const keep = new Uint8Array(parts.length + 1)
+  keep[primary.id] = 1
+  const cell = Math.max(1, Math.min(mw * w, mh * h) / 40)
+  function nearPrimary(c, radius) {
+    // Overlapping bounding boxes can still be far apart on a curved edge.
+    for (let y = c.y0; y <= c.y1; y++) for (let x = c.x0; x <= c.x1; x++) {
+      if (labels[y * w + x] !== c.id) continue
+      const lo = Math.max(0, x - radius), hi = Math.min(w - 1, x + radius)
+      for (let yy = Math.max(0, y - radius); yy <= Math.min(h - 1, y + radius); yy++) {
+        for (let j = yy * w + lo; j <= yy * w + hi; j++) if (labels[j] === primary.id) return true
+      }
+    }
+    return false
+  }
+  for (const c of parts) {
+    if (c === primary || c.x0 <= 1 || c.y0 <= 1 || c.x1 >= w - 2 || c.y1 >= h - 2) continue
+    const gap = gap40(c, primary)
+    const paired = c.area >= primary.area * .30 && c.core >= .25 * c.area && gap <= 4 * cell
+    const length = Math.max(c.x1 - c.x0, c.y1 - c.y0) + 1
+    const thin = length >= 2 * cell && c.area <= length * Math.min(1.5 * cell, length * .35) &&
+      c.support >= c.area * .6
+    if (paired || (gap <= 1.6 * cell && c.area >= Math.max(4, cell) && (c.core >= c.area * .08 || thin) &&
+        nearPrimary(c, Math.ceil(1.6 * cell)))) keep[c.id] = 1
+  }
+  // Propagate the nearest component through antialiasing only. This also
+  // removes soft-only specks and prevents discarded islands tinting the rim.
+  tail = 0
+  let softCount = 0
+  for (let i = 0; i < n; i++) {
+    if (labels[i] || !data[4 * i + 3]) continue
+    softCount++
+    const x = i % w
+    const id = (x && labels[i - 1]) || (x < w - 1 && labels[i + 1]) || labels[i - w] || labels[i + w]
+    if (id) queue[tail++] = i
+  }
+  for (let k = 0; k < tail; k++) {
+    const i = queue[k], x = i % w
+    labels[i] = (x && labels[i - 1]) || (x < w - 1 && labels[i + 1]) || labels[i - w] || labels[i + w]
+  }
+  function expand(i, id) {
+    if (!labels[i] && data[i * 4 + 3]) { labels[i] = id; queue[tail++] = i }
+  }
+  for (let head = 0; head < tail; head++) {
+    const i = queue[head], x = i % w
+    if (x) expand(i - 1, labels[i])
+    if (x < w - 1) expand(i + 1, labels[i])
+    expand(i - w, labels[i])
+    expand(i + w, labels[i])
+  }
+  if (parts.length === 1 && softCount === tail) return true
+  for (let i = 0; i < n; i++) {
+    if (!keep[labels[i]] && data[i * 4 + 3]) data.fill(0, i * 4, i * 4 + 4)
+  }
+  return true
+}
+
+// Only close tiny four-connected cavities with a solid enclosing rim. The
+// work list is bounded, so large openings and exterior channels stay open.
+function repairPinholes(data, w, h, limit, openings) {
+  const seen = new Uint32Array(w * h), queue = new Uint32Array(limit + 1)
+  const offsets = [-1, 1, -w, w]
+  for (let i = w + 1; i < w * (h - 1) - 1; i++) {
+    if (data[i * 4 + 3] >= 180 || seen[i] || data[i * 4 - 1] < 180 || data[(i - w) * 4 + 3] < 180) continue
+    let tail = 1, r = 0, g = 0, b = 0, count = 0, solid = 0
+    seen[i] = i
+    queue[0] = i
+    for (let head = 0; head < tail && tail <= limit; head++) {
+      const p = queue[head]
+      if (openings?.[p] || p < w || p >= w * (h - 1) || p % w === 0 || p % w === w - 1) { tail = limit + 1; break }
+      for (const off of offsets) {
+        const j = p + off, q = j * 4
+        if (data[q + 3] >= 180) {
+          count++
+          if (data[q + 3] >= 210) solid++
+          r += data[q]; g += data[q + 1]; b += data[q + 2]
+        } else if (!seen[j]) {
+          seen[j] = i
+          queue[tail++] = j
+          if (tail > limit) break
+        } else if (seen[j] !== i) { tail = limit + 1; break }
+      }
+    }
+    if (tail > limit || !count || solid < count * .6) continue
+    for (let k = 0; k < tail; k++) {
+      const p = queue[k] * 4
+      data[p] = r / count; data[p + 1] = g / count; data[p + 2] = b / count; data[p + 3] = 255
+    }
+  }
+}
+
+// Two-pass Chamfer (10/14) shared by the white rim and both warm shadows.
+function addDieCutBorder(view, borderPx = 6, holes, crop) {
   const { width: w, height: h, data: src } = view
   const spread = Math.max(4, Math.round(borderPx * .85))
   const offset = Math.max(2, Math.round(borderPx * .35))
@@ -474,28 +797,27 @@ function addDieCutBorder(view, borderPx = 6) {
         out[dp + 1] = src[sp + 1]
         out[dp + 2] = src[sp + 2]
         out[dp + 3] = a
-        if (a >= 96) dist[dRow + x] = 0
       }
     }
   }
 
-  // Close isolated 1px pinholes inside solid foreground using surrounding RGB
-  for (let y = pad + 1; y < pad + ch - 1; y++) {
-    const row = y * outW
-    for (let x = pad + 1; x < pad + cw - 1; x++) {
-      const i = row + x
-      const p = i * 4
-      if (out[p + 3] >= 128) continue
-      const u = (i - outW) * 4, d = (i + outW) * 4, l = p - 4, r = p + 4
-      if (out[u + 3] >= 200 && out[d + 3] >= 200 && out[l + 3] >= 200 && out[r + 3] >= 200) {
-        out[p] = (out[u] + out[d] + out[l] + out[r] + 2) >> 2
-        out[p + 1] = (out[u + 1] + out[d + 1] + out[l + 1] + out[r + 1] + 2) >> 2
-        out[p + 2] = (out[u + 2] + out[d + 2] + out[l + 2] + out[r + 2] + 2) >> 2
-        out[p + 3] = 255
-        dist[i] = 0
-      }
+  // A full-width outer rim would paint over real 2x2 openings. Restrict
+  // the inner rim only where the source RGB matched the exterior.
+  let openings
+  if (holes?.length) {
+    openings = new Uint8Array(n)
+    const [left, top, mw, mh] = crop || [0, 0, 1, 1]
+    for (const cell of holes) {
+      const x = cell % 40, y = (cell / 40) | 0
+      const start = Math.max(0, Math.round((left + x * mw / 40) * w) - x0 + pad)
+      const end = Math.min(outW, Math.round((left + (x + 1) * mw / 40) * w) - x0 + pad)
+      const first = Math.max(0, Math.round((top + y * mh / 40) * h) - y0 + pad)
+      const last = Math.min(outH, Math.round((top + (y + 1) * mh / 40) * h) - y0 + pad)
+      if (start < end) for (let row = first; row < last; row++) openings.fill(1, row * outW + start, row * outW + end)
     }
   }
+  repairPinholes(out, outW, outH, Math.max(1, Math.round((Math.max(w, h) / 40) ** 2 * .65)), openings)
+  for (let i = 0; i < n; i++) if (out[i * 4 + 3] >= 96) dist[i] = 0
 
   // Forward Chamfer pass (ortho=10, diag=14)
   for (let y = 0; y < outH; y++) {
@@ -535,25 +857,25 @@ function addDieCutBorder(view, borderPx = 6) {
   const bw10 = borderPx * 10
   const maxD = bw10 + 9
   const spread10 = spread * 10
-  const shiftIdx = offset * outW
+  const shiftIdx = offset * outW, contactShift = Math.ceil(offset / 2) * outW
   for (let i = 0, p = 0; i < n; i++, p += 4) {
     const fa = out[p + 3]
     if (fa === 255) continue
     const d = dist[i]
     let ba = 0
-    if (d <= bw10 - 8) {
+    if (openings?.[i]) {
+      ba = d === 0 ? 255 : d <= 10 ? 110 : 0
+    } else if (d <= bw10 - 8) {
       ba = 255
     } else if (d <= maxD) {
       const t = Math.max(0, Math.min(1, (bw10 + 9 - d) / 17))
       ba = (255 * t * t * (3 - 2 * t) + .5) | 0
     }
     let sa = 0
-    if (ba < 255 && i >= shiftIdx) {
-      const ds = dist[i - shiftIdx]
-      if (ds <= bw10 + spread10) {
-        const f = Math.max(0, Math.min(1, 1 - Math.max(0, ds - bw10) / spread10))
-        sa = (52 * f * f + .5) | 0
-      }
+    if (ba < 255 && i >= shiftIdx && !openings?.[i]) {
+      const contact = Math.max(0, 1 - Math.max(0, dist[i - contactShift] - bw10) / (spread10 * .60))
+      const ambient = Math.max(0, 1 - Math.max(0, dist[i - shiftIdx] - bw10) / (spread10 + 12))
+      sa = (32 * contact * contact + 22 * ambient * ambient + .5) | 0
     }
     if (!fa && !ba && !sa) {
       out[p] = out[p + 1] = out[p + 2] = out[p + 3] = 0
@@ -610,12 +932,17 @@ function render(frame, mask) {
       const flatWhite = view.data.every((channel, index) => index % 4 === 3 || channel === 255)
       const rawAlpha = cleanMask.alpha || cleanMask
       const origAlpha = mask.alpha || mask
-      const filledAlpha = fillInteriorHoles40(rawAlpha.slice(), view, cleanMask.crop, origAlpha)
-      const filledMask = cleanMask.crop ? { alpha: filledAlpha, crop: cleanMask.crop } : filledAlpha
+      const holes = []
+      const filledAlpha = fillInteriorHoles40(rawAlpha.slice(), view, cleanMask.crop, origAlpha, holes)
+      suppressWeakEdges40(filledAlpha, origAlpha, view, cleanMask.crop)
+      const inputs = require('./foodnet').matte80InputsFor(origAlpha)
+      const refined = refineMask80(view, filledAlpha, cleanMask.crop, inputs?.head, origAlpha, inputs?.rgb80)
+      const filledMask = cleanMask.crop ? { alpha: refined, crop: cleanMask.crop } : refined
       const soft = matte.applyMaskSoft(view, filledMask)
       if (!soft || !guideEdges(view, soft, flatWhite)) return matte.rejectPreview(frame, mask)
       refineEdgesAndPolish(view)
-      const stickerView = flatWhite ? view : addDieCutBorder(view, Math.max(5, Math.round(side * 0.025)))
+      if (!cleanTopology(view, mask)) return matte.rejectPreview(frame, mask)
+      const stickerView = flatWhite ? view : addDieCutBorder(view, Math.max(5, Math.round(side * 0.025)), holes, cleanMask.crop)
       const url = encodePng(stickerView)
       if (url) {
         if (stickerView !== view) markStickerShadow(url)
@@ -630,5 +957,5 @@ function render(frame, mask) {
 
 module.exports = {
   render, isolateMask40, detachNeck40, fillInteriorHoles40, usableIsolated, guideEdges,
-  refineEdgesAndPolish, addDieCutBorder
+  refineEdgesAndPolish, addDieCutBorder, cleanTopology, suppressWeakEdges40, refineMask80
 }

@@ -257,9 +257,125 @@ def fill_enclosed_holes(alpha: np.ndarray) -> None:
         alpha[region][hole] = 255
 
 
+def _edge_and_shadow(rgb: np.ndarray, work: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Use local background luminance only on exterior, low-confidence matte pixels."""
+    import cv2
+
+    smooth = cv2.GaussianBlur(rgb, (3, 3), .8)
+    gradient = cv2.morphologyEx(smooth, cv2.MORPH_GRADIENT, None).max(axis=2)
+    weak = (work < 166).astype(np.uint8)
+    # Flood from a padded border so enclosed labels and real openings are untouched.
+    exterior = cv2.copyMakeBorder(weak, 1, 1, 1, 1, cv2.BORDER_CONSTANT, value=1)
+    cv2.floodFill(exterior, None, (0, 0), 2, flags=8)
+    outside = (exterior[1:-1, 1:-1] == 2) & (work > 0)
+    y, cr, cb = cv2.split(cv2.cvtColor(smooth, cv2.COLOR_RGB2YCrCb))
+    neutral = cv2.max(cv2.absdiff(cr, 128), cv2.absdiff(cb, 128)) <= 13
+    background = ((work < 24) & neutral).astype(np.float32)
+    k = max(11, round(min(work.shape) * .24) * 2 + 1)
+    mass = cv2.blur(background, (k, k))
+    table = cv2.blur(background * y, (k, k)) / np.maximum(mass, .001)
+    darkening = table - y
+    shadow = (outside & neutral & (mass >= .08) & (gradient < 15)
+              & (darkening >= 10) & (darkening <= 60))
+    # Absorb a thin transition to the table so a floating shadow outline
+    # cannot enlarge the crop. Never extend into a colored or sharp edge.
+    shadow = (cv2.dilate(shadow.astype(np.uint8), None, iterations=2) > 0) & outside & neutral & (gradient < 36)
+    # Never erode the guided antialiasing band of a solid core.
+    protected = cv2.dilate(1 - weak, None, iterations=2)
+    return gradient, shadow & (protected == 0)
+
+
+def _narrow_sections(width: np.ndarray) -> np.ndarray:
+    shoulders = np.minimum(np.maximum.accumulate(width), np.maximum.accumulate(width[::-1])[::-1])
+    return width < .85 * shoulders
+
+
+def _competing_cores(binary: np.ndarray, work: np.ndarray, gradient: np.ndarray | None) -> np.ndarray:
+    """Cut a broad bridge only between a dominant central core and a peripheral rival."""
+    import cv2
+
+    h, w = work.shape
+    _, parents = cv2.connectedComponents(binary, connectivity=8)
+    central = np.s_[round(.28 * h):round(.72 * h), round(.28 * w):round(.72 * w)]
+    minimum = max(24, round(binary.size * .009))
+    # Start with 40% support. At 65% and 85% a confidence saddle can
+    # separate the objects. A color edge needs independent bridge evidence.
+    for level in (102, 166, 217):
+        seeds = binary & (work >= level)
+        if level == 102:
+            if gradient is None or not np.any(gradient >= 52):
+                continue
+            seeds[gradient >= 52] = 0
+        n, labels, stats, centers = cv2.connectedComponentsWithStats(seeds, connectivity=8)
+        areas = stats[:, cv2.CC_STAT_AREA]
+        ids = np.flatnonzero(areas[1:] >= minimum) + 1
+        if len(ids) < 2:
+            continue
+        inner = np.bincount(labels[central].ravel(), minlength=n)
+        main = ids[np.argmax(inner[ids] + .25 * areas[ids])]
+        if inner[main] < .25 * areas[main]:
+            continue
+        owner = parents[labels == main][0]
+        parent = parents == owner
+        # Count enclosed label colors as part of the body, while rejecting
+        # a small color island on a highly textured foreground.
+        mx, my, mw, mh = stats[main, :4]
+        body = np.s_[my:my + mh, mx:mx + mw]
+        support = np.count_nonzero(seeds[body] & parent[body])
+        parent_area = np.count_nonzero(parent)
+        if support < .35 * parent_area:
+            continue
+        rivals = []
+        necks = {}
+        for i in ids:
+            if i == main:
+                continue
+            x, y, bw, bh = stats[i, :4]
+            cx, cy = centers[i]
+            if .23 * w < cx < .77 * w and .23 * h < cy < .77 * h:
+                continue
+            clipped = min(x, y, w - x - bw, h - y - bh) < min(h, w) * .045
+            if inner[i] > (.24 if clipped else .08) * areas[i]:
+                continue
+            dx, dy = np.abs(centers[i] - centers[main])
+            if not clipped and (areas[i] > .65 * areas[main] or (dx < .16 * w and dy < .16 * h)):
+                continue
+            if parents[labels == i][0] != owner:
+                continue
+            axis = int(dy > dx)
+            if axis not in necks:
+                width = np.count_nonzero(parent, axis=axis)
+                neck = _narrow_sections(width)
+                if level == 102:
+                    # A soft color seam can lower weighted width even on a straight strip.
+                    # Require a physical neck or mean alpha below the next seed threshold.
+                    mass = np.sum(work, axis=axis, where=parent, dtype=np.float32)
+                    neck = _narrow_sections(mass) & (neck | (mass < 166 * width))
+                necks[axis] = neck
+            start, end = sorted((round(centers[main, axis]), round(centers[i, axis])))
+            if not np.any(necks[axis][start:end + 1]):
+                continue
+            rivals.append(i)
+        if not rivals:
+            continue
+        foreign = np.zeros(n, np.uint8)
+        foreign[rivals] = 1
+        other = foreign[labels]
+        keep = seeds - other
+        d_main = cv2.distanceTransform(1 - keep, cv2.DIST_L2, 3)
+        d_other = cv2.distanceTransform(1 - other, cv2.DIST_L2, 3)
+        drop = parent & (d_other < d_main)
+        if np.count_nonzero(drop) <= .48 * parent_area:
+            binary[drop] = 0
+            break
+    return binary
+
+
 def isolate_primary_subject(
     alpha: Image.Image | np.ndarray,
     *,
+    rgb: Image.Image | np.ndarray | None = None,
+    single_subject: bool = True,
     allow_close_neighbors: bool = False,
 ) -> tuple[np.ndarray, tuple[int, int, int, int] | None]:
     """Keep the centered primary subject and prune disconnected background scraps.
@@ -284,13 +400,21 @@ def isolate_primary_subject(
         peaks = cv2.resize(cv2.dilate(alpha_np, None), (sw, sh), interpolation=cv2.INTER_NEAREST_EXACT)
         weight = _smoothstep((peaks.astype(np.float32) - 112) / 80)
         work = np.maximum(work, np.rint(peaks * weight).astype(np.uint8))
-    binary = (work >= 112).astype(np.uint8)
+    binary = (work >= 102).astype(np.uint8)
     total_fg = int(binary.sum())
     if total_fg < max(16, int(sw * sh * 0.008)):
         return alpha_np, None
 
-    # First check if a separate off-center object barely touched the center subject
-    binary = _detach_neck_appendages(binary)
+    gradient = shadow = None
+    if rgb is not None:
+        pixels = np.asarray(rgb if isinstance(rgb, np.ndarray) else rgb.convert("RGB"), dtype=np.uint8)
+        if pixels.shape != (h, w, 3):
+            raise ValueError("RGB and alpha dimensions differ")
+        small = cv2.resize(pixels, (sw, sh), interpolation=cv2.INTER_AREA) if (sw, sh) != (w, h) else pixels
+        gradient, shadow = _edge_and_shadow(small, work)
+        binary[shadow] = 0
+    if single_subject:
+        binary = _competing_cores(_detach_neck_appendages(binary), work, gradient)
 
     num_labels, labels, stats, _ = cv2.connectedComponentsWithStats(binary, connectivity=8)
     if num_labels <= 1:
@@ -342,10 +466,18 @@ def isolate_primary_subject(
     pair_gap = short_s * 0.06
     distance = None
     for c in comps[1:]:
+        if (not single_subject and c["mean_a"] >= .80
+                and c["area"] >= max(min_area, primary["area"] * .025)):
+            keep_ids.add(c["id"])
+            continue
         if c["is_border_scrap"]:
             continue
         x0, y0, x1, y1 = c["box"]
         gap = max(x0 - px1, px0 - x1, y0 - py1, py0 - y1, 0)
+        if (gap <= pair_gap and c["mean_a"] >= .88 and c["area"] >= primary["area"] * .20
+                and c["center_frac"] >= .25 and c["border_frac"] <= .01):
+            keep_ids.add(c["id"])
+            continue
         # Preserve centered, strictly-interior multi-pack / paired items placed right next to primary
         centered_multipack = (
             c["border_frac"] <= 0.01
@@ -384,7 +516,9 @@ def isolate_primary_subject(
         dil_k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * dil_r + 1, 2 * dil_r + 1))
         support = cv2.dilate(kept, dil_k)
         # Ensure pruned regions cannot bleed back through dilation
-        pruned = ((work >= 112) & (kept == 0)).astype(np.uint8) * 255
+        pruned = ((work >= 102) & (kept == 0)).astype(np.uint8) * 255
+        if shadow is not None:
+            pruned[shadow] = 255
         if pruned.any():
             pruned_guard = cv2.dilate(pruned, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3)))
             support[(pruned_guard > 0) & (kept == 0)] = 0
@@ -668,6 +802,7 @@ def polish_cutout(
     alpha: Image.Image,
     *,
     isolate: bool = True,
+    single_subject: bool = True,
     allow_close_neighbors: bool = False,
     enhance: bool = True,
     crop_output: bool = False,
@@ -684,7 +819,9 @@ def polish_cutout(
     alpha_np = np.asarray(alpha_img, dtype=np.uint8)
 
     if isolate:
-        alpha_np, bbox = isolate_primary_subject(alpha_np, allow_close_neighbors=allow_close_neighbors)
+        alpha_np, bbox = isolate_primary_subject(
+            alpha_np, rgb=rgb_img, single_subject=single_subject, allow_close_neighbors=allow_close_neighbors,
+        )
     else:
         bbox = _primary_bbox(alpha_np)
 
@@ -781,4 +918,5 @@ def add_nosh_pro_sticker(
         comp = (fg_clean * rgb_f[:, :, c] + 255.0 * w_eff + shadow_rgb[c] * s_eff) * inv_a
         out[:, :, c] = np.clip(np.rint(comp), 0, 255).astype(np.uint8)
     out[:, :, 3] = np.clip(np.rint(out_a * 255.0), 0, 255).astype(np.uint8)
+    out[out[:, :, 3] == 0] = 0
     return Image.fromarray(out, mode="RGBA")
