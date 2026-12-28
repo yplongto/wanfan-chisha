@@ -113,31 +113,81 @@ function choose(first, second) {
 }
 
 const foodnet = require('./foodnet')
+let _pantry, _previewMatte, _viewfinder, _frameMatte, _legacyMatte
+const _frozenPixels = new Uint8ClampedArray(160 * 160 * 4)
+const getPantry = () => _pantry || (_pantry = require('./pantry-preview'))
+const getPreviewMatte = () => _previewMatte || (_previewMatte = require('./preview-matte'))
+const getViewfinder = () => _viewfinder || (_viewfinder = require('./viewfinder'))
+const getFrameMatte = () => _frameMatte || (_frameMatte = require('../utils/frame-matte'))
+const getLegacyMatte = () => _legacyMatte || (_legacyMatte = require('./matte'))
 
 function previewFridge(frame, cancelled) {
-  return require('./pantry-preview').recognize(frame, cancelled)
+  return getPantry().recognize(frame, cancelled)
 }
 
 function renderSticker(frame, mask) {
-  return require('./preview-matte').render(frame, mask)
+  return getPreviewMatte().render(frame, mask)
+}
+
+// The tracker already owns these bytes. Keep both PNG and JPEG work off
+// the synchronous path that supplies the first editable suggestion.
+function recognizeFrozenFrame(view, opts = {}) {
+  const { width, height, data } = view || {}
+  if (!Number.isInteger(width) || !Number.isInteger(height) || Math.min(width, height) < 96 ||
+      data?.byteLength !== width * height * 4 || opts.cancelled?.() || !foodnet.ready()) return null
+  const { pixels } = getViewfinder().crop(view, false, _frozenPixels)
+  const first = foodnet.infer(pixels, true, { wasmOnly: true })
+  if (!first || opts.cancelled?.()) return null
+  const pantry = opts.fridge || opts.dish === false
+  const result = pantry ? foodnet.decidePantry(first, null, opts) : foodnet.decide(first, null, opts)
+  // A one-frame table guess must leave the still-photo and cloud checks enabled.
+  const match = result?.name && !result.table && !result.needObjectCheck ? { ...result } : null
+  if (match) delete match.mask
+  const mask = first.mask && !result?.table ? getFrameMatte().primaryMask(first.mask, view) : null
+  const sticker = () => mask && !opts.cancelled?.() ? renderSticker(view, mask) : ''
+  return { match, mask, sticker }
+}
+
+// A fresh single view can be shown immediately, but cannot stand in for a
+// verified tracker match. Keep the page's later still-photo review enabled.
+function frozenSnapshot(fresh, dish, showSticker) {
+  if (!fresh?.encodeJpeg || fresh.verified) return null
+  const result = recognizeFrozenFrame(fresh.view, { dish, fridge: !dish })
+  if (!result) return null
+  let encoded, ran = false
+  return {
+    at: fresh.at, view: fresh.view, sample: fresh.sample, match: result.match,
+    reviewed: true, verified: false,
+    deferredEncode() {
+      if (ran) return encoded
+      ran = true
+      // captureFrame schedules this after the name paints and guards the draft.
+      if (result.mask) {
+        try { showSticker(result.sticker()) } catch (_) {}
+      }
+      encoded = fresh.encodeJpeg()
+      return encoded
+    }
+  }
 }
 
 async function preview(frame, cancelled, inspect, rivals, previous, overview) {
   // The native frame is only valid in this callback. When FoodNet is available
   // it produces both recognition and the semantic 40x40 foreground mask in one pass.
+  const vf = getViewfinder()
   if (foodnet.available()) {
-    return require('./viewfinder').recognize(frame, cancelled, inspect, rivals, choose, overview, foodnet, { wantMatte: true })
+    return vf.recognize(frame, cancelled, inspect, rivals, choose, overview, foodnet, { wantMatte: true })
   }
   let mask
   if (previous && !cancelled()) {
-    try { mask = require('./matte').maskFor(frame) } catch (_) { /* optional preview */ }
+    try { mask = getLegacyMatte().maskFor(frame) } catch (_) { /* optional preview */ }
   }
-  const match = await require('./viewfinder').recognize(frame, cancelled, inspect, rivals, choose, overview)
+  const match = await vf.recognize(frame, cancelled, inspect, rivals, choose, overview)
   return mask && match?.name === previous ? { ...match, mask } : match
 }
 
 function sticker(image, mask) {
-  try { return require('./matte').preview(image, mask) } catch (_) { return '' }
+  try { return getLegacyMatte().preview(image, mask) } catch (_) { return '' }
 }
 
 function warmup() {
@@ -157,9 +207,9 @@ function scanDish(primaryPixels, getSecondaryPixels, previewFrame, options, colo
   if (fnA?.mask && options?.onSticker && !fnFirst?.table) {
     const fnMask = fnA.mask
     const draw = () => {
-      const matte = require('../utils/frame-matte')
       const frame = previewFrame()
-      return require('./preview-matte').render(frame, matte.primaryMask(fnMask, frame))
+      if (!frame) return ''
+      return getPreviewMatte().render(frame, getFrameMatte().primaryMask(fnMask, frame))
     }
     draw.fast = true
     if (!fnFirst || fnFirst.needObjectCheck) draw.early = true
@@ -189,9 +239,9 @@ function scanFridge(primaryPixels, getSecondaryPixels, previewFrame, options) {
   if (fnA.mask && options?.onSticker) {
     const fnMask = fnA.mask
     const draw = () => {
-      const matte = require('../utils/frame-matte')
       const frame = previewFrame()
-      return require('./preview-matte').render(frame, matte.primaryMask(fnMask, frame))
+      if (!frame) return ''
+      return getPreviewMatte().render(frame, getFrameMatte().primaryMask(fnMask, frame))
     }
     draw.fast = true
     draw.early = true
@@ -213,8 +263,9 @@ function scanFridge(primaryPixels, getSecondaryPixels, previewFrame, options) {
 
 module.exports = {
   rank, choose, preview, previewFridge, renderSticker, sticker, scanDish, scanFridge, warmup,
-  maskFor: frame => { try { return require('./matte').maskFor(frame) } catch (_) { return null } },
-  foodnetAvailable: () => foodnet.available(),
+  maskFor: frame => { try { return getLegacyMatte().maskFor(frame) } catch (_) { return null } },
+  recognizeFrozenFrame, frozenSnapshot,
+  foodnetAvailable: () => foodnet.ready(),
   inferFoodNet: foodnet.infer,
   decideFoodNet: (first, second, options) => foodnet.decide(first, second, options),
   decidePantry: (first, second, options) => foodnet.decidePantry(first, second, options),

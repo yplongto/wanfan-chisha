@@ -12,20 +12,24 @@ import sqlite3
 import tempfile
 import threading
 import time
+import zlib
 from collections.abc import Iterator
 from contextlib import closing, contextmanager
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, BinaryIO
 
 import httpx
 
 
 _LOG = logging.getLogger(__name__)
-_DEBOUNCE_SECONDS = 1.5
+_DEBOUNCE_SECONDS = 2.0
 _MAX_DEBOUNCE_LAG_SECONDS = 10.0
 _IO_TIMEOUT = 10.0
+# One shutdown budget shared by HTTP cleanup, pending usage writes and the final backup.
+SHUTDOWN_TIMEOUT = 8.0
+_RECOVERY_SECONDS = 60.0
 _RETRY_DELAYS = (2.0, 15.0, 15.0)
 _SQLITE_HEADER = b"SQLite format 3\x00"
 
@@ -36,6 +40,8 @@ class _Config:
     enabled: bool
     cloud_path: str
     openapi_base: str
+    digest_only: bool = False
+    stream_snapshot: bool = False
 
     @classmethod
     def from_env(cls) -> _Config:
@@ -82,7 +88,50 @@ def _metadata_field(metadata: dict[str, Any], field: str) -> str:
     return value
 
 
-def _download(config: _Config) -> bytes | None:
+@dataclass(frozen=True)
+class _RemoteDigest:
+    value: bytes
+
+
+def _digest(snapshot: bytes | BinaryIO | _RemoteDigest) -> bytes:
+    if isinstance(snapshot, _RemoteDigest):
+        return snapshot.value
+    if isinstance(snapshot, bytes):
+        return hashlib.sha256(snapshot).digest()
+    snapshot.seek(0)
+    digest = hashlib.file_digest(snapshot, "sha256").digest()
+    snapshot.seek(0)
+    return digest
+
+
+def _sqlite_digest(snapshot: bytes | BinaryIO) -> bytes:
+    source = io.BytesIO(snapshot) if isinstance(snapshot, bytes) else snapshot
+    source.seek(0)
+    try:
+        with gzip.GzipFile(fileobj=source) as raw:
+            return hashlib.file_digest(raw, "sha256").digest()
+    finally:
+        source.seek(0)
+
+
+def _legacy_sqlite_digest(config: _Config, remote: bytes | _RemoteDigest, expected: bytes) -> bytes | None:
+    # Fetch a file-backed copy only for an unknown compressed generation. Check
+    # its identity again so a concurrent remote change cannot grant write access.
+    source = _download(replace(config, stream_snapshot=True)) if isinstance(remote, _RemoteDigest) else remote
+    if source is None or isinstance(source, _RemoteDigest):
+        return None
+    try:
+        if _digest(source) != expected:
+            return None
+        return _sqlite_digest(source)
+    except (gzip.BadGzipFile, EOFError, zlib.error):
+        return None
+    finally:
+        if not isinstance(source, bytes):
+            source.close()
+
+
+def _download(config: _Config) -> bytes | BinaryIO | _RemoteDigest | None:
     with httpx.HTTPTransport() as transport:
         metadata = _openapi(transport, config, "uploadfile", path=config.cloud_path)
         file_id = _metadata_field(metadata, "file_id")
@@ -110,16 +159,34 @@ def _download(config: _Config) -> bytes | None:
             return None
         if not isinstance(url, str):
             raise _SyncError("batchdownloadfile response is incomplete")
-        response = _request(transport, "GET", url)
-        if response.status_code == 404:
-            return None
-        if response.status_code != 200:
-            raise _SyncError(f"snapshot download returned HTTP {response.status_code}")
-        return response.content
+        request = httpx.Request("GET", url, extensions={"timeout": httpx.Timeout(_IO_TIMEOUT).as_dict()})
+        with closing(transport.handle_request(request)) as response:
+            if response.status_code == 404:
+                return None
+            if response.status_code != 200:
+                raise _SyncError(f"snapshot download returned HTTP {response.status_code}")
+            if config.stream_snapshot:
+                snapshot = tempfile.TemporaryFile(suffix=".db.gz")
+                try:
+                    for chunk in response.iter_bytes():
+                        snapshot.write(chunk)
+                    snapshot.seek(0)
+                    return snapshot
+                except BaseException:
+                    snapshot.close()
+                    raise
+            if not config.digest_only:
+                return response.read()
+            digest = hashlib.sha256()
+            for chunk in response.iter_bytes():
+                digest.update(chunk)
+            return _RemoteDigest(digest.digest())
 
 
-def _upload(config: _Config, compressed: bytes) -> None:
-    with httpx.HTTPTransport() as transport:
+def _upload(config: _Config, compressed: bytes | BinaryIO) -> None:
+    # Take ownership of the temporary file. Upgrade copies can also supply downloaded bytes.
+    source = io.BytesIO(compressed) if isinstance(compressed, bytes) else compressed
+    with closing(source), httpx.HTTPTransport() as transport:
         metadata = _openapi(transport, config, "uploadfile", path=config.cloud_path)
         url = _metadata_field(metadata, "url")
         fields = {
@@ -129,7 +196,7 @@ def _upload(config: _Config, compressed: bytes) -> None:
             "x-cos-meta-fileid": _metadata_field(metadata, "cos_file_id"),
         }
         response = _request(transport, "POST", url, data=fields, files={
-            "file": (Path(config.cloud_path).name, compressed, "application/gzip"),
+            "file": (Path(config.cloud_path).name, source, "application/gzip"),
         })
         if response.status_code not in (200, 204):
             raise _SyncError(f"snapshot upload returned HTTP {response.status_code}")
@@ -176,10 +243,12 @@ def _temporary_db(db_path: Path) -> Iterator[Path]:
         temp_path.unlink(missing_ok=True)
 
 
-def _restore_snapshot(db_path: Path, compressed: bytes) -> bool:
+def _restore_snapshot(db_path: Path, compressed: bytes | BinaryIO) -> bool:
     db_path.parent.mkdir(parents=True, exist_ok=True)
     with _temporary_db(db_path) as temp_path:
-        with gzip.GzipFile(fileobj=io.BytesIO(compressed)) as source, temp_path.open("wb") as dest:
+        raw = io.BytesIO(compressed) if isinstance(compressed, bytes) else compressed
+        raw.seek(0)
+        with gzip.GzipFile(fileobj=raw) as source, temp_path.open("wb") as dest:
             header = source.read(len(_SQLITE_HEADER))
             if header != _SQLITE_HEADER:
                 raise _SyncError("snapshot has an invalid SQLite header")
@@ -197,7 +266,8 @@ def _restore_snapshot(db_path: Path, compressed: bytes) -> bool:
     return True
 
 
-def _snapshot(db_path: Path) -> bytes:
+def _snapshot(db_path: Path, *, stream: bool = False) -> bytes | BinaryIO:
+    """The worker transfers file ownership to _upload. Legacy direct callers receive bytes."""
     deadline = time.monotonic() + _IO_TIMEOUT
 
     def check_deadline(status: int, remaining: int, total: int) -> None:
@@ -206,6 +276,9 @@ def _snapshot(db_path: Path) -> bytes:
 
     with _temporary_db(db_path) as temp_path:
         with closing(_read_only(db_path)) as source, closing(sqlite3.connect(temp_path)) as dest:
+            # Throwaway backup copy: disable temp-file fsyncs without affecting the live database.
+            dest.execute("PRAGMA synchronous = OFF")
+            dest.execute("PRAGMA journal_mode = MEMORY")
             source.backup(dest, pages=256, progress=check_deadline, sleep=0.05)
             # Ephemeral Agent vision photos/chunks must never be baked into COS snapshots.
             dest.execute("PRAGMA secure_delete = ON")
@@ -221,10 +294,18 @@ def _snapshot(db_path: Path) -> bytes:
                 if "ephemeral" in cols:
                     dest.execute("DELETE FROM collab_media_uploads WHERE ephemeral = 1")
             dest.commit()
-        buf = io.BytesIO()
-        with temp_path.open("rb") as src_file, gzip.GzipFile(fileobj=buf, mode="wb", compresslevel=1) as gz:
-            shutil.copyfileobj(src_file, gz, length=65536)
-        return buf.getvalue()
+        compressed = tempfile.TemporaryFile(suffix=".db.gz", dir=db_path.parent)
+        try:
+            with temp_path.open("rb") as src_file, gzip.GzipFile(fileobj=compressed, mode="wb", compresslevel=1, mtime=0) as gz:
+                shutil.copyfileobj(src_file, gz, length=65536)
+            compressed.seek(0)
+            return compressed if stream else compressed.read()
+        except BaseException:
+            compressed.close()
+            raise
+        finally:
+            if not stream:
+                compressed.close()
 
 
 def _preserve_before_upgrade(config: _Config, release: str, snapshot: bytes) -> None:
@@ -237,7 +318,8 @@ def _preserve_before_upgrade(config: _Config, release: str, snapshot: bytes) -> 
     previous = _download(copy)
     if previous is None:
         _upload(copy, snapshot)
-        if _download(copy) != snapshot:
+        verified = _download(replace(copy, digest_only=True))
+        if verified is None or _digest(verified) != _digest(snapshot):
             raise _SyncError("snapshot copy verification failed")
     elif previous != snapshot:
         # The service can restart after legitimate writes. Validate the
@@ -248,6 +330,41 @@ def _preserve_before_upgrade(config: _Config, release: str, snapshot: bytes) -> 
                 raise _SyncError("existing recovery copy is empty")
 
 
+def _baseline_scope(config: _Config, path: Path) -> bytes:
+    # A sidecar from another target or a replaced local database is not authority to write.
+    stat = path.stat()
+    identity = (config.env_id, config.openapi_base, config.cloud_path, stat.st_dev, stat.st_ino,
+                getattr(stat, "st_birthtime_ns", None))
+    return hashlib.sha256(repr(identity).encode()).digest()
+
+
+def _read_baseline(config: _Config, path: Path) -> bytes | None:
+    try:
+        with path.with_name(path.name + ".sync-sha256").open("rb") as source:
+            record = source.read(65)
+        if len(record) == 64 and record[:32] == _baseline_scope(config, path):
+            return record[32:]
+    except FileNotFoundError:
+        pass
+    except OSError as error:
+        _LOG.warning("SQLite snapshot baseline unavailable (%s)", type(error).__name__)
+    return None
+
+
+def _write_baseline(config: _Config, path: Path, digest: bytes) -> None:
+    try:
+        target = path.with_name(path.name + ".sync-sha256")
+        with _temporary_db(path) as tmp:
+            with tmp.open("wb") as dest:
+                dest.write(_baseline_scope(config, path) + digest)
+                dest.flush()
+                os.fsync(dest.fileno())
+            os.replace(tmp, target)
+    except OSError as error:
+        # The upload succeeded. Keep its in-memory generation for subsequent writes.
+        _LOG.warning("SQLite snapshot baseline not persisted (%s)", type(error).__name__)
+
+
 class _DatabaseSync:
     def __init__(self, config: _Config) -> None:
         self.config = config
@@ -255,11 +372,17 @@ class _DatabaseSync:
         self._upgrade = os.getenv("CLOUDRUN_SNAPSHOT_GUARD", "").strip()
         self._first_request_lock = threading.Lock()
         self._restored_hash: bytes | None = None
-        self._expected_remote_hash: bytes | None = None
+        self._last_remote_sha256: bytes | None = None
+        self._startup_local_sha256: bytes | None = None
+        self._startup_sqlite_sha256: bytes | None = None
+        self._last_local_sha256: bytes | None = None
+        self._loaded_baseline = False
         self._last_attempted_upload_hash: bytes | None = None
         self._copy_verified = False
         self._pending_path: Path | None = None
         self._first_pending_at: float | None = None
+        self._pending_since: str | None = None
+        self._recovering = False
         self._due_at: float | None = None
         self._retry_count = 0
         self._running = False
@@ -299,17 +422,27 @@ class _DatabaseSync:
                     raise _SyncError("required nonempty snapshot missing")
                 _preserve_before_upgrade(self.config, self._upgrade, compressed)
                 self._copy_verified = True
-                self._restored_hash = hashlib.sha256(compressed).digest()
-                self._expected_remote_hash = self._restored_hash
+                self._restored_hash = _digest(compressed)
+                self._last_remote_sha256 = self._restored_hash
                 state = "restored"
             elif _has_local_data(path):
                 state = "local_data"
+                self._last_remote_sha256 = _read_baseline(self.config, path)
+                self._loaded_baseline = self._last_remote_sha256 is not None
+                if not self._loaded_baseline:
+                    # No network on local startup. Capture the pre-migration snapshot
+                    # so a first write before the worker runs cannot hide equality.
+                    with closing(_snapshot(path, stream=True)) as initial:
+                        self._startup_local_sha256 = _digest(initial)
+                        self._startup_sqlite_sha256 = _sqlite_digest(initial)
             else:
                 compressed = _download(self.config)
                 if compressed is None:
                     state = "empty_confirmed"
                 else:
                     state = "restored" if _restore_snapshot(path, compressed) else "local_data"
+                    if state == "restored":
+                        self._last_remote_sha256 = _digest(compressed)
         except Exception as error:
             with self._condition:
                 self._restore_state = "blocked"
@@ -333,12 +466,12 @@ class _DatabaseSync:
             if self._restored_hash is None:
                 return True
             try:
-                current = _download(self.config)
+                current = _download(replace(self.config, digest_only=True))
             except Exception as error:
                 self._record_error("handover", error)
                 return False
             with self._condition:
-                if not current or hashlib.sha256(current).digest() != self._restored_hash:
+                if not current or _digest(current) != self._restored_hash:
                     self._restore_state = "blocked"
                     self._last_error = "cloud snapshot changed during handover"
                     return False
@@ -365,8 +498,11 @@ class _DatabaseSync:
             now = time.monotonic()
             if self._first_pending_at is None:
                 self._first_pending_at = now
+            if self._pending_since is None:
+                self._pending_since = datetime.now(timezone.utc).isoformat()
             self._pending_path = path
             self._retry_count = 0
+            self._recovering = False
             self._due_at = min(now + _DEBOUNCE_SECONDS, self._first_pending_at + _MAX_DEBOUNCE_LAG_SECONDS)
             self._start_worker()
             self._condition.notify_all()
@@ -386,32 +522,66 @@ class _DatabaseSync:
                     return
                 self._pending_path = None
                 self._first_pending_at = None
-                expected_hash = self._expected_remote_hash if (self._upgrade and self._sync_count == 0) else None
-                last_attempted_hash = self._last_attempted_upload_hash
+                expected_hash = self._last_remote_sha256
+                previous_attempt = self._last_attempted_upload_hash
+                restore_state = self._restore_state
+                startup_local_sha256 = self._startup_local_sha256
+                startup_sqlite_sha256 = self._startup_sqlite_sha256
+                last_local_sha256 = self._last_local_sha256
+                loaded_baseline = self._loaded_baseline
+                self._recovering = False
 
             try:
-                blob = _snapshot(db_path)
-                blob_hash = hashlib.sha256(blob).digest()
-                if expected_hash is not None:
-                    remote = _download(self.config)
-                    remote_hash = hashlib.sha256(remote).digest() if remote else None
-                    del remote
-                    allowed_hashes = {h for h in (expected_hash, last_attempted_hash) if h is not None}
-                    if remote_hash is None or remote_hash not in allowed_hashes:
+                blob = _snapshot(db_path, stream=True)
+                try:
+                    blob_hash = _digest(blob)
+                    remote = _download(replace(self.config, digest_only=True))
+                    remote_hash = _digest(remote) if remote is not None else None
+                    # A timed-out PUT may have committed. Only our exact bytes or the
+                    # last confirmed generation can authorize overwriting an object.
+                    unchanged = remote_hash == blob_hash or (
+                        remote_hash is not None and remote_hash == expected_hash and blob_hash == last_local_sha256
+                    )
+                    if remote_hash is not None:
+                        same_local = restore_state == "local_data" and remote_hash in (blob_hash, startup_local_sha256)
+                        conflict = remote_hash not in (expected_hash, previous_attempt) and not same_local
+                        if conflict and expected_hash is None and startup_sqlite_sha256 is not None:
+                            # Older gzip headers include mtime. Compare SQLite bytes,
+                            # including the pre-migration snapshot if a write raced startup.
+                            raw_hash = _legacy_sqlite_digest(self.config, remote, remote_hash)
+                            if raw_hash is not None:
+                                unchanged = raw_hash == _sqlite_digest(blob)
+                                conflict = not unchanged and raw_hash != startup_sqlite_sha256
+                                if not conflict and not unchanged:
+                                    _write_baseline(self.config, db_path, remote_hash)
+                    else:
+                        conflict = expected_hash is not None and (
+                            self._upgrade or restore_state == "restored" or loaded_baseline
+                        )
+                    if conflict:
                         with self._condition:
                             self._restore_state = "blocked"
-                            self._last_error = "cloud snapshot changed before first upload"
-                            # Retain _pending_path (with _due_at=None) so flush() returns False
-                            # and callers/health checks see unsynced blocked state.
+                            self._last_error = "cloud snapshot changed before upload"
                             self._pending_path = db_path
                             self._due_at = None
                             self._running = False
                             self._condition.notify_all()
-                        _LOG.warning("SQLite snapshot upload aborted: cloud snapshot changed before first upload")
+                        _LOG.warning("SQLite snapshot upload aborted: remote generation changed")
                         return
-                with self._condition:
-                    self._last_attempted_upload_hash = blob_hash
-                _upload(self.config, blob)
+                    if unchanged:
+                        confirmed_hash = remote_hash
+                    else:
+                        with self._condition:
+                            self._last_remote_sha256 = remote_hash
+                            self._last_attempted_upload_hash = blob_hash
+                        upload, blob = blob, None
+                        _upload(self.config, upload)
+                        del upload
+                        confirmed_hash = blob_hash
+                    _write_baseline(self.config, db_path, confirmed_hash)
+                finally:
+                    if blob is not None and not isinstance(blob, bytes):
+                        blob.close()
             except Exception as error:
                 with self._condition:
                     # A write during the upload already queued a fresh snapshot with its own retries.
@@ -421,21 +591,29 @@ class _DatabaseSync:
                             self._due_at = time.monotonic() + _RETRY_DELAYS[self._retry_count]
                             self._retry_count += 1
                         else:
-                            self._due_at = None
+                            self._recovering = True
+                            self._due_at = time.monotonic() + _RECOVERY_SECONDS
                     self._record_error("upload", error)
                     self._condition.notify_all()
             else:
                 with self._condition:
                     self._sync_count += 1
-                    self._expected_remote_hash = None
+                    self._last_remote_sha256 = confirmed_hash
+                    self._last_local_sha256 = blob_hash
+                    self._startup_local_sha256 = None
+                    self._startup_sqlite_sha256 = None
                     self._last_attempted_upload_hash = None
+                    if self._pending_path is None:
+                        self._pending_since = None
                     self._last_sync_at = datetime.now(timezone.utc).isoformat()
                     self._last_error = None
 
-    def flush(self, timeout: float = 12.0) -> bool:
+    def flush(self, timeout: float = SHUTDOWN_TIMEOUT) -> bool:
         deadline = time.monotonic() + max(0.0, timeout)
         with self._condition:
             while True:
+                if self._recovering:
+                    return False
                 if self._pending_path is not None and self._due_at is not None:
                     if self._retry_count == 0 and self._due_at > 0:
                         self._due_at = 0.0
@@ -460,6 +638,7 @@ class _DatabaseSync:
                     "handover_checked": self._copy_verified and self._restored_hash is None} if self._upgrade else {}),
                 "sync_count": self._sync_count,
                 "pending": self._running or self._pending_path is not None,
+                **({"pending_since": self._pending_since} if self.config.enabled else {}),
                 "last_sync_at": self._last_sync_at,
                 "last_error": self._last_error,
             }
@@ -476,7 +655,7 @@ def schedule_sync(db_path: str | Path) -> None:
     _sync.schedule(db_path)
 
 
-def flush_sync(timeout: float = 12.0) -> bool:
+def flush_sync(timeout: float = SHUTDOWN_TIMEOUT) -> bool:
     return _sync.flush(timeout)
 
 

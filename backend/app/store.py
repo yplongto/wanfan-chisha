@@ -11,6 +11,7 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import date, datetime, timezone
+from functools import lru_cache, wraps
 from pathlib import Path
 from typing import Any, NamedTuple
 from unicodedata import normalize
@@ -19,7 +20,7 @@ from uuid import uuid4
 from pydantic import ValidationError
 
 from app.db_sync import schedule_sync
-from app.pricing import convert_amount, ingredient_key
+from app.pricing import _stock_measure, convert_amount, ingredient_key
 from app.schemas import (
     CookingLog,
     CookingLogCreate,
@@ -97,6 +98,8 @@ class CacheVersions(NamedTuple):
     fridge_version: int
     menu_scope_version: int
     preferences_version: int
+    public_recipe_version: int
+    private_recipe_version: int
 
 
 _MENU_INVITE_CHARS = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
@@ -142,15 +145,53 @@ def _today_str() -> str:
     return datetime.now().strftime("%Y-%m-%d")
 
 
-# Retail aliases can group raw and prepared products, which must stay separate when deducting stock.
+_STRICT_FRIDGE_SYNONYMS = {
+    "西红柿": "番茄", "马铃薯": "土豆", "圆白菜": "包菜", "卷心菜": "包菜", "芝士": "奶酪",
+}
+
+
+def strict_fridge_key(name: str) -> str:
+    """Only interchangeable names qualify for destructive edits and verified matches."""
+    key = "".join(normalize("NFKC", name).split()).casefold()
+    return _STRICT_FRIDGE_SYNONYMS.get(key, key)
+
+
+# Broader aliases are useful for recipe suggestions and estimates.
 _FRIDGE_SYNONYMS = {
-    "西红柿": "番茄", "马铃薯": "土豆", "圆白菜": "包菜", "卷心菜": "包菜",
+    **_STRICT_FRIDGE_SYNONYMS,
     "小葱": "葱", "香葱": "葱", "生姜": "姜", "大蒜": "蒜", "大蒜子": "蒜",
-    "土鸡蛋": "鸡蛋", "鲜鸡蛋": "鸡蛋",
+    "土鸡蛋": "鸡蛋", "鲜鸡蛋": "鸡蛋", "绿彩椒": "青椒", "青尖椒": "青椒",
     "带皮五花肉": "五花肉", "去皮五花肉": "五花肉", "猪五花肉": "五花肉",
 }
 
 
+MAX_FOOD_NAME_LENGTH = 128
+MAX_EXCLUSIONS = 48
+
+
+def _food_lru_cache(maxsize: int):
+    """Bypass process-wide retention for large user input without truncating matches."""
+    def decorate(func):
+        cached = lru_cache(maxsize=maxsize)(func)
+
+        @wraps(func)
+        def bounded(*args, **kwargs):
+            for value in (args if not kwargs else (*args, *kwargs.values())):
+                if isinstance(value, tuple):
+                    if len(value) > MAX_EXCLUSIONS or any(len(term) > MAX_FOOD_NAME_LENGTH for term in value):
+                        return func(*args, **kwargs)
+                elif isinstance(value, str) and len(value) > MAX_FOOD_NAME_LENGTH:
+                    return func(*args, **kwargs)
+            return cached(*args, **kwargs)
+
+        bounded.cache_info = cached.cache_info
+        bounded.cache_clear = cached.cache_clear
+        bounded.cache_parameters = cached.cache_parameters
+        return bounded
+    return decorate
+
+
+@_food_lru_cache(maxsize=2048)
 def _fridge_name_key(name: str) -> str:
     key = "".join(normalize("NFKC", name).split()).casefold()
     return _FRIDGE_SYNONYMS.get(key, key)
@@ -180,8 +221,8 @@ def infer_fridge_defaults(name: str) -> tuple[FridgeCategory, str, int]:
     return "蔬果生鲜", "g", 5
 
 
-def _row_to_fridge_item(row: sqlite3.Row) -> FridgeItem:
-    today = date.today()
+def _row_to_fridge_item(row: sqlite3.Row, *, today: date | None = None) -> FridgeItem:
+    today = today or date.today()
     try:
         stored_date = date.fromisoformat(str(row["stored_at"])[:10])
     except ValueError:
@@ -276,7 +317,7 @@ class Store:
             self._conn.execute("PRAGMA journal_mode=WAL;")
             self._conn.execute("PRAGMA synchronous=NORMAL;")
             self._conn.execute("PRAGMA foreign_keys=ON;")
-            for pragma in ("temp_store=MEMORY", "cache_size=-8000", "mmap_size=33554432"):
+            for pragma in ("temp_store=MEMORY", "cache_size=-8000", "mmap_size=4194304"):
                 try:
                     self._conn.execute(f"PRAGMA {pragma};").fetchall()
                 except sqlite3.DatabaseError:
@@ -456,6 +497,8 @@ class Store:
             columns = {row["name"] for row in self._conn.execute("PRAGMA table_info(custom_recipes)")}
             if "owner_openid" not in columns:
                 self._conn.execute("ALTER TABLE custom_recipes ADD COLUMN owner_openid TEXT NOT NULL DEFAULT ''")
+            self._conn.execute("CREATE INDEX IF NOT EXISTS idx_custom_recipes_owner ON custom_recipes(owner_openid)")
+            self._conn.execute("CREATE INDEX IF NOT EXISTS idx_cooking_logs_created ON cooking_logs(openid, created_at)")
             self._conn.execute("CREATE INDEX IF NOT EXISTS idx_collab_menu_dishes_menu_pos ON collab_menu_dishes(menu_id, position)")
             self._conn.execute("DROP INDEX IF EXISTS idx_collab_menu_dishes_position")
             columns = {row["name"] for row in self._conn.execute("PRAGMA table_info(fridge_items)")}
@@ -476,6 +519,8 @@ class Store:
                     # Legacy cached prompts and precise locations cannot be attributed to an account.
                     self._conn.execute(f"DELETE FROM {table}")
                 self._conn.execute(f"CREATE INDEX IF NOT EXISTS idx_{table}_openid ON {table}(openid)")
+            self._conn.execute("CREATE INDEX IF NOT EXISTS idx_llm_cache_created ON llm_cache(created_at)")
+            self._conn.execute("CREATE INDEX IF NOT EXISTS idx_location_weather_cache_updated ON location_weather_cache(updated_at)")
             columns = {row["name"] for row in self._conn.execute("PRAGMA table_info(price_observations)")}
             for column, definition in (
                 ("prev_pack_price", "REAL"), ("min_pack_price", "REAL"), ("max_pack_price", "REAL"),
@@ -497,11 +542,17 @@ class Store:
                 preferences_version INTEGER NOT NULL DEFAULT 1
             )
         """)
+        columns = {row["name"] for row in self._conn.execute("PRAGMA table_info(cache_versions)")}
+        for column in ("public_recipe_version", "private_recipe_version"):
+            if column not in columns:
+                self._conn.execute(f"ALTER TABLE cache_versions ADD COLUMN {column} INTEGER NOT NULL DEFAULT 1")
         self._conn.execute("INSERT OR IGNORE INTO cache_versions (id) VALUES (1)")
         # SQLite rolls these increments back with their writes and exposes them to every connection on commit.
         tables = (
             ("custom_recipes", "recipe_version", "UPDATE"),
             ("synced_recipes", "recipe_version", "UPDATE"),
+            ("synced_recipes", "public_recipe_version", "UPDATE"),
+            ("custom_recipes", "private_recipe_version", "UPDATE"),
             ("price_observations", "price_version", "UPDATE"),
             ("market_price_snapshots", "price_version", "UPDATE"),
             ("fridge_items", "fridge_version", "UPDATE"),
@@ -513,8 +564,9 @@ class Store:
         for table, version, update_event in tables:
             for event in ("INSERT", update_event, "DELETE"):
                 action = event.split()[0].lower()
+                suffix = f"_{version}" if version in {"public_recipe_version", "private_recipe_version"} else ""
                 self._conn.execute(f"""
-                    CREATE TRIGGER IF NOT EXISTS cache_version_{table}_{action}
+                    CREATE TRIGGER IF NOT EXISTS cache_version_{table}_{action}{suffix}
                     AFTER {event} ON {table} BEGIN
                         UPDATE cache_versions SET {version} = {version} + 1 WHERE id = 1;
                     END
@@ -523,7 +575,8 @@ class Store:
     def _cache_versions(self) -> CacheVersions:
         with self._lock:
             row = self._conn.execute("""
-                SELECT recipe_version, price_version, fridge_version, menu_scope_version, preferences_version
+                SELECT recipe_version, price_version, fridge_version, menu_scope_version, preferences_version,
+                       public_recipe_version, private_recipe_version
                 FROM cache_versions WHERE id = 1
             """).fetchone()
         return CacheVersions(*row)
@@ -681,21 +734,45 @@ class Store:
         )
 
     def list_user_menus(self, openid: str) -> list[MenuSummary]:
-        with self._menu_transaction():
-            self._resolve_fridge_menu(openid, None)
-            rows = self._conn.execute(
-                """
-                SELECT menu.*, member.role AS my_role,
-                       (SELECT COUNT(*) FROM collab_menu_members WHERE menu_id = menu.id) AS member_count,
-                       (SELECT COUNT(*) FROM collab_menu_dishes WHERE menu_id = menu.id) AS dish_count,
-                       (SELECT COUNT(*) FROM fridge_items WHERE menu_id = menu.id AND amount > 0) AS fridge_item_count
-                  FROM collab_menu_members AS member
-                  JOIN collab_menus AS menu ON menu.id = member.menu_id
-                 WHERE member.openid = ?
-                 ORDER BY (member.role = 'owner' AND menu.is_default = 1) DESC,
-                          (member.role = 'owner') DESC, menu.updated_at DESC, menu.id
-                """, (openid,),
-            ).fetchall()
+        needs_bind = False
+        with self._menu_transaction(write=False):
+            default = self._conn.execute(
+                "SELECT id FROM collab_menus WHERE owner_openid = ? AND is_default = 1", (openid,),
+            ).fetchone()
+            if default is not None:
+                needs_bind = self._conn.execute(
+                    "SELECT 1 FROM fridge_items WHERE openid = ? AND menu_id IS NULL LIMIT 1", (openid,),
+                ).fetchone() is not None
+            if not needs_bind:
+                rows = self._conn.execute(
+                    """
+                    SELECT menu.*, member.role AS my_role,
+                           (SELECT COUNT(*) FROM collab_menu_members WHERE menu_id = menu.id) AS member_count,
+                           (SELECT COUNT(*) FROM collab_menu_dishes WHERE menu_id = menu.id) AS dish_count,
+                           (SELECT COUNT(*) FROM fridge_items WHERE menu_id = menu.id AND amount > 0) AS fridge_item_count
+                      FROM collab_menu_members AS member
+                      JOIN collab_menus AS menu ON menu.id = member.menu_id
+                     WHERE member.openid = ?
+                     ORDER BY (member.role = 'owner' AND menu.is_default = 1) DESC,
+                              (member.role = 'owner') DESC, menu.updated_at DESC, menu.id
+                    """, (openid,),
+                ).fetchall()
+        if needs_bind:
+            with self._menu_transaction():
+                self._resolve_fridge_menu(openid, None)
+                rows = self._conn.execute(
+                    """
+                    SELECT menu.*, member.role AS my_role,
+                           (SELECT COUNT(*) FROM collab_menu_members WHERE menu_id = menu.id) AS member_count,
+                           (SELECT COUNT(*) FROM collab_menu_dishes WHERE menu_id = menu.id) AS dish_count,
+                           (SELECT COUNT(*) FROM fridge_items WHERE menu_id = menu.id AND amount > 0) AS fridge_item_count
+                      FROM collab_menu_members AS member
+                      JOIN collab_menus AS menu ON menu.id = member.menu_id
+                     WHERE member.openid = ?
+                     ORDER BY (member.role = 'owner' AND menu.is_default = 1) DESC,
+                              (member.role = 'owner') DESC, menu.updated_at DESC, menu.id
+                    """, (openid,),
+                ).fetchall()
         return [MenuSummary(**dict(row)) for row in rows]
 
     def get_user_menu(self, menu_id: str, openid: str) -> MenuSnapshot:
@@ -921,15 +998,24 @@ class Store:
     def swap_menu_dish(
         self, menu_id: str, openid: str, req: MenuDishSwapRequest, recipes: dict[str, Recipe], recommend: Callable[[int, list[str]], str],
     ) -> MenuSnapshot:
+        new_id = req.new_recipe_id
+        expected = req.expected_version
+        if new_id is None:
+            with self._menu_transaction(write=False):
+                menu = self._require_menu_member(menu_id, openid, expected)
+                self._require_menu_dish(menu_id, _require_menu_recipe(recipes, req.current_recipe_id).id)
+                existing = [row[0] for row in self._conn.execute("SELECT recipe_id FROM collab_menu_dishes WHERE menu_id = ?", (menu_id,))]
+                expected = menu["version"]
+                catalog_version = self.recipe_version
+            new_id = recommend(menu["servings"], existing)
         with self._menu_transaction():
-            menu = self._require_menu_member(menu_id, openid, req.expected_version)
+            menu = self._require_menu_member(menu_id, openid, expected)
+            if req.new_recipe_id is None and self.recipe_version != catalog_version:
+                raise MenuConflictError("菜谱已更新，请刷新后再试")
             current = _require_menu_recipe(recipes, req.current_recipe_id)
             dish = self._require_menu_dish(menu_id, current.id)
-            existing = self._conn.execute("SELECT recipe_id FROM collab_menu_dishes WHERE menu_id = ?", (menu_id,)).fetchall()
-            existing_ids = [row["recipe_id"] for row in existing]
-            new_id = req.new_recipe_id if req.new_recipe_id is not None else recommend(menu["servings"], existing_ids)
             replacement = _require_menu_recipe(recipes, new_id)
-            if new_id in existing_ids or (req.lunchbox_only and not replacement.lunchbox_friendly):
+            if self._get_menu_dish(menu_id, new_id) or (req.lunchbox_only and not replacement.lunchbox_friendly):
                 raise MenuValidationError("没有符合条件的替换菜品" if req.new_recipe_id is None else "该菜品已在菜单中或不符合替换条件")
             actor_name = self._update_menu_nickname(menu_id, openid, menu["nickname"], req.nickname)
             self._conn.execute("DELETE FROM collab_menu_dishes WHERE menu_id = ? AND recipe_id = ?", (menu_id, current.id))
@@ -993,47 +1079,73 @@ class Store:
     def upsert_price_observation(self, openid: str, obs_in: PriceObservationCreate) -> PriceObservation:
         return self.upsert_price_observations(openid, [obs_in])[0]
 
+    def _upsert_price_observation_row(self, openid: str, obs: PriceObservationCreate, now: str) -> PriceObservation:
+        key = ingredient_key(obs.ingredient_name, obs.ingredient_id)
+        previous = self._conn.execute(
+            "SELECT * FROM price_observations WHERE openid = ? AND ingredient_key = ? AND platform_id = ?",
+            (openid, key, obs.platform_id),
+        ).fetchone()
+        previous_price, minimum_price, maximum_price = _comparable_pack_prices(obs, previous)
+        row = self._conn.execute(
+            """
+            INSERT INTO price_observations (
+                openid, ingredient_key, ingredient_id, ingredient_name, platform_id,
+                pack_size, pack_unit, pack_price, unit_price, source, observed_at,
+                prev_pack_price, min_pack_price, max_pack_price, pack_history_normalized
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)
+            ON CONFLICT (openid, ingredient_key, platform_id) DO UPDATE SET
+                ingredient_id = COALESCE(excluded.ingredient_id, price_observations.ingredient_id),
+                ingredient_name = excluded.ingredient_name,
+                pack_size = excluded.pack_size,
+                pack_unit = excluded.pack_unit,
+                pack_price = excluded.pack_price,
+                unit_price = excluded.unit_price,
+                source = excluded.source,
+                observed_at = excluded.observed_at,
+                prev_pack_price = excluded.prev_pack_price,
+                min_pack_price = excluded.min_pack_price,
+                max_pack_price = excluded.max_pack_price,
+                pack_history_normalized = excluded.pack_history_normalized,
+                sample_count = price_observations.sample_count + 1
+            RETURNING *
+            """,
+            (
+                openid, key, obs.ingredient_id, obs.ingredient_name,
+                obs.platform_id, obs.pack_size, obs.pack_unit, obs.pack_price, obs.pack_price / obs.pack_size, obs.source, now,
+                previous_price, minimum_price, maximum_price,
+            ),
+        ).fetchone()
+        return _row_to_price_observation(row)
+
     def upsert_price_observations(self, openid: str, observations: list[PriceObservationCreate]) -> list[PriceObservation]:
         now = _utc_now_iso()
         saved: list[PriceObservation] = []
-        with self._menu_transaction():
+        with self._menu_transaction(join_existing=True):
             for obs in observations:
-                key = ingredient_key(obs.ingredient_name, obs.ingredient_id)
-                previous = self._conn.execute(
-                    "SELECT * FROM price_observations WHERE openid = ? AND ingredient_key = ? AND platform_id = ?",
-                    (openid, key, obs.platform_id),
-                ).fetchone()
-                previous_price, minimum_price, maximum_price = _comparable_pack_prices(obs, previous)
-                row = self._conn.execute(
-                    """
-                    INSERT INTO price_observations (
-                        openid, ingredient_key, ingredient_id, ingredient_name, platform_id,
-                        pack_size, pack_unit, pack_price, unit_price, source, observed_at,
-                        prev_pack_price, min_pack_price, max_pack_price, pack_history_normalized
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)
-                    ON CONFLICT (openid, ingredient_key, platform_id) DO UPDATE SET
-                        ingredient_id = COALESCE(excluded.ingredient_id, price_observations.ingredient_id),
-                        ingredient_name = excluded.ingredient_name,
-                        pack_size = excluded.pack_size,
-                        pack_unit = excluded.pack_unit,
-                        pack_price = excluded.pack_price,
-                        unit_price = excluded.unit_price,
-                        source = excluded.source,
-                        observed_at = excluded.observed_at,
-                        prev_pack_price = excluded.prev_pack_price,
-                        min_pack_price = excluded.min_pack_price,
-                        max_pack_price = excluded.max_pack_price,
-                        pack_history_normalized = excluded.pack_history_normalized,
-                        sample_count = price_observations.sample_count + 1
-                    RETURNING *
-                    """,
-                    (
-                        openid, key, obs.ingredient_id, obs.ingredient_name,
-                        obs.platform_id, obs.pack_size, obs.pack_unit, obs.pack_price, obs.pack_price / obs.pack_size, obs.source, now,
-                        previous_price, minimum_price, maximum_price,
-                    ),
-                ).fetchone()
-                saved.append(_row_to_price_observation(row))
+                saved.append(self._upsert_price_observation_row(openid, obs, now))
+        return saved
+
+    def upsert_price_observations_best_effort(
+        self, openid: str, observations: list[PriceObservationCreate],
+        *, on_error: Callable[[int, Exception], None] | None = None,
+    ) -> list[PriceObservation]:
+        """Batch-upsert calibrations in one transaction while isolating per-item errors via SAVEPOINT."""
+        if not observations:
+            return []
+        saved: list[PriceObservation] = []
+        with self._menu_transaction():
+            for index, obs in enumerate(observations):
+                sp = f"sp_price_{index}"
+                self._conn.execute(f"SAVEPOINT {sp}")
+                try:
+                    saved.append(self.upsert_price_observation(openid, obs))
+                except (sqlite3.Error, ValueError) as exc:
+                    self._conn.execute(f"ROLLBACK TO SAVEPOINT {sp}")
+                    self._conn.execute(f"RELEASE SAVEPOINT {sp}")
+                    if on_error is not None:
+                        on_error(index, exc)
+                else:
+                    self._conn.execute(f"RELEASE SAVEPOINT {sp}")
         return saved
 
     def delete_price_observation(self, openid: str, obs_id: int) -> bool:
@@ -1081,7 +1193,8 @@ class Store:
         else:
             scope, scope_id = self._fridge_scope(openid, menu)
             rows = self._conn.execute(f"SELECT * FROM fridge_items WHERE {scope} AND amount > 0", (scope_id,)).fetchall()
-        items = [_row_to_fridge_item(row) for row in rows]
+        today = date.today()
+        items = [_row_to_fridge_item(row, today=today) for row in rows]
         if menu is not None:
             for item in items:
                 item.menu_id = menu["id"]
@@ -1225,18 +1338,32 @@ class Store:
                 return
             batches: dict[str, list[FridgeItem]] = {}
             for item in self._fridge_items(openid, menu):
-                batches.setdefault(_fridge_name_key(item.name), []).append(item)
+                if item.days_left >= 0:
+                    batches.setdefault(_fridge_name_key(item.name), []).append(item)
             changed = False
+            now = _utc_now_iso()
             for ing_name, used_amt, used_unit in usages:
+                name_key = _fridge_name_key(ing_name)
+                matching = batches.get(name_key)
+                if not matching:
+                    continue
+                canonical = ingredient_key(name_key)
+                target, target_factor = _stock_measure(canonical, used_unit)
                 rem = used_amt
-                for f in batches.get(_fridge_name_key(ing_name), []):
+                # Stable ordering preserves earliest expiry within each match tier.
+                strict_key = strict_fridge_key(ing_name)
+                for f in sorted(matching, key=lambda item: (item.name != ing_name, strict_fridge_key(item.name) != strict_key)):
                     if rem <= 0:
                         break
                     if f.amount <= 0:
                         continue
-                    factor = convert_amount(1, f.unit, used_unit)
-                    if factor is None:
+                    # Both varieties can fulfil generic 青椒, but are not interchangeable.
+                    if name_key == "青椒" and strict_key != name_key and strict_fridge_key(f.name) not in (strict_key, name_key):
                         continue
+                    source, source_factor = _stock_measure(canonical, f.unit)
+                    if source != target:
+                        continue
+                    factor = source_factor / target_factor
                     deduct = min(rem, f.amount * factor)
                     left = round(f.amount - deduct / factor, 9)
                     if left == f.amount:
@@ -1249,7 +1376,7 @@ class Store:
                     else:
                         self._conn.execute(
                             "UPDATE fridge_items SET amount = ?, updated_at = ?, version = version + 1 WHERE id = ?",
-                            (left, _utc_now_iso(), f.id),
+                            (left, now, f.id),
                         )
             if changed:
                 self._record_fridge_edit(menu, openid, "", "下厨打卡消耗了冰箱食材")
@@ -1259,9 +1386,11 @@ class Store:
         remaining_by_id: dict[int, float] = {}
         for deduction in deductions:
             item_id = deduction.item_id
-            row = self._conn.execute(f"SELECT amount, unit, version FROM fridge_items WHERE id = ? AND {scope}", (item_id, scope_id)).fetchone()
+            row = self._conn.execute(f"SELECT * FROM fridge_items WHERE id = ? AND {scope}", (item_id, scope_id)).fetchone()
             if row is None:
                 raise MenuConflictError("冰箱中未找到待扣减的食材，请刷新核对后再扣减")
+            if _row_to_fridge_item(row).days_left < 0:
+                raise MenuConflictError("待扣减食材已过期，请刷新核对后再扣减")
             current = row["amount"]
             _require_fridge_expectations(row, deduction)
             remaining_by_id[item_id] = remaining_by_id.get(item_id, current) - deduction.deduct_amount
@@ -1392,15 +1521,20 @@ class Store:
         with self._lock:
             if scope is None:
                 rows = self._conn.execute("SELECT payload FROM custom_recipes ORDER BY created_at DESC").fetchall()
+            elif scope[1] is None:
+                rows = self._conn.execute(
+                    "SELECT payload FROM custom_recipes WHERE owner_openid = ? AND owner_openid <> '' ORDER BY created_at DESC",
+                    (scope[0],),
+                ).fetchall()
             else:
                 actor, menu_id = scope
                 rows = self._conn.execute(
                     """
                     SELECT payload FROM custom_recipes
-                     WHERE (owner_openid = ? AND owner_openid <> '') OR EXISTS (
-                        SELECT 1 FROM collab_menu_dishes AS dish
+                     WHERE (owner_openid = ? AND owner_openid <> '') OR id IN (
+                        SELECT dish.recipe_id FROM collab_menu_dishes AS dish
                           JOIN collab_menu_members AS member ON member.menu_id = dish.menu_id
-                         WHERE dish.recipe_id = custom_recipes.id AND dish.menu_id = ? AND member.openid = ?
+                         WHERE dish.menu_id = ? AND member.openid = ?
                      )
                      ORDER BY created_at DESC
                     """, (actor, menu_id, actor),
@@ -1582,36 +1716,61 @@ class Store:
                 """,
                 (key, payload, _utc_now_iso(), actor),
             )
+            count = self._conn.execute("SELECT COUNT(*) FROM location_weather_cache").fetchone()[0]
+            if count > 500:
+                self._conn.execute(
+                    """
+                    DELETE FROM location_weather_cache WHERE loc_key IN (
+                        SELECT loc_key FROM location_weather_cache ORDER BY updated_at ASC LIMIT ?
+                    )
+                    """,
+                    (min(count - 500, 100),),
+                )
 
     # ==================== Cooking Logs & Summary ====================
+
+    def _saved_cooking_log(self, openid: str, request_id: str) -> CookingLog | None:
+        if not request_id:
+            return None
+        saved = self._conn.execute(
+            """SELECT log.id, log.payload, log.created_at
+               FROM cooking_log_idempotency AS request
+               JOIN cooking_logs AS log ON log.id = request.log_id AND log.openid = request.openid
+               WHERE request.openid = ? AND request.client_request_id = ?""", (openid, request_id),
+        ).fetchone()
+        if saved is not None:
+            return CookingLog(id=saved["id"], created_at=saved["created_at"], **json.loads(saved["payload"]))
+        return None
 
     def add_cooking_log(
         self, openid: str, log_in: CookingLogCreate, usages: list[tuple[str, float, str]] | None = None,
         *, resolve_usages: Callable[[], list[tuple[str, float, str]]] | None = None,
     ) -> CookingLog:
         request_id = (log_in.client_request_id or "").strip()
-        with self._menu_transaction():
-            if request_id:
-                saved = self._conn.execute(
-                    """
-                    SELECT log.id, log.payload, log.created_at
-                      FROM cooking_log_idempotency AS request
-                      JOIN cooking_logs AS log ON log.id = request.log_id AND log.openid = request.openid
-                     WHERE request.openid = ? AND request.client_request_id = ?
-                    """, (openid, request_id),
-                ).fetchone()
-                if saved is not None:
-                    return CookingLog(id=saved["id"], created_at=saved["created_at"], **json.loads(saved["payload"]))
+        menu_id = log_in.menu_id
+        catalog_version = menu_version = None
+        if log_in.fridge_deductions is None and log_in.consume_fridge and resolve_usages is not None:
+            with self._menu_transaction(write=False):
+                if saved := self._saved_cooking_log(openid, request_id):
+                    return saved
+                if menu_id is not None:
+                    menu_version = self._require_menu_member(menu_id, openid)["version"]
+                catalog_version = self.recipe_version
+            usages = resolve_usages()
 
-            menu_id = log_in.menu_id
+        with self._menu_transaction():
+            # Another check-in may have committed while scaling the recipe.
+            if saved := self._saved_cooking_log(openid, request_id):
+                return saved
+            if catalog_version is not None:
+                if menu_id is not None:
+                    self._require_menu_member(menu_id, openid, menu_version)
+                if self.recipe_version != catalog_version:
+                    raise MenuConflictError("菜谱已更新，请刷新核对后再打卡")
             if log_in.fridge_deductions:
                 menu = self._resolve_fridge_menu(openid, menu_id)
                 self._deduct_fridge_items(openid, menu, log_in.fridge_deductions)
             elif log_in.fridge_deductions is None and log_in.consume_fridge:
-                if resolve_usages is not None:
-                    if menu_id is not None:
-                        self._require_menu_member(menu_id, openid)
-                    usages = resolve_usages()
                 if usages or menu_id is not None:
                     self.consume_fridge_ingredients(openid, usages or [], menu_id=menu_id)
             elif menu_id is not None:
@@ -1631,12 +1790,14 @@ class Store:
                 )
         return CookingLog(id=log_id, created_at=now, **data)
 
-    def list_cooking_logs(self, openid: str = "default", limit: int = 50) -> list[CookingLog]:
+    def list_cooking_logs(self, openid: str = "default", limit: int = 50, *, since: str | None = None) -> list[CookingLog]:
+        query = "SELECT id, payload, created_at FROM cooking_logs WHERE openid = ?"
+        params: list[Any] = [openid]
+        if since is not None:
+            query += " AND created_at >= ?"
+            params.append(since)
         with self._lock:
-            rows = self._conn.execute(
-                "SELECT id, payload, created_at FROM cooking_logs WHERE openid = ? ORDER BY id DESC LIMIT ?",
-                (openid, limit),
-            ).fetchall()
+            rows = self._conn.execute(query + " ORDER BY id DESC LIMIT ?", (*params, limit)).fetchall()
         logs: list[CookingLog] = []
         for r in rows:
             data = json.loads(r["payload"])
@@ -1678,7 +1839,10 @@ class Store:
                 """,
                 (openid, MAX_COOKING_LOG_COST),
             ).fetchone()
-            logs = self.list_cooking_logs(openid=openid, limit=200)
+            raw_log_rows = self._conn.execute(
+                "SELECT id, payload, created_at FROM cooking_logs WHERE openid = ? ORDER BY id DESC LIMIT 200",
+                (openid,),
+            ).fetchall()
             calibrated_count = self._conn.execute("SELECT COUNT(*) FROM price_observations WHERE openid = ?", (openid,)).fetchone()[0]
             fridge_count = self._conn.execute(
                 """
@@ -1690,6 +1854,13 @@ class Store:
                 """,
                 (openid, openid),
             ).fetchone()[0]
+        logs: list[CookingLog] = []
+        for r in raw_log_rows:
+            data = json.loads(r["payload"])
+            try:
+                logs.append(CookingLog(id=r["id"], created_at=r["created_at"], **data))
+            except ValidationError:
+                continue
         total_meals = totals["meals"]
         saved = round(totals["saved"], 2)
         ranks = ((500, "家庭省钱CEO"), (200, "精明主厨"), (50, "社区省钱达人"))
@@ -1766,6 +1937,16 @@ class Store:
                 """,
                 (key, payload, now, actor),
             )
+            count = self._conn.execute("SELECT COUNT(*) FROM llm_cache").fetchone()[0]
+            if count > 500:
+                self._conn.execute(
+                    """
+                    DELETE FROM llm_cache WHERE cache_key IN (
+                        SELECT cache_key FROM llm_cache ORDER BY created_at ASC LIMIT ?
+                    )
+                    """,
+                    (min(count - 500, 100),),
+                )
 
     # ==================== Runtime KV Settings ====================
 

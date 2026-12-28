@@ -727,7 +727,8 @@ def test_recipe_analysis_reuses_detail_check_and_keeps_warm_encoder(monkeypatch:
     monkeypatch.setattr(dish_fast, "predict", lambda image: object())
     monkeypatch.setattr(recipe_subject, "evaluate_fast", lambda pred: subject)
     assert photo_vision._recipe_analysis(rgb, "")["engine"] == "fastnet"
-    assert photo_vision._MOBILECLIP_SESSION is warm
+    # Heavy ONNX sessions are mutually exclusive across all platforms to stay under 512 MiB RSS.
+    assert photo_vision._MOBILECLIP_SESSION is None
 
     checks.clear()
     monkeypatch.setattr(recipe_subject, "evaluate_fast", lambda pred: None)

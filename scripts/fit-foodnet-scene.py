@@ -16,6 +16,7 @@ import argparse
 import base64
 import hashlib
 import json
+import os
 import random
 import re
 import subprocess
@@ -43,7 +44,7 @@ MIN_PER_CLASS = 200
 NODE_WASM_WORKER = r"""
 const fs = require('node:fs');
 const path = require('node:path');
-const [weightsPath, wasmPath, kernelsPath, foodnetPath] = process.argv.slice(1);
+const [weightsPath, wasmPath, kernelsPath, foodnetPath, strictWasm] = process.argv.slice(1);
 global.wx = { base64ToArrayBuffer: d => Uint8Array.from(Buffer.from(d, 'base64')).buffer };
 global.WXWebAssembly = { instantiate: () => WebAssembly.instantiate(fs.readFileSync(wasmPath)) };
 const kernels = require(kernelsPath);
@@ -75,8 +76,8 @@ function unpack(raw) {
     buf = buf.length ? Buffer.concat([buf, chunk]) : chunk;
     while (buf.length >= FRAME) {
       const rgba = new Uint8Array(buf.buffer, buf.byteOffset, FRAME);
-      const out = kernels.foodnetRun(rgba, model, false) || runJS(rgba, model);
-      if (!out || !out.gap) throw new Error('FoodNet gap extraction failed');
+      const out = kernels.foodnetRun(rgba, model, false) || (!strictWasm && runJS(rgba, model));
+      if (out?.gap?.length !== 1024) throw new Error('FoodNet gap extraction failed');
       const bytes = Buffer.from(out.gap.buffer, out.gap.byteOffset, out.gap.byteLength);
       if (!process.stdout.write(bytes)) {
         await new Promise(resolve => process.stdout.once('drain', resolve));
@@ -320,17 +321,21 @@ def _blind_hashes(sources, *, require_all_manifests: bool):
             except Exception as exc:
                 raise _blind_error(source.stem, i, exc) from None
     extensions = {".jpg", ".jpeg", ".png", ".webp", ".heic", ".heif", ".bmp", ".tiff"}
+    found_feedback_dir = False
     for folder in _feedback_dirs(sources):
         i = 0
         try:
             if not folder.is_dir():
                 continue
+            found_feedback_dir = True
             for i, path in enumerate(sorted(folder.rglob("*")), 1):
                 # Empty upload placeholders are optional. Manifest entries remain mandatory.
                 if path.suffix.lower() in extensions and path.is_file() and path.stat().st_size:
                     photos.setdefault(path.resolve(), (folder.name, i))
         except Exception as exc:
             raise _blind_error(folder.name, i, exc) from None
+    if require_all_manifests and not found_feedback_dir:
+        raise FileNotFoundError("Missing all known real-photo feedback exclusion directories")
 
     def fingerprint(path):
         try:
@@ -426,13 +431,21 @@ def deduplicate_records(records: list[tuple[Path, int]]) -> list[tuple[Path, int
     return kept
 
 
-def extract_gaps(records: list[tuple[Path, int]], weights_path: Path) -> np.ndarray:
-    """Keep records aligned with returned rows if a file became unreadable since validation."""
+def _extract_gaps_single(
+    records: list[tuple[Path, int]],
+    weights_path: Path,
+    *,
+    strict_wasm: bool = False,
+    total_count: int | None = None,
+    progress: list | None = None,
+) -> tuple[list[tuple[Path, int]], np.ndarray]:
     cmd = [
         "node", "-e", NODE_WASM_WORKER,
         str(weights_path.resolve()), str(DEFAULT_WASM.resolve()),
         str(DEFAULT_KERNELS_JS.resolve()), str(DEFAULT_FOODNET_JS.resolve()),
     ]
+    if strict_wasm:
+        cmd.append("--strict-wasm")
     proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     assert proc.stdin is not None and proc.stdout is not None and proc.stderr is not None
     sent = []
@@ -463,13 +476,21 @@ def extract_gaps(records: list[tuple[Path, int]], weights_path: Path) -> np.ndar
     feats = np.empty((len(records), 1024), dtype=np.float32)
     nbytes = 1024 * 4
     received = 0
+    step = 5000 if (total_count or len(records)) >= 10000 else 1000
     for i in range(len(records)):
         raw = proc.stdout.read(nbytes)
         if len(raw) != nbytes:
             break
         feats[i] = np.frombuffer(raw, dtype="<f4")
         received += 1
-        if (i + 1) % 1000 == 0 or i + 1 == len(records):
+        if progress is not None:
+            lock, counter = progress
+            with lock:
+                counter[0] += 1
+                done = counter[0]
+            if done % step == 0 or done == total_count:
+                print(f"  [scene:wasm] {done}/{total_count}", flush=True)
+        elif (i + 1) % step == 0 or i + 1 == len(records):
             print(f"  [scene:wasm] {i + 1}/{len(records)}", flush=True)
     t.join()
     proc.wait()
@@ -479,8 +500,34 @@ def extract_gaps(records: list[tuple[Path, int]], weights_path: Path) -> np.ndar
         raise RuntimeError("Failed to feed WASM worker") from feed_errors[0]
     if received != len(sent):
         raise RuntimeError(f"WASM worker EOF at {received}/{len(sent)}")
+    return sent, feats[:received]
+
+
+def extract_gaps(records: list[tuple[Path, int]], weights_path: Path, *, strict_wasm: bool = False) -> np.ndarray:
+    """Keep records aligned with returned rows if a file became unreadable since validation."""
+    n = len(records)
+    if n == 0:
+        return np.empty((0, 1024), dtype=np.float32)
+    workers = 1 if n < 1000 else max(1, min(6, (os.cpu_count() or 2) - 2))
+    if workers == 1:
+        sent, feats = _extract_gaps_single(records, weights_path, strict_wasm=strict_wasm)
+        records[:] = sent
+        return feats
+    chunk_size = (n + workers - 1) // workers
+    chunks = [records[i:i + chunk_size] for i in range(0, n, chunk_size)]
+    progress = [threading.Lock(), [0]]
+    print(f"  [scene:wasm] launching {len(chunks)} parallel Node WASM workers for {n} images...", flush=True)
+    with ThreadPoolExecutor(max_workers=len(chunks)) as pool:
+        results = list(pool.map(
+            lambda chunk: _extract_gaps_single(
+                chunk, weights_path, strict_wasm=strict_wasm, total_count=n, progress=progress,
+            ),
+            chunks,
+        ))
+    sent = [rec for s, _ in results for rec in s]
+    parts = [f for _, f in results if len(f)]
     records[:] = sent
-    return feats[:received]
+    return np.concatenate(parts, axis=0) if parts else np.empty((0, 1024), dtype=np.float32)
 
 
 def split_scene_indices(y: np.ndarray) -> tuple[np.ndarray, np.ndarray]:

@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import base64
+import binascii
 import hashlib
 import ipaddress
 import json
@@ -10,6 +12,8 @@ import socket
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
+from dataclasses import replace
 from functools import lru_cache
 from typing import Any, Literal, cast
 from unicodedata import normalize
@@ -17,6 +21,7 @@ from unicodedata import normalize
 import httpx
 
 from app import openai_agent
+from app.llm_routing import TaskPolicy, resolve_task_policy
 from app.collector import _AMOUNT, _FUZZY_AMOUNT, _LEAFY_GREENS, _SERVINGS, _open_recipe, _parse_ingredient, _quantity, _recipe_steps
 from app.engine import _STOCK_GRAMS_PER_PIECE, generate_plan, get_all_recipes, merge_grocery, scale_recipe
 from app.pricing import RETAIL_PACK_SPECS, SHOPPING_PLATFORMS, AffiliatePriceAdapter, _DISH_SUBSTITUTES, _unit_info, ingredient_key
@@ -111,7 +116,8 @@ def build_provider_presets() -> dict[str, LLMProviderPreset]:
             provider_id="openai",
             name="OpenAI Compatible",
             base_url=openai_agent.load_config().base_url,
-            default_fast_model=os.getenv("OPENAI_MODEL_MAIN", "").strip() or "gpt-4o-mini",
+            default_fast_model=(os.getenv("OPENAI_MODEL_FAST", "").strip()
+                                or os.getenv("OPENAI_MODEL_MAIN", "").strip() or "gpt-4o-mini"),
             default_vision_model=os.getenv("OPENAI_MODEL_VISION", "").strip() or "gpt-4o-mini",
         ),
         "ollama": LLMProviderPreset(
@@ -280,14 +286,6 @@ def _inspire_budget(prompt: str) -> float | None:
     return None
 
 
-def _strip_json_fence(raw: str) -> str:
-    text = raw.strip()
-    if text.startswith("```"):
-        text = re.sub(r"^```(?:json)?\s*", "", text)
-        text = re.sub(r"\s*```$", "", text)
-    return text.strip()
-
-
 def _infer_ing_profile(name: str) -> tuple[str, float, str, float]:
     if any(k in name for k in ("虾", "鱼", "蟹", "蛤", "鱿", "海鲜")):
         return "水产海鲜", 220.0, "g", 0.068
@@ -303,8 +301,10 @@ def _infer_ing_profile(name: str) -> tuple[str, float, str, float]:
 
 
 _FRIDGE_NUMBER = r"\d+(?:\.\d+)?|\.\d+"
+_FRIDGE_CN_NUMBER = r"[一二三四五六七八九]?十[一二三四五六七八九]?|[一二两三四五六七八九半]"
 _FRIDGE_QUANTITY = re.compile(
-    rf"({_FRIDGE_NUMBER})\s*(kg|千克|公斤|斤|两|g|克|ml|毫升|l|升|颗|个|只|枚|盒|把|根|块|袋|份)(?![a-z])", re.IGNORECASE,
+    rf"({_FRIDGE_NUMBER}|{_FRIDGE_CN_NUMBER})\s*(kg|千克|公斤|斤|两|g|克|ml|毫升|l|升|颗|个|只|枚|盒|把|根|块|袋|份|条|瓶|罐|包|片|杯|棵|头|串|支|板|箱|捆|碗)(?![a-z])",
+    re.IGNORECASE,
 )
 
 
@@ -315,6 +315,12 @@ _NOTE_INGREDIENT_ALIASES = {
     "肥牛": "肥牛卷", "虾": "鲜虾", "盐": "食用盐", "白糖": "白砂糖", "葱": "小葱", "姜": "生姜", "蒜": "大蒜子", "大蒜": "大蒜子",
 }
 _NOTE_KNOWN_NAMES = {ingredient_key(name) for names in _KNOWN_INGREDIENTS for name in names} | set(_LEAFY_GREENS) | {"葱姜蒜"}
+_QUICK_FRIDGE_NAMES = frozenset(
+    "鸡胸肉 鸡腿肉 鸡中翅 猪肉 瘦肉 羊肉 肥牛 肥牛卷 虾仁 鲜虾 鸭蛋 鹌鹑蛋 牛奶 鲜牛奶 纯牛奶 酸奶 豆奶 豆浆 奶酪 芝士 燕麦奶 "
+    "老豆腐 北豆腐 南豆腐 豆干 黄豆 腐竹 青菜 白菜 大白菜 小白菜 菠菜 油菜 娃娃菜 空心菜 菜心 芹菜 香菜 小葱 生姜 大蒜 "
+    "南瓜 菠菜 茄子 豆角 红薯 山药 香菇 口蘑 平菇 胡萝卜 白萝卜 西蓝花 西葫芦 苹果 橙子 香蕉 梨 草莓 葡萄 柠檬 牛油果 "
+    "大米 面粉 米饭 面条 面包 饺子 馒头 水 矿泉水 食用油 花生 花生油 酱油 生抽 老抽 蚝油 盐 糖".split()
+)
 _NOTE_NO_INGREDIENTS = "未能从笔记中识别出有效食材，请确认内容包含食材名称或用量"
 _NOTE_TITLE = re.compile(r"【([^】]+)】|《([^》]+)》|#([^#]+)#")
 _NOTE_INGREDIENT_HEADING = re.compile(r"^(?:必备原料|食材(?:清单|准备)?|调味料|原料|配料|材料|主料|辅料|调料|用料)\s*(?::\s*|$)")
@@ -479,6 +485,23 @@ def import_recipe_note(req: RecipeNoteImportRequest, store: Store, openid: str =
     return LLMOrchestrator(store=store).import_recipe_note(req, store, openid)
 
 
+def _allowed_name(name: str, terms: list[str], veg: bool) -> bool:
+    return not openai_agent._dish_violates_avoids({"title": name}, terms, all_veg=veg)
+
+
+def _recipe_violates(recipe: Any, terms: list[str], veg: bool, tip: str = "") -> bool:
+    if not (terms or veg):
+        return False
+    return openai_agent._dish_violates_avoids({
+        "title": recipe.name,
+        "category": recipe.category.value,
+        "ingredients": [name for i in recipe.ingredients for name in (i.name, *i.substitutes)],
+        "matched_fridge_items": getattr(recipe, "fridge_matched_items", []),
+        "steps": [step.instruction for step in recipe.steps],
+        "notes": "\n".join([tip, recipe.family_tip or "", recipe.tips or "", *recipe.flavor_tags]),
+    }, terms, all_veg=veg)
+
+
 class LLMOrchestrator:
     """Multi-provider & multi-pool OpenAI-compatible LLM dispatch gateway with 60s circuit breaker, SQLite cache & smart NLP fallback."""
 
@@ -576,7 +599,7 @@ class LLMOrchestrator:
         self._pool_cooldown_until: dict[str, float] = {}
         self._pool_half_open: set[str] = set()
         self._pool_metrics: dict[str, dict[str, Any]] = {
-            pid: {"calls": 0, "successes": 0, "failures": 0, "last_error": ""}
+            pid: {"calls": 0, "successes": 0, "failures": 0, "invalid_responses": 0, "last_error": ""}
             for pid in self.presets
         }
 
@@ -765,6 +788,7 @@ class LLMOrchestrator:
                 "calls": metrics["calls"],
                 "successes": metrics["successes"],
                 "failures": metrics["failures"],
+                "invalid_responses": metrics["invalid_responses"],
                 "last_error": metrics["last_error"],
             }
         return {
@@ -786,6 +810,7 @@ class LLMOrchestrator:
                     "calls": m["calls"],
                     "successes": m["successes"],
                     "failures": m["failures"],
+                    "invalid_responses": m["invalid_responses"],
                     "in_cooldown": in_cd,
                     "cooldown_remaining_sec": rem,
                 }
@@ -803,9 +828,27 @@ class LLMOrchestrator:
             "pool_stats": json.dumps(compact_pools, ensure_ascii=False),
         }
 
+    @staticmethod
+    def _openai_policy(task: str, pool: dict[str, str], cfg: openai_agent.OpenAIAgentConfig) -> TaskPolicy | None:
+        if task not in ("legacy_ask_chef", "legacy_inspire", "ai_chef", "ai_inspire"):
+            return None
+        # Respect runtime model selection as well as the environment presets.
+        return resolve_task_policy(replace(cfg, model_fast=pool["fast_model"], model_vision=pool["vision_model"]), task)
+
     def _cache_key(self, task: str, payload: dict[str, Any]) -> str:
+        routes = []
+        for pid in self._ordered_chain() or [self.provider_id]:
+            pool = self.pool_configs[pid]
+            route = {"provider": pid, "url": pool["base_url"], "model": pool["fast_model"]}
+            if pid == "openai":
+                cfg = openai_agent.load_config()
+                policy = self._openai_policy("legacy_" + task, pool, cfg)
+                route.update(wire_api=cfg.wire_api, effort=cfg.reasoning_effort)
+                if policy:
+                    route.update(model=policy.model, effort=policy.effort, max_tokens=policy.max_tokens)
+            routes.append(route)
         canonical = json.dumps(
-            {"task": task, "chain": self._ordered_chain() or [self.provider_id], "payload": payload},
+            {"task": task, "routes": routes, "payload": payload},
             sort_keys=True,
             ensure_ascii=False,
         )
@@ -860,7 +903,8 @@ class LLMOrchestrator:
         task: str = "legacy_llm",
     ) -> tuple[dict[str, Any], str]:
         last_err: Exception | None = None
-        for pid in self._candidates_for_tier(task_tier):
+        candidates = self._candidates_for_tier(task_tier)
+        for pid in candidates:
             if not self._provider_allowed_for_live_egress(pid):
                 continue
             with self._pool_lock:
@@ -894,10 +938,27 @@ class LLMOrchestrator:
                 self._trip_circuit_breaker(pid, "network_error")
                 last_err = exc
             except Exception as exc:
-                from app import openai_agent as _oa
                 http_status = getattr(exc, "http_status", None)
-                if isinstance(exc, _oa.OpenAIQuotaError):
+                if isinstance(exc, (openai_agent.OpenAIQuotaError, openai_agent.AgentBusyError)):
                     # Per-user daily quota or monthly budget guard must never cool down the global pool for other users.
+                    last_err = exc
+                elif isinstance(exc, (openai_agent._IncompleteOrFailedResponseError, openai_agent.InvalidAgentResponse)) or isinstance(
+                    exc.__cause__, openai_agent._IncompleteOrFailedResponseError,
+                ):
+                    with self._pool_lock:
+                        self._pool_metrics[pid]["invalid_responses"] += 1
+                        self._pool_metrics[pid]["last_error"] = "invalid_response"
+                        # Preserve immediate failover for legacy paired pools without
+                        # treating a content error as a 60-second provider outage.
+                        if (
+                            isinstance(exc, openai_agent.InvalidAgentResponse)
+                            and pid in {"agy_pool", "codex_pool"}
+                            and {"agy_pool", "codex_pool"}.issubset(candidates)
+                        ):
+                            self._pool_metrics[pid]["failures"] += 1
+                            self._pool_cooldown_until[pid] = max(
+                                self._pool_cooldown_until.get(pid, 0.0), time.monotonic() + 1.0,
+                            )
                     last_err = exc
                 elif isinstance(http_status, int) and 400 <= http_status < 500 and http_status != 429 and cooldown_until is None:
                     with self._pool_lock:
@@ -953,6 +1014,10 @@ class LLMOrchestrator:
             cfg["api_key"], cfg["base_url"], oa_cfg,
         ):
             raise openai_agent.OpenAIConfigError("OpenAI 未配置、已关闭或凭据来源不匹配。")
+        policy = self._openai_policy(task, cfg, oa_cfg) if pid == "openai" else None
+        if policy:
+            model_name = policy.model
+            hop_deadline = min(hop_deadline, time.monotonic() + policy.timeout_s)
         if pid == "openai" and self.http_transport is None:
             # Converge ALL live OpenAI requests (including custom_base_url overrides) onto the single audited
             # openai_agent gateway so OPENAI_ENABLED, atomic $35 monthly budget, daily limits, pooling,
@@ -965,7 +1030,10 @@ class LLMOrchestrator:
                 messages=messages,
                 task=task,
                 model=model_name or oa_cfg.model_main,
-                max_tokens=1100,
+                max_tokens=policy.max_tokens if policy else 1100,
+                reasoning_effort=policy.effort if policy else None,
+                timeout_s=policy.timeout_s if policy else None,
+                transient_retries=policy.transient_retries if policy else 1,
                 temperature=0.3,
                 json_object=True,
                 db_path=db_path,
@@ -974,10 +1042,7 @@ class LLMOrchestrator:
                 base_url_override=cfg["base_url"] if custom_base_url else None,
                 api_key_override=cfg["api_key"] if custom_base_url else None,
             )
-            content = data["choices"][0]["message"]["content"]
-            parsed = json.loads(_strip_json_fence(content))
-            if not isinstance(parsed, dict) or not parsed:
-                raise ValueError("LLM response content must be a non-empty JSON object")
+            parsed = openai_agent._structured_response(data)
             tokens = int(meta.get("prompt_tokens") or 0) + int(meta.get("completion_tokens") or 0)
             return parsed, tokens
         same_openai_origin = (
@@ -1007,11 +1072,13 @@ class LLMOrchestrator:
             {"role": "system", "content": system_prompt},
             {"role": "user", "content": user_prompt},
         ]
-        if use_responses:
-            payload = openai_agent._build_responses_payload(
+        if use_responses or policy:
+            build = openai_agent._build_responses_payload if use_responses else openai_agent._build_chat_payload
+            payload = build(
                 model=model_name,
                 messages=req_messages,
-                max_tokens=1100,
+                max_tokens=policy.max_tokens if policy else 1100,
+                reasoning_effort=policy.effort if policy else None,
                 temperature=0.3,
                 json_object=True,
             )
@@ -1036,15 +1103,13 @@ class LLMOrchestrator:
             headers["Host"] = base_url.netloc.decode("ascii")
             extensions["sni_hostname"] = base_url.raw_host.decode("ascii")
         body = bytearray()
-        client_kwargs: dict[str, Any] = {"follow_redirects": False, "trust_env": False}
+        # Non-injected requests share the gateway's cookie-free, lifespan-managed pool.
         if self.http_transport is not None:
-            client_kwargs["transport"] = self.http_transport
-        elif not custom_base_url:
-            from app.openai_agent import _resolve_env_proxy
-            proxy_url = _resolve_env_proxy(str(url))
-            if proxy_url:
-                client_kwargs["proxy"] = proxy_url
-        with httpx.Client(**client_kwargs) as client:
+            client_scope = httpx.Client(transport=self.http_transport, follow_redirects=False, trust_env=False)
+        else:
+            proxy = None if custom_base_url else openai_agent._resolve_env_proxy(str(url))
+            client_scope = nullcontext(openai_agent._get_sync_client(proxy))
+        with client_scope as client:
             remaining = hop_deadline - time.monotonic()
             if remaining <= 0:
                 raise httpx.TimeoutException("LLM pool deadline exceeded")
@@ -1054,24 +1119,21 @@ class LLMOrchestrator:
                 resp.raise_for_status()
                 # Reject compressed bodies before HTTPX can decompress them outside the byte limit.
                 if resp.headers.get("content-encoding", "identity").strip().lower() != "identity":
-                    raise ValueError("Unexpected LLM response content encoding")
+                    raise RuntimeError("Unexpected LLM response content encoding")
                 if int(resp.headers.get("content-length", "0")) > MAX_LLM_RESPONSE_BYTES:
-                    raise ValueError("LLM response exceeds the byte limit")
+                    raise RuntimeError("LLM response exceeds the byte limit")
                 for chunk in resp.iter_bytes():
                     if time.monotonic() >= hop_deadline:
                         raise httpx.TimeoutException("LLM pool deadline exceeded")
                     if len(body) + len(chunk) > MAX_LLM_RESPONSE_BYTES:
-                        raise ValueError("LLM response exceeds the byte limit")
+                        raise RuntimeError("LLM response exceeds the byte limit")
                     body.extend(chunk)
         if time.monotonic() >= hop_deadline:
             raise httpx.TimeoutException("LLM pool deadline exceeded")
         data = openai_agent._parse_limited_json(
             bytes(body), wire_api="responses" if use_responses else "chat_completions",
         )
-        content = data["choices"][0]["message"]["content"]
-        parsed = json.loads(_strip_json_fence(content))
-        if not isinstance(parsed, dict) or not parsed:
-            raise ValueError("LLM response content must be a non-empty JSON object")
+        parsed = openai_agent._structured_response(data)
         usage = data.get("usage") or {}
         tokens = int(usage.get("total_tokens") or (int(usage.get("prompt_tokens", 0)) + int(usage.get("completion_tokens", 0))))
         if time.monotonic() >= hop_deadline:
@@ -1178,7 +1240,7 @@ class LLMOrchestrator:
             if m_days:
                 mode, days = PlanMode.WEEKLY, int(m_days.group(1))
 
-        excluded: list[str] = []
+        excluded = openai_agent.expand_avoid_terms([], prompt)
         for m_ex in re.finditer(r"(?:不吃|忌口|不要|过敏)([^，,。；;\s]{1,8})", prompt):
             frag = m_ex.group(1)
             for raw_kw, norm_kw in _KNOWN_INGREDIENTS:
@@ -1220,13 +1282,16 @@ class LLMOrchestrator:
             flavors.extend(["快手", "下饭"])
             max_prep, max_cook = 2, 2
 
+        all_veg = openai_agent.requests_all_veg(prompt)
+        if all_veg and "全素" not in excluded:
+            excluded = [*excluded, "全素"]
         parsed_req = MealPlanRequest(
             preset_id=preset_id,
             menu_id=req.menu_id,
             mode=mode,
             days=days,
             servings=servings,
-            meat_ratio=meat_ratio,
+            meat_ratio=0.0 if all_veg else meat_ratio,
             max_prep_complexity=max_prep,
             max_cook_complexity=max_cook,
             budget_per_meal=budget or 65.0,
@@ -1263,7 +1328,14 @@ class LLMOrchestrator:
                 if isinstance(name, str) and name.strip() and any(name.strip() in text for text in stock_clauses)
             )
         flavors = llm_data.get("preferred_flavors")
-        excluded = llm_data.get("excluded_ingredients")
+        reported = llm_data.get("excluded_ingredients")
+        model_excluded = [x.strip() for x in reported if isinstance(x, str) and x.strip()] if isinstance(reported, list) else []
+        excluded = list(dict.fromkeys([*fallback_req.excluded_ingredients, *openai_agent.expand_avoid_terms(model_excluded, prompt)]))
+
+        all_veg = openai_agent.requests_all_veg(prompt)
+        meat_ratio = 0.0 if all_veg else max(0.0, min(1.0, float(llm_data.get("meat_ratio", fallback_req.meat_ratio))))
+        if (all_veg or meat_ratio == 0.0) and "全素" not in excluded:
+            excluded = [*excluded, "全素"]
 
         return MealPlanRequest(
             preset_id=llm_data.get("preset_id", fallback_req.preset_id),
@@ -1271,14 +1343,14 @@ class LLMOrchestrator:
             mode=mode,
             days=days,
             servings=servings,
-            meat_ratio=max(0.0, min(1.0, float(llm_data.get("meat_ratio", fallback_req.meat_ratio)))),
+            meat_ratio=meat_ratio,
             max_prep_complexity=max(1, min(5, int(llm_data.get("max_prep_complexity", fallback_req.max_prep_complexity)))),
             max_cook_complexity=max(1, min(5, int(llm_data.get("max_cook_complexity", fallback_req.max_cook_complexity)))),
             budget_per_meal=budget,
             lunchbox_only=bool(llm_data.get("lunchbox_only", fallback_req.lunchbox_only)),
             pantry_ingredients=list(dict.fromkeys(pantry)),
             preferred_flavors=list(dict.fromkeys([*fallback_req.preferred_flavors, *flavors])) if isinstance(flavors, list) else fallback_req.preferred_flavors,
-            excluded_ingredients=list(excluded) if isinstance(excluded, list) else fallback_req.excluded_ingredients,
+            excluded_ingredients=excluded,
             city_tier_factor=fallback_req.city_tier_factor,
             **fallback_req.model_dump(include=_INSPIRE_LOCATION_FIELDS),
         )
@@ -1294,11 +1366,14 @@ class LLMOrchestrator:
             store.is_default_menu(req.menu_id, openid)
         t0 = time.perf_counter()
         self.calls_total += 1
+        user_excluded = store.get_preferences(openid).excluded_ingredients
         cache_payload = req.model_dump(exclude_none=True, exclude={"member_platforms", "platform_coupons"})
         if req.member_platforms:
             cache_payload["member_platforms"] = sorted(set(req.member_platforms))
         if req.platform_coupons:
             cache_payload["platform_coupons"] = req.platform_coupons
+        if user_excluded:
+            cache_payload["excluded_ingredients"] = sorted(set(user_excluded))
         key = self._cache_key("inspire", cache_payload)
         prompt = normalize("NFKC", req.prompt)
         budget = _inspire_budget(prompt)
@@ -1330,10 +1405,13 @@ class LLMOrchestrator:
                 "preferred_flavors(风味及想吃的食材关键词字符串数组), "
                 "excluded_ingredients(字符串数组), chef_message(温暖贴心的一句话主厨寄语，不估算价格)。"
             )
+            user_inspire_prompt = req.prompt
+            if user_excluded:
+                user_inspire_prompt = f"{req.prompt}\n（用户已设置严格忌口：{'、'.join(user_excluded[:20])}，寄语与偏好中严禁提及）"
             try:
                 llm_data, used_pid = self._dispatch_chat_json(
                     sys_prompt,
-                    req.prompt,
+                    user_inspire_prompt,
                     task_tier="fast_intent",
                     db_path=store.db_path,
                     openid=openid,
@@ -1353,7 +1431,33 @@ class LLMOrchestrator:
 
         if dispatch_mode == "smart_fallback":
             self.fallbacks += 1
+        terms = list(dict.fromkeys([
+            *parsed_req.excluded_ingredients, *openai_agent.expand_avoid_terms(user_excluded),
+        ]))
+        veg = openai_agent.requests_all_veg(prompt)
+        if terms or veg:
+            parsed_req.excluded_ingredients = terms
+            parsed_req.pantry_ingredients = [n for n in parsed_req.pantry_ingredients if _allowed_name(n, terms, veg)]
+            parsed_req.preferred_flavors = [n for n in parsed_req.preferred_flavors if _allowed_name(n, terms, veg)]
+            if openai_agent._text_leaks_avoid(chef_msg, terms, all_veg=veg):
+                chef_msg = ""
         plan = generate_plan(parsed_req, store, openid=openid)
+        if terms or veg:
+            for day in plan.days:
+                safe = [d for d in day.dishes if not _recipe_violates(d, terms, veg)]
+                if len(safe) == len(day.dishes):
+                    continue
+                day.dishes = safe
+                day.fridge_hits = list(dict.fromkeys(item for dish in safe for item in dish.fridge_matched_items))
+                day.total_estimated_cost = round(sum(d.estimated_dish_cost for d in safe), 2)
+                day.cost_per_person = round(day.total_estimated_cost / plan.servings, 2)
+                day.total_calories = sum(d.total_calories for d in safe)
+                day.calories_per_person = round(day.total_calories / plan.servings)
+                day.serial_time_minutes = sum(d.total_time_minutes for d in safe)
+                day.orchestrated_time_minutes = day.serial_time_minutes
+                plan.weekly_budget_summary = None
+                chef_msg = ""
+            plan.total_estimated_cost = round(sum(day.total_estimated_cost for day in plan.days), 2)
         dishes = plan.days[0].dishes if plan.days else []
         summary = ""
         budget_note = ""
@@ -1409,8 +1513,15 @@ class LLMOrchestrator:
 
     # ==================== 2. AI Fridge Recipe Composer ====================
 
-    def _compose_fallback_recipe(self, req: AIFridgeRecipeRequest, openid: str = "") -> tuple[Recipe, str]:
-        clean_ings = [i.strip() for i in req.ingredients if i.strip()] or ["鲜鸡蛋", "番茄"]
+    def _compose_fallback_recipe(
+        self, req: AIFridgeRecipeRequest, openid: str = "", *, avoids: list[str] | None = None,
+    ) -> tuple[Recipe, str]:
+        terms = avoids if avoids is not None else openai_agent.expand_avoid_terms([], req.taste_hint)
+        veg = openai_agent.requests_all_veg(req.taste_hint)
+        clean_ings = [i.strip() for i in req.ingredients if i.strip() and _allowed_name(i, terms, veg)]
+        if not clean_ings:
+            raise ValueError("现有食材不符合忌口要求，请换一组食材。")
+        flavor = "家常" if terms or veg else req.taste_hint
         recipe_key = json.dumps([openid, sorted(clean_ings), req.taste_hint], ensure_ascii=False).encode("utf-8", errors="replace")
         slug = "priv_ai_" + hashlib.sha256(recipe_key).hexdigest()[:16]
 
@@ -1418,7 +1529,7 @@ class LLMOrchestrator:
         has_meat = False
         has_veg = False
         for idx, name in enumerate(clean_ings):
-            cat, amt, unit, price = _infer_ing_profile(name)
+            cat, amt, unit, price = _infer_ing_profile(openai_agent._PLANT_FALSE_POSITIVE_RE.sub("蔬菜", name))
             if cat in ("肉禽蛋", "水产海鲜"):
                 has_meat = True
             else:
@@ -1471,6 +1582,14 @@ class LLMOrchestrator:
             ]
         )
 
+        items = [item for item in items if _allowed_name(item.name, terms, veg)]
+        included = {item.ingredient_id for item in items}
+        prep = "，大蒜拍末备用" if "garlic" in included else ""
+        start = "热锅加少量油" if _allowed_name("油", terms, veg) else "锅中加少量清水"
+        if "garlic" in included:
+            start += "，下蒜末爆香"
+        seasoning = "、".join(name for key, name in (("light_soy", "生抽"), ("salt", "食用盐")) if key in included)
+        finish = f"加少许{seasoning}调味后出锅" if seasoning else "熟透后出锅"
         is_soup = any(k in req.taste_hint for k in ("汤", "煲", "羹"))
         category = (
             DishCategory.SOUP
@@ -1478,13 +1597,13 @@ class LLMOrchestrator:
             else (DishCategory.MIXED if (has_meat and has_veg) else (DishCategory.MEAT if has_meat else DishCategory.VEG))
         )
         joined = "".join(clean_ings[:3])
-        dish_name = f"私房暖心{joined}鲜煲" if is_soup else f"主厨清冰箱·{req.taste_hint}{joined}小炒"
+        dish_name = f"私房暖心{joined}鲜煲" if is_soup else f"主厨清冰箱·{flavor}{joined}小炒"
 
         steps = [
             CookingStep(
                 step_no=1,
                 phase=StepPhase.PREP,
-                instruction=f"将{'、'.join(clean_ings)}洗净改刀成均匀适口块状，大蒜拍末备用。",
+                instruction=f"将{'、'.join(clean_ings)}洗净改刀成均匀适口块状{prep}。",
                 duration_minutes=4.0,
                 is_marinate=False,
                 timer_seconds=240,
@@ -1493,9 +1612,9 @@ class LLMOrchestrator:
                 step_no=2,
                 phase=StepPhase.PARALLEL_COOK if is_soup else StepPhase.ACTIVE_FRY,
                 instruction=(
-                    f"少油爆香蒜末，下{'、'.join(clean_ings)}翻炒断生后冲入开水慢煮 8 分钟，加盐与少许生抽提鲜出锅。"
+                    f"{start}，下{'、'.join(clean_ings)}翻炒后冲入开水慢煮至熟透，{finish}。"
                     if is_soup
-                    else f"热锅凉油爆香蒜末，按耐熟度依次下{'、'.join(clean_ings)}大火翻炒，沿锅边淋生抽激出锅气装盘。"
+                    else f"{start}，按耐熟度依次下{'、'.join(clean_ings)}翻炒至熟透，{finish}。"
                 ),
                 duration_minutes=8.0 if is_soup else 5.0,
                 is_marinate=False,
@@ -1503,7 +1622,7 @@ class LLMOrchestrator:
             ),
         ]
 
-        chef_tip = f"围绕冰箱现有「{' + '.join(clean_ings)}」按 {req.taste_hint} 风味重组，零浪费一盘出锅！"
+        chef_tip = f"围绕冰箱现有「{' + '.join(clean_ings)}」按 {flavor} 风味重组，零浪费一盘出锅！"
         recipe = Recipe(
             id=slug,
             name=dish_name,
@@ -1515,16 +1634,20 @@ class LLMOrchestrator:
             prep_complexity=1,
             cook_complexity=2,
             lunchbox_friendly=not is_soup,
-            flavor_tags=[req.taste_hint, "清冰箱神器", "快手"],
+            flavor_tags=[flavor, "清冰箱神器", "快手"],
             calories_per_base_serving=255 if has_meat else 165,
-            family_tip="可根据家里人口味灵活增减蒜末与酱汁浓淡。",
+            family_tip="按食材耐熟程度分批下锅，确保熟透。",
             ingredients=items,
             steps=steps,
             tips=chef_tip,
         )
+        if _recipe_violates(recipe, terms, veg, chef_tip):
+            raise ValueError("现有食材无法生成符合忌口要求的菜谱，请更换食材。")
         return recipe, chef_tip
 
-    def _coerce_llm_recipe(self, data: dict[str, Any], req: AIFridgeRecipeRequest, openid: str = "") -> tuple[Recipe, str]:
+    def _coerce_llm_recipe(
+        self, data: dict[str, Any], req: AIFridgeRecipeRequest, openid: str = "", *, avoids: list[str] | None = None,
+    ) -> tuple[Recipe, str]:
         if not isinstance(data, dict):
             raise ValueError("LLM fridge recipe response must be a JSON object")
         raw_recipe = data.get("recipe", data)
@@ -1597,25 +1720,30 @@ class LLMOrchestrator:
                     })
             if norm_steps:
                 fields["steps"] = norm_steps
-        fallback_recipe, fallback_tip = self._compose_fallback_recipe(req, openid)
+        terms = avoids if avoids is not None else openai_agent.expand_avoid_terms([], req.taste_hint)
+        fallback_recipe, fallback_tip = self._compose_fallback_recipe(req, openid, avoids=terms)
         chef_tip = str(data.get("chef_tip") or raw_recipe.get("tips") or fallback_tip)
         recipe = Recipe.model_validate({**fallback_recipe.model_dump(), **fields, "id": fallback_recipe.id, "source_type": SourceType.PRIVATE.value})
         if not recipe.name.strip() or not recipe.ingredients or not recipe.steps:
             raise ValueError("LLM fridge recipe requires a name, ingredients, and steps")
+        if _recipe_violates(recipe, terms, openai_agent.requests_all_veg(req.taste_hint), chef_tip):
+            raise ValueError("模型返回的菜谱不符合忌口要求。")
         return recipe, chef_tip
 
     def create_fridge_recipe(self, req: AIFridgeRecipeRequest, store: Store, openid: str = "") -> AIFridgeRecipeResponse:
         t0 = time.perf_counter()
         self.calls_total += 1
-        key = self._cache_key(
-            "fridge_recipe",
-            {"ingredients": sorted(req.ingredients), "taste_hint": req.taste_hint},
-        )
+        user_excluded = store.get_preferences(openid).excluded_ingredients
+        terms = openai_agent.expand_avoid_terms(user_excluded, req.taste_hint)
+        cache_body: dict[str, Any] = {"ingredients": sorted(req.ingredients), "taste_hint": req.taste_hint}
+        if user_excluded:
+            cache_body["excluded_ingredients"] = sorted(set(user_excluded))
+        key = self._cache_key("fridge_recipe", cache_body)
 
         cached = store.get_llm_cache(key)
         if cached is not None:
             try:
-                recipe, chef_tip = self._coerce_llm_recipe(cached, req, openid)
+                recipe, chef_tip = self._coerce_llm_recipe(cached, req, openid, avoids=terms)
                 dish = scale_recipe(recipe, req.servings, pantry_ingredients=req.ingredients)
             except (TypeError, ValueError, OverflowError):
                 pass
@@ -1637,7 +1765,10 @@ class LLMOrchestrator:
                 "包含 chef_tip(一句话秘诀) 与 recipe(含 name, cuisine, category['meat'|'mixed'|'veg'|'soup'], "
                 "calories_per_base_serving, flavor_tags, ingredients, steps)。"
             )
-            user_msg = f"冰箱食材：{', '.join(req.ingredients)}；期望风味：{req.taste_hint}；基准2人份。"
+            avoid_note = f"；严格忌口（绝对不可使用或提及）：{'、'.join(terms[:20])}" if terms else ""
+            if openai_agent.requests_all_veg(req.taste_hint):
+                avoid_note += "；必须纯素（不含肉禽蛋奶海鲜）"
+            user_msg = f"冰箱食材：{', '.join(req.ingredients)}；期望风味：{req.taste_hint}；基准2人份{avoid_note}。"
             try:
                 llm_data, used_pid = self._dispatch_chat_json(
                     sys_prompt,
@@ -1647,7 +1778,7 @@ class LLMOrchestrator:
                     openid=openid,
                     task="legacy_fridge_recipe",
                 )
-                recipe, chef_tip = self._coerce_llm_recipe(llm_data, req, openid)
+                recipe, chef_tip = self._coerce_llm_recipe(llm_data, req, openid, avoids=terms)
                 dish = scale_recipe(recipe, req.servings, pantry_ingredients=req.ingredients)
                 if req.save_to_private:
                     store.save_custom_recipe(recipe, owner_openid=openid)
@@ -1664,7 +1795,7 @@ class LLMOrchestrator:
                 pass
 
         self.fallbacks += 1
-        recipe, chef_tip = self._compose_fallback_recipe(req, openid)
+        recipe, chef_tip = self._compose_fallback_recipe(req, openid, avoids=terms)
         if req.save_to_private:
             store.save_custom_recipe(recipe, owner_openid=openid)
         dish = scale_recipe(recipe, req.servings, pantry_ingredients=req.ingredients)
@@ -1678,7 +1809,16 @@ class LLMOrchestrator:
 
     # ==================== 3. AI Chef Q&A / Rescue ====================
 
-    def _fallback_chef_answer(self, req: AIChefAskRequest) -> tuple[str, list[str]]:
+    def _fallback_chef_answer(self, req: AIChefAskRequest, terms: list[str] | None = None) -> tuple[str, list[str]]:
+        answer, tips = self._chef_template(req)
+        if openai_agent._text_leaks_avoid(
+            "\n".join([answer, *tips]), terms if terms is not None else openai_agent.expand_avoid_terms([], req.question),
+            all_veg=openai_agent.requests_all_veg(req.question),
+        ):
+            return "请先核对配料表，避开忌口和可能交叉接触的食材，再选择合适的调味方式。", ["不确定成分时请勿食用"]
+        return answer, tips
+
+    def _chef_template(self, req: AIChefAskRequest) -> tuple[str, list[str]]:
         q = req.question
         ctx = f"（结合您正在做的「{'、'.join(req.context_dishes)}」）" if req.context_dishes else ""
 
@@ -1734,7 +1874,18 @@ class LLMOrchestrator:
     def ask_chef(self, req: AIChefAskRequest, store: Store, openid: str = "") -> AIChefAskResponse:
         t0 = time.perf_counter()
         self.calls_total += 1
-        key = self._cache_key("ask_chef", req.model_dump())
+        user_excluded = store.get_preferences(openid).excluded_ingredients
+        cache_body = req.model_dump()
+        if user_excluded:
+            cache_body["excluded_ingredients"] = sorted(set(user_excluded))
+        key = self._cache_key("ask_chef", cache_body)
+        terms = openai_agent.expand_avoid_terms(user_excluded, req.question)
+
+        def check_answer(response: AIChefAskResponse) -> None:
+            if openai_agent._text_leaks_avoid(
+                "\n".join([response.answer, *response.quick_tips]), terms, all_veg=openai_agent.requests_all_veg(req.question),
+            ):
+                raise ValueError("回复不符合忌口要求。")
 
         # Keep the raw value so eviction cannot delete a concurrent valid replacement.
         cache_scope = getattr(store, "_llm_cache_scope", None)
@@ -1751,6 +1902,7 @@ class LLMOrchestrator:
                 if not isinstance(cached, dict):
                     raise ValueError("Cached chef response must be a JSON object")
                 response = self._validated_chef_response(cached, cached.get("_cached_provider", self.provider_id), "cache_hit", t0)
+                check_answer(response)
             except (TypeError, ValueError, RecursionError):
                 with store._lock, store._conn:
                     store._conn.execute(f"DELETE FROM llm_cache WHERE {cache_filter} AND response_json = ?", (*cache_params, raw))
@@ -1764,16 +1916,25 @@ class LLMOrchestrator:
                 "返回严格 JSON 对象：{\"answer\": \"详细解答\", \"quick_tips\": [\"要点1\", \"要点2\", \"要点3\"]}。"
             )
             ctx_line = f"当前菜品上下文：{', '.join(req.context_dishes)}\n" if req.context_dishes else ""
+            avoid_line = ""
+            if terms or openai_agent.requests_all_veg(req.question):
+                bits = []
+                if terms:
+                    bits.append("严禁建议含以下忌口食材：" + "、".join(terms[:20]))
+                if openai_agent.requests_all_veg(req.question):
+                    bits.append("要求纯素（不含肉禽蛋奶海鲜）")
+                avoid_line = "；".join(bits) + "\n"
             try:
                 llm_data, used_pid = self._dispatch_chat_json(
                     sys_prompt,
-                    f"{ctx_line}问题：{req.question}",
+                    f"{ctx_line}{avoid_line}问题：{req.question}",
                     task_tier="fast_intent",
                     db_path=store.db_path,
                     openid=openid,
                     task="legacy_ask_chef",
                 )
                 response = self._validated_chef_response(llm_data, used_pid, "live_llm", t0)
+                check_answer(response)
                 store.set_llm_cache(key, {"_cached_provider": used_pid, **response.model_dump(include={"answer", "quick_tips"})})
                 self.live_success += 1
                 return response
@@ -1781,7 +1942,7 @@ class LLMOrchestrator:
                 pass
 
         self.fallbacks += 1
-        answer, tips = self._fallback_chef_answer(req)
+        answer, tips = self._fallback_chef_answer(req, terms)
         return AIChefAskResponse(
             answer=answer,
             quick_tips=tips,
@@ -1793,16 +1954,28 @@ class LLMOrchestrator:
     # ==================== 4. Fridge Natural Text & Multimodal Photo Scan ====================
 
     @staticmethod
-    def parse_fridge_text(raw_text: str) -> list[Any]:
+    def parse_fridge_text(raw_text: str, *, strict: bool = False) -> list[FridgeItemCreate]:
         """将自然语言如 '3天前的嫩豆腐200g，昨天买的番茄3颗，五花肉半斤' 解析为 FridgeItemCreate 列表"""
-        from datetime import date, timedelta
+        from datetime import timedelta
         from app.store import infer_fridge_defaults
 
-        today = date.today()
+        today = openai_agent._now_china().date()
         chunks = [c.strip() for c in re.split(r"[,，;；\n、]+", raw_text) if c.strip()]
         results: list[FridgeItemCreate] = []
 
         for chunk in chunks:
+            if strict:
+                # Only a known ingredient and exactly one leading/trailing quantity.
+                # Require every segment to match so time, comments and mixed clauses reach the model intact.
+                matches = list(_FRIDGE_QUANTITY.finditer(chunk))
+                if len(matches) != 1:
+                    return []
+                match = matches[0]
+                if match.start() and match.end() != len(chunk):
+                    return []
+                name = (chunk[:match.start()] + chunk[match.end():]).strip()
+                if ingredient_key(name) not in _NOTE_KNOWN_NAMES and name not in _QUICK_FRIDGE_NAMES:
+                    return []
             days_ago = 0
             if "前天" in chunk:
                 days_ago = 2
@@ -1822,10 +1995,11 @@ class LLMOrchestrator:
             if m_qty := _FRIDGE_QUANTITY.search(cleaned):
                 raw_unit = m_qty.group(2)
                 base, factor = _unit_info(raw_unit)
-                amount = float(m_qty.group(1)) * factor
+                value = m_qty.group(1)
+                amount = (float(value) if value[0] in "0123456789." else _quantity(value)) * factor
+                if strict and not 0.1 <= amount <= 100000:
+                    return []
                 unit = base if base in {"g", "ml"} else raw_unit
-            elif m_qty := re.search(r"(半|一)\s*斤", cleaned):
-                amount, unit = (250.0 if m_qty.group(1) == "半" else 500.0), "g"
             elif m_qty := re.search(_FRIDGE_NUMBER, cleaned):
                 amount = float(m_qty.group())
             if m_qty:
@@ -1870,6 +2044,18 @@ class LLMOrchestrator:
         image_payload = image.partition(",")[2].strip() if is_data_uri else image
         if image_payload and self._candidates_for_tier("vision_multimodal"):
             data_uri = image if is_data_uri else f"data:image/jpeg;base64,{image}"
+            try:
+                raw_bytes = base64.b64decode(image_payload, validate=True)
+                if len(raw_bytes) > 64 * 1024:
+                    data_uri, _ = openai_agent.prepare_vision_data_url(raw_bytes, max_side=768, quality=80)
+                else:
+                    from io import BytesIO
+                    from PIL import Image
+                    with Image.open(BytesIO(raw_bytes)) as im:
+                        if max(im.size) > 768 or bool(im.getexif()):
+                            data_uri, _ = openai_agent.prepare_vision_data_url(raw_bytes, max_side=768, quality=80)
+            except (binascii.Error, ValueError, OSError, openai_agent.AgentBusyError):
+                pass
             sys_prompt = (
                 "你是家庭冰箱食材识别助手。请识别照片中的食材及大致克重或颗数，"
                 "备注仅用于辅助识别，无法从照片确认食材时返回空的 items。"
@@ -1877,7 +2063,7 @@ class LLMOrchestrator:
             )
             user_content: Any = [
                 {"type": "text", "text": f"请识别图中食材与数量。补充说明：{note or '无'}"},
-                {"type": "image_url", "image_url": {"url": data_uri}},
+                {"type": "image_url", "image_url": {"url": data_uri, "detail": "auto"}},
             ]
             try:
                 llm_data, used_pid = self._dispatch_chat_json(

@@ -3,6 +3,9 @@ from __future__ import annotations
 import numpy as np
 from PIL import Image, ImageFilter
 
+from app.cutout_polish import true_openings
+from app.fast_matte import has_label_print
+
 
 # Discard weak resize halos without binarizing the antialiased edge.
 _LEVELS = [max(0, min(255, round((value - 16) * 255 / 223))) for value in range(256)]
@@ -78,6 +81,13 @@ def refine_mask(rgb: Image.Image, alpha: Image.Image) -> Image.Image:
     # rounds to visible coverage in an 8-bit box average.
     radius = min(10, max(3, round(min(alpha.size) / 90)))
     cleaned = _repair_islands(alpha.point(_LEVELS), radius)
+    if np.any((np.asarray(alpha) < 96) & (np.asarray(cleaned) == 255)):
+        try:
+            holes = true_openings(np.asarray(alpha), rgb)
+        except ImportError:
+            pass  # Pillow-only fallback
+        else:
+            cleaned.paste(alpha, mask=Image.fromarray(holes))
     smoothed = Image.composite(cleaned.filter(ImageFilter.BoxBlur(0.18)), cleaned, cleaned.point(_SMOOTHING))
     return _trim_fringe(rgb, smoothed, max(8, 2 * radius)).point(_LEVELS)
 
@@ -88,6 +98,7 @@ def restore_package(rgb: Image.Image, alpha: Image.Image) -> Image.Image:
         import cv2
     except ImportError:
         return alpha
+    cv2.setNumThreads(1)
     thumb = rgb.copy()
     thumb.thumbnail((320, 320), Image.Resampling.BILINEAR)
     if min(thumb.size) < 64:
@@ -114,13 +125,16 @@ def restore_package(rgb: Image.Image, alpha: Image.Image) -> Image.Image:
         return alpha
     if (added & color).sum() < .65 * added.sum():
         return alpha
-    return Image.fromarray(fill).resize(rgb.size, Image.Resampling.BILINEAR)
+    restored = Image.fromarray(fill).resize(rgb.size, Image.Resampling.BILINEAR)
+    restored.paste(alpha, mask=Image.fromarray(true_openings(np.asarray(alpha), rgb)))
+    return restored
 
 
 def closeup_mask(rgb: Image.Image, *, familiar: bool = False) -> Image.Image | None:
     """Extract a close-up with a light neutral rim, even when corners are occupied."""
     import cv2
 
+    cv2.setNumThreads(1)
     if min(rgb.size) < 48:
         return None
     y, cr, cb = cv2.split(cv2.cvtColor(np.asarray(rgb), cv2.COLOR_RGB2YCrCb))
@@ -193,16 +207,19 @@ def closeup_mask(rgb: Image.Image, *, familiar: bool = False) -> Image.Image | N
         solid = cleaned
     # Preserve genuine handle openings without punching holes through a
     # printed paper label. A near-uniform enclosed patch must match the rim.
-    holes, _ = cv2.findContours(cv2.subtract(solid, joined), cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    holes, _ = cv2.findContours(cv2.subtract(solid, core), cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
     for hole in holes:
         area = cv2.contourArea(hole)
-        if not .002 * y.size < area < .09 * y.size:
-            continue
         x, top, width, height = cv2.boundingRect(hole)
-        if height < 1.3 * width or area > .95 * width * height:
+        if width * height < 16 or area > .35 * occupied * y.size:
+            continue
+        if area > .12 * occupied * y.size and area > .9 * width * height:
             continue
         section = np.s_[top:top + height, x:x + width]
         inside = cv2.drawContours(np.zeros((height, width), np.uint8), [hole], 0, 255, cv2.FILLED, offset=(-x, -top))
+        if has_label_print(cv2, y[section], inside):
+            continue
+        inside &= cv2.bitwise_not(core[section])
         if cv2.mean(cv2.absdiff(y[section], light), mask=inside)[0] < 7 and cv2.mean(chroma[section], mask=inside)[0] < 12:
             cv2.subtract(solid[section], inside, dst=solid[section])
     return Image.fromarray(cv2.GaussianBlur(solid, (5, 5), .9))

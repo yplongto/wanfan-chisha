@@ -10,7 +10,7 @@ def _rim(plane: np.ndarray) -> np.ndarray:
     return np.concatenate((plane[0], plane[-1], plane[:, 0], plane[:, -1]))
 
 
-def _foreground(cv2, pixels: np.ndarray) -> tuple[np.ndarray, np.ndarray, int] | None:
+def _foreground(cv2, pixels: np.ndarray) -> tuple[np.ndarray, np.ndarray, int, np.ndarray] | None:
     # Let brightness vary across the table, but require consistent chroma on
     # all four sides. A single RGB threshold confuses shading with the object.
     y, cr, cb = cv2.split(cv2.cvtColor(pixels, cv2.COLOR_RGB2YCrCb))
@@ -44,10 +44,24 @@ def _foreground(cv2, pixels: np.ndarray) -> tuple[np.ndarray, np.ndarray, int] |
     foreground = cv2.subtract(foreground, shadow)
     # Three occupied pixels in a 3x3 window suffice for a diagonal stem.
     foreground &= cv2.compare(cv2.blur(foreground, (3, 3)), 56, cv2.CMP_GT)
-    return foreground, distance, threshold
+    return foreground, distance, threshold, y
 
 
-def _silhouette(cv2, foreground: np.ndarray, distance: np.ndarray, threshold: int) -> np.ndarray | None:
+def has_label_print(cv2, luminance: np.ndarray, filled: np.ndarray) -> bool:
+    """Look for dark strokes against light paper, excluding the opening's own rim."""
+    if min(filled.shape) < 7:
+        return False
+    inside = cv2.erode(filled, None, iterations=2, borderType=cv2.BORDER_CONSTANT, borderValue=0)
+    area = cv2.countNonZero(inside)
+    if area < 16 or cv2.mean(luminance, mask=inside)[0] < 150:
+        return False
+    # Closing bridges narrow print but not a broad dark object seen through film.
+    light = cv2.morphologyEx(luminance, cv2.MORPH_CLOSE, None, iterations=3)
+    ink = (inside != 0) & (luminance < 145) & (light >= 175) & (cv2.subtract(light, luminance) >= 75)
+    return np.count_nonzero(ink) >= max(8, area * .002)
+
+
+def _silhouette(cv2, foreground: np.ndarray, distance: np.ndarray, threshold: int, luminance: np.ndarray) -> np.ndarray | None:
     # Close pinholes and short breaks in thin transparent packaging. Keep
     # the original resolution throughout so a one-pixel stem stays attached.
     closed = cv2.morphologyEx(foreground, cv2.MORPH_CLOSE, None)
@@ -82,27 +96,39 @@ def _silhouette(cv2, foreground: np.ndarray, distance: np.ndarray, threshold: in
     holes, hierarchy = cv2.findContours(voids, cv2.RETR_CCOMP, cv2.CHAIN_APPROX_SIMPLE)
     if len(holes) > 512:
         return None
+    labels = []
     for index, contour in enumerate(holes):
         if hierarchy[0, index, 3] != -1:
             continue
         x, y, w, h = cv2.boundingRect(contour)
-        if w * h < max(12, solid.size * 0.00025):
+        if w * h < 16:
             continue
         area = cv2.contourArea(contour)
         region = np.s_[y:y + h, x:x + w]
         hole = np.zeros((h, w), np.uint8)
+        # Inspect the filled outline before subtracting child contours (the ink).
+        cv2.drawContours(hole, [contour], 0, 255, cv2.FILLED, offset=(-x, -y))
+        if has_label_print(cv2, luminance[region], hole):
+            labels.append(contour)
+            continue
+        hole.fill(0)
         cv2.drawContours(hole, holes, index, 255, cv2.FILLED, hierarchy=hierarchy, maxLevel=1, offset=(-x, -y))
         difference = cv2.mean(distance[region], mask=hole)[0]
         if area > 0.4 * largest and cv2.countNonZero(hole) < 0.85 * area and difference < threshold:
             film = cv2.convertScaleAbs(distance[region], alpha=128 / threshold, beta=32)
             cv2.copyTo(film, hole, solid[region])
             continue
-        # Compact rectangular patches can be printed labels on white tables.
+        # A large rectangular panel can be a printed label on a white
+        # table. Shape alone must not close a small rectangular handle.
         width, height = cv2.minAreaRect(contour)[1]
-        if area > 0.96 * width * height and min(width, height) > 0.4 * max(width, height):
+        if (area > .12 * largest and area > .96 * width * height
+                and min(width, height) > .4 * max(width, height)):
             continue
         if difference < threshold * 0.6:
             cv2.subtract(solid[region], hole, dst=solid[region])
+    # CCOMP can return the white counters inside printed digits as separate voids.
+    for contour in labels:
+        cv2.drawContours(solid, [contour], 0, 255, cv2.FILLED)
     return solid
 
 
@@ -115,11 +141,12 @@ def fast_matte(rgb: Image.Image) -> Image.Image | None:
     except ImportError:
         return None
 
+    cv2.setNumThreads(1)
     estimate = _foreground(cv2, np.asarray(rgb if rgb.mode == "RGB" else rgb.convert("RGB")))
     if estimate is None:
         return None
-    foreground, distance, threshold = estimate
-    solid = _silhouette(cv2, foreground, distance, threshold)
+    foreground, distance, threshold, luminance = estimate
+    solid = _silhouette(cv2, foreground, distance, threshold, luminance)
     if solid is None:
         return None
     area = cv2.countNonZero(solid)

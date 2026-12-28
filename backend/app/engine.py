@@ -3,10 +3,11 @@ from __future__ import annotations
 import json
 import math
 import re
+from bisect import bisect_left
 from collections import Counter, OrderedDict, defaultdict, deque
 from collections.abc import Iterable, Sequence
 from contextlib import nullcontext
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 from functools import cached_property, lru_cache
@@ -19,6 +20,7 @@ from statistics import mean, median_low
 from threading import Lock
 from time import monotonic
 from typing import Literal, TypeGuard
+from unicodedata import normalize
 
 from pydantic import ValidationError
 
@@ -43,7 +45,7 @@ from app.schemas import (
     SwapDishRequest, TimelineNode,
     SubstituteSavingsOption, TakeoutComparison, TimelineRequest, WeeklyBudgetSummary, WeeklyDayEstimate, WetMarketBenchmark,
 )
-from app.store import CacheVersions, MenuValidationError, Store
+from app.store import CacheVersions, MenuValidationError, Store, _food_lru_cache, _fridge_name_key
 
 SEED_PATH = Path(__file__).resolve().parent / "data" / "seed_recipes.json"
 
@@ -85,13 +87,14 @@ SCENE_PRESETS: list[ScenePreset] = [
     ),
 ]
 
-_SYNONYMS = {"西红柿": "番茄", "马铃薯": "土豆", "圆白菜": "包菜", "卷心菜": "包菜"}
 _DAY_LABELS = ["周一", "周二", "周三", "周四", "周五", "周六", "周日"]
 _CATEGORY_FRY_RANK = {DishCategory.VEG: 0, DishCategory.SOUP: 1, DishCategory.STAPLE: 1, DishCategory.MIXED: 2, DishCategory.MEAT: 3}
 _CHINA_TIME = timezone(timedelta(hours=8))
-_SOY = re.compile(r"豆腐|豆干|豆皮|豆浆|豆制品|腐竹|千张|百叶|大豆|黄豆|豆一")
+_SOY = re.compile(r"豆腐|豆干|香干|豆皮|豆浆|豆制品|腐竹|千张|百叶|大豆|黄豆|豆豉|毛豆|素鸡|豆花|豆奶|味噌|腐乳")
 _SUGARY_OR_STARCHY = re.compile(r"可乐|冰糖|土豆|马铃薯|粉丝|粉条|淀粉糊|水淀粉")
 _SPICY_FLAVORS = ("辣", "川香", "泡菜", "椒麻")
+_SPICY_RECIPE_HINTS = (*_SPICY_FLAVORS, "麻婆", "剁椒", "泡椒")
+_SPICY_INGREDIENTS = re.compile(r"辣|剁椒|泡椒|野山椒|螺丝椒|尖椒|豆瓣酱|二荆条|朝天椒|线椒|小米椒|红油")
 _DIETARY_GOAL_TAGS = {"low_carb": "控糖低碳", "gentle_family": "老少皆宜"}
 _BLIND_BOX_LABELS: dict[BlindBoxTheme, str] = {
     "budget_challenge": "预算省钱挑战",
@@ -118,7 +121,7 @@ class _Season:
         return frozenset(ingredient_key(name) for name in self.produce_names)
 
     def includes(self, canonical_name: str) -> bool:
-        return ingredient_key(_SEASONAL_PRODUCE_NAMES.get(canonical_name, canonical_name)) in self.produce_keys
+        return _canonical_key(_SEASONAL_PRODUCE_NAMES.get(canonical_name, canonical_name)) in self.produce_keys
 
 
 _SEASONS = (
@@ -187,7 +190,7 @@ class _SeedChanged(Exception):
 
 
 @lru_cache(maxsize=2)
-def _parse_seed_recipes(key: _SeedKey) -> tuple[Recipe, ...]:
+def _parse_seed_recipes(key: _SeedKey, season_name: str) -> tuple[Recipe, ...]:
     path, inode, ctime_ns, mtime_ns, size = key
     with path.open("rb") as handle:
         before = fstat(handle.fileno())
@@ -196,16 +199,17 @@ def _parse_seed_recipes(key: _SeedKey) -> tuple[Recipe, ...]:
     if any((stat.st_ino, stat.st_ctime_ns, stat.st_mtime_ns, stat.st_size) != (inode, ctime_ns, mtime_ns, size) for stat in (before, after)):
         raise _SeedChanged
     recipes = (_catalog_recipe(Recipe.model_validate(entry)) for entry in json.loads(raw))
-    return tuple(recipe.model_copy(update={"source_label": _source_label(recipe)}) for recipe in recipes)
+    return tuple(rate_recipe(recipe.model_copy(update={"source_label": _source_label(recipe)})) for recipe in recipes)
 
 
 def _seed_catalog() -> tuple[_SeedKey, tuple[Recipe, ...]]:
+    season_name = _season_for_month().name
     while True:
         path = SEED_PATH
         stat = path.stat()
         key = (path, stat.st_ino, stat.st_ctime_ns, stat.st_mtime_ns, stat.st_size)
         try:
-            return key, _parse_seed_recipes(key)
+            return key, _parse_seed_recipes(key, season_name)
         except _SeedChanged:
             continue
 
@@ -220,33 +224,41 @@ class _LRUCache[T]:
         self._ttl = ttl
         self._lock = Lock()
         self._entries: OrderedDict[tuple[object, ...], tuple[float, T]] = OrderedDict()
+        self._next_expiry = math.inf
+
+    def _prune(self, now: float) -> None:
+        if now >= self._next_expiry:
+            self._entries = OrderedDict((key, entry) for key, entry in self._entries.items() if entry[0] > now)
+            self._next_expiry = min((entry[0] for entry in self._entries.values()), default=math.inf)
 
     def get(self, key: tuple[object, ...]) -> T | None:
         with self._lock:
+            self._prune(monotonic())
             entry = self._entries.get(key)
             if entry is None:
                 return None
-            expires, value = entry
-            if expires <= monotonic():
-                del self._entries[key]
-                return None
             self._entries.move_to_end(key)
-            return value
+            return entry[1]
 
     def put(self, key: tuple[object, ...], value: T) -> None:
         with self._lock:
-            self._entries[key] = (monotonic() + self._ttl, value)
+            now = monotonic()
+            self._prune(now)
+            expires = now + self._ttl
+            self._next_expiry = min(self._next_expiry, expires)
+            self._entries[key] = (expires, value)
             self._entries.move_to_end(key)
             if len(self._entries) > self._maxsize:
                 self._entries.popitem(last=False)
 
 
-_public_catalog_cache = _LRUCache[tuple[Recipe, ...]](maxsize=8)
-_recipe_catalog_cache = _LRUCache[tuple[Recipe, ...]](maxsize=32)
-_best_value_cache = _LRUCache[BestValueDishesResponse](maxsize=128, ttl=60)
-_budget_swap_cache = _LRUCache[BudgetSwapResponse](maxsize=128, ttl=60)
-_price_radar_cache = _LRUCache[PriceRadarResponse](maxsize=128, ttl=60)
-_city_price_index_cache = _LRUCache[CityPriceIndexResponse](maxsize=128, ttl=60)
+_public_catalog_cache = _LRUCache[tuple[Recipe, ...]](maxsize=2, ttl=300)
+_recipe_catalog_cache = _LRUCache[tuple[Recipe, ...]](maxsize=6, ttl=120)
+_SCORE_CACHE = _LRUCache[DishValueDetails](maxsize=2048, ttl=300)
+_best_value_cache = _LRUCache[BestValueDishesResponse](maxsize=12, ttl=60)
+_budget_swap_cache = _LRUCache[BudgetSwapResponse](maxsize=16, ttl=60)
+_price_radar_cache = _LRUCache[PriceRadarResponse](maxsize=16, ttl=60)
+_city_price_index_cache = _LRUCache[CityPriceIndexResponse](maxsize=16, ttl=60)
 
 
 def _catalog_from_snapshot(
@@ -255,9 +267,9 @@ def _catalog_from_snapshot(
     public_key = catalog_key = None
     base = None
     if versions is not None:
-        public_key = (store.db_path, store.cache_identity, seed_key, versions.recipe_version)
+        public_key = (store.db_path, store.cache_identity, seed_key, versions.public_recipe_version, _season_for_month().name)
         menu_version = versions.menu_scope_version if scope is not None and scope[1] is not None else None
-        catalog_key = (*public_key, scope, menu_version)
+        catalog_key = (*public_key, versions.private_recipe_version, scope, menu_version)
         cached = _recipe_catalog_cache.get(catalog_key)
         if cached is not None:
             return cached
@@ -266,7 +278,8 @@ def _catalog_from_snapshot(
     if base is None:
         by_id = {recipe.id: recipe for recipe in seed}
         for synced in store.list_synced_recipes():
-            by_id.setdefault(synced.id, _catalog_recipe(synced))
+            if synced.id not in by_id:
+                by_id[synced.id] = rate_recipe(_catalog_recipe(synced))
         base = tuple(by_id.values())
         if public_key is not None:
             _public_catalog_cache.put(public_key, base)
@@ -279,7 +292,9 @@ def _catalog_from_snapshot(
     if custom_recipes:
         by_id = {recipe.id: recipe for recipe in base}
         for custom in custom_recipes:
-            by_id.setdefault(custom.id, _catalog_recipe(custom).model_copy(update={"source_label": custom.source_label or "私房菜"}))
+            if custom.id not in by_id:
+                item = _catalog_recipe(custom).model_copy(update={"source_label": custom.source_label or "私房菜"})
+                by_id[custom.id] = rate_recipe(item)
         base = tuple(by_id.values())
     if catalog_key is not None:
         _recipe_catalog_cache.put(catalog_key, base)
@@ -300,18 +315,38 @@ def get_all_recipes(store: Store | None = None) -> list[Recipe]:
 
 
 def _norm_kw(raw: str) -> str:
-    return _SYNONYMS.get(raw.strip(), raw.strip())
+    return _fridge_name_key(raw)
 
 
+_STOCK_KEY_ALIASES = {"葱": "小葱", "姜": "生姜", "蒜": "大蒜子"}
+
+
+@_food_lru_cache(maxsize=2048)
+def _canonical_key(name: str, ingredient_id: str | None = None) -> str:
+    return ingredient_key(name, ingredient_id)
+
+
+@_food_lru_cache(maxsize=2048)
 def _stock_key(name: str, ingredient_id: str | None = None) -> str:
-    return ingredient_key(_norm_kw(name), ingredient_id)
+    key = _canonical_key(_norm_kw(name), ingredient_id)
+    return _STOCK_KEY_ALIASES.get(key, key)
+
+
+@_food_lru_cache(maxsize=256)
+def _unit_info_cached(unit: str) -> tuple[str, int]:
+    return _unit_info(unit)
+
+
+@_food_lru_cache(maxsize=2048)
+def _stock_measure_cached(canonical: str, unit: str) -> tuple[str, int]:
+    return _stock_measure(canonical, unit)
 
 
 def _untracked_pantry(pantry: list[str], fridge_items: list[FridgeItem]) -> set[str]:
     return {_stock_key(name) for name in pantry if name.strip()} - {_stock_key(item.name) for item in fridge_items}
 
 
-def _matches_any(name: str, keywords: list[str]) -> bool:
+def _matches_any(name: str, keywords: Sequence[str]) -> bool:
     for raw in keywords:
         kw = _norm_kw(raw)
         if kw and (kw in name or name in kw):
@@ -347,6 +382,154 @@ def _core_coverage(ingredients: list[ScaledIngredient], stocked_amounts: list[fl
     return min(1.0, covered / total) if total else 0.0, missing, unstocked
 
 
+@dataclass(slots=True)
+class _LiteIngredient:
+    ingredient_id: str
+    name: str
+    category: str
+    amount: float
+    unit: str
+    scaling_type: ScalingType
+    is_optional: bool
+    is_pantry_staple: bool
+    substitutes: list[str]
+    ref_price_per_unit: float
+    scaled_amount: float
+    estimated_cost: float
+    in_fridge: bool = False
+
+    def to_model(self, *, in_fridge: bool | None = None) -> ScaledIngredient:
+        return ScaledIngredient.model_construct(
+            ingredient_id=self.ingredient_id, name=self.name, category=self.category, amount=self.amount,
+            unit=self.unit, scaling_type=self.scaling_type, is_optional=self.is_optional,
+            is_pantry_staple=self.is_pantry_staple, substitutes=list(self.substitutes) if self.substitutes else [],
+            ref_price_per_unit=self.ref_price_per_unit, scaled_amount=self.scaled_amount,
+            estimated_cost=self.estimated_cost, in_fridge=self.in_fridge if in_fridge is None else in_fridge,
+        )
+
+
+@dataclass(slots=True)
+class _LiteDish:
+    recipe: Recipe
+    recipe_id: str
+    name: str
+    cuisine: str
+    category: DishCategory
+    source_type: SourceType
+    taste_score: float
+    prep_complexity: int
+    cook_complexity: int
+    lunchbox_friendly: bool
+    flavor_tags: list[str]
+    servings: int
+    estimated_dish_cost: float
+    total_calories: int
+    total_time_minutes: float
+    use_ready_to_cook: bool
+    ready_to_cook: ReadyToCookOption | None
+    catalog_category: str
+    source_url: str | None
+    source_label: str
+    ingredients: list[_LiteIngredient]
+    steps: list[CookingStep]
+    fridge_coverage_ratio: float = 0.0
+    estimated_protein_grams: float = 0.0
+    dietary_tags: list[str] = field(default_factory=list)
+    cheapest_dish_cost: float | None = None
+
+
+def _scale_recipe_lite(
+    recipe: Recipe,
+    servings: int,
+    city_tier_factor: float = 1.0,
+    price_overrides: PriceOverrides | None = None,
+) -> _LiteDish:
+    """Fast dataclass scaling for candidate ranking/scoring without Pydantic construction overhead."""
+    r = servings / recipe.base_servings
+    scaled_ings: list[_LiteIngredient] = []
+    dish_cost = 0.0
+    for ing in recipe.ingredients:
+        _, unit_factor = _unit_info_cached(ing.unit)
+        amt = round(ing.amount * _scale_factor(ing.scaling_type, r) * unit_factor, 1) / unit_factor
+        cost = round(amt * ing.ref_price_per_unit * city_tier_factor, 2)
+        if price_overrides:
+            pricing = resolve_summary_pricing(ing, amt, city_tier_factor, price_overrides)
+            if pricing.price_source == "user_calibrated":
+                cost = round(amt * pricing.unit_price, 2)
+        if not ing.is_pantry_staple:
+            dish_cost += cost
+        scaled_ings.append(_LiteIngredient(
+            ing.ingredient_id, ing.name, ing.category, ing.amount, ing.unit, ing.scaling_type,
+            ing.is_optional, ing.is_pantry_staple, ing.substitutes, ing.ref_price_per_unit, amt, cost, False,
+        ))
+    raw_minutes = round(sum(s.duration_minutes for s in recipe.steps), 1)
+    dish = _LiteDish(
+        recipe=recipe, recipe_id=recipe.id, name=recipe.name, cuisine=recipe.cuisine, category=recipe.category,
+        source_type=recipe.source_type, taste_score=recipe.taste_score,
+        prep_complexity=recipe.prep_complexity, cook_complexity=recipe.cook_complexity,
+        lunchbox_friendly=recipe.lunchbox_friendly, flavor_tags=recipe.flavor_tags,
+        servings=servings, estimated_dish_cost=round(dish_cost, 2),
+        total_calories=round(recipe.calories_per_base_serving * servings),
+        total_time_minutes=raw_minutes, use_ready_to_cook=False, ready_to_cook=recipe.ready_to_cook,
+        catalog_category=recipe.catalog_category if recipe.catalog_category.strip() else _catalog_recipe(recipe).catalog_category,
+        source_url=recipe.source_url, source_label=_source_label(recipe),
+        ingredients=scaled_ings, steps=recipe.steps,
+    )
+    dish.estimated_protein_grams = _estimate_dish_protein(dish)  # type: ignore[arg-type]
+    dish.dietary_tags = _dietary_tags(dish)  # type: ignore[arg-type]
+    return dish
+
+
+def _materialize_dish(
+    lite: _LiteDish,
+    *,
+    stocked_amounts: list[float],
+    net_cost: float,
+    used: list[str],
+    reasons: list[str],
+    coverage: float,
+    missing_core: list[str],
+    value: DishValueDetails | None = None,
+) -> PlannedDish:
+    recipe = lite.recipe
+    servings = lite.servings
+    wok_warning = (
+        f"当前 {servings} 人份食材量较大，建议「{recipe.name}」分两锅猛火快炒以保持锅气。"
+        if servings >= 5 and any(s.phase == StepPhase.ACTIVE_FRY for s in recipe.steps)
+        else None
+    )
+    ingredients = [
+        ing.to_model(in_fridge=(matched > 0 and matched >= ing.scaled_amount))
+        for ing, matched in zip(lite.ingredients, stocked_amounts)
+    ]
+    dish = PlannedDish.model_construct(
+        value_score=value.value_score if value is not None else 0.0,
+        value_label=value.value_label if value is not None else "",
+        cheapest_platform_id=value.cheapest_platform_id if value is not None else None,
+        cheapest_platform_name=value.cheapest_platform_name if value is not None else "",
+        cheapest_dish_cost=value.cheapest_dish_cost if value is not None else None,
+        social_ratings=[r.model_copy() for r in value.social_ratings] if value is not None else [],
+        estimated_protein_grams=value.estimated_protein_grams if value is not None else lite.estimated_protein_grams,
+        protein_per_rmb=value.protein_per_rmb if value is not None else 0.0,
+        dietary_tags=list(value.dietary_tags) if value is not None else list(lite.dietary_tags),
+        seasonal_tag=value.seasonal_tag if value is not None else "",
+        recipe_id=lite.recipe_id, name=lite.name, cuisine=lite.cuisine, category=lite.category,
+        source_type=lite.source_type, taste_score=lite.taste_score,
+        prep_complexity=lite.prep_complexity, cook_complexity=lite.cook_complexity,
+        lunchbox_friendly=lite.lunchbox_friendly, flavor_tags=list(lite.flavor_tags),
+        servings=servings, estimated_dish_cost=round(net_cost, 2),
+        total_calories=lite.total_calories, total_time_minutes=lite.total_time_minutes,
+        use_ready_to_cook=False,
+        ready_to_cook=recipe.ready_to_cook.model_copy(deep=True) if recipe.ready_to_cook is not None else None,
+        wok_warning=wok_warning, family_tip=recipe.family_tip, tips=recipe.tips,
+        fridge_matched_items=list(dict.fromkeys(used)),
+        ingredients=ingredients, steps=[s.model_copy() for s in recipe.steps],
+        catalog_category=lite.catalog_category, source_url=lite.source_url, source_label=lite.source_label,
+        fridge_coverage_ratio=coverage, missing_core_ingredients=missing_core, recommend_reasons=reasons,
+    )
+    return dish
+
+
 def _scale_recipe(
     recipe: Recipe,
     servings: int,
@@ -355,15 +538,15 @@ def _scale_recipe(
     pantry_ingredients: list[str] | None = None,
     price_overrides: PriceOverrides | None = None,
 ) -> PlannedDish:
-    pantry = pantry_ingredients or []
+    pantry_kws = tuple(kw for raw in pantry_ingredients if (kw := _norm_kw(raw))) if pantry_ingredients else ()
     r = servings / recipe.base_servings
     scaled_ings: list[ScaledIngredient] = []
     fridge_matched: list[str] = []
 
     for ing in recipe.ingredients:
-        _, unit_factor = _unit_info(ing.unit)
+        _, unit_factor = _unit_info_cached(ing.unit)
         amt = round(ing.amount * _scale_factor(ing.scaling_type, r) * unit_factor, 1) / unit_factor
-        in_fridge = _matches_any(ing.name, pantry)
+        in_fridge = bool(pantry_kws) and any(kw in ing.name or ing.name in kw for kw in pantry_kws)
         cost = round(amt * ing.ref_price_per_unit * city_tier_factor, 2)
         if price_overrides:
             pricing = resolve_summary_pricing(ing, amt, city_tier_factor, price_overrides)
@@ -371,7 +554,12 @@ def _scale_recipe(
                 cost = round(amt * pricing.unit_price, 2)
         if in_fridge and ing.name not in fridge_matched:
             fridge_matched.append(ing.name)
-        scaled_ings.append(ScaledIngredient(**ing.model_dump(), scaled_amount=amt, estimated_cost=cost, in_fridge=in_fridge))
+        scaled_ings.append(ScaledIngredient.model_construct(
+            ingredient_id=ing.ingredient_id, name=ing.name, category=ing.category, amount=ing.amount,
+            unit=ing.unit, scaling_type=ing.scaling_type, is_optional=ing.is_optional,
+            is_pantry_staple=ing.is_pantry_staple, substitutes=list(ing.substitutes) if ing.substitutes else [],
+            ref_price_per_unit=ing.ref_price_per_unit, scaled_amount=amt, estimated_cost=cost, in_fridge=in_fridge,
+        ))
 
     rtc_active = bool(use_ready_to_cook and recipe.ready_to_cook is not None)
     raw_minutes = round(sum(s.duration_minutes for s in recipe.steps), 1)
@@ -388,7 +576,10 @@ def _scale_recipe(
         if servings >= 5 and any(s.phase == StepPhase.ACTIVE_FRY for s in recipe.steps)
         else None
     )
-    dish = PlannedDish(
+    dish = PlannedDish.model_construct(
+        value_score=0.0, value_label="", cheapest_platform_id=None, cheapest_platform_name="",
+        cheapest_dish_cost=None, social_ratings=[], estimated_protein_grams=0.0, protein_per_rmb=0.0,
+        dietary_tags=[], seasonal_tag="",
         recipe_id=recipe.id, name=recipe.name, cuisine=recipe.cuisine, category=recipe.category,
         source_type=recipe.source_type, taste_score=recipe.taste_score,
         prep_complexity=recipe.prep_complexity, cook_complexity=recipe.cook_complexity,
@@ -399,12 +590,34 @@ def _scale_recipe(
         ready_to_cook=recipe.ready_to_cook, wok_warning=wok_warning,
         family_tip=recipe.family_tip, tips=recipe.tips,
         fridge_matched_items=fridge_matched, ingredients=scaled_ings, steps=recipe.steps,
-        catalog_category=_catalog_recipe(recipe).catalog_category, source_url=recipe.source_url, source_label=_source_label(recipe),
-        fridge_coverage_ratio=coverage, missing_core_ingredients=missing_core,
+        catalog_category=recipe.catalog_category if recipe.catalog_category.strip() else _catalog_recipe(recipe).catalog_category,
+        source_url=recipe.source_url, source_label=_source_label(recipe),
+        fridge_coverage_ratio=coverage, missing_core_ingredients=missing_core, recommend_reasons=[],
     )
     dish.estimated_protein_grams = _estimate_dish_protein(dish)
     dish.dietary_tags = _dietary_tags(dish)
     return dish
+
+
+def _copy_recipe_fields(dish: Recipe | PlannedDish) -> dict:
+    """Own mutable fields borrowed from cached catalog recipes without deep-copying the whole response."""
+    return {
+        "flavor_tags": list(dish.flavor_tags),
+        "steps": [step.model_copy() for step in dish.steps],
+        "ready_to_cook": dish.ready_to_cook.model_copy(deep=True) if dish.ready_to_cook is not None else None,
+        "ingredients": [ing.model_copy(update={"substitutes": list(ing.substitutes)}) for ing in dish.ingredients],
+        "social_ratings": [rating.model_copy() for rating in dish.social_ratings],
+        "dietary_tags": list(dish.dietary_tags),
+    }
+
+
+def _detach_dish(dish: PlannedDish) -> PlannedDish:
+    return dish.model_copy(update={
+        **_copy_recipe_fields(dish),
+        "fridge_matched_items": list(dish.fridge_matched_items),
+        "missing_core_ingredients": list(dish.missing_core_ingredients),
+        "recommend_reasons": list(dish.recommend_reasons),
+    })
 
 
 def scale_recipe(
@@ -418,16 +631,165 @@ def scale_recipe(
     dish = _scale_recipe(recipe, servings, city_tier_factor, use_ready_to_cook, pantry_ingredients, price_overrides)
     stocked = [ing.scaled_amount if ing.in_fridge else 0.0 for ing in dish.ingredients]
     prices = _ShoppingPrices(city_tier_factor, None, price_overrides or {}, [])
-    return dish.model_copy(update=dict(_dish_value(dish, stocked, prices)[0]))
+    return _detach_dish(dish.model_copy(update=dict(_dish_value(dish, stocked, prices)[0])))
+
+
+_VALUE_FIELDS = frozenset(DishValueDetails.model_fields)
 
 
 def rate_recipe(recipe: Recipe) -> Recipe:
-    dish = scale_recipe(recipe, recipe.base_servings)
-    return recipe.model_copy(update={field: getattr(dish, field) for field in DishValueDetails.model_fields})
+    # Do not trust ratings submitted with a private recipe or reuse them across
+    # edits. The key excludes derived fields so a rated catalog entry also hits.
+    raw = recipe.model_dump_json(exclude=_VALUE_FIELDS)
+    key = (blake2b(raw.encode(), digest_size=16).digest(), _season_for_month().name)
+    value = _SCORE_CACHE.get(key)
+    if value is None:
+        dish = scale_recipe(recipe, recipe.base_servings)
+        value = DishValueDetails(**{name: getattr(dish, name) for name in _VALUE_FIELDS})
+        _SCORE_CACHE.put(key, value)
+    return recipe.model_copy(update={
+        **dict(value),
+        "social_ratings": [rating.model_copy() for rating in value.social_ratings],
+        "dietary_tags": list(value.dietary_tags),
+    })
+
+
+# Keep allergen derivatives separate from _SOY, which also estimates protein and prices.
+SOY_AVOID_TERMS = (
+    "大豆", "黄豆", "豆制品", "大豆蛋白", "豆腐", "豆干", "香干", "腐竹", "豆皮", "豆浆", "豆奶", "豆花", "千张",
+    "素鸡", "素鸭", "素肉", "毛豆", "酱油", "生抽", "老抽", "豉油", "豆豉", "豆瓣酱", "味噌", "腐乳", "百叶", "纳豆", "豆油",
+)
+MUSHROOM_AVOID_TERMS = (
+    "蘑菇", "香菇", "花菇", "冬菇", "口蘑", "金针菇", "平菇", "杏鲍菇", "白玉菇", "蟹味菇", "海鲜菇",
+    "鸡腿菇", "茶树菇", "双孢菇", "白蘑菇", "菌菇", "猴头菇", "羊肚菌", "鹿茸菇",
+)
+SEAFOOD_AVOID_TERMS = (
+    "蚝油", "瑶柱", "干贝", "鲍鱼", "蛤蜊", "虾仁", "虾皮", "虾酱", "海米", "开洋", "虾", "蟹", "鱼", "贝",
+    "生蚝", "牡蛎", "扇贝", "青口", "海虹", "贻贝", "蛤", "花甲", "螺", "蚬", "蚌", "鱿鱼", "章鱼", "墨鱼",
+    "八爪", "乌贼", "海参", "海鲜", "带鱼", "鲈鱼", "三文鱼", "柴鱼", "木鱼花", "海带", "紫菜", "蛏", "蛏子",
+    "海蜇", "鱼露", "蚝", "鱿", "鲍", "鳗", "鳝", "鳕", "鲈", "鲫", "鲷", "鲳", "鳊", "鳜", "鳙",
+    "石斑", "龙利", "多宝", "比目", "罗非", "凤尾", "竹荚",
+)
+_SEAFOOD = re.compile("|".join(SEAFOOD_AVOID_TERMS))
+_NON_MEAT_NAMES = re.compile(
+    r"植物蛋白|大豆蛋白|鱼香(?=肉丝|茄子|鸡蛋|豆腐|鸡丝|藕片|杏鲍菇|汁|酱)|牛心(?=包菜)|杏鲍(?=菇)|海鲜菇|鸡毛菜|鱼腥草|贝贝南瓜|蟹味菇|鸡腿菇|牛油果|素鸡|素鸭|素肉|素鹅|蛋黄果|鸡蛋果|椰奶|豆奶|燕麦奶|羊肚菌|猴头菇|鹿茸菇"
+)
+_DAIRY = re.compile(r"牛奶|鲜奶|纯牛奶|酸奶|奶酪|芝士|黄油|奶油|淡奶油|炼乳|奶粉|乳清")
+_ANIMAL_PARTS = frozenset(("鱼", "虾", "蟹", "贝", "鲍", "肉", "鹅", "鹿", "猴", "奶", "牛油", "鸡腿", "蛋黄"))
+_ANIMAL_GROUPS = frozenset(("猪", "牛", "羊", "鸡", "鸭", "蛋", "奶", "水产", "内脏"))
+_ANIMAL_BROTH = re.compile(r"骨汤|骨头汤|肉汤|鸡汤|鸭汤|鸡油|牛油")
+_NUTS = re.compile(r"花生|核桃|腰果|杏仁|巴旦木|松子|开心果|榛子|夏威夷果|碧根果|芝麻|坚果")
+_MUSHROOMS = re.compile("|".join(MUSHROOM_AVOID_TERMS))
+_OFFAL = re.compile(r"猪肝|鸡肝|鸭肝|鹅肝|猪肚|牛肚|毛肚|肥肠|大肠|猪腰|腰花|鸭肠|鸡胗|鸭胗|鸭血|猪血|内脏")
+_COMPOUND_AVOIDS: dict[str, tuple[str, ...]] = {
+    "葱姜蒜": ("葱", "姜", "蒜"),
+    "葱蒜": ("葱", "蒜"),
+    "葱姜": ("葱", "姜"),
+    "姜蒜": ("姜", "蒜"),
+    "鱼虾": ("鱼", "虾"),
+    "虾蟹": ("虾", "蟹"),
+    "牛羊": ("牛肉", "羊肉"),
+    "猪牛": ("猪肉", "牛肉"),
+}
+_EXCLUSION_GROUPS = {
+    "猪肉": "猪", "猪": "猪", "鸡肉": "鸡", "鸡": "鸡", "牛肉": "牛", "牛": "牛",
+    "羊肉": "羊", "羊": "羊", "鸭肉": "鸭", "鸭": "鸭",
+    "鸡蛋": "蛋", "蛋": "蛋", "蛋类": "蛋",
+    "海鲜": "水产", "水产": "水产", "水产海鲜": "水产",
+    "大豆": "豆制品", "黄豆": "豆制品", "大豆蛋白": "豆制品", "豆制品": "豆制品",
+    "辣": "辣", "辣椒": "辣", "不吃辣": "辣", "忌辣": "辣", "麻辣": "辣", "香辣": "辣", "微辣": "辣", "酸辣": "辣", "鲜辣": "辣",
+    "牛奶": "奶", "奶制品": "奶", "乳制品": "奶",
+    "坚果": "坚果",
+    "蘑菇": "菌菇", "菌菇": "菌菇",
+    "内脏": "内脏",
+    "全素": "全素", "纯素": "全素", "素食": "全素",
+}
+_DIETARY_EXCLUSION_PATTERNS: dict[str, re.Pattern[str]] = {
+    "水产": _SEAFOOD,
+    "豆制品": re.compile("|".join(SOY_AVOID_TERMS)),
+    "辣": _SPICY_INGREDIENTS,
+    "奶": _DAIRY,
+    "坚果": _NUTS,
+    "菌菇": _MUSHROOMS,
+    "内脏": _OFFAL,
+}
+
+
+@_food_lru_cache(maxsize=256)
+def _compile_exclusions(excluded: tuple[str, ...]) -> tuple[frozenset[str], tuple[str, ...], frozenset[str]]:
+    raw_ids = frozenset(raw for raw in excluded if raw)
+    terms: list[str] = []
+    seen_terms: set[str] = set()
+    groups: set[str] = set()
+    for raw in excluded:
+        keyword = "".join(normalize("NFKC", raw).split()).casefold()
+        if not keyword:
+            continue
+        expanded = _COMPOUND_AVOIDS.get(keyword, (keyword,))
+        for part in expanded:
+            for term in (part, _norm_kw(part), _canonical_key(part)):
+                if term and term not in seen_terms:
+                    seen_terms.add(term)
+                    terms.append(term)
+                    if group := _EXCLUSION_GROUPS.get(term):
+                        groups.add(group)
+    return raw_ids, tuple(terms), frozenset(groups)
+
+
+@_food_lru_cache(maxsize=2048)
+def _ingredient_food_forms(name: str) -> tuple[frozenset[str], tuple[str, ...]]:
+    original = "".join(normalize("NFKC", name).split()).casefold()
+    names = frozenset(filter(None, (original, _norm_kw(original), _canonical_key(original))))
+    foods = tuple(dict.fromkeys(_NON_MEAT_NAMES.sub("", n) for n in names))
+    return names, foods
 
 
 def _is_excluded(recipe: Recipe, excluded: list[str]) -> bool:
-    return any(_matches_any(i.name, excluded) or i.ingredient_id in excluded for i in recipe.ingredients) if excluded else False
+    if not excluded:
+        return False
+    raw_ids, terms, groups = _compile_exclusions(tuple(excluded))
+    if not terms and not raw_ids:
+        return False
+    check_all_veg = "全素" in groups
+    if check_all_veg and getattr(recipe, "category", None) == DishCategory.MEAT:
+        return True
+    if "辣" in groups:
+        recipe_name = getattr(recipe, "name", "") or ""
+        flavor_tags = getattr(recipe, "flavor_tags", ()) or ()
+        if any(word in text for text in (recipe_name, *flavor_tags) for word in _SPICY_RECIPE_HINTS):
+            return True
+    for ingredient in recipe.ingredients:
+        if ingredient.ingredient_id in raw_ids:
+            return True
+        names, foods = _ingredient_food_forms(ingredient.name)
+        for term in terms:
+            # Category expansion must never replace an explicit ingredient match.
+            # Guard reverse substring (`food in term`) to >=2 chars so 1-char aliases
+            # like "葱" (from "小葱") never false-positive on unrelated "洋葱".
+            candidates = foods if term in _ANIMAL_PARTS or _EXCLUSION_GROUPS.get(term) in _ANIMAL_GROUPS else names
+            if term in names or any(food and (term in food or (len(food) >= 2 and food in term)) for food in candidates):
+                return True
+        if check_all_veg:
+            if (ingredient.category in {"肉禽蛋", "水产海鲜"} and any(foods)) or any(
+                pattern.search(food)
+                for food in foods if food
+                for pattern in (*_PROTEINS.values(), _SEAFOOD, _DAIRY, _OFFAL, _ANIMAL_BROTH)
+            ):
+                return True
+        for group in groups:
+            if group == "全素":
+                continue
+            if group == "水产":
+                if any(_SEAFOOD.search(food) for food in foods) or (ingredient.category == "水产海鲜" and set(names) == set(foods)):
+                    return True
+            elif (pattern := _DIETARY_EXCLUSION_PATTERNS.get(group)) is not None:
+                candidates = foods if group in _ANIMAL_GROUPS else names
+                if any(pattern.search(food) for food in candidates):
+                    return True
+            elif (protein_pattern := _PROTEINS.get(group)) is not None:
+                if any(protein_pattern.search(food) for food in foods):
+                    return True
+    return False
 
 
 def _offline_location(
@@ -474,27 +836,32 @@ def get_cpi_metadata(store: Store) -> tuple[float | None, str | None]:
 
 
 _PROTEINS = {
-    "蛋": re.compile(r"鸡蛋|鸭蛋|鹅蛋|鹌鹑蛋|咸蛋|松花蛋|皮蛋|^蛋$"),
+    "蛋": re.compile(r"鸡蛋|鸭蛋|鹅蛋|鹌鹑蛋|咸蛋|松花蛋|皮蛋|蛋黄|蛋清|蛋液|^蛋$"),
     "牛": re.compile(r"肥牛|牛肉|牛腩|牛排|牛腱|牛里脊|牛上脑|牛筋|牛肋"),
     "羊": re.compile(r"羊肉|羊排|羊腿|羊蝎子|羊腩"),
     "鸡": re.compile(r"鸡肉|鸡胸|鸡腿|鸡翅|鸡丁|鸡块|鸡爪|鸡胗|鸡中翅|童子鸡|三黄鸡|整鸡|乌鸡|^鸡$"),
     "鸭": re.compile(r"鸭肉|鸭胸|鸭腿|鸭翅|鸭掌|整鸭|^鸭$"),
-    "猪": re.compile(r"猪|五花|排骨|里脊|火腿|培根|腊肠|午餐肉|肉馅|瘦肉|肉末"),
+    "猪": re.compile(r"猪|五花|(?<!牛)(?<!羊)排骨|(?<!牛)(?<!羊)(?<!鸡)(?<!鸭)里脊|火腿|培根|腊肠|午餐肉|(?<!牛)(?<!羊)(?<!鸡)(?<!鸭)肉馅|(?<!牛)(?<!羊)(?<!鸡)(?<!鸭)瘦肉|(?<!牛)(?<!羊)(?<!鸡)(?<!鸭)肉末"),
 }
 _PROTEIN_GRAMS_PER_100G = {"蛋": 13.0, "牛": 21.0, "羊": 20.0, "鸡": 20.0, "鸭": 18.0, "猪": 14.0, "水产": 19.0, "豆制品": 8.0}
 _BENCHMARK_INGREDIENTS = {"cm": re.compile(r"玉米"), "am": _SOY, "pkm": re.compile(r"花生"), "srm": re.compile(r"白糖|砂糖|冰糖|^糖$"), "apm": re.compile(r"苹果")}
 _BENCHMARK_PROTEINS = {"lhm": "猪", "jdm": "蛋"}
 
 
-def _protein(ingredient: IngredientItem) -> str:
-    if ingredient.category == "水产海鲜":
+@_food_lru_cache(maxsize=2048)
+def _protein_cached(name: str, ingredient_id: str | None, category: str) -> str:
+    if category == "水产海鲜":
         return "水产"
-    name = ingredient_key(ingredient.name, ingredient.ingredient_id)
-    if _SOY.search(name):
+    canonical = _canonical_key(name, ingredient_id)
+    if _SOY.search(canonical):
         return "豆制品"
-    if ingredient.category == "肉禽蛋":
-        return next((protein for protein, pattern in _PROTEINS.items() if pattern.search(name)), "")
+    if category == "肉禽蛋":
+        return next((protein for protein, pattern in _PROTEINS.items() if pattern.search(canonical)), "")
     return ""
+
+
+def _protein(ingredient: IngredientItem) -> str:
+    return _protein_cached(ingredient.name, ingredient.ingredient_id, ingredient.category)
 
 
 def _estimate_dish_protein(dish: PlannedDish) -> float:
@@ -507,7 +874,7 @@ def _estimate_dish_protein(dish: PlannedDish) -> float:
         density = _PROTEIN_GRAMS_PER_100G.get(protein, 14.0 if ingredient.category == "肉禽蛋" else 2.0)
         if protein == "猪" and "里脊" in name:
             density = 21.0
-        unit, factor = _stock_measure(name, ingredient.unit)
+        unit, factor = _stock_measure_cached(name, ingredient.unit)
         if unit == "个" and protein == "蛋":
             unit = "g"
             factor *= 9 if "鹌鹑蛋" in name else 50
@@ -548,7 +915,7 @@ def _matches_dietary_goal(dish: PlannedDish, goal: DietaryGoal) -> bool:
 
 
 def _market_benchmark(ingredient: IngredientItem, snapshots: list[MarketBenchmarkItem]) -> MarketBenchmarkItem | None:
-    name = ingredient_key(ingredient.name, ingredient.ingredient_id)
+    name = _canonical_key(ingredient.name, ingredient.ingredient_id)
     protein = _protein(ingredient)
     for item in snapshots:
         if item.commodity_code in _BENCHMARK_PROTEINS:
@@ -562,13 +929,6 @@ def _market_benchmark(ingredient: IngredientItem, snapshots: list[MarketBenchmar
     return None
 
 
-_SEASONAL_INGREDIENTS = (
-    ("白菜", "包菜", "萝卜", "山药"), ("白菜", "包菜", "菠菜", "生菜"),
-    ("菠菜", "生菜", "竹笋", "韭菜"), ("生菜", "豌豆", "荷兰豆", "香椿"), ("荷兰豆", "芦笋", "黄瓜", "韭菜"),
-    ("番茄", "黄瓜", "茄子", "丝瓜"), ("番茄", "黄瓜", "苦瓜", "玉米"), ("茄子", "玉米", "辣椒", "南瓜"),
-    ("莲藕", "南瓜", "红薯", "苹果"), ("莲藕", "胡萝卜", "西兰花", "苹果"), ("莲藕", "西兰花", "胡萝卜", "山药"),
-    ("莲藕", "白菜", "萝卜", "山药"),
-)
 _WARMING = ("炖", "煲", "暖胃", "红烧", "焖", "浓油赤酱")
 _REFRESHING = ("清爽", "清淡", "凉拌", "解腻", "爽脆", "少油烟", "清蒸", "白灼", "清甜")
 _RICH = ("浓郁", "浓油赤酱", "红烧", "下饭", "麻辣", "香辣")
@@ -583,10 +943,43 @@ class _ShoppingPrices:
     overrides: PriceOverrides
     snapshots: list[MarketBenchmarkItem]
     strictly_disabled_platforms: frozenset[ShoppingPlatformId] = frozenset()
+    _benchmark_cache: dict[tuple[str, str, str], MarketBenchmarkItem | None] = field(
+        default_factory=dict, init=False, repr=False, compare=False, hash=False,
+    )
+    _pack_cache: dict[tuple[str, str, str, str, float, float, ShoppingPlatformId, float], IngredientPricing] = field(
+        default_factory=dict, init=False, repr=False, compare=False, hash=False,
+    )
+    _covered_cache: dict[bool, tuple[ShoppingPlatformId, ...]] = field(
+        default_factory=dict, init=False, repr=False, compare=False, hash=False,
+    )
 
     @property
     def dynamic(self) -> bool:
         return bool(self.location or self.snapshots)
+
+    def covered_platforms(self, *, include_next_day: bool = False) -> tuple[ShoppingPlatformId, ...]:
+        cached = self._covered_cache.get(include_next_day)
+        if cached is not None:
+            return cached
+        result = tuple(
+            pid for pid, platform in SHOPPING_PLATFORMS.items()
+            if pid not in self.strictly_disabled_platforms
+            and (include_next_day or platform.fulfillment_mode == "instant")
+            and estimate_platform_service(pid, self.location)[0]
+        )
+        self._covered_cache[include_next_day] = result
+        return result
+
+    def benchmark(self, ingredient: IngredientItem) -> MarketBenchmarkItem | None:
+        if not self.snapshots:
+            return None
+        key = (ingredient.ingredient_id, ingredient.name, ingredient.category)
+        if key in self._benchmark_cache:
+            return self._benchmark_cache[key]
+        result = _market_benchmark(ingredient, self.snapshots)
+        if len(self._benchmark_cache) < 2048:
+            self._benchmark_cache[key] = result
+        return result
 
     def multiplier(self, pid: ShoppingPlatformId) -> float:
         fallback = SHOPPING_PLATFORMS[pid].multiplier
@@ -596,13 +989,24 @@ class _ShoppingPrices:
         self, ingredient: IngredientItem, quantity: float, pid: ShoppingPlatformId, market_factor: float,
         affiliate_adapter: AffiliatePriceAdapter | None = None,
     ) -> IngredientPricing:
+        if affiliate_adapter is None:
+            cache_key = (
+                ingredient.ingredient_id, ingredient.name, ingredient.category, ingredient.unit,
+                ingredient.ref_price_per_unit, quantity, pid, market_factor,
+            )
+            cached = self._pack_cache.get(cache_key)
+            if cached is not None:
+                return cached
         multiplier = self.multiplier(pid)
         if self.dynamic or SHOPPING_PLATFORMS[pid].fulfillment_mode == "next_day_pickup":
             category = "蛋品" if _protein(ingredient) == "蛋" else ingredient.category
             multiplier *= PLATFORM_CATEGORY_FACTORS[pid].get(category, 1.0)
-        return resolve_ingredient_pricing(
+        result = resolve_ingredient_pricing(
             ingredient, quantity, self.city_factor, pid, multiplier, self.overrides, affiliate_adapter, market_category_factor=market_factor,
         )
+        if affiliate_adapter is None and len(self._pack_cache) < 2048:
+            self._pack_cache[cache_key] = result
+        return result
 
 
 def _social_ratings(dish: PlannedDish) -> list[PlatformRecommendation]:
@@ -659,18 +1063,15 @@ def _dish_value(
     option = dish.ready_to_cook if dish.use_ready_to_cook else None
     basket_lines = []
     for ing, quantity in quantities.values() if not option else ():
-        benchmark = _market_benchmark(ing, prices.snapshots) if prices.snapshots else None
+        benchmark = prices.benchmark(ing) if prices.snapshots else None
         basket_lines.append((ing, quantity, benchmark.price_multiplier if benchmark else 1.0))
 
     payable: dict[ShoppingPlatformId, float] = {}
     if basket_lines or option:
-        for pid, platform in SHOPPING_PLATFORMS.items():
-            if pid in prices.strictly_disabled_platforms:
+        for pid in prices.covered_platforms(include_next_day=include_next_day):
+            if option and not available_on_platform(option, pid):
                 continue
-            if not include_next_day and platform.fulfillment_mode != "instant":
-                continue
-            if not estimate_platform_service(pid, prices.location)[0] or (option and not available_on_platform(option, pid)):
-                continue
+            platform = SHOPPING_PLATFORMS[pid]
             basket = (
                 dish.estimated_dish_cost * prices.multiplier(pid) if option
                 else sum(prices.pack(ing, qty, pid, factor, affiliate_adapter).pack_cost for ing, qty, factor in basket_lines)
@@ -729,11 +1130,17 @@ class _RecommendationContext:
     dietary_goal: DietaryGoal
     pantry: set[str]
     fridge: list[FridgeItem]
+    fridge_by_key: dict[str, tuple[FridgeItem, ...]]
+    fridge_keys: frozenset[str]
     excluded: list[str]
     liked: set[str]
+    signatures: set[str]
     preferred_keywords: set[str]
     tag_weights: dict[str, float]
+    tag_match_specs: tuple[tuple[str, float, str, bool], ...]
     recent: dict[str, float]
+    value_cache: dict[tuple[str, tuple[float, ...]], DishValueDetails] = field(default_factory=dict)
+    no_stock_gains: dict[tuple[str, bool, float | None], tuple[int, float, float, float, DishValueDetails | None]] = field(default_factory=dict)
 
 
 def _recommendation_context(
@@ -751,6 +1158,9 @@ def _recommendation_context(
     summary = None
     dietary_goal: DietaryGoal = "all"
     liked = set(prefs.liked_recipe_ids) if prefs else set()
+    favorites = store.list_favorites(openid) if store else []
+    liked.update(row["recipe_id"] for row in favorites)
+    signatures = {row["recipe_id"] for row in favorites if row["is_signature"]}
     if shopping_prices is not None:
         location = shopping_prices.location
     elif isinstance(req, (MealPlanRequest, LocatedSwapDishRequest)):
@@ -782,7 +1192,8 @@ def _recommendation_context(
     usable_fridge = [item for item in fridge if item.days_left >= 0]
     recent: dict[str, float] = defaultdict(float)
     high_ratings = set(liked)
-    for log in store.list_cooking_logs(openid, limit=200) if store else []:
+    cutoff = datetime.combine(today - timedelta(days=29), datetime.min.time(), _CHINA_TIME).astimezone(timezone.utc)
+    for log in store.list_cooking_logs(openid, limit=200, since=cutoff.strftime("%Y-%m-%dT%H:%M:%S")) if store else []:
         logged_at = datetime.fromisoformat(log.created_at)
         if logged_at.tzinfo is None:
             logged_at = logged_at.replace(tzinfo=timezone.utc)
@@ -795,6 +1206,12 @@ def _recommendation_context(
     weights = {tag: min(7.0, 3.0 * count) for tag, count in sorted(tag_weights.items())}
     weights.update(dict.fromkeys(filter(None, flavors), 10.0))
     wet = bool(location and location.live_weather_source in {"open-meteo", "amap"} and any(word in location.weather_label for word in ("雨", "雪")))
+    grouped_fridge: dict[str, list[FridgeItem]] = defaultdict(list)
+    for item in usable_fridge:
+        grouped_fridge[_stock_key(item.name)].append(item)
+    fridge_by_key = {k: tuple(v) for k, v in grouped_fridge.items()}
+    preferred_keywords = set(req.preferred_flavors)
+    tag_match_specs = tuple((tag, weight, _norm_kw(tag), tag in preferred_keywords) for tag, weight in weights.items())
     return _RecommendationContext(
         today=today, temperature=temperature, temperature_label=temperature_label, weather_summary=summary, wet_weather=wet,
         prices=shopping_prices or _ShoppingPrices(
@@ -803,17 +1220,19 @@ def _recommendation_context(
         fridge_only=isinstance(req, MealPlanRequest) and req.fridge_only and bool(fridge or untracked_pantry),
         prefer_value=isinstance(req, MealPlanRequest) and req.preset_id == "best_value",
         dietary_goal=dietary_goal,
-        pantry=untracked_pantry, fridge=usable_fridge,
+        pantry=untracked_pantry, fridge=usable_fridge, fridge_by_key=fridge_by_key, fridge_keys=frozenset(fridge_by_key),
         excluded=list(dict.fromkeys([*req.excluded_ingredients, *(prefs.excluded_ingredients if prefs else [])])),
-        liked=liked, preferred_keywords=set(req.preferred_flavors), tag_weights=weights, recent=dict(recent),
+        liked=liked, signatures=signatures, preferred_keywords=preferred_keywords, tag_weights=weights,
+        tag_match_specs=tag_match_specs, recent=dict(recent),
     )
 
 
 @dataclass(frozen=True)
 class _Candidate:
-    dish: PlannedDish
+    dish: _LiteDish
     mains: frozenset[str]
     proteins: frozenset[str]
+    fridge_touch_keys: frozenset[str]
     simmer: float
     quick_fry: float
     rich: bool
@@ -825,14 +1244,14 @@ class _Candidate:
 
 def _prepare_candidate(recipe: Recipe, servings: int, ctx: _RecommendationContext) -> _Candidate:
     prices = ctx.prices
-    dish = _scale_recipe(recipe, servings, prices.city_factor, price_overrides=prices.overrides)
+    dish = _scale_recipe_lite(recipe, servings, prices.city_factor, price_overrides=prices.overrides)
     unit_savings: dict[str, float] = {}
     if prices.snapshots:
         for ingredient in dish.ingredients:
-            benchmark = _market_benchmark(ingredient, prices.snapshots)
+            benchmark = prices.benchmark(ingredient)  # type: ignore[arg-type]
             if benchmark is None:
                 continue
-            pricing = resolve_summary_pricing(ingredient, ingredient.scaled_amount, prices.city_factor, prices.overrides)
+            pricing = resolve_summary_pricing(ingredient, ingredient.scaled_amount, prices.city_factor, prices.overrides)  # type: ignore[arg-type]
             if pricing.price_source == "reference_estimate":
                 unit_price = pricing.unit_price * benchmark.price_multiplier
                 ingredient.estimated_cost = round(ingredient.scaled_amount * unit_price, 2)
@@ -840,11 +1259,14 @@ def _prepare_candidate(recipe: Recipe, servings: int, ctx: _RecommendationContex
         dish.estimated_dish_cost = round(sum(i.estimated_cost for i in dish.ingredients if not i.is_pantry_staple), 2)
 
     main = [i for i in dish.ingredients if not i.is_optional and not i.is_pantry_staple]
-    names = [ingredient_key(i.name, i.ingredient_id) for i in main]
+    names = [_canonical_key(i.name, i.ingredient_id) for i in main]
     mains = frozenset(
         "豆腐" if "豆腐" in name and "皮" not in name else "番茄" if "番茄" in name or "西红柿" in name else name for name in names
     )
-    proteins = frozenset(filter(None, (_protein(i) for i in main)))
+    proteins = frozenset(filter(None, (_protein(i) for i in main)))  # type: ignore[arg-type]
+    fridge_touch_keys = frozenset(
+        _stock_key(i.name, i.ingredient_id) for i in dish.ingredients if not i.is_pantry_staple and i.scaled_amount > 0
+    )
     simmer = sum(s.duration_minutes for s in recipe.steps if not s.is_marinate and s.phase == StepPhase.PARALLEL_COOK)
     fry = sum(s.duration_minutes for s in recipe.steps if not s.is_marinate and s.phase == StepPhase.ACTIVE_FRY)
     text = " ".join([recipe.name, *recipe.flavor_tags])
@@ -852,10 +1274,10 @@ def _prepare_candidate(recipe: Recipe, servings: int, ctx: _RecommendationContex
     warming = recipe.category == DishCategory.SOUP or simmer >= 18 or any(word in text for word in _WARMING)
     score = recipe.taste_score * 10 + (5.0 if recipe.source_type == SourceType.PRIVATE else 0.0)
     reasons: list[str] = []
-    if ctx.dietary_goal == "high_protein" and _matches_dietary_goal(dish, "high_protein"):
+    if ctx.dietary_goal == "high_protein" and _matches_dietary_goal(dish, "high_protein"):  # type: ignore[arg-type]
         score += 25 + min(15.0, 0.5 * dish.estimated_protein_grams / servings)
         reasons.append("💪 高蛋白优选")
-    elif ctx.dietary_goal == "solo_quick" and _matches_dietary_goal(dish, "solo_quick"):
+    elif ctx.dietary_goal == "solo_quick" and _matches_dietary_goal(dish, "solo_quick"):  # type: ignore[arg-type]
         score += 25 + 2 * (18 - dish.total_time_minutes) + 3 * (2 - dish.prep_complexity)
         reasons.append("⚡ 快手易备菜")
     if ctx.temperature is not None and ctx.temperature <= 12 and warming:
@@ -870,52 +1292,69 @@ def _prepare_candidate(recipe: Recipe, servings: int, ctx: _RecommendationContex
             reasons.append(f"🌡️ {ctx.temperature_label} 清爽开胃")
         if simmer >= 18:
             score -= 26
-    seasonal = _SEASONAL_INGREDIENTS[ctx.today.month - 1]
-    in_season = [i.name for i, name in zip(main, names) if any(word in name for word in seasonal)]
+    season = _season_for_month(ctx.today.month)
+    in_season = [i.name for i, name in zip(main, names) if season.includes(name)]
     score += 5 * len(in_season) / max(1, len(main))
 
-    matched_tags = {
-        tag: weight for tag, weight in ctx.tag_weights.items()
-        if _matches_any(tag, recipe.flavor_tags) or (tag in ctx.preferred_keywords and (tag in recipe.name or tag in names))
-    }
-    score += min(20.0, sum(matched_tags.values()))
-    if recipe.id in ctx.liked:
+    if ctx.tag_match_specs:
+        norm_recipe_tags = tuple(nt for raw in recipe.flavor_tags if (nt := _norm_kw(raw)))
+        matched_weight = 0.0
+        best_tag = ""
+        best_tag_weight = -1.0
+        for tag, weight, _, is_pref in ctx.tag_match_specs:
+            if any(nt in tag or tag in nt for nt in norm_recipe_tags) or (is_pref and (tag in recipe.name or tag in names)):
+                matched_weight += weight
+                if weight > best_tag_weight:
+                    best_tag_weight = weight
+                    best_tag = tag
+        score += min(20.0, matched_weight)
+    else:
+        best_tag = ""
+    if recipe.id in ctx.signatures:
+        score += 24
+        reasons.append("⭐ 你的拿手菜")
+    elif recipe.id in ctx.liked:
         score += 17
         reasons.append("❤️ 你收藏过这道菜")
-    elif matched_tags:
-        reasons.append(f"😋 符合你的{max(matched_tags, key=matched_tags.__getitem__)}口味偏好")
+    elif best_tag:
+        reasons.append(f"😋 符合你的{best_tag}口味偏好")
     score += 40.0 * math.expm1(-ctx.recent.get(recipe.id, 0.0))
     if in_season:
         reasons.append(f"🌱 {in_season[0]}正当季")
     return _Candidate(
-        dish, mains, proteins, simmer, fry if 0 < fry <= 10 and simmer < 5 else 0.0,
+        dish, mains, proteins, fridge_touch_keys, simmer, fry if 0 < fry <= 10 and simmer < 5 else 0.0,
         any(word in text for word in _RICH) and not refreshing, recipe.category == DishCategory.VEG and refreshing, score, reasons, unit_savings,
     )
 
 
 def _stock_conversion(item: FridgeItem, ingredient: IngredientItem) -> float:
     canonical = _stock_key(ingredient.name, ingredient.ingredient_id)
-    base, factor = _stock_measure(canonical, ingredient.unit)
-    stock_base, stock_factor = _stock_measure(canonical, item.unit)
+    base, factor = _stock_measure_cached(canonical, ingredient.unit)
+    stock_base, stock_factor = _stock_measure_cached(canonical, item.unit)
     if stock_base == base:
         return stock_factor / factor
     pack = infer_pack_spec(ingredient)
-    pack_base, pack_factor = _stock_measure(canonical, pack.unit)
+    pack_base, pack_factor = _stock_measure_cached(canonical, pack.unit)
     return pack.size * pack_factor / factor if item.unit == pack.container and pack_base == base else 0.0
 
 
 def _take_fridge_stock(
-    ingredient: ScaledIngredient, fridge: list[FridgeItem], remaining: dict[int, float], pantry: set[str],
-    *, days_until_use: int = 0,
+    ingredient: ScaledIngredient, fridge: Sequence[FridgeItem], remaining: dict[int, float], pantry: set[str],
+    *, days_until_use: int = 0, fridge_by_key: dict[str, tuple[FridgeItem, ...]] | None = None,
 ) -> tuple[float, list[tuple[FridgeItem, float]]]:
     key = _stock_key(ingredient.name, ingredient.ingredient_id)
     needed = ingredient.scaled_amount
     if key in pantry:
         return needed, []
+    candidates = fridge_by_key.get(key, ()) if fridge_by_key is not None else fridge
+    if not candidates:
+        return 0.0, []
     matched = 0.0
     used: list[tuple[FridgeItem, float]] = []
-    for item in fridge:
-        if not remaining[item.id] or item.days_left < days_until_use or _stock_key(item.name) != key:
+    for item in candidates:
+        if not remaining[item.id] or item.days_left < days_until_use:
+            continue
+        if fridge_by_key is None and _stock_key(item.name) != key:
             continue
         conversion = _stock_conversion(item, ingredient)
         amount = min(needed - matched, remaining[item.id] * conversion)
@@ -928,25 +1367,93 @@ def _take_fridge_stock(
     return matched, used
 
 
-def _candidate_gain(
+def _candidate_gain_fast(
     c: _Candidate, ctx: _RecommendationContext, remaining: dict[int, float], budget: float | None, *,
     evaluate_value: bool = False, days_until_use: int = 0,
-) -> tuple[int, float, dict[int, float], PlannedDish]:
-    stock = remaining.copy()
+) -> tuple[int, float, dict[int, float], float, float, DishValueDetails | None]:
+    """Rank candidates without materializing Pydantic PlannedDish / ScaledIngredient objects."""
+    touches_fridge = bool(ctx.fridge_keys) and not c.fridge_touch_keys.isdisjoint(ctx.fridge_keys)
+    if not touches_fridge:
+        gain_key = (c.dish.recipe_id, evaluate_value, budget)
+        cached = ctx.no_stock_gains.get(gain_key)
+        if cached is not None:
+            tier, score, net_cost_r, coverage, value = cached
+            return tier, score, remaining, net_cost_r, coverage, value
+    stock = remaining.copy() if touches_fridge else remaining
     urgency = total_weight = net_cost = market_savings = 0.0
-    urgent: list[str] = []
-    soon: list[str] = []
-    used: list[str] = []
-    first_core_hit = ""
-    deal_name = ""
-    ingredients: list[ScaledIngredient] = []
     stocked_amounts: list[float] = []
     for ing in c.dish.ingredients:
         needed = ing.scaled_amount
         matched = 0.0
         if not ing.is_pantry_staple and needed > 0:
             weight = ing.estimated_cost or 1.0
-            matched, batches = _take_fridge_stock(ing, ctx.fridge, stock, ctx.pantry, days_until_use=days_until_use)
+            matched, batches = _take_fridge_stock(
+                ing, ctx.fridge, stock, ctx.pantry, days_until_use=days_until_use, fridge_by_key=ctx.fridge_by_key,  # type: ignore[arg-type]
+            )
+            fraction = matched / needed
+            if not ing.is_optional:
+                total_weight += weight
+                if matched > 0 and not batches:
+                    urgency += weight * _FRESHNESS_POINTS["fresh"]
+                for item, amount in batches:
+                    urgency += weight * amount / needed * _FRESHNESS_POINTS[item.freshness]
+            net_cost += ing.estimated_cost * (1 - fraction)
+            if not ing.is_optional:
+                market_savings += c.unit_savings.get(ing.ingredient_id, 0.0) * (needed - matched)
+        stocked_amounts.append(matched)
+
+    coverage, missing_core, unstocked = _core_coverage(c.dish.ingredients, stocked_amounts)  # type: ignore[arg-type]
+    score = c.static_score + 30 * coverage + urgency / (total_weight or 1) + min(10.0, market_savings * 4)
+    if budget and net_cost > budget * 0.65:
+        score -= 14
+    tier = 0
+    if ctx.fridge_only and coverage > 0:
+        if not missing_core:
+            score += 130
+        elif not unstocked:
+            tier = 1
+            score += 95
+        else:
+            tier = 2 if len(missing_core) <= 2 else 3
+            score += 75 * coverage - 20 * len(missing_core)
+    net_cost_r = round(net_cost, 2)
+    value: DishValueDetails | None = None
+    if evaluate_value:
+        key = (c.dish.recipe_id, tuple(stocked_amounts))
+        value = ctx.value_cache.get(key)
+        if value is None:
+            c.dish.fridge_coverage_ratio = coverage
+            value, _ = _dish_value(c.dish, stocked_amounts, ctx.prices, season=_season_for_month(ctx.today.month))  # type: ignore[arg-type]
+            if len(ctx.value_cache) < 1536:
+                ctx.value_cache[key] = value
+        if ctx.prefer_value:
+            score = score * .35 + value.value_score
+    if not touches_fridge and len(ctx.no_stock_gains) < 2048:
+        ctx.no_stock_gains[gain_key] = tier, score, net_cost_r, coverage, value
+    return tier, score, stock, net_cost_r, coverage, value
+
+
+def _candidate_gain(
+    c: _Candidate, ctx: _RecommendationContext, remaining: dict[int, float], budget: float | None, *,
+    evaluate_value: bool = False, days_until_use: int = 0,
+) -> tuple[int, float, dict[int, float], PlannedDish]:
+    touches_fridge = bool(ctx.fridge_keys) and not c.fridge_touch_keys.isdisjoint(ctx.fridge_keys)
+    stock = remaining.copy() if touches_fridge else remaining
+    urgency = total_weight = net_cost = market_savings = 0.0
+    urgent: list[str] = []
+    soon: list[str] = []
+    used: list[str] = []
+    first_core_hit = ""
+    deal_name = ""
+    stocked_amounts: list[float] = []
+    for ing in c.dish.ingredients:
+        needed = ing.scaled_amount
+        matched = 0.0
+        if not ing.is_pantry_staple and needed > 0:
+            weight = ing.estimated_cost or 1.0
+            matched, batches = _take_fridge_stock(
+                ing, ctx.fridge, stock, ctx.pantry, days_until_use=days_until_use, fridge_by_key=ctx.fridge_by_key,  # type: ignore[arg-type]
+            )
             fraction = matched / needed
             if not ing.is_optional:
                 total_weight += weight
@@ -968,10 +1475,9 @@ def _candidate_gain(
                 market_savings += savings
                 if savings > 0 and not deal_name:
                     deal_name = ing.name
-        ingredients.append(ing.model_copy(update={"in_fridge": True}) if matched > 0 and matched >= needed else ing)
         stocked_amounts.append(matched)
 
-    coverage, missing_core, unstocked = _core_coverage(ingredients, stocked_amounts)
+    coverage, missing_core, unstocked = _core_coverage(c.dish.ingredients, stocked_amounts)  # type: ignore[arg-type]
     score = c.static_score + 30 * coverage + urgency / (total_weight or 1) + min(10.0, market_savings * 4)
     if budget and net_cost > budget * 0.65:
         score -= 14
@@ -997,16 +1503,21 @@ def _candidate_gain(
             tier = 2 if len(missing_core) <= 2 else 3
             score += 75 * coverage - 20 * len(missing_core)
             reasons.insert(0, f"🧊 用掉冰箱{first_core_hit}·另补{len(missing_core)}样食材")
-    dish = c.dish.model_copy(update={
-        "ingredients": ingredients, "estimated_dish_cost": round(net_cost, 2),
-        "fridge_matched_items": list(dict.fromkeys(used)), "recommend_reasons": reasons,
-        "fridge_coverage_ratio": coverage, "missing_core_ingredients": missing_core,
-    })
+    value: DishValueDetails | None = None
     if evaluate_value:
-        value, _ = _dish_value(dish, stocked_amounts, ctx.prices, season=_season_for_month(ctx.today.month))
-        dish = dish.model_copy(update=dict(value))
+        key = (c.dish.recipe_id, tuple(stocked_amounts))
+        value = ctx.value_cache.get(key)
+        if value is None:
+            c.dish.fridge_coverage_ratio = coverage
+            value, _ = _dish_value(c.dish, stocked_amounts, ctx.prices, season=_season_for_month(ctx.today.month))  # type: ignore[arg-type]
+            if len(ctx.value_cache) < 1536:
+                ctx.value_cache[key] = value
         if ctx.prefer_value:
             score = score * .35 + value.value_score
+    dish = _materialize_dish(
+        c.dish, stocked_amounts=stocked_amounts, net_cost=net_cost, used=used, reasons=reasons,
+        coverage=coverage, missing_core=missing_core, value=value,
+    )
     return tier, score, stock, dish
 
 
@@ -1030,13 +1541,13 @@ def _marginal_gain(candidate: _Candidate, chosen: list[_Candidate], has_balance:
 
 
 def _table_reasons(chosen: list[_Candidate], dishes: list[PlannedDish]) -> list[PlannedDish]:
-    for candidate, dish in zip(chosen, dishes):
-        reasons = dish.recommend_reasons
+    for index, (candidate, dish) in enumerate(zip(chosen, dishes)):
+        reasons = dish.recommend_reasons.copy()
         if any(_cook_overlap(candidate, other) > 0 for other in chosen if other is not candidate):
             reasons.insert(2, "⚡ 并行煲煮省时")
         if any(_flavor_balance(candidate, other) for other in chosen if other is not candidate):
             reasons.insert(2, "🥗 浓淡搭配")
-        dish.recommend_reasons = reasons[:3] or [f"⭐ 口味评分 {dish.taste_score:g}/5"]
+        dishes[index] = dish.model_copy(update={"recommend_reasons": reasons[:3] or [f"⭐ 口味评分 {dish.taste_score:g}/5"]})
     return dishes
 
 
@@ -1082,25 +1593,27 @@ def _choose_table(
         dishes.append(dish)
     available = {c.dish.recipe_id: c for c in candidates}
     variation = seed
+    spent = sum(dish.estimated_dish_cost for dish in dishes)
+    has_balance = any(_flavor_balance(a, b) for i, a in enumerate(chosen) for b in chosen[:i])
+    overlap = max((_cook_overlap(a, b) for i, a in enumerate(chosen) for b in chosen[:i]), default=0.0)
     while available and len(chosen) - existing_count < target:
         needed = [c for c in available.values() if slots.get(_dish_group(c.dish.category), 0) > 0]
         if any(c.dish.category == DishCategory.VEG for c in needed):
             needed = [c for c in needed if c.dish.category != DishCategory.STAPLE or c.dish.recipe_id in ctx.liked]
-        pairs = [(a, b) for i, a in enumerate(chosen) for b in chosen[:i]]
-        has_balance = any(_flavor_balance(a, b) for a, b in pairs)
-        overlap = max((_cook_overlap(a, b) for a, b in pairs), default=0.0)
         ranked = []
         pool = available.values() if ctx.fridge_only else needed or available.values()
         for candidate in pool:
-            tier, score, remaining, dish = _candidate_gain(
+            tier, score, remaining, dish_cost, coverage, _ = _candidate_gain_fast(
                 candidate, ctx, stock, budget, evaluate_value=ctx.prefer_value, days_until_use=day,
             )
-            if ctx.fridge_only and dish.fridge_coverage_ratio <= 0:
+            if ctx.fridge_only and coverage <= 0:
                 continue
             score += _marginal_gain(candidate, chosen, has_balance, overlap)
-            if dish.recipe_id in used_across_days:
+            if budget and spent + dish_cost > budget:
+                score -= 16 + 40 * (spent + dish_cost - budget) / budget
+            if candidate.dish.recipe_id in used_across_days:
                 score -= 45.0
-            ranked.append((tier, -score, dish.recipe_id, candidate, remaining, dish))
+            ranked.append((tier, -score, candidate.dish.recipe_id, candidate, remaining))
         if not ranked:
             break
         ranked.sort(key=lambda entry: entry[:3])
@@ -1118,13 +1631,18 @@ def _choose_table(
             variation, index = divmod(variation, len(alternatives) + 1)
             if index:
                 option = alternatives[index - 1]
-        _, _, recipe_id, candidate, remaining, dish = option
-        if not ctx.prefer_value:
-            _, _, _, dish = _candidate_gain(candidate, ctx, stock, budget, evaluate_value=True, days_until_use=day)
-        stock.update(remaining)
+        _, _, recipe_id, candidate, _ = option
+        _, _, remaining, dish = _candidate_gain(candidate, ctx, stock, budget, evaluate_value=True, days_until_use=day)
+        if remaining is not stock:
+            stock.update(remaining)
         del available[recipe_id]
+        if chosen:
+            if not has_balance:
+                has_balance = any(_flavor_balance(candidate, prev) for prev in chosen)
+            overlap = max(overlap, max(_cook_overlap(candidate, prev) for prev in chosen))
         chosen.append(candidate)
         dishes.append(dish)
+        spent += dish.estimated_dish_cost
         group = _dish_group(dish.category)
         if slots.get(group, 0) > 0:
             slots[group] -= 1
@@ -1132,7 +1650,9 @@ def _choose_table(
     return chosen[existing_count:], _table_reasons(chosen, dishes)[existing_count:]
 
 
-def generate_plan(req: MealPlanRequest, store: Store | None = None, openid: str = "default") -> MealPlanResponse:
+def generate_plan(
+    req: MealPlanRequest, store: Store | None = None, openid: str = "default", *, prefer_value: bool | None = None,
+) -> MealPlanResponse:
     fset = req.model_fields_set
     preset = next((p for p in SCENE_PRESETS if p.id == req.preset_id), None)
     servings = req.servings if "servings" in fset or not preset else preset.servings
@@ -1147,6 +1667,8 @@ def generate_plan(req: MealPlanRequest, store: Store | None = None, openid: str 
     with store.read_cache_snapshot() if store is not None else nullcontext() as versions:
         recipes = _catalog_from_snapshot(store, seed_key, seed, versions, store.recipe_catalog_scope()) if store is not None else seed
         ctx = _recommendation_context(req, store, openid, recipes, flavors)
+    if prefer_value is not None:
+        ctx = replace(ctx, prefer_value=prefer_value)
     hard_pool = [r for r in recipes if (not lunchbox_only or r.lunchbox_friendly) and not _is_excluded(r, ctx.excluded)]
     strict_pool = [r for r in hard_pool if r.prep_complexity <= max_prep and r.cook_complexity <= max_cook and r.taste_score >= req.min_taste_score]
     dish_target = _target_dish_count(servings, lunchbox_only)
@@ -1154,6 +1676,14 @@ def generate_plan(req: MealPlanRequest, store: Store | None = None, openid: str 
     candidates = [_prepare_candidate(recipe, servings, ctx) for recipe in pool]
     if ctx.dietary_goal in _DIETARY_GOAL_TAGS:
         candidates = [candidate for candidate in candidates if _matches_dietary_goal(candidate.dish, ctx.dietary_goal)]
+        if len(candidates) < dish_target and pool is strict_pool and len(hard_pool) > len(strict_pool):
+            strict_ids = {r.id for r in strict_pool}
+            extra = [
+                cand for recipe in hard_pool if recipe.id not in strict_ids
+                if _matches_dietary_goal((cand := _prepare_candidate(recipe, servings, ctx)).dish, ctx.dietary_goal)
+            ]
+            candidates.extend(extra)
+            pool = hard_pool
     by_id = {recipe.id: recipe for recipe in pool}
     group_counts = Counter(_dish_group(c.dish.category) for c in candidates)
     soup_slots = int(dish_target >= 3 and not lunchbox_only and group_counts["soup"] > 0)
@@ -1194,7 +1724,7 @@ def generate_plan(req: MealPlanRequest, store: Store | None = None, openid: str 
             summary = f"冰箱暂无可用食材，先往冰箱录入食材。{summary}"
         daily_plans.append(DailyMealPlan(
             day_index=day_idx, day_label="今日菜单" if days_count == 1 else _DAY_LABELS[day_idx % 7],
-            dishes=dishes, total_estimated_cost=day_cost, cost_per_person=round(day_cost / servings, 2),
+            dishes=[_detach_dish(d) for d in dishes], total_estimated_cost=day_cost, cost_per_person=round(day_cost / servings, 2),
             total_calories=day_cal, calories_per_person=round(day_cal / servings),
             serial_time_minutes=tl.serial_total_minutes if tl else 0.0,
             orchestrated_time_minutes=tl.orchestrated_total_minutes if tl else 0.0,
@@ -1204,17 +1734,20 @@ def generate_plan(req: MealPlanRequest, store: Store | None = None, openid: str 
 
     weekly_budget = None
     if req.mode == PlanMode.WEEKLY:
-        weekly_budget = _weekly_budget_summary(req, servings, daily_plans, ctx.prices, by_id, store, openid)
+        weekly_budget = _weekly_budget_summary(
+            req, servings, daily_plans, ctx.prices, by_id, store, openid, stock_snapshot=(ctx.fridge, ctx.pantry),
+        )
     return MealPlanResponse(
         servings=servings, mode=req.mode, applied_preset=preset.id if preset else None,
         days=daily_plans, total_estimated_cost=round(sum(d.total_estimated_cost for d in daily_plans), 2),
         weekly_budget_summary=weekly_budget,
-    ).model_copy(deep=True)
+    )
 
 
 def _weekly_budget_summary(
     req: MealPlanRequest, servings: int, days: list[DailyMealPlan], prices: _ShoppingPrices,
     recipes: dict[str, Recipe], store: Store | None, openid: str,
+    *, stock_snapshot: tuple[list[FridgeItem], set[str]] | None = None,
 ) -> WeeklyBudgetSummary:
     recipe_ids: list[str] = []
     recipe_day_map: dict[str, int] = {}
@@ -1232,7 +1765,8 @@ def _weekly_budget_summary(
         recipe_ids=recipe_ids, recipe_day_map=recipe_day_map, menu_id=req.menu_id, servings=servings, plan_days=len(days),
         city_tier_factor=req.city_tier_factor if prices.location else prices.city_factor, **fields,
     )
-    grocery = merge_grocery(grocery_req, store, openid, recipe_catalog=recipes, recipe_days=recipe_days)
+    fridge, pantry = stock_snapshot if stock_snapshot is not None else _grocery_stock(grocery_req, store, openid)
+    grocery = _merge_grocery(grocery_req, recipes, fridge, pantry, prices, store, None, recipe_days=recipe_days)
     checkout = _budget_checkout(grocery)
     assert grocery.takeout_comparison is not None
     takeout = grocery.takeout_comparison.estimated_takeout_cost
@@ -1292,7 +1826,7 @@ def _weekly_budget_summary(
 
 
 def swap_dish(req: SwapDishRequest, store: Store | None = None, openid: str = "default") -> PlannedDish:
-    all_recipes = get_all_recipes(store)
+    all_recipes = _recipe_catalog(store)
     by_id = {r.id: r for r in all_recipes}
     current = by_id.get(req.current_recipe_id)
     target_cat = req.target_category or (current.category if current else None)
@@ -1307,7 +1841,7 @@ def swap_dish(req: SwapDishRequest, store: Store | None = None, openid: str = "d
     candidates = [_prepare_candidate(recipe, req.servings, ctx) for recipe in cands]
     remaining_menu = [by_id[rid] for rid in dict.fromkeys(req.exclude_recipe_ids) if rid in by_id and rid != req.current_recipe_id]
     table = [_prepare_candidate(recipe, req.servings, ctx) for recipe in remaining_menu]
-    return _choose_table(candidates, {}, 1, ctx, None, set(), None, 0, table)[1][0]
+    return _detach_dish(_choose_table(candidates, {}, 1, ctx, None, set(), None, 0, table)[1][0])
 
 
 def build_timeline(req: TimelineRequest, store: Store | None = None) -> OrchestratedTimelineResponse:
@@ -1634,6 +2168,7 @@ class _OrderLine:
 
 def _split_lines(
     lines: list[_OrderLine], pair: tuple[ShoppingPlatformId, ShoppingPlatformId], first: _OrderPricing, second: _OrderPricing,
+    *, max_nodes: int = 8000,
 ) -> tuple[list[_OrderLine], list[_OrderLine]] | None:
     basket_a = basket_b = fixed_mask = 0
     has_a = has_b = False
@@ -1681,7 +2216,9 @@ def _split_lines(
     stack = [(0, *fixed)]
     visited: dict[tuple[int, int, int, bool, bool], int] = {}
     transfer_costs = None
-    while stack:
+    # _seed_split already found a feasible solution. Bound both work and visited states.
+    while stack and max_nodes > 0:
+        max_nodes -= 1
         index, basket_a, basket_b, has_a, has_b, mask = stack.pop()
         state_a, state_b = (basket_a, basket_b) if has_offers else (min(basket_a, threshold_a), min(basket_b, threshold_b))
         state = index, state_a, state_b, has_a, has_b
@@ -1754,31 +2291,54 @@ def _split_price_terms(pricing: _OrderPricing) -> list[tuple[int, int, int]]:
     return [(max(minimum, threshold), fee, rebate + pricing.coupon_hundredths_of_cent) for threshold, fee in shipping for minimum, rebate in rebates]
 
 
+type _TransferCosts = list[tuple[int, int]]
+
+
 def _split_transfer_costs(
     choices: list[tuple[int, int, int]], rates: tuple[int, int], limits: tuple[int, int],
-) -> list[tuple[list[float], list[float]]]:
-    # For each suffix and leg, find the cheapest way to buy at least the missing subtotal on that leg.
-    # The table only needs to reach the last shipping or rebate breakpoint, regardless of basket size.
-    a_costs = [0] + [math.inf] * limits[0]
-    b_costs = [0] + [math.inf] * limits[1]
+) -> list[tuple[_TransferCosts, _TransferCosts]] | None:
+    # Keep only non-dominated (subtotal, surcharge) pairs. Neighboring cents
+    # with the same cost share a breakpoint instead of a row per cent.
+    a_costs = b_costs = [(0, 0)]
     table = [(a_costs, b_costs)]
+    points = 0
     for _, a, b in reversed(choices):
         difference = a * rates[0] - b * rates[1]
+        costs, amount, limit = (a_costs, a, limits[0]) if difference > 0 else (b_costs, b, limits[1])
+        combined = dict(costs)
+        for subtotal, cost in costs:
+            total = min(limit, subtotal + amount)
+            extra = cost + abs(difference)
+            if total not in combined or extra < combined[total]:
+                combined[total] = extra
+        frontier = []
+        best = math.inf
+        for total in sorted(combined, reverse=True):
+            if combined[total] < best:
+                best = combined[total]
+                frontier.append((total, best))
+        frontier.reverse()
+        points += len(frontier)
+        if points > 32000:
+            # The simpler admissible bound in _split_lines still applies.
+            return None
         if difference > 0:
-            a_costs = [min(cost, difference + a_costs[max(0, shortage - a)]) for shortage, cost in enumerate(a_costs)]
+            a_costs = frontier
         else:
-            b_costs = [min(cost, -difference + b_costs[max(0, shortage - b)]) for shortage, cost in enumerate(b_costs)]
+            b_costs = frontier
         table.append((a_costs, b_costs))
-    return table[::-1]
+    table.reverse()
+    return table
 
 
 def _split_leg_bounds(
-    terms: list[tuple[int, int, int]], rate: int, assigned: int, cheapest: int, transfers: list[float],
+    terms: list[tuple[int, int, int]], rate: int, assigned: int, cheapest: int, transfers: _TransferCosts,
 ) -> list[tuple[int, float, int, int, int]]:
     bounds = []
     for minimum, fee, discount in terms:
-        extra = transfers[max(0, minimum - cheapest)]
-        if extra != math.inf:
+        index = bisect_left(transfers, (max(0, minimum - cheapest),))
+        if index < len(transfers):
+            extra = transfers[index][1]
             goods = max(minimum, assigned) * rate
             bounds.append((goods, extra, discount, max(1, (goods - discount + 50) // 100), fee))
     return bounds
@@ -1998,9 +2558,9 @@ def _budget_box_tables(
     costs: dict[str, float] = {}
     groups: dict[str, list[_Candidate]] = defaultdict(list)
     for candidate in candidates:
-        _, _, _, dish = _candidate_gain(candidate, ctx, stock, None, evaluate_value=True)
-        costs[dish.recipe_id] = dish.cheapest_dish_cost if dish.cheapest_dish_cost is not None else dish.estimated_dish_cost
-        groups[_dish_group(dish.category)].append(candidate)
+        _, _, _, dish_cost, _, value = _candidate_gain_fast(candidate, ctx, stock, None, evaluate_value=True)
+        costs[candidate.dish.recipe_id] = value.cheapest_dish_cost if value is not None and value.cheapest_dish_cost is not None else dish_cost
+        groups[_dish_group(candidate.dish.category)].append(candidate)
 
     def estimate(table: tuple[_Candidate, ...]) -> float:
         return sum(costs[c.dish.recipe_id] for c in table)
@@ -2037,8 +2597,8 @@ def _themed_box_tables(candidates: list[_Candidate], ctx: _RecommendationContext
         rank = 0.0
         has_stock = False
         for candidate in table:
-            _, score, remaining, dish = _candidate_gain(candidate, ctx, remaining, None)
-            has_stock |= dish.fridge_coverage_ratio > 0
+            _, score, remaining, _, coverage, _ = _candidate_gain_fast(candidate, ctx, remaining, None)
+            has_stock |= coverage > 0
             rank += score - candidate.static_score
         return not has_stock, -rank
 
@@ -2072,10 +2632,12 @@ def draw_blind_box(
         recipe_ids=[], disabled_platforms=req.disabled_platforms, preferred_platforms=req.preferred_platforms,
         member_platforms=req.member_platforms, platform_coupons=req.platform_coupons, **meal_context,
     )
-    recipes = get_all_recipes(store)
+    seed_key, seed = _seed_catalog()
+    with store.read_cache_snapshot() as versions:
+        recipes = _catalog_from_snapshot(store, seed_key, seed, versions, store.recipe_catalog_scope())
+        prices = _shopping_prices(grocery_req, store, openid, respect_disabled_platforms=True)
+        ctx = _recommendation_context(MealPlanRequest(**meal_context), store, openid, recipes, [], shopping_prices=prices)
     by_id = {recipe.id: recipe for recipe in recipes}
-    prices = _shopping_prices(grocery_req, store, openid, respect_disabled_platforms=True)
-    ctx = _recommendation_context(MealPlanRequest(**meal_context), store, openid, recipes, [], shopping_prices=prices)
     candidates = [_prepare_candidate(recipe, req.servings, ctx) for recipe in sorted(recipes, key=lambda r: r.id) if not _is_excluded(recipe, ctx.excluded)]
 
     if len(candidates) < 2:
@@ -2093,7 +2655,7 @@ def draw_blind_box(
         dishes.append(dish)
 
     grocery_req.recipe_ids = [dish.recipe_id for dish in dishes]
-    grocery = merge_grocery(grocery_req, store, openid=openid, affiliate_adapter=affiliate_adapter, respect_disabled_platforms=True)
+    grocery = _merge_grocery(grocery_req, by_id, ctx.fridge, ctx.pantry, ctx.prices, store, affiliate_adapter)
     strategy = grocery.best_buy_strategy
     comparison = grocery.takeout_comparison
     assert comparison is not None
@@ -2110,7 +2672,8 @@ def draw_blind_box(
         tagline = f"暂无即时达结算报价，按食材参考价估算。{tagline}"
     return BlindBoxResponse(
         theme=req.theme, theme_label=_BLIND_BOX_LABELS[req.theme], budget=req.budget, servings=req.servings,
-        within_budget=within_budget, budget_remaining=remaining if dishes else 0.0, fun_tagline=tagline, dishes=dishes,
+        within_budget=within_budget, budget_remaining=remaining if dishes else 0.0, fun_tagline=tagline,
+        dishes=[_detach_dish(d) for d in dishes],
         cheapest_platform_id=strategy.best_single_platform_id, cheapest_platform_name=strategy.best_single_platform_name,
         cheapest_payable_total=strategy.best_single_payable_total, savings_vs_highest_platform=strategy.savings_vs_highest,
         takeout_comparison=comparison,
@@ -2185,17 +2748,25 @@ def best_value_dishes(
         return cached.model_copy(deep=True)
 
     season = _season_for_month(month)
+    grouped_fridge: dict[str, list[FridgeItem]] = defaultdict(list)
+    for item in fridge:
+        grouped_fridge[_stock_key(item.name)].append(item)
+    fridge_by_key = {k: tuple(v) for k, v in grouped_fridge.items()}
+    base_stock = {item.id: item.amount for item in fridge}
     items: list[BestValueDishItem] = []
     for recipe in recipes:
         if _is_excluded(recipe, excluded):
             continue
-        dish = _scale_recipe(recipe, req.servings, prices.city_factor, price_overrides=prices.overrides)
-        if not _matches_dietary_goal(dish, dietary_goal):
+        dish = _scale_recipe_lite(recipe, req.servings, prices.city_factor, price_overrides=prices.overrides)
+        if not _matches_dietary_goal(dish, dietary_goal):  # type: ignore[arg-type]
             continue
-        stock = {item.id: item.amount for item in fridge}
-        stocked = [0.0 if ing.is_pantry_staple else _take_fridge_stock(ing, fridge, stock, pantry)[0] for ing in dish.ingredients]
-        dish.fridge_coverage_ratio = _core_coverage(dish.ingredients, stocked)[0]
-        value, savings = _dish_value(dish, stocked, prices, affiliate_adapter, season=season)
+        stock = base_stock.copy() if fridge_by_key else base_stock
+        stocked = [
+            0.0 if ing.is_pantry_staple else _take_fridge_stock(ing, fridge, stock, pantry, fridge_by_key=fridge_by_key)[0]  # type: ignore[arg-type]
+            for ing in dish.ingredients
+        ]
+        dish.fridge_coverage_ratio = _core_coverage(dish.ingredients, stocked)[0]  # type: ignore[arg-type]
+        value, savings = _dish_value(dish, stocked, prices, affiliate_adapter, season=season)  # type: ignore[arg-type]
         if seasonal_only and not value.seasonal_tag:
             continue
         if source_filter and not any(
@@ -2220,7 +2791,7 @@ def best_value_dishes(
         servings=req.servings, source_filter=source_filter, items=items[:limit], dietary_goal=dietary_goal,
     )
     # A live affiliate adapter has no revision signal and is deliberately evaluated on every call.
-    if key is not None:
+    if key is not None and len(response.items) <= 128:
         _best_value_cache.put(key, response)
         return response.model_copy(deep=True)
     return response
@@ -2254,13 +2825,20 @@ def find_budget_swaps(
 
     season = _season_for_month()
     available_stock = {item.id: item.amount for item in fridge}
+    grouped_fridge: dict[str, list[FridgeItem]] = defaultdict(list)
+    for item in fridge:
+        grouped_fridge[_stock_key(item.name)].append(item)
+    fridge_by_key = {k: tuple(v) for k, v in grouped_fridge.items()}
 
-    def quote(recipe: Recipe) -> tuple[PlannedDish, DishValueDetails, bool]:
-        dish = _scale_recipe(recipe, req.servings, prices.city_factor, price_overrides=prices.overrides)
-        stock = available_stock.copy()
-        stocked = [0.0 if ing.is_pantry_staple else _take_fridge_stock(ing, fridge, stock, pantry)[0] for ing in dish.ingredients]
-        dish.fridge_coverage_ratio = _core_coverage(dish.ingredients, stocked)[0]
-        value, _ = _dish_value(dish, stocked, prices, affiliate_adapter, season=season, include_next_day=True)
+    def quote(recipe: Recipe) -> tuple[_LiteDish, DishValueDetails, bool]:
+        dish = _scale_recipe_lite(recipe, req.servings, prices.city_factor, price_overrides=prices.overrides)
+        stock = available_stock.copy() if fridge_by_key else available_stock
+        stocked = [
+            0.0 if ing.is_pantry_staple else _take_fridge_stock(ing, fridge, stock, pantry, fridge_by_key=fridge_by_key)[0]  # type: ignore[arg-type]
+            for ing in dish.ingredients
+        ]
+        dish.fridge_coverage_ratio = _core_coverage(dish.ingredients, stocked)[0]  # type: ignore[arg-type]
+        value, _ = _dish_value(dish, stocked, prices, affiliate_adapter, season=season, include_next_day=True)  # type: ignore[arg-type]
         shopping_amounts = [
             (ing.scaled_amount, amount) for ing, amount in zip(dish.ingredients, stocked) if not ing.is_pantry_staple and ing.scaled_amount > 0
         ]
@@ -2589,7 +3167,7 @@ def build_price_radar(city: str | None, openid: str, store: Store, month: int | 
                     references.setdefault(canonical, ing)
 
         for canonical, ing in references.items():
-            benchmark = _market_benchmark(ing, snapshots)
+            benchmark = prices.benchmark(ing)
             quotes = [(pid, prices.pack(ing, 1, pid, benchmark.price_multiplier if benchmark else 1.0)) for pid in platforms]
             quotes = sorted(((pid, quote) for pid, quote in quotes if _positive_price(quote.pack_price)), key=lambda entry: entry[1].pack_price)
             if not quotes:
@@ -2611,8 +3189,8 @@ def build_price_radar(city: str | None, openid: str, store: Store, month: int | 
             continue
         if any(not math.isfinite(ing.amount) or not math.isfinite(ing.ref_price_per_unit) for ing in recipe.ingredients):
             continue
-        dish = _scale_recipe(recipe, 2, prices.city_factor)
-        value, _ = _dish_value(dish, [0.0] * len(dish.ingredients), prices, season=season)
+        dish = _scale_recipe_lite(recipe, 2, prices.city_factor)
+        value, _ = _dish_value(dish, [0.0] * len(dish.ingredients), prices, season=season)  # type: ignore[arg-type]
         if _positive_price(value.cheapest_dish_cost):
             rank = (-value.value_score, value.cheapest_dish_cost, recipe.id, recipe.name)
             for canonical in matches:
@@ -2635,7 +3213,13 @@ def merge_grocery(
     req: GroceryListRequest, store: Store | None = None, openid: str = "default", affiliate_adapter: AffiliatePriceAdapter | None = None,
     *, recipe_catalog: dict[str, Recipe] | None = None, recipe_days: Sequence[int] | None = None, respect_disabled_platforms: bool = False,
 ) -> GroceryListResponse:
-    by_id = {r.id: r for r in get_all_recipes(store)} if recipe_catalog is None else recipe_catalog
+    if recipe_catalog is None:
+        recipes = _recipe_catalog(store)
+        recipe_catalog = {r.id: r for r in recipes}
+        # Offline callers may supply a catalog provider for non-seed recipe IDs.
+        if store is None and any(rid not in recipe_catalog for rid in req.recipe_ids):
+            recipe_catalog = {r.id: r for r in get_all_recipes(store)}
+    by_id = recipe_catalog
     fridge, pantry = _grocery_stock(req, store, openid)
     prices = _shopping_prices(req, store, openid, respect_disabled_platforms=respect_disabled_platforms)
     grocery = _merge_grocery(req, by_id, fridge, pantry, prices, store, affiliate_adapter, recipe_days=recipe_days)
@@ -3206,11 +3790,17 @@ def _merge_grocery(
         dishes.append(_GroceryDish(recipe, ingredients, day=day))
 
     # Use stock in cooking order and keep dish breakdowns in request order.
+    grouped_fridge: dict[str, list[FridgeItem]] = defaultdict(list)
+    for item in fridge:
+        grouped_fridge[_stock_key(item.name)].append(item)
+    fridge_by_key = {k: tuple(v) for k, v in grouped_fridge.items()}
     midweek_demand: dict[tuple[str, str], float] = defaultdict(float)
     for dish in sorted(dishes, key=lambda dish: dish.day):
         for line in dish.ingredients:
             if not line.ingredient.is_pantry_staple:
-                line.stocked, _ = _take_fridge_stock(line.ingredient, fridge, stock, pantry, days_until_use=dish.day - 1)
+                line.stocked, _ = _take_fridge_stock(
+                    line.ingredient, fridge, stock, pantry, days_until_use=dish.day - 1, fridge_by_key=fridge_by_key,
+                )
             if weekly and dish.day >= 3:
                 midweek_demand[line.key] += (line.ingredient.scaled_amount - line.stocked) * line.factor
 

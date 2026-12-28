@@ -26,12 +26,13 @@ import sqlite3
 import threading
 import time
 import weakref
-from collections.abc import Mapping
-from concurrent.futures import Future
+from collections.abc import Awaitable, Callable, Mapping
+from concurrent.futures import Future, ThreadPoolExecutor, wait
 from contextlib import closing, contextmanager
 from copy import deepcopy
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
+from html import escape
 from io import BytesIO
 from typing import Any, Iterator, Literal
 from unicodedata import category, normalize
@@ -41,7 +42,10 @@ import httpx
 from PIL import Image, ImageOps
 
 from app.db_sync import schedule_sync
-from app.pricing import convert_amount
+from app.engine import MUSHROOM_AVOID_TERMS, SEAFOOD_AVOID_TERMS, SOY_AVOID_TERMS, _NON_MEAT_NAMES
+from app.llm_routing import TaskPolicy, resolve_task_policy, routing_profile, task_summaries
+from app.pricing import convert_amount, ingredient_key
+from app.store import MAX_EXCLUSIONS, strict_fridge_key
 
 _LOG = logging.getLogger(__name__)
 _CHINA_TZ = timezone(timedelta(hours=8))
@@ -50,6 +54,15 @@ _MAX_IMAGE_PIXELS = 4_000_000
 _STALE_RESERVATION_SECONDS = 180
 _DB_LOCK = threading.Lock()
 _HTTP_POOL_LOCK = threading.Lock()
+_CAPABILITY_CACHE_LOCK = threading.Lock()
+_CAPABILITY_TTL_SECONDS = 1800.0
+_CAPABILITY_CACHE_MAX_ENTRIES = 64
+_UNSUPPORTED_JSON_SCHEMA: dict[tuple[int, str, str, str, str], float] = {}
+_UNSUPPORTED_REASONING: dict[tuple[int, str, str, str, str], float] = {}
+_TRANSPORT_TOKENS: weakref.WeakKeyDictionary[Any, int] = weakref.WeakKeyDictionary()
+_TRANSPORT_SEQ = 0
+_VALID_REASONING_EFFORTS = frozenset({"none", "minimal", "low", "medium", "high"})
+_VALID_VISION_DETAILS = frozenset({"low", "auto", "high"})
 _SYNC_CLIENTS: dict[str | None, httpx.Client] = {}
 _ASYNC_CLIENTS: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, dict[str | None, httpx.AsyncClient]] = weakref.WeakKeyDictionary()
 _OPENAI_ASYNC_SEMS: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Semaphore] = weakref.WeakKeyDictionary()
@@ -76,6 +89,12 @@ _MODEL_PRICING_PER_1M: dict[str, tuple[float, float, float]] = {
     "gpt-5.4-nano": (0.10, 0.01, 0.40),
     "gpt-5.4-mini": (0.40, 0.04, 1.60),
     "gpt-5.4": (2.00, 0.20, 10.00),
+    "gpt-5-nano": (0.05, 0.005, 0.40),
+    "gpt-5-mini": (0.25, 0.025, 2.00),
+    "gpt-5": (1.25, 0.125, 10.00),
+    "o4-mini": (1.10, 0.275, 4.40),
+    "o3-mini": (1.10, 0.55, 4.40),
+    "o3": (2.00, 0.50, 8.00),
     "gpt-4.1-nano": (0.10, 0.025, 0.40),
     "gpt-4.1-mini": (0.40, 0.10, 1.60),
     "gpt-4.1": (2.00, 0.50, 8.00),
@@ -104,8 +123,11 @@ _FORBIDDEN_EXTRA_HEADERS = frozenset({
 })
 
 _AVOID_SYNONYMS: dict[str, tuple[str, ...]] = {
-    "辣": ("辣", "辣椒", "小米辣", "小米椒", "干椒", "朝天椒", "泡椒", "剁椒", "麻辣", "香辣", "酸辣", "水煮", "藤椒", "青椒", "尖椒", "线椒"),
-    "海鲜": ("虾", "蟹", "鱼", "贝", "生蚝", "牡蛎", "扇贝", "蛤", "花甲", "鱿鱼", "章鱼", "墨鱼", "海参", "海鲜", "带鱼", "鲈鱼", "三文鱼", "海带", "紫菜"),
+    "辣": ("辣", "辣椒", "小米辣", "小米椒", "干椒", "朝天椒", "泡椒", "剁椒", "微辣", "麻辣", "香辣", "酸辣", "水煮", "藤椒", "青椒", "尖椒", "线椒"),
+    "番茄": ("番茄", "西红柿", "西红柿酱"),
+    "土豆": ("土豆", "马铃薯", "洋芋"),
+    "大豆": SOY_AVOID_TERMS,
+    "海鲜": SEAFOOD_AVOID_TERMS,
     "内脏": ("猪肝", "鸡肝", "鸭肝", "鹅肝", "猪肚", "牛肚", "毛肚", "肥肠", "大肠", "猪腰", "腰花", "鸭肠", "鸡胗", "鸭胗", "鸭血", "猪血", "百叶", "内脏"),
     "香菜": ("香菜", "芫荽"),
     "葱": ("葱", "小葱", "大葱", "葱花", "香葱", "洋葱"),
@@ -113,16 +135,16 @@ _AVOID_SYNONYMS: dict[str, tuple[str, ...]] = {
     "蒜": ("蒜", "大蒜", "蒜末", "蒜片", "蒜蓉", "蒜瓣", "蒜苗", "蒜薹"),
     "花生": ("花生", "花生米", "花生碎", "花生酱", "花生油", "宫保"),
     "坚果": ("坚果", "花生", "花生酱", "核桃", "腰果", "杏仁", "巴旦木", "松子", "开心果", "榛子", "夏威夷果", "碧根果", "芝麻"),
-    "牛奶": ("牛奶", "鲜牛奶", "纯牛奶", "淡奶油", "奶油", "黄油", "芝士", "奶酪", "炼乳", "酸奶"),
+    "牛奶": ("乳制品", "奶制品", "鲜奶", "奶粉", "乳清", "牛奶", "鲜牛奶", "纯牛奶", "淡奶油", "奶油", "黄油", "芝士", "奶酪", "炼乳", "酸奶"),
     "鸡蛋": ("鸡蛋", "鸭蛋", "鹅蛋", "鹌鹑蛋", "皮蛋", "咸蛋", "松花蛋", "变蛋", "卤蛋", "茶叶蛋", "蛋液", "蛋黄", "蛋清", "鸡蛋白", "蛋白液", "滑蛋", "炒蛋", "蒸蛋", "煎蛋", "荷包蛋", "蛋饼", "蛋花"),
     "香菇": ("香菇", "花菇", "冬菇"),
-    "蘑菇": ("蘑菇", "香菇", "口蘑", "金针菇", "平菇", "杏鲍菇", "白玉菇", "蟹味菇", "菌菇"),
+    "蘑菇": MUSHROOM_AVOID_TERMS,
     "胡萝卜": ("胡萝卜", "红萝卜"),
     "芹菜": ("芹菜", "西芹", "香芹"),
     "羊肉": ("羊肉", "羊排", "羊腿", "羊腩", "羊蝎子"),
     "牛肉": ("牛肉", "牛腩", "肥牛", "牛排", "牛腱", "牛里脊", "牛肋条", "牛筋"),
-    "猪肉": ("猪肉", "五花肉", "排骨", "里脊", "猪蹄", "腊肉", "培根", "火腿", "午餐肉", "猪脚", "腊肠", "肉末", "肉丝", "肉片"),
-    "鸡肉": ("鸡肉", "鸡腿", "鸡翅", "鸡胸", "鸡爪", "乌鸡", "仔鸡", "鸡胗"),
+    "猪肉": ("猪肝", "猪肚", "猪油", "猪肉", "五花肉", "排骨", "里脊", "猪蹄", "腊肉", "培根", "火腿", "午餐肉", "猪脚", "腊肠", "肉末", "肉丝", "肉片"),
+    "鸡肉": ("鸡中翅", "鸡油", "鸡汤", "鸡肉", "鸡腿", "鸡翅", "鸡胸", "鸡爪", "乌鸡", "仔鸡", "鸡胗"),
     "鸭肉": ("鸭肉", "鸭腿", "鸭血", "老鸭", "烤鸭"),
 }
 _COMPOUND_AVOID_SPLITS: dict[str, tuple[str, ...]] = {
@@ -135,16 +157,27 @@ _COMPOUND_AVOID_SPLITS: dict[str, tuple[str, ...]] = {
     "牛羊": ("牛肉", "羊肉"),
     "猪牛": ("猪肉", "牛肉"),
 }
-_ALL_VEG_FORBIDDEN: tuple[str, ...] = (
+_ALL_VEG_FORBIDDEN: tuple[str, ...] = tuple(dict.fromkeys((
     "猪肉", "五花肉", "排骨", "里脊", "猪蹄", "腊肉", "培根", "火腿", "午餐肉", "猪脚", "腊肠", "肉末", "肉丝", "肉片", "红烧肉", "回锅肉", "小炒肉", "糖醋排骨",
-    "牛肉", "牛腩", "肥牛", "牛排", "牛腱", "羊肉", "羊排", "羊腩", "猪油", "牛油", "肉汤", "骨汤", "骨头汤",
-    "鸡肉", "鸡腿", "鸡翅", "鸡胸", "鸡爪", "鸡汤", "老母鸡", "鸭肉", "鸭腿", "鸭血", "鸭汤", "鹅",
+    "牛肉", "牛腩", "肥牛", "牛排", "牛腱", "牛骨", "羊肉", "羊排", "羊腩", "猪油", "牛油", "猪骨", "排骨汤", "肉汤", "骨汤", "骨头汤",
+    "鸡中翅", "乌鸡", "鸡胗", "鸡油", "鸡肝", "鸭肝", "猪肚", "鹅肝", "牡蛎", "鲍鱼", "蛤蜊", "虾仁", "海参",
+    "鸡肉", "鸡腿", "鸡翅", "鸡胸", "鸡爪", "鸡汤", "鸡精", "鸡粉", "老母鸡", "火鸡",
+    "鸭肉", "鸭腿", "鸭血", "鸭汤", "烤鸭", "烧鸭", "盐水鸭", "板鸭", "鹅", "鹅肉",
+    "香肠", "热狗", "肉丸", "鱼丸", "肉松",
     "鸡蛋", "鸭蛋", "鹅蛋", "鹌鹑蛋", "皮蛋", "咸蛋", "松花蛋", "变蛋", "卤蛋", "茶叶蛋", "虎皮蛋", "水煮蛋", "鸡蛋羹",
     "蛋液", "蛋黄", "蛋清", "鸡蛋白", "蛋白液", "滑蛋", "炒蛋", "蒸蛋", "煎蛋", "荷包蛋", "蛋饼", "蛋花", "蛋炒",
-    "牛奶", "鲜奶", "鲜牛奶", "纯牛奶", "酸奶", "奶酪", "芝士", "黄油", "奶油", "淡奶油", "炼乳",
-    "虾", "蟹", "鱼", "贝", "生蚝", "扇贝", "蛤", "花甲", "鱿鱼", "海鲜", "内脏", "猪肝", "肥肠", "毛肚",
-)
-_PLANT_FALSE_POSITIVE_RE = re.compile(r"植物蛋白|大豆蛋白|蛋黄果|鸡蛋果")
+    "牛奶", "鲜奶", "鲜牛奶", "纯牛奶", "酸奶", "奶粉", "乳清", "奶酪", "芝士", "黄油", "奶油", "淡奶油", "炼乳",
+    "虾", "蟹", "鱼", "贝", "生蚝", "扇贝", "蛤", "花甲", "鱿鱼", "海鲜", "蚝油", "鱼露", "虾酱", "虾皮", "瑶柱", "干贝", "蛏", "内脏", "猪肝", "肥肠", "毛肚",
+    *(t for t in SEAFOOD_AVOID_TERMS if t not in {"海带", "紫菜"}),
+)))
+_PLANT_FALSE_POSITIVE_RE = _NON_MEAT_NAMES
+_ANIMAL_TERMS = frozenset((*_ALL_VEG_FORBIDDEN, *SEAFOOD_AVOID_TERMS, "牛", "鸡", "鸭", "羊", "肉", "蛋", "奶", "鹿", "猴"))
+_VEG_REQUEST = re.compile(r"(?<!不)(?<!不用)(?<!不要)(?<!不想)(?:全素|纯素|吃素|素食)")
+
+
+def requests_all_veg(*texts: str) -> bool:
+    return any(_VEG_REQUEST.search(str(text or "")) for text in texts)
+
 
 # Optional test hook transports (sync and async).
 _TEST_SYNC_TRANSPORT: httpx.BaseTransport | None = None
@@ -157,6 +190,14 @@ class OpenAIQuotaError(RuntimeError):
     def __init__(self, code: Literal["budget_exhausted", "daily_limit_reached"], message: str):
         super().__init__(message)
         self.code = code
+
+
+class AgentBusyError(RuntimeError):
+    """Local admission limit reached before dispatch."""
+
+
+class InvalidAgentResponse(RuntimeError):
+    """Upstream returned unusable structured output."""
 
 
 class OpenAIConfigError(RuntimeError):
@@ -186,6 +227,8 @@ class OpenAIAgentConfig:
     timeout_seconds: float
     wire_api: Literal["chat_completions", "responses"] = "chat_completions"
     extra_headers: tuple[tuple[str, str], ...] = ()
+    reasoning_effort: str = "low"
+    vision_detail: Literal["low", "auto", "high"] = "auto"
 
     @property
     def configured(self) -> bool:
@@ -276,6 +319,55 @@ def _validate_base_url(raw: str) -> str:
     return url
 
 
+def _reset_runtime_caches() -> None:
+    """Clear in-process upstream capability caches (useful in tests)."""
+    with _CAPABILITY_CACHE_LOCK:
+        _UNSUPPORTED_JSON_SCHEMA.clear()
+        _UNSUPPORTED_REASONING.clear()
+
+
+def _transport_token(transport: Any) -> int:
+    """Assign a monotonic, GC-safe identity token to a test transport (0 for production)."""
+    global _TRANSPORT_SEQ
+    if transport is None:
+        return 0
+    with _CAPABILITY_CACHE_LOCK:
+        token = _TRANSPORT_TOKENS.get(transport)
+        if token is None:
+            _TRANSPORT_SEQ += 1
+            token = _TRANSPORT_SEQ
+            try:
+                _TRANSPORT_TOKENS[transport] = token
+            except TypeError:
+                return token
+        return token
+
+
+def _ttl_cache_has(store: dict[Any, float], lock: threading.Lock, key: Any) -> bool:
+    now = time.monotonic()
+    with lock:
+        expires_at = store.get(key)
+        if expires_at is None:
+            return False
+        if expires_at <= now:
+            store.pop(key, None)
+            return False
+        return True
+
+
+def _ttl_cache_mark(store: dict[Any, float], lock: threading.Lock, key: Any, ttl_seconds: float, max_entries: int) -> None:
+    now = time.monotonic()
+    with lock:
+        store[key] = now + ttl_seconds
+        if len(store) > max_entries:
+            expired = [k for k, exp in store.items() if exp <= now]
+            for k in expired:
+                store.pop(k, None)
+            while len(store) > max_entries:
+                oldest = min(store.items(), key=lambda pair: pair[1])[0]
+                store.pop(oldest, None)
+
+
 def _verify_public_egress(target_url: str) -> None:
     """Verify non-loopback custom relay hostnames resolve exclusively to public IPs before opening a live socket."""
     parsed = urlparse(target_url)
@@ -307,6 +399,26 @@ def _parse_wire_api(value: str | None) -> Literal["chat_completions", "responses
     if clean in {"responses", "response"}:
         return "responses"
     return "chat_completions"
+
+
+def _parse_reasoning_effort(value: str | None, *, default: str = "low") -> str:
+    if value is None:
+        return default
+    clean = value.strip().lower()
+    if not clean:
+        return default
+    if clean in {"off", "disabled", "false", "0"}:
+        return ""
+    if clean in _VALID_REASONING_EFFORTS:
+        return clean
+    return default
+
+
+def _parse_vision_detail(value: str | None) -> Literal["low", "auto", "high"]:
+    clean = (value or "").strip().lower()
+    if clean in _VALID_VISION_DETAILS:
+        return clean  # type: ignore[return-value]
+    return "auto"
 
 
 def _parse_extra_headers(raw: str | None) -> tuple[tuple[str, str], ...]:
@@ -376,6 +488,8 @@ def load_config() -> OpenAIAgentConfig:
         timeout_seconds=_parse_float(os.getenv("OPENAI_TIMEOUT_SECONDS"), 18.0, minimum=3.0, maximum=60.0),
         wire_api=wire_api,
         extra_headers=extra_headers,
+        reasoning_effort=_parse_reasoning_effort(os.getenv("OPENAI_REASONING_EFFORT"), default="low"),
+        vision_detail=_parse_vision_detail(os.getenv("OPENAI_VISION_DETAIL")),
     )
 
 
@@ -388,12 +502,12 @@ def is_vision_enabled() -> bool:
 
 
 def _is_reasoning_model(model: str) -> bool:
-    lower = model.strip().lower()
+    lower = model.strip().lower().rsplit("/", 1)[-1]
     return lower.startswith(("gpt-5", "gpt-6", "o1", "o3", "o4"))
 
 
 def estimate_cost_usd(model: str, prompt_tokens: int, completion_tokens: int, cached_tokens: int = 0) -> float:
-    lower = model.strip().lower()
+    lower = model.strip().lower().rsplit("/", 1)[-1]
     rates = _DEFAULT_PRICING_PER_1M
     for prefix, pricing in sorted(_MODEL_PRICING_PER_1M.items(), key=lambda pair: -len(pair[0])):
         if lower == prefix or lower.startswith(prefix + "-"):
@@ -490,6 +604,29 @@ def _expire_stale_reservations(db: sqlite3.Connection, now: datetime) -> None:
     )
 
 
+def _monthly_spent_usd(db_path: str | None, month_key: str) -> float:
+    if not db_path:
+        return 0.0
+    _ensure_tables(db_path)
+    with closing(sqlite3.connect(db_path, timeout=5.0)) as db:
+        row = db.execute(
+            """SELECT COALESCE(SUM(CASE WHEN status = 'pending' THEN reserved_usd ELSE estimated_usd END), 0.0)
+               FROM openai_usage_ledger
+               WHERE month_key = ? AND status IN ('settled', 'pending', 'timeout')""",
+            (month_key,),
+        ).fetchone()
+    return round(float(row[0] or 0.0), 4)
+
+
+def remaining_budget_usd(db_path: str | None) -> float | None:
+    """Lightweight budget telemetry for agent routes without recomputing task policies or user daily quota."""
+    cfg = load_config()
+    if not cfg.configured:
+        return None
+    spent = _monthly_spent_usd(db_path, _now_china().strftime("%Y-%m"))
+    return round(max(0.0, cfg.monthly_budget_usd - spent), 4)
+
+
 def _usage_summary(db_path: str | None, openid: str = "") -> dict[str, Any]:
     now = _now_china()
     month_key = now.strftime("%Y-%m")
@@ -529,26 +666,66 @@ def _usage_summary(db_path: str | None, openid: str = "") -> dict[str, Any]:
     }
 
 
+_RELEASE_POOL = ThreadPoolExecutor(max_workers=4, thread_name_prefix="openai-quota-release")
+_RELEASE_LOCK = threading.Lock()
+_PENDING_RELEASES: set[Future[None]] = set()
+
+
+def _release_finished(future: Future[None]) -> None:
+    with _RELEASE_LOCK:
+        _PENDING_RELEASES.discard(future)
+    if not future.cancelled() and future.exception() is not None:
+        _LOG.warning("Quota cleanup failed (%s)", type(future.exception()).__name__)
+
+
+def wait_for_bg_releases(timeout: float = 3.0) -> bool:
+    deadline = time.monotonic() + timeout
+    while True:
+        with _RELEASE_LOCK:
+            pending = tuple(_PENDING_RELEASES)
+        if not pending:
+            return True
+        remaining = deadline - time.monotonic()
+        if remaining <= 0 or wait(pending, timeout=remaining).not_done:
+            return False
+
+
+@contextmanager
+def _track_reservation() -> Iterator[None]:
+    # A cancellation can arrive before reserve_quota returns its ID. That
+    # worker then owns the release and shutdown must wait for it as well.
+    done: Future[None] = Future()
+    with _RELEASE_LOCK:
+        _PENDING_RELEASES.add(done)
+    try:
+        yield
+    finally:
+        done.set_result(None)
+        _release_finished(done)
+
+
 def _schedule_bg_release(
     db_path: str | None,
     reservation_id: int | None,
     *,
     billable_timeout: bool,
     latency_ms: float,
-) -> None:
+) -> Future[None] | None:
     """Release quota off the asyncio event loop when a coroutine is cancelled."""
     if not db_path or not reservation_id:
         return
-    threading.Thread(
-        target=release_quota,
-        args=(db_path, reservation_id),
-        kwargs={"billable_timeout": billable_timeout, "latency_ms": latency_ms},
-        daemon=True,
-        name="openai-quota-release",
-    ).start()
+    with _RELEASE_LOCK:
+        future = _RELEASE_POOL.submit(
+            release_quota, db_path, reservation_id, billable_timeout=billable_timeout, latency_ms=latency_ms,
+        )
+        _PENDING_RELEASES.add(future)
+    future.add_done_callback(_release_finished)
+    return future
 
 
-def _estimate_messages_tokens(messages: list[dict[str, Any]], tools: list[dict[str, Any]] | None = None) -> int:
+def _estimate_messages_tokens(
+    messages: list[dict[str, Any]], tools: list[dict[str, Any]] | None = None, json_schema: dict[str, Any] | None = None,
+) -> int:
     total_chars = 0
     image_count = 0
     for msg in messages:
@@ -573,6 +750,8 @@ def _estimate_messages_tokens(messages: list[dict[str, Any]], tools: list[dict[s
             total_chars += len(json.dumps(tools, ensure_ascii=False))
         except Exception:
             total_chars += len(tools) * 350
+    if json_schema:
+        total_chars += len(json.dumps(json_schema, ensure_ascii=False))
     return max(120, total_chars // 2 + image_count * 765)
 
 
@@ -597,6 +776,7 @@ def reserve_quota(
     messages: list[dict[str, Any]],
     tools: list[dict[str, Any]] | None = None,
     config: OpenAIAgentConfig | None = None,
+    json_schema: dict[str, Any] | None = None,
 ) -> int | None:
     """Atomically check & reserve monthly USD budget and per-user daily quota under BEGIN IMMEDIATE."""
     cfg = config or load_config()
@@ -608,7 +788,7 @@ def reserve_quota(
         if _TEST_SYNC_TRANSPORT is not None or _TEST_ASYNC_TRANSPORT is not None:
             return None
         raise RuntimeError("Budget ledger db_path is required; refusing untracked paid OpenAI call")
-    prompt_est = _estimate_messages_tokens(messages, tools=tools)
+    prompt_est = _estimate_messages_tokens(messages, tools=tools, json_schema=json_schema)
     reserved_usd = max(0.0001, estimate_cost_usd(model, prompt_est, max(64, int(max_tokens)), 0))
     now = _now_china()
     month_key = now.strftime("%Y-%m")
@@ -722,22 +902,19 @@ def release_quota(
         return
     try:
         _ensure_tables(db_path)
-        should_sync = billable_timeout
         with _DB_LOCK, closing(sqlite3.connect(db_path, timeout=5.0)) as db:
             db.execute("PRAGMA busy_timeout = 5000")
             if billable_timeout:
-                db.execute(
+                changed = db.execute(
                     """UPDATE openai_usage_ledger
                        SET status = 'timeout', estimated_usd = reserved_usd, reserved_usd = 0.0, latency_ms = ?
                        WHERE id = ? AND status = 'pending'""",
                     (round(float(latency_ms), 2), reservation_id),
-                )
+                ).rowcount
             else:
-                should_sync = db.execute(
-                    "DELETE FROM openai_usage_ledger WHERE id = ? AND status = 'pending'", (reservation_id,),
-                ).rowcount > 0
+                changed = db.execute("DELETE FROM openai_usage_ledger WHERE id = ? AND status = 'pending'", (reservation_id,)).rowcount
             db.commit()
-        if should_sync:
+        if changed:
             schedule_sync(db_path)
     except sqlite3.Error as error:
         _LOG.warning("Failed to release OpenAI usage reservation (%s)", type(error).__name__)
@@ -895,6 +1072,9 @@ def get_status(db_path: str | None, openid: str = "") -> dict[str, Any]:
         "vision_parallel": cfg.vision_enabled,
         "relay_mode": cfg.relay_mode,
         "wire_api": cfg.wire_api,
+        "reasoning_effort": cfg.reasoning_effort or "off",
+        "routing_profile": routing_profile(),
+        "task_policies": task_summaries(cfg),
         "extra_headers_count": len(cfg.extra_headers) if cfg.relay_mode == "custom_relay" else 0,
         "models": {
             "main": cfg.model_main,
@@ -946,6 +1126,7 @@ def _build_responses_payload(
     schema_name: str = "structured_response",
     json_object: bool = False,
     tools: list[dict[str, Any]] | None = None,
+    reasoning_effort: str | None = None,
 ) -> dict[str, Any]:
     instructions_parts: list[str] = []
     input_items: list[dict[str, Any]] = []
@@ -1032,7 +1213,10 @@ def _build_responses_payload(
     }
     if instructions_parts:
         payload["instructions"] = "\n\n".join(instructions_parts)
-    if not _is_reasoning_model(model):
+    if _is_reasoning_model(model):
+        if reasoning_effort in _VALID_REASONING_EFFORTS:
+            payload["reasoning"] = {"effort": reasoning_effort}
+    else:
         payload["temperature"] = temperature
     if json_schema is not None:
         payload["text"] = {
@@ -1073,12 +1257,8 @@ def _normalize_responses_to_chat(data: dict[str, Any]) -> dict[str, Any]:
     usage: dict[str, Any] = {}
     in_t = out_t = cached = 0
     if isinstance(raw_usage, dict):
-        in_t = _safe_nonneg_int(raw_usage.get("input_tokens"))
-        out_t = _safe_nonneg_int(raw_usage.get("output_tokens"))
-        out_details = raw_usage.get("output_tokens_details")
-        reasoning_t = _safe_nonneg_int(out_details.get("reasoning_tokens")) if isinstance(out_details, dict) else 0
-        if out_t == 0 and reasoning_t > 0:
-            out_t = reasoning_t
+        in_t, out_t, _ = _extract_usage(data)
+        reasoning_t = _extract_reasoning_tokens(data)
         details = raw_usage.get("input_tokens_details")
         raw_cached = _safe_nonneg_int(details.get("cached_tokens")) if isinstance(details, dict) else 0
         cached = raw_cached if raw_cached <= in_t else 0
@@ -1090,6 +1270,8 @@ def _normalize_responses_to_chat(data: dict[str, Any]) -> dict[str, Any]:
             usage["total_tokens"] = in_t + out_t
         if cached:
             usage["prompt_tokens_details"] = {"cached_tokens": cached}
+        if reasoning_t:
+            usage["completion_tokens_details"] = {"reasoning_tokens": reasoning_t}
     usage_tuple = (in_t, out_t, cached)
 
     status = str(data.get("status") or "").strip().lower()
@@ -1164,6 +1346,7 @@ def _build_chat_payload(
     schema_name: str = "structured_response",
     json_object: bool = False,
     tools: list[dict[str, Any]] | None = None,
+    reasoning_effort: str | None = None,
 ) -> dict[str, Any]:
     clean_messages = [
         {k: v for k, v in msg.items() if not str(k).startswith("_")} if isinstance(msg, dict) else msg
@@ -1172,6 +1355,8 @@ def _build_chat_payload(
     payload: dict[str, Any] = {"model": model, "messages": clean_messages}
     if _is_reasoning_model(model):
         payload["max_completion_tokens"] = max_tokens
+        if reasoning_effort in _VALID_REASONING_EFFORTS:
+            payload["reasoning_effort"] = reasoning_effort
     else:
         payload["max_tokens"] = max_tokens
         payload["temperature"] = temperature
@@ -1201,15 +1386,29 @@ def _extract_usage(data: dict[str, Any]) -> tuple[int, int, int]:
     usage = data.get("usage")
     if not isinstance(usage, dict):
         return 0, 0, 0
-    prompt = _safe_nonneg_int(usage.get("prompt_tokens"))
-    completion = _safe_nonneg_int(usage.get("completion_tokens"))
+    prompt = _safe_nonneg_int(usage.get("prompt_tokens")) or _safe_nonneg_int(usage.get("input_tokens"))
+    completion = max(_safe_nonneg_int(usage.get("completion_tokens")), _safe_nonneg_int(usage.get("output_tokens")),
+                     _extract_reasoning_tokens(data), _safe_nonneg_int(usage.get("total_tokens")) - prompt)
     details = usage.get("prompt_tokens_details")
     cached = _safe_nonneg_int(details.get("cached_tokens")) if isinstance(details, dict) else 0
     return prompt, completion, cached if cached <= prompt else 0
 
 
+def _extract_reasoning_tokens(data: dict[str, Any]) -> int:
+    usage = data.get("usage")
+    if not isinstance(usage, dict):
+        return 0
+    counts = [_safe_nonneg_int(usage.get("reasoning_tokens"))]
+    for key in ("completion_tokens_details", "output_tokens_details"):
+        details = usage.get(key)
+        if isinstance(details, dict):
+            counts.append(_safe_nonneg_int(details.get("reasoning_tokens")))
+    return max(counts)
+
+
 def _parse_limited_json(
     raw_bytes: bytes, *, wire_api: Literal["chat_completions", "responses"] = "chat_completions",
+    max_tokens: int = 0,
 ) -> dict[str, Any]:
     if len(raw_bytes) > _MAX_RESPONSE_BYTES:
         raise ValueError("OpenAI response exceeded byte limit")
@@ -1218,8 +1417,15 @@ def _parse_limited_json(
         raise ValueError("Invalid OpenAI chat completion response")
     if wire_api == "responses" and not data.get("choices"):
         return _normalize_responses_to_chat(data)
-    if not data.get("choices"):
+    choices = data.get("choices")
+    if not isinstance(choices, list) or not choices:
         raise ValueError("Invalid OpenAI chat completion response")
+    first = choices[0]
+    if isinstance(first, dict) and str(first.get("finish_reason") or "").strip().lower() == "length":
+        raise _IncompleteOrFailedResponseError(
+            "OpenAI chat completion truncated (finish_reason=length)",
+            usage=_usage_or_estimate(data, [], raw_bytes, truncated=True, estimate_prompt=False, max_tokens=max_tokens),
+        )
     return data
 
 
@@ -1277,6 +1483,7 @@ def _build_wire_payload(
     schema_name: str = "structured_response",
     json_object: bool = False,
     tools: list[dict[str, Any]] | None = None,
+    reasoning_effort: str | None = None,
 ) -> dict[str, Any]:
     builder = _build_responses_payload if cfg.wire_api == "responses" else _build_chat_payload
     return builder(
@@ -1288,22 +1495,226 @@ def _build_wire_payload(
         schema_name=schema_name,
         json_object=json_object,
         tools=tools,
+        reasoning_effort=reasoning_effort,
     )
+
+
+def _payload_has_json_schema(cfg: OpenAIAgentConfig, payload: dict[str, Any]) -> bool:
+    if cfg.wire_api == "responses":
+        fmt = (payload.get("text") or {}).get("format") if isinstance(payload.get("text"), dict) else None
+        return isinstance(fmt, dict) and fmt.get("type") == "json_schema"
+    rf = payload.get("response_format")
+    return isinstance(rf, dict) and rf.get("type") == "json_schema"
+
+
+def _payload_reasoning_effort(cfg: OpenAIAgentConfig, payload: dict[str, Any]) -> str:
+    if cfg.wire_api == "responses":
+        r = payload.get("reasoning")
+        return str(r.get("effort") or "") if isinstance(r, dict) else ""
+    val = payload.get("reasoning_effort")
+    return str(val or "") if isinstance(val, str) else ""
+
+
+_JSON_SCHEMA_FALLBACK_MARKER = "严格按以下 JSON Schema 输出纯 JSON 对象"
+
+
+def _compact_schema_hint(schema: dict[str, Any]) -> str:
+    compact = json.dumps(schema, ensure_ascii=False, separators=(",", ":"))
+    return f"\n{_JSON_SCHEMA_FALLBACK_MARKER}（字段名、枚举与类型必须完全一致）：\n{compact}"
+
+
+def _inject_json_schema_hint(cfg: OpenAIAgentConfig, payload: dict[str, Any], schema: dict[str, Any] | None) -> None:
+    if not isinstance(schema, dict) or not schema:
+        return
+    hint = _compact_schema_hint(schema)
+    if cfg.wire_api == "responses":
+        existing = str(payload.get("instructions") or "")
+        if _JSON_SCHEMA_FALLBACK_MARKER not in existing:
+            payload["instructions"] = (existing + hint) if existing else hint.lstrip()
+        return
+    msgs = payload.get("messages")
+    if not isinstance(msgs, list):
+        return
+    copied = [dict(m) if isinstance(m, dict) else m for m in msgs]
+    for msg in copied:
+        if isinstance(msg, dict) and msg.get("role") in {"system", "developer"} and isinstance(msg.get("content"), str):
+            if _JSON_SCHEMA_FALLBACK_MARKER not in msg["content"]:
+                msg["content"] = msg["content"] + hint
+            payload["messages"] = copied
+            return
+    copied.insert(0, {"role": "system", "content": hint.lstrip()})
+    payload["messages"] = copied
+
+
+def _retry_delay_seconds(resp: httpx.Response, remaining: float) -> float | None:
+    delay = 0.35
+    if resp.status_code == 429:
+        raw_after = (resp.headers.get("retry-after") or "").strip()
+        if raw_after:
+            try:
+                parsed = float(raw_after)
+                if math.isfinite(parsed) and parsed > 0:
+                    if parsed > remaining - 1.5:
+                        return None
+                    delay = min(2.0, max(0.35, parsed))
+            except ValueError:
+                pass
+    return delay if remaining - delay > 0.65 else None
 
 
 def _downgrade_json_schema_payload(
     cfg: OpenAIAgentConfig, payload: dict[str, Any], err_bytes: bytes,
 ) -> bool:
+    if not _payload_has_json_schema(cfg, payload):
+        return False
     lower = err_bytes.lower()
     if cfg.wire_api == "responses":
         if b"json_schema" in lower or b"text.format" in lower:
+            fmt = (payload.get("text") or {}).get("format") if isinstance(payload.get("text"), dict) else None
+            schema = fmt.get("schema") if isinstance(fmt, dict) else None
             payload["text"] = {"format": {"type": "json_object"}}
+            _inject_json_schema_hint(cfg, payload, schema)
             return True
         return False
     if b"response_format" in lower or b"json_schema" in lower:
+        rf = payload.get("response_format")
+        js = rf.get("json_schema") if isinstance(rf, dict) else None
+        schema = js.get("schema") if isinstance(js, dict) else None
         payload["response_format"] = {"type": "json_object"}
+        _inject_json_schema_hint(cfg, payload, schema)
         return True
     return False
+
+
+def _json_schema_error_is_capability_unsupported(err_bytes: bytes) -> bool:
+    """Only cache json_schema incompatibility when upstream rejects the feature itself, not a field/schema bug."""
+    lower = err_bytes.lower()
+    schema_bug_markers = (
+        b"invalid_json_schema",
+        b"invalid schema",
+        b"missing required",
+        b"additionalproperties",
+        b"schema must",
+        b"properties.",
+        b"union type",
+        b"anyof",
+        b"oneof",
+        b"at response_format.json_schema.",
+        b"at text.format.schema.",
+    )
+    if any(marker in lower for marker in schema_bug_markers):
+        return False
+    return any(
+        tok in lower
+        for tok in (b"unsupported", b"not supported", b"does not support", b"unrecognized", b"unknown", b"not allowed")
+    )
+
+
+def _downgrade_reasoning_payload(
+    cfg: OpenAIAgentConfig, payload: dict[str, Any], err_bytes: bytes,
+) -> tuple[bool, str]:
+    current_effort = _payload_reasoning_effort(cfg, payload)
+    if not current_effort:
+        return False, ""
+    lower = err_bytes.lower()
+    if any(marker in lower for marker in (b"json_schema", b"invalid schema", b"response_format", b"text.format")):
+        return False, ""
+    if not re.search(rb"\breasoning(?:[._]effort)?\b", lower) or not any(
+        marker in lower for marker in (
+            b"unsupported", b"unknown parameter", b"unknown field", b"unrecognized", b"invalid value",
+            b"invalid reasoning", b"invalid_parameter", b"unsupported_value", b"not allowed",
+            b"extra_forbidden", b"not supported", b"does not support", b"unexpected keyword",
+            b"supported values", b"allowed values", b"valid values", b"must be one of",
+        )
+    ):
+        return False, ""
+    mentions_allowed_values = any(
+        tok in lower
+        for tok in (b"supported values", b"allowed values", b"valid values", b"value ", b"enum")
+    )
+    param_rejected = (not mentions_allowed_values) and any(
+        tok in lower
+        for tok in (
+            b"unknown parameter", b"unknown field", b"unrecognized", b"extra_forbidden",
+            b"unexpected keyword", b"unsupported parameter", b"unsupported_parameter", b"additional properties",
+        )
+    )
+    if param_rejected:
+        if cfg.wire_api == "responses":
+            payload.pop("reasoning", None)
+        else:
+            payload.pop("reasoning_effort", None)
+        return True, "*"
+    if current_effort in {"none", "minimal", "medium", "high"}:
+        if cfg.wire_api == "responses":
+            payload["reasoning"] = {"effort": "low"}
+        else:
+            payload["reasoning_effort"] = "low"
+        return True, current_effort
+    if cfg.wire_api == "responses":
+        payload.pop("reasoning", None)
+    else:
+        payload.pop("reasoning_effort", None)
+    return True, current_effort
+
+
+def _resolve_effective_capabilities(
+    cfg: OpenAIAgentConfig,
+    *,
+    transport_key: int,
+    url: str,
+    model: str,
+    json_schema: dict[str, Any] | None,
+    schema_name: str,
+    json_object: bool,
+    reasoning_effort: str | None,
+) -> tuple[dict[str, Any] | None, bool, str, tuple[int, str, str, str]]:
+    cap_prefix = (transport_key, url, cfg.wire_api, model)
+    effective_schema = json_schema
+    effective_json_object = json_object
+    if json_schema is not None and _ttl_cache_has(_UNSUPPORTED_JSON_SCHEMA, _CAPABILITY_CACHE_LOCK, (*cap_prefix, schema_name)):
+        effective_schema = None
+        effective_json_object = True
+    requested_effort = cfg.reasoning_effort if reasoning_effort is None else _parse_reasoning_effort(reasoning_effort, default="")
+    effective_effort = ""
+    if cfg.reasoning_effort and _is_reasoning_model(model) and requested_effort in _VALID_REASONING_EFFORTS:
+        if _ttl_cache_has(_UNSUPPORTED_REASONING, _CAPABILITY_CACHE_LOCK, (*cap_prefix, "*")):
+            effective_effort = ""
+        elif _ttl_cache_has(_UNSUPPORTED_REASONING, _CAPABILITY_CACHE_LOCK, (*cap_prefix, requested_effort)):
+            if requested_effort in {"none", "minimal", "medium", "high"} and not _ttl_cache_has(
+                _UNSUPPORTED_REASONING, _CAPABILITY_CACHE_LOCK, (*cap_prefix, "low"),
+            ):
+                effective_effort = "low"
+            else:
+                effective_effort = ""
+        else:
+            effective_effort = requested_effort
+    return effective_schema, effective_json_object, effective_effort, cap_prefix
+
+
+def _try_downgrade_400_payload(
+    cfg: OpenAIAgentConfig,
+    payload: dict[str, Any],
+    err_bytes: bytes,
+    cap_prefix: tuple[int, str, str, str],
+    schema_name: str,
+) -> bool:
+    changed = False
+    r_changed, r_tag = _downgrade_reasoning_payload(cfg, payload, err_bytes)
+    if r_changed:
+        _ttl_cache_mark(
+            _UNSUPPORTED_REASONING, _CAPABILITY_CACHE_LOCK, (*cap_prefix, r_tag),
+            _CAPABILITY_TTL_SECONDS, _CAPABILITY_CACHE_MAX_ENTRIES,
+        )
+        changed = True
+    if _downgrade_json_schema_payload(cfg, payload, err_bytes):
+        if _json_schema_error_is_capability_unsupported(err_bytes):
+            _ttl_cache_mark(
+                _UNSUPPORTED_JSON_SCHEMA, _CAPABILITY_CACHE_LOCK, (*cap_prefix, schema_name),
+                _CAPABILITY_TTL_SECONDS, _CAPABILITY_CACHE_MAX_ENTRIES,
+            )
+        changed = True
+    return changed
 
 
 def _get_sync_client(proxy_url: str | None) -> httpx.Client:
@@ -1313,7 +1724,7 @@ def _get_sync_client(proxy_url: str | None) -> httpx.Client:
             kwargs: dict[str, Any] = {
                 "follow_redirects": False,
                 "trust_env": False,
-                "limits": httpx.Limits(max_connections=8, max_keepalive_connections=4, keepalive_expiry=30.0),
+                "limits": httpx.Limits(max_connections=8, max_keepalive_connections=4, keepalive_expiry=60.0),
             }
             if proxy_url:
                 kwargs["proxy"] = proxy_url
@@ -1337,7 +1748,7 @@ def _get_async_client(proxy_url: str | None) -> httpx.AsyncClient:
             kwargs: dict[str, Any] = {
                 "follow_redirects": False,
                 "trust_env": False,
-                "limits": httpx.Limits(max_connections=8, max_keepalive_connections=4, keepalive_expiry=30.0),
+                "limits": httpx.Limits(max_connections=8, max_keepalive_connections=4, keepalive_expiry=60.0),
             }
             if proxy_url:
                 kwargs["proxy"] = proxy_url
@@ -1486,16 +1897,24 @@ def _apply_cfg_overrides(
         timeout_seconds=cfg.timeout_seconds,
         wire_api=wire_api,
         extra_headers=extra_headers,
+        reasoning_effort=cfg.reasoning_effort,
+        vision_detail=cfg.vision_detail,
     )
 
 
 def _usage_or_estimate(
     data: dict[str, Any], messages: list[dict[str, Any]], raw_bytes: bytes, tools: list[dict[str, Any]] | None = None,
+    *, json_schema: dict[str, Any] | None = None, truncated: bool = False, estimate_prompt: bool = True,
+    max_tokens: int = 0,
 ) -> tuple[int, int, int]:
     prompt_t, comp_t, cached_t = _extract_usage(data)
-    if prompt_t <= 0:
-        prompt_t = _estimate_messages_tokens(messages, tools=tools)
-    if comp_t <= 0:
+    if prompt_t <= 0 and estimate_prompt:
+        prompt_t = _estimate_messages_tokens(messages, tools=tools, json_schema=json_schema)
+    usage = data.get("usage")
+    reported = max(
+        _safe_nonneg_int(usage.get("completion_tokens")), _safe_nonneg_int(usage.get("output_tokens")),
+    ) if isinstance(usage, dict) else 0
+    if not reported or truncated:
         output_bytes = 0
         choices = data.get("choices")
         for choice in choices if isinstance(choices, list) else ():
@@ -1507,7 +1926,12 @@ def _usage_or_estimate(
                 output_bytes += len(content.encode("utf-8", errors="replace"))
             if message.get("tool_calls"):
                 output_bytes += len(json.dumps(message["tool_calls"], ensure_ascii=False).encode("utf-8", errors="replace"))
-        comp_t = max(64, (output_bytes or len(raw_bytes)) // 3)
+        # The parser can also be used without a request budget. Preserve valid
+        # upstream counts there. A billed length stop with inconsistent usage
+        # must cover at least the reserved output and the observed response.
+        inconsistent = reported < comp_t or (max_tokens > 0 and reported < max(min(64, max_tokens), output_bytes // 3))
+        if not reported or (truncated and inconsistent):
+            comp_t = max(comp_t, 64, (output_bytes or len(raw_bytes)) // 3, max_tokens if truncated else 0)
     return prompt_t, comp_t, cached_t
 
 
@@ -1522,6 +1946,8 @@ def call_chat_sync(
     schema_name: str = "structured_response",
     json_object: bool = False,
     tools: list[dict[str, Any]] | None = None,
+    reasoning_effort: str | None = None,
+    transient_retries: int = 1,
     db_path: str | None = None,
     openid: str = "",
     timeout_s: float | None = None,
@@ -1535,37 +1961,51 @@ def call_chat_sync(
     )
     chosen_model = model or cfg.model_main
     timeout = min(cfg.timeout_seconds, timeout_s) if timeout_s is not None else cfg.timeout_seconds
-    url = _chat_url(cfg)
-    proxy_url = None if _TEST_SYNC_TRANSPORT is not None else _resolve_env_proxy(url)
-    if _TEST_SYNC_TRANSPORT is None and not proxy_url:
-        _verify_public_egress(url)
-
     t0 = time.perf_counter()
     call_deadline = min(deadline, time.monotonic() + timeout) if deadline is not None else (time.monotonic() + timeout)
     if call_deadline - time.monotonic() <= 0.15:
         raise RuntimeError("OpenAI call deadline already exceeded")
 
+    url = _chat_url(cfg)
+    proxy_url = None if _TEST_SYNC_TRANSPORT is not None else _resolve_env_proxy(url)
+    if _TEST_SYNC_TRANSPORT is None and not proxy_url:
+        _verify_public_egress(url)
+    if call_deadline - time.monotonic() <= 0.15:
+        raise RuntimeError("OpenAI call deadline already exceeded")
+
     use_test_client = _TEST_SYNC_TRANSPORT is not None
+    transport_key = _transport_token(_TEST_SYNC_TRANSPORT) if use_test_client else 0
     client = (
         httpx.Client(timeout=timeout, follow_redirects=False, trust_env=False, transport=_TEST_SYNC_TRANSPORT)
         if use_test_client
         else _get_sync_client(proxy_url)
     )
-    reservation_id = reserve_quota(
-        db_path, openid, task=task, model=chosen_model, max_tokens=max_tokens, messages=messages, tools=tools, config=cfg,
-    )
+    reservation_id = None
     headers = _build_headers(cfg)
+    effective_schema, effective_json_object, effective_effort, cap_prefix = _resolve_effective_capabilities(
+        cfg,
+        transport_key=transport_key,
+        url=url,
+        model=chosen_model,
+        json_schema=json_schema,
+        schema_name=schema_name,
+        json_object=json_object,
+        reasoning_effort=reasoning_effort,
+    )
     payload = _build_wire_payload(
         cfg,
         model=chosen_model,
         messages=messages,
         max_tokens=max_tokens,
         temperature=temperature,
-        json_schema=json_schema,
+        json_schema=effective_schema,
         schema_name=schema_name,
-        json_object=json_object,
+        json_object=effective_json_object,
         tools=tools,
+        reasoning_effort=effective_effort or None,
     )
+    if effective_schema is None and json_schema is not None:
+        _inject_json_schema_hint(cfg, payload, json_schema)
 
     last_error: Exception | None = None
     billable_failure = False
@@ -1574,10 +2014,11 @@ def call_chat_sync(
     if not _OPENAI_SYNC_SEM.acquire(timeout=max(0.1, min(3.0, call_deadline - time.monotonic()))):
         if use_test_client:
             client.close()
-        release_quota(db_path, reservation_id, billable_timeout=False, latency_ms=(time.perf_counter() - t0) * 1000.0)
-        raise RuntimeError("OpenAI concurrency limit reached")
+        raise AgentBusyError("AI 请求繁忙，请稍后再试。")
     try:
-        for attempt in range(2):
+        downgrades_left = 3
+        transient_retries_left = transient_retries
+        while True:
             remaining = call_deadline - time.monotonic()
             if remaining <= 0.15:
                 last_error = httpx.TimeoutException("OpenAI call deadline exceeded")
@@ -1585,7 +2026,7 @@ def call_chat_sync(
             if reservation_id is None:
                 reservation_id = reserve_quota(
                     db_path, openid, task=task, model=chosen_model, max_tokens=max_tokens,
-                    messages=messages, tools=tools, config=cfg,
+                    messages=messages, tools=tools, config=cfg, json_schema=json_schema,
                 )
                 # Ledger contention can consume the retry budget. The finally
                 # block releases this unsent reservation without billing it.
@@ -1598,28 +2039,36 @@ def call_chat_sync(
                 with client.stream("POST", url, headers=headers, json=payload, timeout=_request_timeout(remaining)) as resp:
                     # A 4xx is definitive even if reading or closing its body fails.
                     rejected = 400 <= resp.status_code < 500
-                    if resp.status_code == 400 and json_schema is not None and attempt == 0:
+                    if (
+                        resp.status_code == 400
+                        and downgrades_left > 0
+                        and (_payload_has_json_schema(cfg, payload) or bool(_payload_reasoning_effort(cfg, payload)))
+                    ):
                         err_bytes = _read_stream_sync(resp, call_deadline)
-                        if _downgrade_json_schema_payload(cfg, payload, err_bytes):
+                        if _try_downgrade_400_payload(cfg, payload, err_bytes, cap_prefix, schema_name):
+                            downgrades_left -= 1
                             continue
                         resp.raise_for_status()
                     is_server_error = resp.status_code >= 500
                     if is_server_error:
                         billable_failure = True
-                    if resp.status_code in (429, 500, 502, 503, 504) and attempt == 0 and (call_deadline - time.monotonic()) > 1.0:
-                        if is_server_error:
-                            # Upstream 5xx may have executed; settle first attempt as billable timeout before backoff.
-                            release_quota(db_path, reservation_id, billable_timeout=True, latency_ms=(time.perf_counter() - t0) * 1000.0)
-                            reservation_id = None
-                            billable_failure = False
-                        time.sleep(0.35)
-                        continue
+                    if resp.status_code in (429, 500, 502, 503, 504) and transient_retries_left > 0:
+                        retry_delay = _retry_delay_seconds(resp, call_deadline - time.monotonic())
+                        if retry_delay is not None:
+                            transient_retries_left -= 1
+                            if is_server_error:
+                                # Upstream 5xx may have executed; settle first attempt as billable timeout before backoff.
+                                release_quota(db_path, reservation_id, billable_timeout=True, latency_ms=(time.perf_counter() - t0) * 1000.0)
+                                reservation_id = None
+                                billable_failure = False
+                            time.sleep(retry_delay)
+                            continue
                     resp.raise_for_status()
                     got_200 = True
                     raw = _read_stream_sync(resp, call_deadline)
-                data = _parse_limited_json(raw, wire_api=cfg.wire_api)
+                data = _parse_limited_json(raw, wire_api=cfg.wire_api, max_tokens=max_tokens)
                 latency_ms = (time.perf_counter() - t0) * 1000.0
-                prompt_t, comp_t, cached_t = _usage_or_estimate(data, messages, raw, tools=tools)
+                prompt_t, comp_t, cached_t = _usage_or_estimate(data, messages, raw, tools=tools, json_schema=json_schema)
                 cost = settle_quota(
                     db_path,
                     reservation_id,
@@ -1634,12 +2083,16 @@ def call_chat_sync(
                 settled = True
                 meta = {
                     "model": chosen_model,
+                    "reasoning_effort": _payload_reasoning_effort(cfg, payload),
                     "latency_ms": round(latency_ms, 1),
                     "prompt_tokens": prompt_t,
                     "completion_tokens": comp_t,
                     "cached_tokens": cached_t,
                     "estimated_usd": cost,
                 }
+                reasoning_t = _extract_reasoning_tokens(data)
+                if reasoning_t:
+                    meta["reasoning_tokens"] = reasoning_t
                 return data, meta
             except _IncompleteOrFailedResponseError as exc:
                 last_error = exc
@@ -1650,8 +2103,8 @@ def call_chat_sync(
                         openid=openid,
                         task=task,
                         model=chosen_model,
-                        prompt_tokens=exc.usage[0],
-                        completion_tokens=exc.usage[1],
+                        prompt_tokens=exc.usage[0] or _estimate_messages_tokens(messages, tools, json_schema),
+                        completion_tokens=exc.usage[1] or 64,
                         cached_tokens=exc.usage[2],
                         latency_ms=(time.perf_counter() - t0) * 1000.0,
                     )
@@ -1666,7 +2119,8 @@ def call_chat_sync(
                     billable_failure = True
                     break
                 if isinstance(exc, (httpx.ConnectError, httpx.ConnectTimeout)):
-                    if attempt == 0 and (call_deadline - time.monotonic()) > 1.0:
+                    if transient_retries_left > 0 and (call_deadline - time.monotonic()) > 1.0:
+                        transient_retries_left -= 1
                         continue
                     break
                 if isinstance(exc, httpx.TimeoutException) and not isinstance(exc, httpx.PoolTimeout):
@@ -1683,6 +2137,8 @@ def call_chat_sync(
     err = RuntimeError(f"OpenAI request failed ({type(last_error).__name__ if last_error else 'unknown'})")
     if isinstance(last_error, httpx.HTTPStatusError):
         setattr(err, "http_status", last_error.response.status_code)
+    elif isinstance(last_error, ValueError):
+        err = InvalidAgentResponse("AI 返回的内容不完整，请重试。")
     raise err from last_error
 
 
@@ -1697,6 +2153,8 @@ async def call_chat_async(
     schema_name: str = "structured_response",
     json_object: bool = False,
     tools: list[dict[str, Any]] | None = None,
+    reasoning_effort: str | None = None,
+    transient_retries: int = 1,
     db_path: str | None = None,
     openid: str = "",
     timeout_s: float | None = None,
@@ -1710,13 +2168,15 @@ async def call_chat_async(
     )
     chosen_model = model or cfg.model_main
     timeout = min(cfg.timeout_seconds, timeout_s) if timeout_s is not None else cfg.timeout_seconds
+    t0 = time.perf_counter()
+    call_deadline = min(deadline, time.monotonic() + timeout) if deadline is not None else (time.monotonic() + timeout)
+    if call_deadline - time.monotonic() <= 0.15:
+        raise RuntimeError("OpenAI async deadline already exceeded")
+
     url = _chat_url(cfg)
     proxy_url = None if _TEST_ASYNC_TRANSPORT is not None else _resolve_env_proxy(url)
     if _TEST_ASYNC_TRANSPORT is None and not proxy_url:
         await asyncio.to_thread(_verify_public_egress, url)
-
-    t0 = time.perf_counter()
-    call_deadline = min(deadline, time.monotonic() + timeout) if deadline is not None else (time.monotonic() + timeout)
     if call_deadline - time.monotonic() <= 0.15:
         raise RuntimeError("OpenAI async deadline already exceeded")
 
@@ -1724,6 +2184,7 @@ async def call_chat_async(
     reserve_cancelled = False
     reserved_holder: list[int | None] = [None]
 
+    @_track_reservation()
     def _reserve_guarded() -> int | None:
         with reserve_lock:
             if reserve_cancelled:
@@ -1737,6 +2198,7 @@ async def call_chat_async(
             messages=messages,
             tools=tools,
             config=cfg,
+            json_schema=json_schema,
         )
         with reserve_lock:
             if reserve_cancelled:
@@ -1750,39 +2212,38 @@ async def call_chat_async(
         return res_id
 
     use_test_client = _TEST_ASYNC_TRANSPORT is not None
+    transport_key = _transport_token(_TEST_ASYNC_TRANSPORT) if use_test_client else 0
     client = (
         httpx.AsyncClient(timeout=timeout, follow_redirects=False, trust_env=False, transport=_TEST_ASYNC_TRANSPORT)
         if use_test_client
         else _get_async_client(proxy_url)
     )
-    try:
-        reservation_id = await asyncio.to_thread(_reserve_guarded)
-    except asyncio.CancelledError:
-        if use_test_client:
-            await client.aclose()
-        with reserve_lock:
-            reserve_cancelled = True
-            orphan_id = reserved_holder[0]
-            reserved_holder[0] = None
-        if orphan_id:
-            release_quota(db_path, orphan_id, billable_timeout=False, latency_ms=(time.perf_counter() - t0) * 1000.0)
-        raise
-    except Exception:
-        if use_test_client:
-            await client.aclose()
-        raise
+    reservation_id = None
     headers = _build_headers(cfg)
+    effective_schema, effective_json_object, effective_effort, cap_prefix = _resolve_effective_capabilities(
+        cfg,
+        transport_key=transport_key,
+        url=url,
+        model=chosen_model,
+        json_schema=json_schema,
+        schema_name=schema_name,
+        json_object=json_object,
+        reasoning_effort=reasoning_effort,
+    )
     payload = _build_wire_payload(
         cfg,
         model=chosen_model,
         messages=messages,
         max_tokens=max_tokens,
         temperature=temperature,
-        json_schema=json_schema,
+        json_schema=effective_schema,
         schema_name=schema_name,
-        json_object=json_object,
+        json_object=effective_json_object,
         tools=tools,
+        reasoning_effort=effective_effort or None,
     )
+    if effective_schema is None and json_schema is not None:
+        _inject_json_schema_hint(cfg, payload, json_schema)
 
     last_error: Exception | None = None
     billable_failure = False
@@ -1797,8 +2258,10 @@ async def call_chat_async(
             await asyncio.wait_for(sem.acquire(), timeout=max(0.1, min(3.0, call_deadline - time.monotonic())))
             acquired = True
         except TimeoutError as exc:
-            raise RuntimeError("OpenAI async concurrency limit reached") from exc
-        for attempt in range(2):
+            raise AgentBusyError("AI 请求繁忙，请稍后再试。") from exc
+        downgrades_left = 3
+        transient_retries_left = transient_retries
+        while True:
             remaining = call_deadline - time.monotonic()
             if remaining <= 0.15:
                 last_error = httpx.TimeoutException("OpenAI async deadline exceeded")
@@ -1807,7 +2270,7 @@ async def call_chat_async(
                 with reserve_lock:
                     reserved_holder[0] = None
                 reservation_id = await asyncio.to_thread(_reserve_guarded)
-                if reservation_id is None:
+                if reservation_id is None and db_path:
                     raise asyncio.CancelledError()
                 remaining = call_deadline - time.monotonic()
                 if remaining <= 0.15:
@@ -1818,34 +2281,42 @@ async def call_chat_async(
                 async with client.stream("POST", url, headers=headers, json=payload, timeout=_request_timeout(remaining)) as resp:
                     # Also protect cancellation while draining a rejected response.
                     may_have_run = not (400 <= resp.status_code < 500)
-                    if resp.status_code == 400 and json_schema is not None and attempt == 0:
+                    if (
+                        resp.status_code == 400
+                        and downgrades_left > 0
+                        and (_payload_has_json_schema(cfg, payload) or bool(_payload_reasoning_effort(cfg, payload)))
+                    ):
                         err_bytes = await _read_stream_async(resp, call_deadline)
-                        if _downgrade_json_schema_payload(cfg, payload, err_bytes):
+                        if _try_downgrade_400_payload(cfg, payload, err_bytes, cap_prefix, schema_name):
+                            downgrades_left -= 1
                             continue
                         resp.raise_for_status()
                     is_server_error = resp.status_code >= 500
                     if is_server_error:
                         billable_failure = True
-                    if resp.status_code in (429, 500, 502, 503, 504) and attempt == 0 and (call_deadline - time.monotonic()) > 1.0:
-                        if is_server_error:
-                            cur_res = reservation_id
-                            await asyncio.to_thread(
-                                release_quota, db_path, cur_res,
-                                billable_timeout=True, latency_ms=(time.perf_counter() - t0) * 1000.0,
-                            )
-                            reservation_id = None
-                            with reserve_lock:
-                                reserved_holder[0] = None
-                            billable_failure = False
-                            may_have_run = False
-                        await asyncio.sleep(0.35)
-                        continue
+                    if resp.status_code in (429, 500, 502, 503, 504) and transient_retries_left > 0:
+                        retry_delay = _retry_delay_seconds(resp, call_deadline - time.monotonic())
+                        if retry_delay is not None:
+                            transient_retries_left -= 1
+                            if is_server_error:
+                                cur_res = reservation_id
+                                await asyncio.to_thread(
+                                    release_quota, db_path, cur_res,
+                                    billable_timeout=True, latency_ms=(time.perf_counter() - t0) * 1000.0,
+                                )
+                                reservation_id = None
+                                with reserve_lock:
+                                    reserved_holder[0] = None
+                                billable_failure = False
+                                may_have_run = False
+                            await asyncio.sleep(retry_delay)
+                            continue
                     resp.raise_for_status()
                     got_200 = True
                     raw = await _read_stream_async(resp, call_deadline)
-                data = _parse_limited_json(raw, wire_api=cfg.wire_api)
+                data = _parse_limited_json(raw, wire_api=cfg.wire_api, max_tokens=max_tokens)
                 latency_ms = (time.perf_counter() - t0) * 1000.0
-                prompt_t, comp_t, cached_t = _usage_or_estimate(data, messages, raw, tools=tools)
+                prompt_t, comp_t, cached_t = _usage_or_estimate(data, messages, raw, tools=tools, json_schema=json_schema)
                 cost = await asyncio.to_thread(
                     settle_quota,
                     db_path,
@@ -1861,12 +2332,16 @@ async def call_chat_async(
                 settled = True
                 meta = {
                     "model": chosen_model,
+                    "reasoning_effort": _payload_reasoning_effort(cfg, payload),
                     "latency_ms": round(latency_ms, 1),
                     "prompt_tokens": prompt_t,
                     "completion_tokens": comp_t,
                     "cached_tokens": cached_t,
                     "estimated_usd": cost,
                 }
+                reasoning_t = _extract_reasoning_tokens(data)
+                if reasoning_t:
+                    meta["reasoning_tokens"] = reasoning_t
                 return data, meta
             except _IncompleteOrFailedResponseError as exc:
                 last_error = exc
@@ -1878,8 +2353,8 @@ async def call_chat_async(
                         openid=openid,
                         task=task,
                         model=chosen_model,
-                        prompt_tokens=exc.usage[0],
-                        completion_tokens=exc.usage[1],
+                        prompt_tokens=exc.usage[0] or _estimate_messages_tokens(messages, tools, json_schema),
+                        completion_tokens=exc.usage[1] or 64,
                         cached_tokens=exc.usage[2],
                         latency_ms=(time.perf_counter() - t0) * 1000.0,
                     )
@@ -1893,7 +2368,8 @@ async def call_chat_async(
                     billable_failure = True
                     break
                 if isinstance(exc, (httpx.ConnectError, httpx.ConnectTimeout)):
-                    if attempt == 0 and (call_deadline - time.monotonic()) > 1.0:
+                    if transient_retries_left > 0 and (call_deadline - time.monotonic()) > 1.0:
+                        transient_retries_left -= 1
                         may_have_run = False
                         continue
                     break
@@ -1918,24 +2394,13 @@ async def call_chat_async(
         if not settled and reservation_id is not None:
             elapsed_ms = (time.perf_counter() - t0) * 1000.0
             if was_cancelled:
-                # Try shielding a quick off-loop release first; fall back to daemon thread if shielded wait is interrupted.
-                try:
-                    await asyncio.shield(
-                        asyncio.wait_for(
-                            asyncio.to_thread(
-                                release_quota,
-                                db_path,
-                                reservation_id,
-                                billable_timeout=billable_failure or got_200,
-                                latency_ms=elapsed_ms,
-                            ),
-                            timeout=1.5,
-                        )
-                    )
-                except BaseException:
-                    _schedule_bg_release(
-                        db_path, reservation_id, billable_timeout=billable_failure or got_200, latency_ms=elapsed_ms,
-                    )
+                release = _schedule_bg_release(
+                    db_path, reservation_id, billable_timeout=billable_failure or got_200, latency_ms=elapsed_ms,
+                )
+                if release is not None:
+                    # Usually finish before the caller observes cancellation. A
+                    # locked database must not keep the request alive indefinitely.
+                    await asyncio.wait([asyncio.wrap_future(release)], timeout=0.1)
             else:
                 await asyncio.to_thread(
                     release_quota, db_path, reservation_id, billable_timeout=billable_failure or got_200, latency_ms=elapsed_ms,
@@ -1943,6 +2408,8 @@ async def call_chat_async(
     err = RuntimeError(f"OpenAI async request failed ({type(last_error).__name__ if last_error else 'unknown'})")
     if isinstance(last_error, httpx.HTTPStatusError):
         setattr(err, "http_status", last_error.response.status_code)
+    elif isinstance(last_error, ValueError):
+        err = InvalidAgentResponse("AI 返回的内容不完整，请重试。")
     raise err from last_error
 
 
@@ -1950,7 +2417,11 @@ _IMAGE_DECODE_ERRORS = (OSError, SyntaxError, Image.DecompressionBombError)  # I
 _DAMAGED_IMAGE = "图片内容已损坏或格式不受支持，请重新拍照或换一张图片。"
 
 
-class ImageResolutionError(ValueError):
+class ImageInputError(ValueError):
+    """A user-supplied image failed validation."""
+
+
+class ImageResolutionError(ImageInputError):
     """The image exceeds the pixel budget, independently of whether it is corrupt."""
 
 
@@ -1959,24 +2430,27 @@ def image_decode_errors() -> Iterator[None]:
     try:
         yield
     except _IMAGE_DECODE_ERRORS as exc:
-        raise ValueError(_DAMAGED_IMAGE) from exc
+        raise ImageInputError(_DAMAGED_IMAGE) from exc
     except ValueError as exc:
         # photo_vision._read_image wraps Pillow exceptions in its own ValueError.
         if isinstance(exc.__cause__, _IMAGE_DECODE_ERRORS):
-            raise ValueError(_DAMAGED_IMAGE) from exc
+            raise ImageInputError(_DAMAGED_IMAGE) from exc
         raise
 
 
 @contextmanager
-def _open_image(image_bytes: bytes) -> Iterator[Image.Image]:
+def _open_image(image_bytes: bytes, *, max_side: int | None = None) -> Iterator[tuple[Image.Image, tuple[int, int]]]:
     if not _IMAGE_PREPROCESS_SEM.acquire(timeout=6.0):
-        raise RuntimeError("图片预处理并发已满，请稍后重试。")
+        raise AgentBusyError("图片预处理并发已满，请稍后重试。")
     try:
         with image_decode_errors(), Image.open(BytesIO(image_bytes)) as opened:
             if opened.width <= 0 or opened.height <= 0 or opened.width * opened.height > _MAX_IMAGE_PIXELS:
                 raise ImageResolutionError("图片分辨率过大（超过 400 万像素），请压缩后再试。")
+            original_size = opened.size
+            if max_side:
+                opened.draft("RGB", (max_side, max_side))
             opened.load()  # Image.open alone accepts JPEGs truncated after the header.
-            yield opened
+            yield opened, original_size
     finally:
         _IMAGE_PREPROCESS_SEM.release()
 
@@ -1987,23 +2461,157 @@ def validate_image_bytes(image_bytes: bytes) -> None:
         pass
 
 
-def prepare_vision_data_url(image_bytes: bytes, *, max_side: int = 768, quality: int = 82) -> tuple[str, str]:
-    """Normalize an image into a compact JPEG data URL with 4 MP pixel guard & bounded concurrency."""
-    img_hash = hashlib.sha256(image_bytes).hexdigest()
-    with _open_image(image_bytes) as opened:
-        image = ImageOps.exif_transpose(opened)
-        if image.mode == "RGBA":
-            bg = Image.new("RGB", image.size, "white")
-            bg.paste(image, mask=image.getchannel("A"))
-            rgb = bg
-        else:
-            rgb = image.convert("RGB")
-        if max(rgb.size) > max_side:
-            rgb.thumbnail((max_side, max_side), Image.Resampling.LANCZOS)
+def _safe_bounded_int(val: Any, *, default: int, low: int, high: int) -> int:
+    if type(val) is int:
+        return max(low, min(high, val))
+    if type(val) is float and math.isfinite(val):
+        return max(low, min(high, int(round(val))))
+    if isinstance(val, str):
+        clean = val.strip()
+        if clean in {"昨天", "昨日"}:
+            return max(low, min(high, 1))
+        if clean == "前天":
+            return max(low, min(high, 2))
+        if clean in {"今天", "今日"}:
+            return max(low, min(high, 0))
+        match = re.match(r"^-?\d+(?:\.\d+)?", clean)
+        if match:
+            try:
+                parsed = float(match.group(0))
+                if math.isfinite(parsed):
+                    return max(low, min(high, int(round(parsed))))
+            except ValueError:
+                pass
+    return default
+
+
+def _safe_positive_amount(amount: Any, *, maximum: float = 1_000_000.0) -> int | float | None:
+    val: float | None = None
+    if type(amount) in (int, float):
+        val = float(amount)
+    elif isinstance(amount, str):
+        clean = amount.strip()
+        if re.fullmatch(r"\d+(?:\.\d+)?", clean):
+            try:
+                val = float(clean)
+            except ValueError:
+                val = None
+    if val is None or not math.isfinite(val) or not (0 < val <= maximum):
+        return None
+    return int(val) if val.is_integer() else val
+
+
+def prepare_vision_data_url(
+    image_bytes: bytes, *, max_side: int = 768, quality: int = 82, predecoded_rgb: Any | None = None,
+) -> tuple[str, str]:
+    """Encode upright RGB without modifying a local vision worker's shared image."""
+    def encode(image: Image.Image) -> bytes:
+        if image.width * image.height > _MAX_IMAGE_PIXELS:
+            raise ImageResolutionError("图片分辨率过大（超过 400 万像素），请压缩后再试。")
+        if "A" in image.getbands() or "transparency" in image.info:
+            rgba = image.convert("RGBA")
+            image = Image.new("RGB", rgba.size, "white")
+            image.paste(rgba, mask=rgba.getchannel("A"))
+        elif image.mode != "RGB":
+            image = image.convert("RGB")
+        if max(image.size) > max_side:
+            resampling = Image.Resampling.BICUBIC if max_side >= 1024 else Image.Resampling.BILINEAR
+            image = ImageOps.contain(image, (max_side, max_side), resampling)
         buf = BytesIO()
-        rgb.save(buf, format="JPEG", quality=quality, optimize=True)
-    b64 = base64.b64encode(buf.getvalue()).decode("ascii")
-    return f"data:image/jpeg;base64,{b64}", img_hash
+        image.save(buf, format="JPEG", quality=quality)
+        return buf.getvalue()
+
+    if predecoded_rgb is not None:
+        jpeg = encode(predecoded_rgb)
+    else:
+        with _open_image(image_bytes, max_side=max_side) as (opened, original_size):
+            # Avoid double-JPEG loss & CPU overhead when input is already a clean, upright,
+            # JFIF-only metadata-free sRGB JPEG within max_side and byte budget (pixels already verified by opened.load()).
+            applist = getattr(opened, "applist", None) or ()
+            can_passthrough = (
+                opened.format == "JPEG"
+                and opened.mode == "RGB"
+                and max(original_size) <= max_side
+                and all(marker == "APP0" for marker, _ in applist)
+                and not opened.info.get("comment")
+                and not opened.getexif()
+                and len(image_bytes) <= max(120_000, max_side * max_side // 3)
+            )
+            jpeg = image_bytes if can_passthrough else encode(ImageOps.exif_transpose(opened))
+    b64 = base64.b64encode(jpeg).decode("ascii")
+    return f"data:image/jpeg;base64,{b64}", hashlib.sha256(image_bytes).hexdigest()
+
+
+def _structured_response(data: dict[str, Any]) -> dict[str, Any]:
+    try:
+        content = data["choices"][0]["message"]["content"]
+        parsed = json.loads(_strip_json_fence(content)) if isinstance(content, str) else None
+    except (KeyError, IndexError, TypeError, ValueError, RecursionError) as exc:
+        raise InvalidAgentResponse("AI 返回的内容格式有误，请重试。") from exc
+    if not isinstance(parsed, dict) or not parsed:
+        raise InvalidAgentResponse("AI 没有返回有效内容，请重试。")
+    return parsed
+
+
+def _structured_items(data: dict[str, Any], field: str) -> list[dict[str, Any]]:
+    entries = data.get(field)
+    if not isinstance(entries, list) or any(not isinstance(entry, dict) for entry in entries):
+        raise InvalidAgentResponse("AI 返回的清单格式有误，请重试。")
+    return entries
+
+
+def _task_cache_key(
+    cfg: OpenAIAgentConfig, task: str, policy: TaskPolicy, *parts: Any, effective_effort: str | None = None,
+) -> str:
+    url = _chat_url(cfg)
+    if effective_effort is None:
+        transport = _TEST_SYNC_TRANSPORT if task.startswith("vision_") else _TEST_ASYNC_TRANSPORT
+        _, _, effective_effort, _ = _resolve_effective_capabilities(
+            cfg, transport_key=_transport_token(transport) if transport is not None else 0, url=url, model=policy.model,
+            json_schema=None, schema_name="", json_object=False, reasoning_effort=policy.effort,
+        )
+    endpoint = httpx.URL(url)
+    key = [
+        task, cfg.wire_api, str(endpoint.copy_with(host=endpoint.host.rstrip("."))), policy.model, effective_effort,
+        policy.prompt_version, policy.max_tokens, policy.vision_detail, policy.max_side, policy.jpeg_quality, *parts,
+    ]
+    return hashlib.sha256(json.dumps(key, ensure_ascii=True, separators=(",", ":")).encode()).hexdigest()
+
+
+def _cache_hit(cached: dict[str, Any], start: float) -> dict[str, Any]:
+    meta = {**(cached.get("meta") or {}), "cache_hit": True, "estimated_usd": 0.0,
+            "latency_ms": round((time.perf_counter() - start) * 1000, 3)}
+    return {**cached, "meta": meta}
+
+
+@dataclass
+class _Flight:
+    task: asyncio.Task[dict[str, Any]]
+    waiters: int = 0
+
+
+_ASYNC_FLIGHTS: dict[tuple[asyncio.AbstractEventLoop, str | None, str, str], _Flight] = {}
+
+
+async def _singleflight(
+    db_path: str | None, user_hash: str, cache_key: str, run: Callable[[], Awaitable[dict[str, Any]]],
+) -> dict[str, Any]:
+    # Register before even looking in SQLite. No await between lookup and registration.
+    key = (asyncio.get_running_loop(), db_path, user_hash, cache_key)
+    flight = _ASYNC_FLIGHTS.get(key)
+    if flight is None:
+        flight = _ASYNC_FLIGHTS[key] = _Flight(asyncio.create_task(run()))
+    flight.waiters += 1
+    try:
+        return deepcopy(await asyncio.shield(flight.task))
+    finally:
+        flight.waiters -= 1
+        if not flight.waiters:
+            _ASYNC_FLIGHTS.pop(key, None)
+            if not flight.task.done():
+                flight.task.cancel()
+            elif not flight.task.cancelled():
+                flight.task.exception()  # Retrieve failures even if the final waiter was cancelled.
 
 
 # ==================== 1. Parallel Vision (Fridge & Dish / Recipe) ====================
@@ -2141,6 +2749,7 @@ def analyze_photo_vision(
     openid: str = "",
     timeout_s: float = 10.0,
     deadline: float | None = None,
+    predecoded_rgb: Any | None = None,
 ) -> dict[str, Any] | None:
     """High-accuracy OpenAI Vision analyzer returning `photo_vision`-compatible payloads + `subject_box`."""
     cfg = load_config()
@@ -2149,8 +2758,10 @@ def analyze_photo_vision(
     user_hash = _hash_openid(openid)
     clean_note = text.strip()[:300]
     img_hash = hashlib.sha256(image_bytes).hexdigest()
-    version = "vision_v6" if mode == "fridge" else "vision_v3"
-    cache_key = hashlib.sha256(f"{version}:{user_hash}:{mode}:{cfg.wire_api}:{cfg.model_vision}:{img_hash}:{clean_note}".encode("utf-8")).hexdigest()
+    policy = resolve_task_policy(cfg, f"vision_{mode}", {"note": clean_note})
+    timeout_s = min(timeout_s, policy.timeout_s)
+    cache_args = (cfg, f"vision_{mode}", policy, user_hash, img_hash, clean_note)
+    cache_key = _task_cache_key(*cache_args)
     # Register before the cache read so two concurrent misses cannot race past a completed flight.
     key = (db_path, cache_key)
     with _INFLIGHT_VISION_LOCK:
@@ -2172,7 +2783,8 @@ def analyze_photo_vision(
     try:
         result = _analyze_photo_once(
             image_bytes, mode=mode, text=clean_note, db_path=db_path, openid=openid,
-            timeout_s=timeout_s, deadline=deadline, cfg=cfg, cache_key=cache_key,
+            timeout_s=timeout_s, deadline=deadline, policy=policy, cache_args=cache_args, cache_key=cache_key,
+            predecoded_rgb=predecoded_rgb,
         )
         flight.set_result(deepcopy(result))
         return result
@@ -2193,15 +2805,20 @@ def _analyze_photo_once(
     openid: str,
     timeout_s: float,
     deadline: float | None,
-    cfg: OpenAIAgentConfig,
+    policy: TaskPolicy,
+    cache_args: tuple[Any, ...],
     cache_key: str,
+    predecoded_rgb: Any | None = None,
 ) -> dict[str, Any] | None:
     cached = _cache_get(db_path, cache_key)
     if cached is not None:
         return cached
     if deadline is not None and time.monotonic() >= deadline - 0.5:
         return None
-    data_url, _ = prepare_vision_data_url(image_bytes, max_side=768, quality=82)
+    vision_detail = policy.vision_detail
+    data_url, _ = prepare_vision_data_url(
+        image_bytes, max_side=policy.max_side, quality=policy.jpeg_quality, predecoded_rgb=predecoded_rgb,
+    )
 
     if mode == "fridge":
         sys_prompt = (
@@ -2237,7 +2854,7 @@ def _analyze_photo_once(
             "role": "user",
             "content": [
                 {"type": "text", "text": user_text},
-                {"type": "image_url", "image_url": {"url": data_url, "detail": "high"}},
+                {"type": "image_url", "image_url": {"url": data_url, "detail": vision_detail}},
             ],
         },
     ]
@@ -2245,11 +2862,13 @@ def _analyze_photo_once(
     if not _OPENAI_VISION_SEM.acquire(timeout=min(4.0, timeout_s)):
         return None
     try:
-        data, _ = call_chat_sync(
+        data, meta = call_chat_sync(
             messages=messages,
             task=f"vision_{mode}",
-            model=cfg.model_vision,
-            max_tokens=620,
+            reasoning_effort=policy.effort,
+            model=policy.model,
+            max_tokens=policy.max_tokens,
+            transient_retries=policy.transient_retries,
             temperature=0.1,
             json_schema=schema,
             schema_name=schema_name,
@@ -2260,12 +2879,13 @@ def _analyze_photo_once(
         )
     finally:
         _OPENAI_VISION_SEM.release()
-    parsed = json.loads(_strip_json_fence(data["choices"][0]["message"]["content"]))
+    cache_key = _task_cache_key(*cache_args, effective_effort=meta.get("reasoning_effort"))
+    parsed = _structured_response(data)
     subject_box = _clean_subject_box(parsed.get("subject_box"))
     tip = str(parsed.get("tip") or "").strip()[:60]
     if mode == "fridge":
         unique: dict[str, dict[str, Any]] = {}
-        for entry in parsed.get("items") or []:
+        for entry in _structured_items(parsed, "items"):
             name = str(entry.get("name") or "").strip()[:36]
             if not name:
                 continue
@@ -2297,7 +2917,7 @@ def _analyze_photo_once(
             return None
         elif tip:
             result["tip"] = tip
-        _cache_set(db_path, cache_key, f"vision_{mode}", result, openid=openid)
+        _cache_set(db_path, cache_key, f"vision_{mode}", result, openid=openid, ttl_seconds=policy.cache_ttl_s)
         return result
 
     dish_name = str(parsed.get("dish_name") or "").strip()[:40]
@@ -2307,7 +2927,7 @@ def _analyze_photo_once(
     dish_name = dish_name or kind
     ingredients: list[dict[str, Any]] = []
     if kind == "食物":
-        for entry in (parsed.get("ingredients") or [])[:5]:
+        for entry in _structured_items(parsed, "ingredients")[:5]:
             name = str(entry.get("name") or "").strip()[:32]
             if not name:
                 continue
@@ -2343,7 +2963,7 @@ def _analyze_photo_once(
     result = {"engine": "openai_vision", "subject": subject, "ingredients": ingredients}
     if subject_box is not None:
         result["subject_box"] = subject_box
-    _cache_set(db_path, cache_key, f"vision_{mode}", result, openid=openid)
+    _cache_set(db_path, cache_key, f"vision_{mode}", result, openid=openid, ttl_seconds=policy.cache_ttl_s)
     return result
 
 
@@ -2382,86 +3002,104 @@ async def scan_fridge_batch_async(
     note: str = "",
     db_path: str | None = None,
     openid: str = "",
+    deadline: float | None = None,
 ) -> dict[str, Any]:
     """Identify up to 15 items from a wide fridge interior or grocery haul photo."""
+    start = time.perf_counter()
     cfg = load_config()
     user_hash = _hash_openid(openid)
     clean_note = note.strip()[:300]
     img_hash = hashlib.sha256(image_bytes).hexdigest()
-    cache_key = hashlib.sha256(f"fridge_batch_v4:{user_hash}:{cfg.model_vision}:{img_hash}:{clean_note}".encode("utf-8")).hexdigest()
-    today_iso = _now_china().date().isoformat()
-    cached = await asyncio.to_thread(_cache_get, db_path, cache_key)
-    if cached is not None:
-        return {
-            **cached,
-            "items": [{**item, "storedDate": today_iso} for item in (cached.get("items") or []) if isinstance(item, dict)],
-        }
-    data_url, _ = await asyncio.to_thread(prepare_vision_data_url, image_bytes, max_side=1024, quality=84)
+    policy = resolve_task_policy(cfg, "scan_fridge_batch")
+    cache_args = (cfg, "scan_fridge_batch", policy, user_hash, img_hash, clean_note)
+    cache_key = _task_cache_key(*cache_args)
 
-    sys_prompt = (
-        "你是家庭冰箱全景盘点专家。用户拍摄了整个冰箱内部或刚买回家的整篮菜。"
-        "请尽可能完整准确地列出画面中所有可确认的食材与饮品（最多 15 项，不凭空编造看不清的物品）：\n"
-        "- name：简洁规范的中文品名（如 鸡蛋、番茄、鲜牛奶、生菜、五花肉）\n"
-        "- amount/unit：能估出个数/盒/瓶/克数就填写，不确定时 amount 填 null\n"
-        "- shelf_life_days：常见冷藏建议保质天数（如叶菜 3、鲜肉 2、鸡蛋 14、调味瓶 90）\n"
-        "- remark：可选简短备注（如 包装未拆 / 建议尽快吃），没有可留空字符串\n"
-        "严格按 JSON Schema 返回。"
-    )
-    user_text = f"请盘点照片中的全部食材。补充说明：{note.strip()[:300] or '无'}"
-    messages = [
-        {"role": "system", "content": sys_prompt},
-        {
-            "role": "user",
-            "content": [
-                {"type": "text", "text": user_text},
-                {"type": "image_url", "image_url": {"url": data_url, "detail": "high"}},
-            ],
-        },
-    ]
-    data, meta = await call_chat_async(
-        messages=messages,
-        task="scan_fridge_batch",
-        model=cfg.model_vision,
-        max_tokens=1100,
-        temperature=0.15,
-        json_schema=_FRIDGE_BATCH_SCHEMA,
-        schema_name="fridge_batch_scan",
-        db_path=db_path,
-        openid=openid,
-    )
-    parsed = json.loads(_strip_json_fence(data["choices"][0]["message"]["content"]))
-    today_iso = _now_china().date().isoformat()
-    unique: dict[str, dict[str, Any]] = {}
-    for entry in parsed.get("items") or []:
-        name = str(entry.get("name") or "").strip()[:36]
-        if not name:
-            continue
-        amount = entry.get("amount")
-        clean_amount = float(amount) if type(amount) in (int, float) and 0 < float(amount) <= 1_000_000 else None
-        if clean_amount is not None and clean_amount.is_integer():
-            clean_amount = int(clean_amount)
-        shelf_life = int(entry.get("shelf_life_days") or 5)
-        shelf_life = max(1, min(365, shelf_life))
-        base_item = {
-            "name": name,
-            "amount": clean_amount,
-            "unit": str(entry.get("unit") or "").strip()[:10],
-            "category": str(entry.get("category") or "其他"),
-            "shelf_life_days": shelf_life,
-            "remark": str(entry.get("remark") or "").strip()[:100],
-            "kind": entry.get("kind") if entry.get("kind") in ("食材", "生活用品") else "食材",
+    async def run() -> dict[str, Any]:
+        today_iso = _now_china().date().isoformat()
+        cached = await asyncio.to_thread(_cache_get, db_path, cache_key)
+        if cached is not None:
+            return {
+                **_cache_hit(cached, start),
+                "items": [{**item, "storedDate": today_iso} for item in (cached.get("items") or []) if isinstance(item, dict)],
+            }
+        data_url, _ = await asyncio.to_thread(prepare_vision_data_url, image_bytes, max_side=policy.max_side, quality=policy.jpeg_quality)
+
+        sys_prompt = (
+            "你是家庭冰箱全景盘点专家。用户拍摄了整个冰箱内部或刚买回家的整篮菜。"
+            "请尽可能完整准确地列出画面中所有可确认的食材与饮品（最多 15 项，不凭空编造看不清的物品）：\n"
+            "- name：简洁规范的中文品名（如 鸡蛋、番茄、鲜牛奶、生菜、五花肉）\n"
+            "- amount/unit：能估出个数/盒/瓶/克数就填写，不确定时 amount 填 null\n"
+            "- shelf_life_days：常见冷藏建议保质天数（如叶菜 3、鲜肉 2、鸡蛋 14、调味瓶 90）\n"
+            "- remark：可选简短备注（如 包装未拆 / 建议尽快吃），没有可留空字符串\n"
+            "严格按 JSON Schema 返回。"
+        )
+        user_text = f"请盘点照片中的全部食材。补充说明：{clean_note or '无'}"
+        messages = [
+            {"role": "system", "content": sys_prompt},
+            {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": user_text},
+                    {"type": "image_url", "image_url": {"url": data_url, "detail": policy.vision_detail}},
+                ],
+            },
+        ]
+        data, meta = await call_chat_async(
+            messages=messages,
+            task="scan_fridge_batch",
+            model=policy.model,
+            reasoning_effort=policy.effort,
+            max_tokens=policy.max_tokens,
+            timeout_s=policy.timeout_s,
+            transient_retries=policy.transient_retries,
+            deadline=deadline,
+            temperature=0.15,
+            json_schema=_FRIDGE_BATCH_SCHEMA,
+            schema_name="fridge_batch_scan",
+            db_path=db_path,
+            openid=openid,
+        )
+        parsed = _structured_response(data)
+        today_iso = _now_china().date().isoformat()
+        unique: dict[str, dict[str, Any]] = {}
+        for entry in _structured_items(parsed, "items"):
+            name = str(entry.get("name") or "").strip()[:36]
+            if not name:
+                continue
+            clean_amount = _safe_positive_amount(entry.get("amount"))
+            shelf_life = _safe_bounded_int(entry.get("shelf_life_days"), default=5, low=1, high=365)
+            is_household = (
+                entry.get("kind") == "生活用品"
+                or entry.get("category") == "生活用品"
+                or bool(_HOUSEHOLD_NAME_RE.search(name))
+            )
+            base_item = {
+                "name": name,
+                "amount": clean_amount,
+                "unit": str(entry.get("unit") or "").strip()[:10],
+                "category": "生活用品" if is_household else str(entry.get("category") or "其他"),
+                "shelf_life_days": shelf_life,
+                "remark": str(entry.get("remark") or "").strip()[:100],
+                "kind": "生活用品" if is_household else "食材",
+            }
+            merge_vision_item(unique, vision_item_key(name), base_item, limit=15)
+        cached_items = list(unique.values())
+        cleaned_items = [{**item, "storedDate": today_iso} for item in cached_items]
+        result = {
+            "engine": "openai_vision",
+            "summary": str(parsed.get("summary") or f"共识别出 {len(cleaned_items)} 项食材"),
+            "items": cleaned_items,
+            "meta": meta,
         }
-        merge_vision_item(unique, vision_item_key(name), base_item, limit=15)
-    cached_items = list(unique.values())
-    cleaned_items = [{**item, "storedDate": today_iso} for item in cached_items]
-    result = {
-        "engine": "openai_vision",
-        "summary": str(parsed.get("summary") or f"共识别出 {len(cleaned_items)} 项食材"),
-        "items": cleaned_items,
-        "meta": meta,
-    }
-    await asyncio.to_thread(_cache_set, db_path, cache_key, "scan_fridge_batch", {**result, "items": cached_items}, openid=openid)
-    return result
+        if cached_items:
+            write_key = _task_cache_key(*cache_args, effective_effort=meta.get("reasoning_effort"))
+            await asyncio.to_thread(
+                _cache_set, db_path, write_key, "scan_fridge_batch", {**result, "items": cached_items},
+                openid=openid, ttl_seconds=policy.cache_ttl_s,
+            )
+        return result
+
+    return await _singleflight(db_path, user_hash, cache_key, run)
 
 
 # ==================== 3. Natural Language Fridge Parser ====================
@@ -2497,74 +3135,88 @@ async def parse_fridge_natural_text_async(
     today_iso: str | None = None,
     db_path: str | None = None,
     openid: str = "",
+    deadline: float | None = None,
 ) -> dict[str, Any]:
     """Parse casual Chinese inventory text into structured fridge items."""
+    start = time.perf_counter()
     cfg = load_config()
     today_str = today_iso or _now_china().date().isoformat()
     user_hash = _hash_openid(openid)
-    cache_key = hashlib.sha256(f"parse_fridge_v2:{user_hash}:{cfg.model_fast}:{today_str}:{text.strip()[:1200]}".encode("utf-8")).hexdigest()
-    cached = await asyncio.to_thread(_cache_get, db_path, cache_key)
-    if cached is not None:
-        return cached
+    text = text.strip()[:1200]
+    policy = resolve_task_policy(cfg, "parse_fridge_text", {"text": text})
+    cache_args = (cfg, "parse_fridge_text", policy, user_hash, today_str, text)
+    cache_key = _task_cache_key(*cache_args)
 
-    sys_prompt = (
-        f"你是家庭冰箱录入助手。今天日期是 {today_str}。"
-        "将用户的自然语言拆解为冰箱物品列表（最多 20 项，同类食材切勿重复列出）：\n"
-        "- 务必把中文数字与口语量词转成阿拉伯数字填入 amount：一=1、两/二=2、三=3、四=4、五=5、六=6、半斤=250(unit='克')、一斤=500(unit='克')、一两=50(unit='克')；例如「两盒嫩豆腐」-> amount=2, unit='盒'；「三颗番茄」-> amount=3, unit='颗'；「一瓶鲜牛奶」-> amount=1, unit='瓶'。仅在完全未提及数量时 amount=null。\n"
-        "- days_ago 表示几天前存入（今天=0，昨天=1，前天=2，三天前=3，上周=7，最大 60）。注意区分每样食材各自提到的天数。\n"
-        "- remark 记录用户提到的状态或渠道（如 快软了/临期/盒马买/冷冻），没有则为空字符串。\n"
-        "严格按 JSON Schema 输出。"
-    )
-    data, meta = await call_chat_async(
-        messages=[
-            {"role": "system", "content": sys_prompt},
-            {"role": "user", "content": text.strip()[:1200]},
-        ],
-        task="parse_fridge_text",
-        model=cfg.model_fast,
-        max_tokens=700,
-        temperature=0.1,
-        json_schema=_FRIDGE_PARSE_SCHEMA,
-        schema_name="fridge_text_parse",
-        db_path=db_path,
-        openid=openid,
-    )
-    parsed = json.loads(_strip_json_fence(data["choices"][0]["message"]["content"]))
-    base_date = date.fromisoformat(today_str)
-    items: list[dict[str, Any]] = []
-    seen_keys: set[tuple[str, str]] = set()
-    for entry in (parsed.get("items") or [])[:20]:
-        name = str(entry.get("name") or "").strip()[:36]
-        if not name:
-            continue
-        amount = entry.get("amount")
-        clean_amount = float(amount) if type(amount) in (int, float) and 0 < float(amount) <= 1_000_000 else None
-        if clean_amount is not None and clean_amount.is_integer():
-            clean_amount = int(clean_amount)
-        days_ago = max(0, min(60, int(entry.get("days_ago") or 0)))
-        stored_date = (base_date - timedelta(days=days_ago)).isoformat()
-        dedupe_key = (name, stored_date)
-        if dedupe_key in seen_keys:
-            continue
-        seen_keys.add(dedupe_key)
-        item: dict[str, Any] = {
-            "name": name,
-            "amount": clean_amount,
-            "unit": str(entry.get("unit") or "").strip()[:10],
-            "storedDate": stored_date,
+    async def run() -> dict[str, Any]:
+        cached = await asyncio.to_thread(_cache_get, db_path, cache_key)
+        if cached is not None:
+            return _cache_hit(cached, start)
+
+        sys_prompt = (
+            "你是家庭冰箱录入助手。根据用户提供的今天日期和自然语言描述，拆解为冰箱物品列表（最多 20 项，同类食材切勿重复列出）：\n"
+            "- 务必把中文数字与口语量词转成阿拉伯数字填入 amount：一=1、两/二=2、三=3、四=4、五=5、六=6、半斤=250(unit='克')、一斤=500(unit='克')、一两=50(unit='克')；例如「两盒嫩豆腐」-> amount=2, unit='盒'；「三颗番茄」-> amount=3, unit='颗'；「一瓶鲜牛奶」-> amount=1, unit='瓶'。仅在完全未提及数量时 amount=null。\n"
+            "- days_ago 表示几天前存入（今天=0，昨天=1，前天=2，三天前=3，上周=7，最大 60）。注意区分每样食材各自提到的天数。\n"
+            "- remark 记录用户提到的状态或渠道（如 快软了/临期/盒马买/冷冻），没有则为空字符串。\n"
+            "严格按 JSON Schema 输出。"
+        )
+        data, meta = await call_chat_async(
+            messages=[
+                {"role": "system", "content": sys_prompt},
+                {"role": "user", "content": f"今天日期：{today_str}\n用户输入：{text}"},
+            ],
+            task="parse_fridge_text",
+            model=policy.model,
+            reasoning_effort=policy.effort,
+            max_tokens=policy.max_tokens,
+            timeout_s=policy.timeout_s,
+            transient_retries=policy.transient_retries,
+            deadline=deadline,
+            temperature=0.1,
+            json_schema=_FRIDGE_PARSE_SCHEMA,
+            schema_name="fridge_text_parse",
+            db_path=db_path,
+            openid=openid,
+        )
+        parsed = _structured_response(data)
+        base_date = date.fromisoformat(today_str)
+        items: list[dict[str, Any]] = []
+        seen_keys: set[tuple[str, str]] = set()
+        for entry in _structured_items(parsed, "items"):
+            name = str(entry.get("name") or "").strip()[:36]
+            if not name:
+                continue
+            clean_amount = _safe_positive_amount(entry.get("amount"))
+            days_ago = _safe_bounded_int(entry.get("days_ago"), default=0, low=0, high=60)
+            stored_date = (base_date - timedelta(days=days_ago)).isoformat()
+            dedupe_key = (name, stored_date)
+            if dedupe_key in seen_keys:
+                continue
+            seen_keys.add(dedupe_key)
+            item: dict[str, Any] = {
+                "name": name,
+                "amount": clean_amount,
+                "unit": str(entry.get("unit") or "").strip()[:10],
+                "storedDate": stored_date,
+            }
+            remark = str(entry.get("remark") or "").strip()[:100]
+            if remark:
+                item["remark"] = remark
+            items.append(item)
+        result = {
+            "engine": "openai_agent",
+            "summary": str(parsed.get("summary") or f"识别出 {len(items)} 项食材"),
+            "items": items,
+            "meta": meta,
         }
-        remark = str(entry.get("remark") or "").strip()[:100]
-        if remark:
-            item["remark"] = remark
-        items.append(item)
-    result = {
-        "engine": "openai_agent",
-        "summary": str(parsed.get("summary") or f"识别出 {len(items)} 项食材"),
-        "items": items,
-        "meta": meta,
-    }
-    await asyncio.to_thread(_cache_set, db_path, cache_key, "parse_fridge_text", result, openid=openid)
-    return result
+        if items and len(items) <= 25:
+            write_key = _task_cache_key(*cache_args, effective_effort=meta.get("reasoning_effort"))
+            await asyncio.to_thread(
+                _cache_set, db_path, write_key, "parse_fridge_text", result,
+                openid=openid, ttl_seconds=policy.cache_ttl_s,
+            )
+        return result
+
+    return await _singleflight(db_path, user_hash, cache_key, run)
 
 
 # ==================== 4. Smart Recipe Note / Photo Importer ====================
@@ -2607,6 +3259,13 @@ _RECIPE_IMPORT_SCHEMA: dict[str, Any] = {
 }
 
 
+def _is_long_screenshot(image_bytes: bytes) -> bool:
+    # Inspect only the header. Full validation and decoding happen on a cache miss.
+    # 1.7 aspect ratio captures standard 9:16 mobile recipe screenshots as well as stitched long screenshots.
+    with image_decode_errors(), Image.open(BytesIO(image_bytes)) as image:
+        return image.height >= 1.7 * image.width and image.height > 768
+
+
 async def import_recipe_async(
     *,
     text: str = "",
@@ -2614,53 +3273,71 @@ async def import_recipe_async(
     servings: int = 2,
     db_path: str | None = None,
     openid: str = "",
+    deadline: float | None = None,
 ) -> dict[str, Any]:
     """Extract or reverse-engineer a structured home-cooking recipe from text and/or a photo."""
+    start = time.perf_counter()
     cfg = load_config()
     clean_text = text.strip()[:4000]
     img_hash = hashlib.sha256(image_bytes).hexdigest() if image_bytes else "noimg"
-    model = cfg.model_vision if image_bytes else cfg.model_main
+    long_image = bool(image_bytes) and await asyncio.to_thread(_is_long_screenshot, image_bytes)
     user_hash = _hash_openid(openid)
-    cache_key = hashlib.sha256(f"import_recipe_v2:{user_hash}:{model}:{servings}:{img_hash}:{clean_text}".encode("utf-8")).hexdigest()
-    cached = await asyncio.to_thread(_cache_get, db_path, cache_key)
-    if cached is not None:
-        return cached
+    policy = resolve_task_policy(cfg, "import_recipe", {"text": clean_text, "has_image": bool(image_bytes), "long_screenshot": long_image})
+    cache_args = (cfg, "import_recipe", policy, user_hash, servings, img_hash, clean_text)
+    cache_key = _task_cache_key(*cache_args)
 
-    sys_prompt = (
-        f"你是资深家庭中餐菜谱整理专家。请把用户粘贴的小红书/下厨房/口述笔记或菜品照片整理为 {servings} 人份结构化菜谱：\n"
-        "- 忠实提取原文食材；若是照片反推或原文缺步，给出地道可落地的家常配料量与步骤。\n"
-        "- steps 按烹饪顺序输出 3–8 步，每步填合理 minutes（整数分钟）和 phase（prep 备菜/marinate 腌制/active_fry 翻炒/parallel_cook 炖煮蒸/wait 焖置）。\n"
-        "- remark 写一句简短风味特点或火候秘诀（25 字以内）。\n"
-        "严格按 JSON Schema 输出。"
-    )
-    user_parts: list[dict[str, Any]] = []
-    if clean_text:
-        user_parts.append({"type": "text", "text": f"菜谱内容：\n{clean_text}"})
-    else:
-        user_parts.append({"type": "text", "text": "请根据这张菜品照片反推可复刻的家常菜谱与食材清单。"})
-    if image_bytes:
-        data_url, _ = await asyncio.to_thread(prepare_vision_data_url, image_bytes, max_side=768, quality=82)
-        user_parts.append({"type": "image_url", "image_url": {"url": data_url, "detail": "auto"}})
+    async def run() -> dict[str, Any]:
+        cached = await asyncio.to_thread(_cache_get, db_path, cache_key)
+        if cached is not None:
+            return _cache_hit(cached, start)
 
-    data, meta = await call_chat_async(
-        messages=[
-            {"role": "system", "content": sys_prompt},
-            {"role": "user", "content": user_parts if image_bytes else user_parts[0]["text"]},
-        ],
-        task="import_recipe",
-        model=model,
-        max_tokens=1100,
-        temperature=0.25,
-        json_schema=_RECIPE_IMPORT_SCHEMA,
-        schema_name="recipe_import",
-        db_path=db_path,
-        openid=openid,
-    )
-    parsed = json.loads(_strip_json_fence(data["choices"][0]["message"]["content"]))
-    dish = _normalize_structured_dish(parsed)
-    result = {"engine": "openai_agent", "dish": dish, "meta": meta}
-    await asyncio.to_thread(_cache_set, db_path, cache_key, "import_recipe", result, openid=openid)
-    return result
+        sys_prompt = (
+            "你是资深家庭中餐菜谱整理专家。请把用户粘贴的小红书/下厨房/口述笔记或菜品照片整理为指定人份的结构化菜谱：\n"
+            "- 忠实提取原文食材；若是照片反推或原文缺步，给出地道可落地的家常配料量与步骤。\n"
+            "- steps 按烹饪顺序输出 3–8 步，每步填合理 minutes（整数分钟）和 phase（prep 备菜/marinate 腌制/active_fry 翻炒/parallel_cook 炖煮蒸/wait 焖置）。\n"
+            "- remark 写一句简短风味特点或火候秘诀（25 字以内）。\n"
+            "严格按 JSON Schema 输出。"
+        )
+        user_parts: list[dict[str, Any]] = []
+        if clean_text:
+            user_parts.append({"type": "text", "text": f"目标份量：{servings} 人份\n菜谱内容：\n{clean_text}"})
+        else:
+            user_parts.append({"type": "text", "text": f"目标份量：{servings} 人份\n请根据这张菜品照片反推可复刻的家常菜谱与食材清单。"})
+        if image_bytes:
+            data_url, _ = await asyncio.to_thread(prepare_vision_data_url, image_bytes, max_side=policy.max_side, quality=policy.jpeg_quality)
+            user_parts.append({"type": "image_url", "image_url": {"url": data_url, "detail": policy.vision_detail}})
+
+        data, meta = await call_chat_async(
+            messages=[
+                {"role": "system", "content": sys_prompt},
+                {"role": "user", "content": user_parts if image_bytes else user_parts[0]["text"]},
+            ],
+            task="import_recipe",
+            model=policy.model,
+            reasoning_effort=policy.effort,
+            max_tokens=policy.max_tokens,
+            timeout_s=policy.timeout_s,
+            transient_retries=policy.transient_retries,
+            deadline=deadline,
+            temperature=0.25,
+            json_schema=_RECIPE_IMPORT_SCHEMA,
+            schema_name="recipe_import",
+            db_path=db_path,
+            openid=openid,
+        )
+        parsed = _structured_response(data)
+        dish = _normalize_structured_dish(parsed)
+        if not isinstance(parsed.get("title"), str) or not parsed["title"].strip() or not dish["ingredients"] or not dish["steps"]:
+            raise InvalidAgentResponse("没有识别出完整菜谱，请补充食材和步骤。")
+        result = {"engine": "openai_agent", "dish": dish, "meta": meta}
+        write_key = _task_cache_key(*cache_args, effective_effort=meta.get("reasoning_effort"))
+        await asyncio.to_thread(
+            _cache_set, db_path, write_key, "import_recipe", result,
+            openid=openid, ttl_seconds=policy.cache_ttl_s,
+        )
+        return result
+
+    return await _singleflight(db_path, user_hash, cache_key, run)
 
 
 # ==================== 5. Smart AI Meal Planning (拜托冰箱 / 点我推荐) ====================
@@ -2719,37 +3396,60 @@ _MEAL_PLAN_SCHEMA: dict[str, Any] = {
 }
 
 
-_AVOID_PREFIX_RE = re.compile(r"(?:不能吃到?|不吃到?|忌口?|不要(?:放|加|吃到?)?|过敏原?|少放|免放|不放|不加)")
-_AVOID_SUFFIX_RE = re.compile(r"(?:(?:都|均|全|也|全部|全都)*(?:严重|重度|极度|轻微|高度|容易|会|很|非常|特别)*过敏(?!原)|不能吃|忌口)(?=$|请|麻烦|帮我|一定|要避开|别放)")
+_AVOID_PREFIX_RE = re.compile(r"(?:不能吃到?|不能碰|不吃到?|忌口?|不要(?:放|加|吃到?)?|过敏原?|少放|免放|不放|不加|避开|别放|别加)")
+_AVOID_SUFFIX_RE = re.compile(r"(?:(?:都|均|全|也|全部|全都)*(?:严重|重度|极度|轻微|高度|容易|会|很|非常|特别|有)*过敏(?!原)(?:反应|史|了)?|不能吃|不能碰|忌口|不行)[了的啊哦呢呀哈吧嘛啦哇哟耶]*(?=$|请|麻烦|帮我|一定|要避开|别放|怎么|如何|能不能|可以)")
 _AVOID_SUBJECT_RE = re.compile(
     r"^(?:我们?(?:家|的)?|家里)?(?:家人|宝宝|孩子|小孩|小朋友|儿子|女儿|老公|老婆|爸妈|爸爸|妈妈|老人|孕妇)?对?"
 )
-_AVOID_VERB_RE = re.compile(r"^(?:吃(?:到|了|过)?|碰到|放|加(?!州))")
+_AVOID_VERB_RE = re.compile(r"^(?:吃(?:到|了|过)?|碰到|放|有|加(?!州))")
 _AVOID_PUNCTUATION = " \t\n,，。!！?？:：；;“”‘’「」"
-_POSITIVE_CLAUSE_RE = re.compile(r"(?:想吃|爱吃|喜欢|多放|要吃|偏爱|可以|但是|不过|但|尽量|最好|希望)")
-_AVOID_CLAUSE_SPLIT_RE = re.compile(r"[，,]+|(?:并|而)?且|(?=(?:但是|不过(?!敏)|只是|但))")
+_POSITIVE_CLAUSE_RE = re.compile(r"(?:想吃|爱吃|喜欢|多放|要吃|偏爱|偏好|可以|但是|不过|但|尽量|最好|希望)")
+_POSITIVE_FLAVOR_ONLY_RE = re.compile(
+    r"^(?:微辣|少辣|轻微辣|一点辣|嗜辣|重辣|特辣|麻辣|香辣|中辣|爆辣|清淡|清淡口|少油|少盐|不油腻|酸甜|甜口|酸甜口|下饭|重口|浓油赤酱|咸鲜)$"
+)
+_AVOID_MIXED_SPLIT_RE = re.compile(
+    r"(不过敏|过敏(?!原)(?:反应|史|症状)?)([了的啊哦呢呀哈吧嘛啦哇哟耶]*)"
+    r"(?:[、\s/／]+|(?=[^\s、，,。；;！？\n:：了的啊哦呢呀哈吧嘛啦哇哟耶反应史原症状体质]))"
+    r"|(忌口|过敏原)([了的啊哦呢呀哈吧嘛啦哇哟耶]*)(?:[、\s/／]+|(?=而|但是|不过(?!敏)|却|只是|对))"
+)
+_AVOID_PRE_NEG_SPLIT_RE = re.compile(
+    r"[、\s/／]+(?=[^、，,。；;！？\n]{0,12}(?:不过敏|(?:没有|无|不)(?:其他|别的|任何)?忌口|(?:无|没有)(?:其他|别的|任何)?过敏原))"
+)
+_AVOID_CLAUSE_SPLIT_RE = re.compile(r"[，,]+|(?:并|而)?且|同时|而|却|(?=(?:但是|不过(?!敏)|只是|但))")
+
+
+def _split_mixed_avoid(text: str) -> str:
+    return _AVOID_PRE_NEG_SPLIT_RE.sub(
+        "，", _AVOID_MIXED_SPLIT_RE.sub(lambda m: (m.group(1) or m.group(3) or "") + (m.group(2) or m.group(4) or "") + "，", text)
+    )
+
+
+def _is_positive_flavor_only(seg: str) -> bool:
+    parts = [p for p in re.split(r"[、\s和与及/]+", seg) if p]
+    return bool(parts) and all(_POSITIVE_FLAVOR_ONLY_RE.fullmatch(p) for p in parts)
 
 
 def expand_avoid_terms(avoid_keywords: list[str], taste_avoid_text: str = "", *messages: str) -> list[str]:
     terms: list[str] = []
     raw_items = [
         part
-        for k in avoid_keywords[:40]
-        for clause in _AVOID_CLAUSE_SPLIT_RE.split(str(k))
+        for k in avoid_keywords[:MAX_EXCLUSIONS]
+        for clause in _AVOID_CLAUSE_SPLIT_RE.split(_split_mixed_avoid(str(k)))
         for part in re.split(r"[、\s和与及/]+", clause)
     ]
     # Each source owns its list state and its own input window. A long earlier
     # preference must never hide an allergy in a later turn.
     for source in (taste_avoid_text, *messages):
         text = str(source or "")
-        for sentence in re.split(r"[。；;!！?？\n]+", text):
+        for sentence in re.split(r"[。；;!！?？\n]+|怎么|如何|能不能|(?<!不)可以|帮我|请问", text):
             in_avoid_list = False
             pending_nouns: list[str] = []
-            for clause in _AVOID_CLAUSE_SPLIT_RE.split(sentence):
+            normalized_sentence = _split_mixed_avoid(sentence)
+            for clause in _AVOID_CLAUSE_SPLIT_RE.split(normalized_sentence):
                 seg = re.sub(r"^(?:但是|不过|只是|但)", "", clause.strip(_AVOID_PUNCTUATION)).strip(_AVOID_PUNCTUATION)
                 if not seg:
                     continue
-                if re.search(r"不过敏|(?:无|没有|不)忌口|(?:无|没有)过敏原", seg):
+                if re.search(r"不过敏|(?:无|没有|不)(?:其他|别的|任何)?忌口|(?:无|没有)(?:其他|别的|任何)?过敏原", seg):
                     pending_nouns.clear()
                     in_avoid_list = False
                     continue
@@ -2772,6 +3472,10 @@ def expand_avoid_terms(avoid_keywords: list[str], taste_avoid_text: str = "", *m
                     in_avoid_list = True
                     continue
                 noun_length = len(_AVOID_SUBJECT_RE.sub("", seg))
+                if _is_positive_flavor_only(seg):
+                    in_avoid_list = False
+                    pending_nouns.clear()
+                    continue
                 if in_avoid_list:
                     if _POSITIVE_CLAUSE_RE.search(seg) or noun_length > 10:
                         in_avoid_list = False
@@ -2803,29 +3507,130 @@ def expand_avoid_terms(avoid_keywords: list[str], taste_avoid_text: str = "", *m
     for clean in expanded_raw:
         terms.append(clean)
         for key, syns in _AVOID_SYNONYMS.items():
-            if clean == key or clean in syns:
+            # A parent allergy excludes its derivatives. A disliked seasoning alone
+            # must not exclude the parent food (e.g. 不放生抽 still allows tofu).
+            if key == "大豆" and clean not in {"大豆", "黄豆", "豆制品", "大豆蛋白"}:
+                continue
+            if clean == key or clean in syns or (key == "大豆" and clean == "大豆蛋白") or (key == "海鲜" and clean in {"水产", "水产海鲜", "海产品"}):
                 terms.extend(syns)
     return list(dict.fromkeys(terms))
+
+
+def count_avoid_constraints(terms: list[str]) -> int:
+    """One allergy and its many expanded ingredient names count as one constraint."""
+    remaining = set(terms)
+    count = 0
+    for group, names in _AVOID_SYNONYMS.items():
+        if group in remaining or remaining.intersection(names):
+            remaining.discard(group)
+            remaining.difference_update(names)
+            count += 1
+    return count + len(remaining)
+
+
+_DOUBLE_NEGATIVE_RE = re.compile(
+    r"(?:不能|不可|不得|不可以|不应|不许|不要|无法|并非|不是|没有|别|不)(?:不放|不加|不含|不吃|不使用|不用|省略|免放|避开|没有|无|去除)|少不了"
+)
+_PREP_ACTION_RE = re.compile(r"^(?:先|再|须|要|需要|需)?(?:去除?|剥去)(?:皮|红?衣|壳|虾?线|头|尾|腥|核|籽|筋)")
+_SAFE_AVOID_DIRECT_RE = re.compile(
+    r"(?<!不能)(?<!不可)(?<!不得)(?<!不可以)(?<!并非)(?<!不是)(?<!不)"
+    r"(?:已避开|避开|不含|不包含|没有|不放|不加|不使用|不用|省略|免放|不吃|忌口|无)(?:任何)?$"
+)
+_NEGATABLE_FOOD_NOUNS: frozenset[str] = frozenset({
+    *_AVOID_SYNONYMS.keys(),
+    *(s for syns in _AVOID_SYNONYMS.values() for s in syns),
+    *_ALL_VEG_FORBIDDEN,
+    *SOY_AVOID_TERMS,
+    *SEAFOOD_AVOID_TERMS,
+    *MUSHROOM_AVOID_TERMS,
+    "水产", "水产海鲜", "海产品", "蛋", "蛋类", "奶", "豆制品", "大豆蛋白", "菌菇", "牛羊", "葱蒜", "葱姜蒜",
+    "葱", "姜", "蒜", "葱花", "蒜末", "蒜蓉", "姜丝", "姜片", "辣椒", "干辣椒", "花椒", "胡椒", "芝麻",
+    "盐", "糖", "白糖", "冰糖", "油", "香油", "芝麻油", "醋", "料酒", "味精", "鸡精", "香菜",
+})
+_SAFE_AVOID_LIST_RE = re.compile(
+    r"(?:已避开|避开|不含|不包含|没有|不放|不加|不使用|不用|省略|免放|不吃|忌口)"
+    r"([^，,。；;！？\n]{1,12})[和与及、或]$"
+)
+
+
+def _is_safe_avoid_list(prefix_ctx: str) -> bool:
+    m = _SAFE_AVOID_LIST_RE.search(prefix_ctx)
+    if not m:
+        return False
+    parts = m.group(1).split("、")
+    return 1 <= len(parts) <= 3 and all(part in _NEGATABLE_FOOD_NOUNS for part in parts)
+
+
+def _seg_leaks_terms(seg: str, terms: tuple[str, ...] | list[str]) -> bool:
+    for term in terms:
+        if not term:
+            continue
+        start = 0
+        while True:
+            idx = seg.find(term, start)
+            if idx < 0:
+                break
+            prefix_ctx = seg[max(0, idx - 18):idx]
+            suffix_ctx = seg[idx + len(term):idx + len(term) + 6]
+            if _DOUBLE_NEGATIVE_RE.search(prefix_ctx) or _PREP_ACTION_RE.match(suffix_ctx):
+                return True
+            safe_prefix = bool(_SAFE_AVOID_DIRECT_RE.search(prefix_ctx) or _is_safe_avoid_list(prefix_ctx))
+            safe_suffix = bool(re.match(r"^(?:过敏|忌口)", suffix_ctx))
+            if not safe_prefix and not safe_suffix:
+                return True
+            start = idx + len(term)
+    return False
+
+
+
+def _violates_terms(text: str, avoid_terms: list[str], all_veg: bool, *, prose: bool) -> bool:
+    if not text or not (avoid_terms or all_veg):
+        return False
+    text = re.sub(r"[ \t\u200b]+", "", normalize("NFKC", text))
+    # Mask only animal-like substrings. Explicit soy, mushroom or plant
+    # allergies still check the original words (including 大豆蛋白 and 豆奶).
+    animal = [t for t in avoid_terms if t in _ANIMAL_TERMS]
+    direct = [t for t in avoid_terms if t and t not in _ANIMAL_TERMS]
+    if all_veg:
+        animal.extend(_ALL_VEG_FORBIDDEN)
+    for seg, terms in ((text, direct), (_PLANT_FALSE_POSITIVE_RE.sub(" ", text), animal)):
+        if not terms:
+            continue
+        if not prose:
+            if any(term in seg for term in terms):
+                return True
+        elif any(_seg_leaks_terms(part.strip(), terms) for part in re.split(r"[，,。；;!！?？\n]+", seg)):
+            return True
+    return False
+
+
+def _text_leaks_avoid(text: str, avoid_terms: list[str], *, all_veg: bool = False) -> bool:
+    return _violates_terms(text, avoid_terms, all_veg, prose=True)
 
 
 def _dish_violates_avoids(dish: dict[str, Any], avoid_terms: list[str], *, all_veg: bool = False) -> bool:
     if all_veg and dish.get("category") == "meat":
         return True
-    haystack = " ".join([
-        str(dish.get("title") or ""),
-        str(dish.get("remark") or ""),
-        str(dish.get("notes") or ""),
+    hard = [
+        str(dish.get("title") or dish.get("name") or ""),
         *(str(name) for name in dish.get("matched_fridge_items") or []),
-        *(str(i.get("name") or "") for i in dish.get("ingredients") or [] if isinstance(i, dict)),
-        *(str(s.get("text") or "") for s in dish.get("steps") or [] if isinstance(s, dict)),
-    ])
-    veg_haystack = _PLANT_FALSE_POSITIVE_RE.sub("", haystack)
-    if all_veg and any(term in veg_haystack for term in _ALL_VEG_FORBIDDEN):
+        *(str(i.get("name") or "") if isinstance(i, dict) else str(i) for i in dish.get("ingredients") or []),
+    ]
+    if _violates_terms("\n".join(hard), avoid_terms, all_veg, prose=False):
         return True
-    if not avoid_terms:
-        return False
-    # Explicit allergies/avoids (e.g. 大豆过敏) must always match the unstripped haystack.
-    return any(term in haystack for term in avoid_terms)
+    prose = [
+        *(str(dish.get(field) or "") for field in ("remark", "reason", "notes")),
+        *(str(step.get("text") or step.get("instruction") or "") if isinstance(step, dict) else str(step)
+          for step in dish.get("steps") or []),
+    ]
+    return _text_leaks_avoid("\n".join(prose), avoid_terms, all_veg=all_veg)
+
+
+def dish_title_key(title: str) -> str:
+    key = re.sub(r"[\W_]+", "", normalize("NFKC", title).casefold())
+    for alias, canonical in _VISION_NAME_ALIASES.items():
+        key = key.replace(alias, canonical)
+    return key.replace("西蓝花", "西兰花").replace("炒鸡蛋", "炒蛋")
 
 
 def _normalize_structured_dish(raw: dict[str, Any]) -> dict[str, Any]:
@@ -2890,6 +3695,13 @@ def _normalize_structured_dish(raw: dict[str, Any]) -> dict[str, Any]:
     return dish
 
 
+_PLAN_CTRL_WS_RE = re.compile(r"[\x00-\x1f\x7f\u0085\u2028\u2029\r\n\t]+")
+
+
+def _single_line(value: Any, max_len: int) -> str:
+    return escape(_PLAN_CTRL_WS_RE.sub(" ", str(value or "")).strip()[:max_len], quote=False)
+
+
 def _desired_dish_count(servings: int, kept_count: int) -> int:
     target_total = 2 if servings <= 1 else 3 if servings <= 3 else 4 if servings <= 5 else 5
     return max(1, target_total - max(0, kept_count))
@@ -2908,39 +3720,43 @@ async def generate_smart_plan_async(
     kept_titles: list[str] | None = None,
     recent_titles: list[str] | None = None,
     user_prompt: str = "",
+    target_date: str | None = None,
     db_path: str | None = None,
     openid: str = "",
+    deadline: float | None = None,
 ) -> dict[str, Any]:
     """Generate a cohesive, fridge-aware, avoid-safe Chinese meal plan using OpenAI."""
     cfg = load_config()
-    today_iso = _now_china().date().isoformat()
+    today_iso = target_date or _now_china().date().isoformat()
     today_date = date.fromisoformat(today_iso)
     avoids = expand_avoid_terms(avoid_keywords or [], taste_avoid_text, user_prompt)
-    kept = [t.strip() for t in (kept_titles or []) if t and t.strip()][:12]
+    kept = list({dish_title_key(t): t.strip() for t in (kept_titles or []) if t and t.strip()}.values())
     recent = [t.strip() for t in (recent_titles or []) if t and t.strip()][:20]
     need_count = _desired_dish_count(servings, len(kept))
 
     # Format fridge items with age in days so the model prioritizes soon-to-expire ingredients.
     fridge_lines: list[str] = []
     for item in (fridge_items or [])[:40]:
-        name = str(item.get("name") or "").strip()
+        name = _single_line(item.get("name"), 36)
         if not name:
             continue
-        qty = "" if item.get("amount") in (None, "") else f" {item['amount']}{item.get('unit') or ''}"
+        unit = _single_line(item.get("unit"), 10)
+        qty = "" if item.get("amount") in (None, "") else f" {_single_line(item['amount'], 24)}{unit}"
         age_tag = ""
         stored = str(item.get("storedDate") or item.get("stored_at") or "").strip()[:10]
         if stored:
             try:
                 days = max(0, (today_date - date.fromisoformat(stored)).days)
-                age_tag = f"（已放{days}天{'·优先消耗' if days >= 3 else ''}）" if days > 0 else "（今日放入）"
+                age_tag = f"（已放{days}天{'·优先消耗' if item.get('expiring_soon', days >= 3) else ''}）" if days > 0 else "（今日放入）"
             except ValueError:
                 pass
-        remark = f" [{item['remark']}]" if item.get("remark") else ""
+        safe_remark = _single_line(item.get("remark"), 100)
+        remark = f" [{safe_remark}]" if safe_remark else ""
         fridge_lines.append(f"- {name}{qty}{age_tag}{remark}")
 
-    all_veg = meat_ratio == 0
+    all_veg = meat_ratio == 0 or requests_all_veg(taste_avoid_text, user_prompt, *(avoid_keywords or []))
     meat_desc = (
-        "纯素/全素（严格不含肉禽蛋海鲜）"
+        "纯素/全素（严格不含肉禽蛋奶海鲜）"
         if all_veg
         else "不限（家常自由搭配）"
         if meat_ratio < 0
@@ -2956,64 +3772,111 @@ async def generate_smart_plan_async(
         else "当前为【点我推荐】模式：优先结合冰箱已有食材降低采购成本，并兼顾风味丰富度、营养均衡与下饭程度。"
     )
     sys_prompt = (
-        "你是极懂中国家庭日常做饭的智能主厨。请直接输出一份今天能轻松做出来的晚饭菜单：\n"
-        f"1. {mode_instruction}\n"
-        f"2. 为 {servings} 人份补充恰好 {need_count} 道新菜（荤素倾向：{meat_desc}）。\n"
-        "3. 同桌搭配讲究色味口感互补（如一主荤/荤素 + 一清爽素菜 + 一快手汤或蛋豆），不与已有菜和近期吃过的菜重复。\n"
-        "4. 绝对禁止出现用户忌口食材，哪怕作为配菜或调味（如忌香菜/辣/内脏等）。\n"
-        "5. 每道菜给真实可用的家用克重/颗数食材清单（便于直接汇入买菜清单）与 2–5 步精简做法。\n"
-        "6. headline 写一句温暖俏皮的 24 字以内餐单总结。\n"
+        "你是极懂中国家庭日常做饭的智能主厨。请根据用户提供的模式、人数、预算、忌口和冰箱库存，直接输出一份今天能轻松做出来的晚饭菜单：\n"
+        "1. 严格按指定模式与补充菜数输出新菜，遵循荤素倾向；「拜托冰箱」模式下优先消耗标注「优先消耗」的临期食材，matched_fridge_items 仅填写冰箱库存中确实存在的原名。\n"
+        "2. 同桌搭配讲究色味口感互补（如一主荤/荤素 + 一清爽素菜 + 一快手汤或蛋豆），不与已有菜和近期吃过的菜重复。\n"
+        "3. 绝对禁止出现用户忌口食材，哪怕作为配菜或调味（如忌香菜/辣/内脏等）；若有预算上限，确保全部新菜 estimated_cost_yuan 合计不超过预算。\n"
+        "4. 每道菜给 3–6 项核心家用克重/颗数食材清单（常备盐油葱姜蒜可从简，便于汇入买菜清单）与 2–3 步精炼核心做法（每步 24 字以内），reason 16 字以内。\n"
+        "5. headline 写一句温暖俏皮的 24 字以内餐单总结。\n"
         "严格按 JSON Schema 返回。"
     )
+    safe_taste = _single_line(taste_avoid_text, 240)
+    safe_kept = [_single_line(t, 50) for t in kept if _single_line(t, 50)]
+    safe_recent = [_single_line(t, 50) for t in recent if _single_line(t, 50)]
+    safe_favs = [_single_line(t, 80) for t in (favorite_recipes or [])[:15] if _single_line(t, 80)]
     context_lines = [
+        f"模式要求：{mode_instruction}",
+        f"目标：为 {servings} 人份补充恰好 {need_count} 道新菜（荤素倾向：{meat_desc}）",
         f"日期：{today_iso}",
-        f"人数：{servings} 人份",
         f"预算上限：{f'约 ¥{budget:.0f}' if budget and budget > 0 else '家常实惠即可'}",
-        f"口味与忌口：{taste_avoid_text or '无特殊说明'}",
-        f"严格忌口关键词：{('、'.join(avoids[:24])) if avoids else '无'}",
-        f"今日菜单已锁定/保留菜品：{('、'.join(kept)) if kept else '无'}",
-        f"近期刚吃过（请避开重复）：{('、'.join(recent)) if recent else '无'}",
-        f"用户拿手菜库参考：{('、'.join((favorite_recipes or [])[:15])) if favorite_recipes else '无'}",
+        f"口味与忌口：{safe_taste or '无特殊说明'}",
+        f"严格忌口关键词：{('、'.join(_single_line(a, 32) for a in avoids[:24])) if avoids else '无'}",
+        "<readonly_context_data>",
+        f"今日菜单已锁定/保留菜品：{('、'.join(safe_kept)) if safe_kept else '无'}",
+        f"近期刚吃过（请避开重复）：{('、'.join(safe_recent)) if safe_recent else '无'}",
+        f"用户拿手菜库参考：{('、'.join(safe_favs)) if safe_favs else '无'}",
         "当前冰箱库存：\n" + ("\n".join(fridge_lines) if fridge_lines else "（冰箱暂无记录）"),
+        "</readonly_context_data>",
     ]
-    if user_prompt.strip():
-        context_lines.append(f"用户额外要求：{user_prompt.strip()[:600]}")
+    safe_user_prompt = _single_line(user_prompt, 600)
+    if safe_user_prompt:
+        context_lines.append(f"用户额外要求：{safe_user_prompt}")
 
+    policy = resolve_task_policy(cfg, f"plan_{mode}", {
+        "servings": servings, "dish_count": need_count,
+        "avoid_count": max(len(avoid_keywords or []), count_avoid_constraints(avoids)),
+        "budget": budget, "all_veg": all_veg,
+        "constraint_count": len(avoid_keywords or []) + bool(taste_avoid_text) + bool(user_prompt),
+    })
     data, meta = await call_chat_async(
         messages=[
             {"role": "system", "content": sys_prompt},
             {"role": "user", "content": "\n".join(context_lines)},
         ],
         task=f"plan_{mode}",
-        model=cfg.model_main,
-        max_tokens=1500,
+        model=policy.model,
+        reasoning_effort=policy.effort,
+        max_tokens=policy.max_tokens,
+        transient_retries=policy.transient_retries,
         temperature=0.55,
         json_schema=_MEAL_PLAN_SCHEMA,
         schema_name="smart_meal_plan",
         db_path=db_path,
         openid=openid,
+        timeout_s=policy.timeout_s,
+        deadline=deadline,
     )
-    parsed = json.loads(_strip_json_fence(data["choices"][0]["message"]["content"]))
-    kept_set = set(kept)
+    parsed = _structured_response(data)
+    kept_set = {dish_title_key(t) for t in kept}
+    stock = {ingredient_key(it["name"]): it["name"] for it in fridge_items or [] if it.get("name")}
+    strict_stock = {strict_fridge_key(it["name"]): it["name"] for it in fridge_items or [] if it.get("name")}
     dishes: list[dict[str, Any]] = []
     seen_titles: set[str] = set()
     filtered = False
-    for raw_dish in (parsed.get("dishes") or [])[:6]:
+    for raw_dish in _structured_items(parsed, "dishes")[:20]:
+        if not isinstance(raw_dish.get("title"), str) or not raw_dish["title"].strip():
+            filtered = True
+            continue
         dish = _normalize_structured_dish(raw_dish)
-        if dish["title"] in kept_set or dish["title"] in seen_titles:
+        title_key = dish_title_key(dish["title"])
+        if not title_key or title_key in kept_set or title_key in seen_titles or len(dishes) >= need_count:
+            filtered = True
             continue
         if _dish_violates_avoids(dish, avoids, all_veg=all_veg):
             filtered = True
             continue
-        seen_titles.add(dish["title"])
+        ing_keys = {ingredient_key(ing["name"]) for ing in dish["ingredients"] if ing.get("name")}
+        if dish.get("matched_fridge_items"):
+            dish["matched_fridge_items"] = list(dict.fromkeys(
+                name for name in dish["matched_fridge_items"]
+                if (key := ingredient_key(name)) in stock or key in ing_keys
+            ))
+        else:
+            dish["matched_fridge_items"] = list(dict.fromkeys(
+                stock[key] for ing in dish["ingredients"] if (key := ingredient_key(ing["name"])) in stock
+            ))
+        if _dish_violates_avoids(dish, avoids, all_veg=all_veg):
+            filtered = True
+            continue
+        dish["verified_matched_fridge_items"] = list(dict.fromkeys(
+            strict_stock[key] for ing in dish["ingredients"] if (key := strict_fridge_key(ing["name"])) in strict_stock
+        ))
+        seen_titles.add(title_key)
         dishes.append(dish)
     if not dishes:
         raise RuntimeError("AI meal plan returned no compliant dishes")
     headline = str(parsed.get("headline") or "为你挑好了今晚的搭配")
-    if filtered or _dish_violates_avoids({"title": headline}, avoids, all_veg=all_veg):
+    if filtered or _text_leaks_avoid(headline, avoids, all_veg=all_veg):
         headline = "、".join(d["title"] for d in dishes)
+    warnings = []
+    if len(dishes) < need_count:
+        warnings.append(f"计划需要 {need_count} 道新菜，当前还缺 {need_count - len(dishes)} 道。")
+    estimated_cost = round(sum(d.get("estimated_cost_yuan", 0) for d in dishes), 1)
+    if budget and budget > 0 and estimated_cost > budget:
+        warnings.append(f"新菜预计花费 {estimated_cost:g} 元，超出预算 {estimated_cost - budget:g} 元。")
     return {
         "engine": "openai_agent",
+        "warnings": warnings,
         "headline": headline,
         "dishes": dishes,
         "meta": meta,

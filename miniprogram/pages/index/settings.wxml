@@ -112,7 +112,7 @@
   </button>
   <view class="field">
     <text class="field-label">昵称</text>
-    <input class="field-input" value="{{profileNameDraft}}" bindinput="editProfileName" maxlength="20" placeholder="输入昵称" />
+    <input class="field-input" value="{{profileNameDraft}}" bindinput="editProfileName" bindconfirm="saveProfile" confirm-type="done" maxlength="20" placeholder="输入昵称" />
   </view>
   <button class="primary" bindtap="saveProfile" loading="{{accountBusy}}" disabled="{{accountBusy}}">保存资料</button>
   <view wx:if="{{profileMessage}}" class="message" aria-role="status">{{profileMessage}}</view>
@@ -197,7 +197,7 @@
   </view>
   <view class="field">
     <text class="field-label">邀请码</text>
-    <input class="field-input invite-input" data-field="invite" value="{{invite}}" maxlength="512" placeholder="输入 8 位邀请码" bindinput="editRoomField" />
+    <input class="field-input invite-input" data-field="invite" value="{{invite}}" maxlength="512" confirm-type="done" placeholder="输入 8 位邀请码" bindinput="editRoomField" bindconfirm="joinRoom" />
   </view>
   <button class="primary" bindtap="joinRoom" disabled="{{roomBusy}}" loading="{{roomBusy}}">加入菜单</button>
   <view wx:if="{{roomMessage}}" class="message" aria-role="status">{{roomMessage}}</view>

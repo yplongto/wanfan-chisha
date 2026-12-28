@@ -34,7 +34,13 @@ npx wrangler deploy
 - `OPENAI_RELAY_TOKEN=<与 RELAY_TOKEN 一致的随机串，使用自有 Worker 时填写>`
 - `OPENAI_WIRE_API=chat_completions`（中转站仅用 Responses 协议时填 `responses`）
 - `OPENAI_EXTRA_HEADERS=`（中转站需要额外请求头时填 JSON，如 `{"x-custom":"value"}`）
-- `OPENAI_MONTHLY_BUDGET_USD=35.0`
+- `OPENAI_ROUTING_PROFILE=task_v1`（按任务路由策略：`task_v1` 为默认推荐，`legacy` 为回滚模式；`task_v1` 下简单文本抽取和纯问答使用 `OPENAI_MODEL_FAST`，单件识图使用 `OPENAI_MODEL_VISION`，默认 `effort=none`。冰箱识图带备注、小字或高清图时使用 `low`。复杂排菜使用 `OPENAI_MODEL_MAIN`，长图菜谱与整箱盘点使用 `OPENAI_MODEL_VISION`）
+- `OPENAI_TASK_ROUTES_JSON=`（可选，按任务精细覆盖路由的 JSON 对象，支持任务键 `vision_fridge`/`vision_recipe`/`scan_fridge_batch`/`parse_fridge_text`/`import_recipe`/`plan_fridge`/`plan_normal`/`agent_chat`/`legacy_ask_chef`/`legacy_inspire` 与字段 `model`（支持 `main`/`fast`/`vision` 别名或具体模型名）/`effort`/`max_tokens`/`timeout_s`/`detail`/`max_side`；配置畸形时自动安全回退默认值且不记录原文）
+- `OPENAI_TIMEOUT_SECONDS=18.0`（上游调用超时基准秒数，各任务可在路由策略中收紧）
+- `OPENAI_REASONING_EFFORT=low`（推理模型思考深度全局开关：`none`/`minimal`/`low`/`medium`/`high`/`off`，默认 `low`；`task_v1` 按任务分配推理深度。`legacy` 显式设置时所有任务使用该值，未设置时单件识图、整箱盘点和冰箱文本解析使用 `none`，其他任务默认 `low`。两个模式下 `off` 都会省略推理字段，上游不支持时自动降级并记忆）
+- `OPENAI_VISION_DETAIL=auto`（单件识图清晰度：`low`/`auto`/`high`，默认 `auto`；菜品识别默认 `low`，整箱盘点与长图菜谱保持 `high`）
+- `OPENAI_MONTHLY_BUDGET_USD=35.0`（月度软熔断上限，硬上限 `$40`）
+- `OPENAI_DAILY_USER_LIMIT=60`（单用户每日 AI 调用次数上限）
 - `OPENAI_MODEL_MAIN=gpt-4.1-mini`
 - `OPENAI_MODEL_VISION=gpt-4.1-mini`
 - `OPENAI_MODEL_FAST=gpt-4o-mini`

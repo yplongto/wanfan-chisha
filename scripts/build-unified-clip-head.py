@@ -7,15 +7,17 @@ from __future__ import annotations
 
 import argparse
 import concurrent.futures as cf
-import io
+import hashlib
+import importlib.util
 import json
 import math
-import os
+import tempfile
 import random
 import sys
 import time
-from collections import Counter, defaultdict
+from collections import defaultdict
 from pathlib import Path
+from zipfile import BadZipFile
 
 import cv2
 import numpy as np
@@ -26,6 +28,11 @@ import torch.nn.functional as F
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "backend"))
 from app.dish_detail import prepare, unit
+
+_spec = importlib.util.spec_from_file_location("cloud_training", Path(__file__).with_name("build-cloud-foodnet.py"))
+_cloud = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(_cloud)
+BlindFilter = _cloud.BlindFilter
 
 _WORKER_SESS = None
 _WORKER_INP = None
@@ -46,28 +53,57 @@ def _init_worker(encoder_path: str, base_dir: str):
     _WORKER_BASE = Path(base_dir)
 
 
-def _extract_batch(rels: list[str]) -> np.ndarray:
-    out = np.zeros((len(rels), 3072), dtype=np.float32)
-    for i, rel in enumerate(rels):
-        bgr = cv2.imread(str(_WORKER_BASE / rel))
+def _extract_batch(rows: list[tuple[str, bytes]]) -> np.ndarray:
+    out = np.empty((len(rows), 3072), dtype=np.float32)
+    for i, (rel, expected) in enumerate(rows):
+        try:
+            payload = (_WORKER_BASE / rel).read_bytes()
+        except OSError:
+            raise RuntimeError("Training photo became unreadable after blind filtering") from None
+        if hashlib.sha256(payload).digest() != expected:
+            raise RuntimeError("Training photo changed after blind filtering")
+        bgr = cv2.imdecode(np.frombuffer(payload, np.uint8), cv2.IMREAD_COLOR)
         if bgr is None:
-            continue
+            raise RuntimeError("Training photo failed to decode after blind filtering")
         rgb = cv2.resize(bgr[:, :, ::-1], (256, 256), interpolation=cv2.INTER_CUBIC)
         x = np.ascontiguousarray(rgb.transpose(2, 0, 1)[None], dtype=np.float32) / 255.0
         out[i] = _WORKER_SESS.run(["dish_features"], {_WORKER_INP: x})[0][0]
     return out
 
 
-def extract_parallel(manifest: Path, encoder: Path, per_class: int, workers: int = 4, cache_path: Path | None = None):
-    if cache_path and cache_path.exists():
-        print(f"Loading existing feature cache: {cache_path}", flush=True)
-        d = np.load(cache_path, allow_pickle=False)
-        return d["paths"].tolist(), d["names"].tolist(), d["features"].astype(np.float32)
+def _encoder_digest(encoder: Path) -> str:
+    with encoder.open("rb") as source:
+        return hashlib.file_digest(source, "sha256").hexdigest()
 
-    records = json.loads(manifest.read_text())
+
+def _load_features(path, fingerprint, rels, names):
+    try:
+        with np.load(path, allow_pickle=False) as data:
+            if (data["fingerprint"].item() == fingerprint and data["paths"].tolist() == rels
+                    and data["names"].tolist() == names):
+                features, clip = data["features"], data["clip512"]
+                if (features.shape == (len(rels), 3072) and clip.shape == (len(rels), 512)
+                        and features.dtype == clip.dtype == np.float16
+                        and hashlib.sha256(features).hexdigest() == data["features_sha256"].item()
+                        and hashlib.sha256(clip).hexdigest() == data["clip_sha256"].item()
+                        and np.isfinite(features).all() and np.isfinite(clip).all()):
+                    return features.astype(np.float32)
+    except (OSError, KeyError, ValueError, TypeError, EOFError, BadZipFile, BufferError):
+        pass
+    print("[Unified CLIP] Cache fingerprint or contents invalid, rebuilding", flush=True)
+    return None
+
+
+def extract_parallel(manifest: Path, encoder: Path, per_class: int, workers: int = 4, cache_path: Path | None = None):
+    raw = manifest.read_bytes()
+    guard = BlindFilter([manifest, encoder, cache_path])
+    fingerprints = {}
+    records = guard.manifest_rows(manifest, rows=json.loads(raw), fingerprints=fingerprints)
     by_cls = defaultdict(list)
     for rel, lbl in records:
         by_cls[lbl].append(rel)
+    if not by_cls or per_class < 1:
+        raise ValueError("Unified CLIP requires allowed training photos and a positive per-class limit")
 
     rng = random.Random(2026)
     selected = []
@@ -76,12 +112,24 @@ def extract_parallel(manifest: Path, encoder: Path, per_class: int, workers: int
         picked = rng.sample(pool, min(per_class, len(pool)))
         for rel in picked:
             selected.append((rel, lbl))
-    print(f"Extracting MobileCLIP2-S0 3072-d features for {len(selected)} images across {len(by_cls)} classes ({workers} workers)...", flush=True)
-
     rels = [r for r, _ in selected]
-    names = [l for _, l in selected]
+    names = [label for _, label in selected]
+    rows = [(rel, fingerprints[(manifest.parent / rel).resolve()][0]) for rel in rels]
+    del fingerprints
+    encoder_sha = _encoder_digest(encoder)
+    fingerprint = json.dumps({
+        "version": 1, "per_class": per_class, "manifest_sha256": hashlib.sha256(raw).hexdigest(),
+        "encoder_sha256": encoder_sha, "images_sha256": hashlib.sha256(b"".join(d for _, d in rows)).hexdigest(),
+        "blind_filter": guard.fingerprint, "forbidden_labels": sorted(_cloud.FORBIDDEN_LABELS),
+    }, sort_keys=True)
+    if cache_path and cache_path.is_file():
+        cached = _load_features(cache_path, fingerprint, rels, names)
+        if cached is not None:
+            print(f"[Unified CLIP] Verified {len(rels)} cached features", flush=True)
+            return rels, names, cached
+    print(f"Extracting MobileCLIP2-S0 3072-d features for {len(selected)} images across {len(by_cls)} classes ({workers} workers)...", flush=True)
     chunk_size = 64
-    chunks = [rels[i:i + chunk_size] for i in range(0, len(rels), chunk_size)]
+    chunks = [rows[i:i + chunk_size] for i in range(0, len(rows), chunk_size)]
     t0 = time.time()
     parts = []
     done = 0
@@ -92,15 +140,23 @@ def extract_parallel(manifest: Path, encoder: Path, per_class: int, workers: int
             if done % 2560 == 0 or done == len(rels):
                 rate = done / max(1e-3, time.time() - t0)
                 print(f"  Extracted {done}/{len(rels)} ({rate:.1f} img/s, elapsed {time.time() - t0:.1f}s)", flush=True)
-    features = np.concatenate(parts, axis=0)
-    # Normalize first 512 CLIP slice
-    clip512 = unit(features[:, :512]).astype(np.float16)
+    if _encoder_digest(encoder) != encoder_sha or manifest.read_bytes() != raw:
+        raise RuntimeError("Encoder or manifest changed during extraction")
+    features = np.concatenate(parts, axis=0).astype(np.float16)
+    del parts
+    clip512 = unit(features[:, :512].astype(np.float32)).astype(np.float16)
+    if not np.isfinite(features).all() or not np.isfinite(clip512).all() or not clip512.any(axis=1).all():
+        raise ValueError("Invalid MobileCLIP2 features")
     if cache_path:
         cache_path.parent.mkdir(parents=True, exist_ok=True)
-        np.savez(cache_path, paths=np.array(rels), names=np.array(names),
-                 features=features.astype(np.float16), clip512=clip512)
+        with tempfile.TemporaryDirectory(dir=cache_path.parent) as folder:
+            staged = Path(folder) / "features.npz"
+            np.savez(staged, fingerprint=fingerprint, paths=np.array(rels), names=np.array(names),
+                     features=features, clip512=clip512, features_sha256=hashlib.sha256(features).hexdigest(),
+                     clip_sha256=hashlib.sha256(clip512).hexdigest())
+            staged.replace(cache_path)
         print(f"Saved feature cache to {cache_path}", flush=True)
-    return rels, names, features
+    return rels, names, features.astype(np.float32)
 
 
 def _z_stats(x: np.ndarray) -> tuple[np.ndarray, np.ndarray]:

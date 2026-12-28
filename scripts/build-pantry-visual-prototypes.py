@@ -33,6 +33,7 @@ R12 = scene.VR / "2026-12-20-r12-expanded"
 R13 = scene.VR / "2026-12-21-r13-expanded"
 R14 = scene.VR / "2026-12-21-r14-expanded"
 R17 = scene.VR / "2026-12-26-r17-expanded"
+R18 = scene.VR / "2026-12-27-r18-expanded"
 USER_PHOTOS = scene.VR / "2026-12-20-user-photos"
 R14_SCRATCH = scene.OLD_SCRATCH.parents[1] / "7c745088-bcf2-459c-b7f5-ad60169aa1f5/scratch"
 LOCKS = (
@@ -64,6 +65,29 @@ TRANSLATIONS = {
     "sponge gourd": "丝瓜", "ridge gourd": "丝瓜", "strawberry": "草莓", "sweet potato": "红薯",
     "tomato": "番茄", "watermelon": "西瓜", "yoghurt": "酸奶", "yogurt": "酸奶",
     "natural yogurt": "酸奶", "zucchini": "西葫芦",
+    "beetroot": "甜菜根", "radish": "白萝卜", "white radish": "白萝卜", "raddish": "白萝卜",
+    "turnip": "白萝卜", "daikon": "白萝卜", "jalapeno": "辣椒", "jalapeño": "辣椒",
+    "chilli pepper": "辣椒", "chilli": "辣椒", "chili": "辣椒", "green chilli": "辣椒",
+    "sweetcorn": "玉米", "sweet corn": "玉米", "bellpepper": "彩椒", "capsicum": "彩椒",
+    "green bell pepper": "青椒", "green pepper": "青椒", "red bell pepper": "彩椒",
+    "yellow bell pepper": "彩椒", "soy beans": "黄豆", "soybeans": "黄豆", "soy bean": "黄豆",
+    "dragonfruit": "火龙果", "egg plant": "茄子", "aubergine": "茄子", "brinjal": "茄子",
+    "green beans": "豆角", "green bean": "豆角", "string beans": "豆角", "snow peas": "荷兰豆",
+    "spring onion": "小葱", "spring onions": "小葱", "scallion": "小葱", "scallions": "小葱",
+    "green onion": "小葱", "celery": "芹菜", "mushroom": "蘑菇", "mushrooms": "蘑菇",
+    "shiitake": "香菇", "enoki mushroom": "金针菇", "oyster mushroom": "平菇",
+    "cherry": "樱桃", "cherries": "樱桃", "grape": "葡萄", "green grapes": "青提",
+    "kiwifruit": "猕猴桃", "kiwi fruit": "猕猴桃", "passionfruit": "百香果",
+    "persimmon": "柿子", "durian": "榴莲", "mangosteen": "山竹", "kumquat": "金桔",
+    "mandarin": "橘子", "tangerine": "橘子", "pomelo": "柚子", "blueberries": "蓝莓",
+    "chinese cabbage": "大白菜", "napa cabbage": "大白菜", "red cabbage": "紫甘蓝",
+    "purple cabbage": "紫甘蓝", "coriander": "香菜", "cilantro": "香菜", "edamame": "毛豆",
+    "bean sprouts": "豆芽", "lotus root": "莲藕", "bamboo shoot": "竹笋", "winter melon": "冬瓜",
+    "taro": "芋头", "taro roots": "芋头", "chinese yam": "山药", "yam": "山药",
+    "wax gourd": "冬瓜", "brown cap mushroom": "口蘑",
+    "豆乳酸奶": "酸奶", "燕麦酸奶": "酸奶", "酸奶油": "淡奶油",
+    "sweetpotato": "红薯", "courgette": "西葫芦",
+    "lady finger": "秋葵", "ladyfinger": "秋葵", "peanuts": "花生", "chestnut": "板栗",
 }
 
 
@@ -77,16 +101,16 @@ def _rows(path):
 
 
 def _label(value, *, filename=False):
-    # R17 labels contain source filenames, e.g. bitter_gourd_012.jpg, or
+    # R17/R18 labels contain source filenames, e.g. bitter_gourd_012.jpg, or
     # are empty for unlabeled LVIS images. Never use the hashed training path.
     key = str(value).strip().casefold()
     if filename:
         source = Path(key)
         key = re.sub(r"[ _-]*\d+$", "", source.stem)
-        if source.parent.name and key and source.parent.name != key:
+        if source.parent.name and key and _label(source.parent.name) != _label(key):
             return ""  # Do not resolve contradictory source-class hints by guessing.
         key = key or source.parent.name
-    key = re.sub(r"[-_]+", " ", key).strip()
+    key = re.sub(r"[\s_-]+", " ", key).strip()
     return TRANSLATIONS.get(key, key)
 
 
@@ -99,15 +123,24 @@ def training_rows(catalog):
         (R12 / "r12_raw_food_clip512.npz", ("raw_food_train",)),
         (R13 / "r13_grocery_clip512.npz", ("grocery_store_train",)),
     ]
-    optional = R17 / "r17_produce_clip512.npz"
-    if optional.is_file():
-        pools.append((optional, ("produce_r17", "lvis_produce_r17")))
+    for root, version in ((R17, "r17"), (R18, "r18")):
+        optional = root / f"{version}_produce_clip512.npz"
+        if optional.is_file():
+            pools.append((optional, (f"produce_{version}", f"lvis_produce_{version}")))
     indices = {name: i for i, name in enumerate(catalog)}
     records, vectors = [], []
     for pool, folders in pools:
+        filename = pool.parent in (R17, R18)
         with np.load(pool, allow_pickle=False) as data:
-            paths, x = data["paths"].tolist(), data["clip512"].astype(np.float32)
-            labels = data["labels"].tolist() if "labels" in data else None
+            paths, x = data["paths"].astype(str).tolist(), data["clip512"].astype(np.float32)
+            labels = data["labels"].astype(str).tolist() if "labels" in data else None
+            if filename and "filename" in data:
+                hints = data["filename"].astype(str).tolist()
+                if labels is None:
+                    labels = hints
+                else:
+                    labels = [a or b if not a or not b or _label(a, filename=True) == _label(b, filename=True)
+                              else "" for a, b in zip(labels, hints, strict=True)]
         if x.shape != (len(paths), 512) or not np.isfinite(x).all():
             raise ValueError(f"Invalid features: {pool.name}")
         if labels is None and pool.parent != R12:
@@ -121,7 +154,7 @@ def training_rows(catalog):
                 if path not in manifest or (supplied is not None and supplied != manifest[path]):
                     raise ValueError("R12 manifest and embedding labels do not agree")
                 supplied = manifest[path]
-            label = _label(supplied, filename=pool == optional)
+            label = _label(supplied, filename=filename)
             if label in indices:
                 records.append((path, indices[label]))
                 vectors.append(vector)
@@ -274,6 +307,7 @@ def device_payload(catalog, records):
     for key in ("pVisIdx", "pVisW", "pVisS", "pVisCenter"):
         vocab.pop(key, None)
     base = len(serialize(vocab))
+    other = sum(p.stat().st_size for p in VOCAB.parent.rglob("*") if p.is_file() and p != VOCAB)
     order = np.argsort(-bank["counts"], kind="stable")
     for n in range(len(order), 0, -1):
         rows = np.sort(order[:n])
@@ -284,10 +318,7 @@ def device_payload(catalog, records):
                      pVisW=encode(np.rint(vectors / scales[:, None]).astype(np.int8)),
                      pVisS=encode(scales.astype("<f4")), pVisCenter=encode(bank["global_center"].astype("<f4")))
         payload = serialize(vocab)
-        if len(payload) - base < 50_000:
-            other = sum(p.stat().st_size for p in VOCAB.parent.rglob("*") if p.is_file() and p != VOCAB)
-            if other + len(payload) >= 2_097_152:
-                raise ValueError("dishvocab exceeds subpackage budget")
+        if len(payload) - base <= 115_000 and other + len(payload) < 2_097_152:
             print(f"Device classes={n} extra_bytes={len(payload)-base} package_bytes={other+len(payload)}")
             return payload
     raise ValueError("Device prototype budget exceeded")

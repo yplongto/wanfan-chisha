@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import base64
 import binascii
 import hashlib
@@ -15,12 +16,13 @@ from collections import Counter, defaultdict
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
+from functools import wraps
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 from unicodedata import category
 
-from anyio import CapacityLimiter, fail_after
+from anyio import CapacityLimiter, WouldBlock, fail_after
 from anyio.lowlevel import RunVar
 from fastapi import APIRouter, Body, Depends, FastAPI, HTTPException, Query, Request, Response
 from fastapi.exceptions import RequestValidationError
@@ -33,10 +35,11 @@ from starlette.concurrency import run_in_threadpool
 from app import dining_agent, openai_agent
 from app.collab_rooms import decode_collab_image, get_collab_media, handle_collab_action, upload_collab_media
 from app.collector import CHINA_CITIES, resolve_location_context, search_location_pois, search_nearby_markets, sync_live_market_prices, sync_open_recipe_sources
-from app.db_sync import check_handover, flush_sync, get_sync_status, guarded_upgrade, needs_handover, restore_if_needed
+from app.db_sync import SHUTDOWN_TIMEOUT, check_handover, flush_sync, get_sync_status, guarded_upgrade, needs_handover, restore_if_needed
 from app.engine import (
     SCENE_PRESETS,
     LocatedSwapDishRequest as EngineLocatedSwapDishRequest,
+    _copy_recipe_fields,
     _dietary_tags,
     _dish_value,
     _estimate_dish_protein,
@@ -45,6 +48,7 @@ from app.engine import (
     _matches_dietary_goal,
     _recipe_catalog,
     _scale_recipe,
+    _seed_catalog,
     _shopping_prices,
     _social_ratings,
     _source_label,
@@ -164,7 +168,7 @@ from app.schemas import (
 )
 from app.photo_vision import analyze_food_photo, preview_recipe
 from app.store import (
-    CustomRecipePermissionError, FridgeItemValidationError, MenuConflictError, MenuError, MenuNotFoundError,
+    MAX_EXCLUSIONS, MAX_FOOD_NAME_LENGTH, CustomRecipePermissionError, FridgeItemValidationError, MenuConflictError, MenuError, MenuNotFoundError,
     MenuPermissionError, MenuSnapshot, MenuValidationError, Store,
 )
 
@@ -187,7 +191,7 @@ async def _lifespan(application: FastAPI) -> AsyncIterator[None]:
         # Let startup fail before readiness if the current database or the
         # independent recovery copy cannot be verified.
         await run_in_threadpool(_load_store, application)
-    elif get_sync_status()["enabled"]:
+    else:
         try:
             await run_in_threadpool(_load_store, application)
         except (OSError, sqlite3.Error) as error:
@@ -195,8 +199,14 @@ async def _lifespan(application: FastAPI) -> AsyncIterator[None]:
     try:
         yield
     finally:
-        await openai_agent.aclose_http_clients()
-        if not await run_in_threadpool(flush_sync, timeout=8.0):
+        deadline = time.monotonic() + SHUTDOWN_TIMEOUT
+        try:
+            await asyncio.wait_for(openai_agent.aclose_http_clients(), timeout=1.0)
+        except TimeoutError:
+            logging.getLogger(__name__).warning("HTTP client cleanup timed out during shutdown")
+        if not await run_in_threadpool(openai_agent.wait_for_bg_releases, timeout=3.0):
+            logging.getLogger(__name__).warning("Quota cleanup timed out during shutdown")
+        if not await run_in_threadpool(flush_sync, timeout=max(0.0, deadline - time.monotonic())):
             logging.getLogger(__name__).warning("SQLite snapshot flush timed out during shutdown")
 
 
@@ -250,6 +260,13 @@ def _load_store(application: FastAPI) -> Store:
 
 def _get_store(request: Request) -> Store:
     return _load_store(request.app)
+
+
+async def _aget_store(request: Request) -> Store:
+    store: Store | None = request.app.state.store
+    if store is not None and store.db_path == _current_db_path():
+        return store
+    return await run_in_threadpool(_load_store, request.app)
 
 
 def get_runtime(request: Request, *, menu_id: str | None = None) -> tuple[Store, LLMOrchestrator, str]:
@@ -555,15 +572,27 @@ def _recipe_discovery_dish(recipe: Recipe, *, include_nutrition: bool) -> Simple
     return dish
 
 
-def _matches_recipe_source(dish: SimpleNamespace, source: RecommendSourceId) -> bool:
+def _matches_recipe_source(recipe_or_dish: Recipe | SimpleNamespace, source: RecommendSourceId) -> bool:
     # The engine scores every dish for all three communities before adding any open-source provenance.
-    ratings = _social_ratings(dish)[:3]
+    ratings = (recipe_or_dish.social_ratings[:3] if isinstance(recipe_or_dish, Recipe) and recipe_or_dish.social_ratings else _social_ratings(recipe_or_dish)[:3])
     best_score = max(rating.score for rating in ratings)
-    label = dish.source_label.strip()
+    label = (recipe_or_dish.source_label or "").strip()
     return any(
         rating.source == source and (label.startswith(rating.source_name) or rating.score == best_score >= 85)
         for rating in ratings
     )
+
+
+def _recipe_matches_dietary_goal(recipe: Recipe, goal: DietaryGoal) -> bool:
+    if goal == "high_protein":
+        return "高蛋白" in recipe.dietary_tags or recipe.estimated_protein_grams / recipe.base_servings >= 12
+    if goal == "solo_quick":
+        return round(_recipe_minutes(recipe), 1) <= 18 and recipe.prep_complexity <= 2
+    if goal == "low_carb":
+        return "控糖低碳" in recipe.dietary_tags
+    if goal == "gentle_family":
+        return "老少皆宜" in recipe.dietary_tags
+    return True
 
 
 @app.get("/api/v1/recipes", response_model=list[Recipe], tags=["Recipes & Presets"])
@@ -590,19 +619,22 @@ def list_recipes(
     if source_type is not None:
         recipes = [r for r in recipes if r.source_type == source_type]
     if catalog_category is not None:
-        recipes = [r for r in recipes if r.catalog_category == catalog_category.strip()]
+        cat_clean = catalog_category.strip()
+        recipes = [r for r in recipes if r.catalog_category == cat_clean]
     if cuisine is not None:
-        recipes = [r for r in recipes if r.cuisine == cuisine.strip()]
+        cuisine_clean = cuisine.strip()
+        recipes = [r for r in recipes if r.cuisine == cuisine_clean]
     if lunchbox_only:
         recipes = [r for r in recipes if r.lunchbox_friendly]
     if q:
-        kw = q.strip()
-        recipes = [
-            r for r in recipes
-            if kw in r.name
-            or any(kw in t for t in r.flavor_tags)
-            or any(kw in ing.name for ing in r.ingredients)
-        ]
+        kw = q.strip().casefold()
+        if kw:
+            recipes = [
+                r for r in recipes
+                if kw in r.name.casefold()
+                or any(kw in t.casefold() for t in r.flavor_tags)
+                or any(kw in ing.name.casefold() for ing in r.ingredients)
+            ]
     if max_minutes is not None:
         recipes = [r for r in recipes if r.steps and _recipe_minutes(r) <= max_minutes]
     if max_cost is not None:
@@ -612,18 +644,15 @@ def list_recipes(
     goal = dietary_goal or "all"
     sort_by_protein = sort_by == "high_protein"
     if goal != "all" or recommend_source is not None or sort_by_protein:
-        include_nutrition = goal not in {"all", "solo_quick"} or sort_by_protein
-        matches = []
-        for recipe in recipes:
-            dish = _recipe_discovery_dish(recipe, include_nutrition=include_nutrition)
-            if goal != "all" and not _matches_dietary_goal(dish, goal):
-                continue
-            if recommend_source is not None and not _matches_recipe_source(dish, recommend_source):
-                continue
-            matches.append((recipe, dish.estimated_protein_grams))
+        # Catalog recipes are pre-rated for the active season; only rate unrated synthetic fixtures.
+        rated = [r if r.social_ratings else rate_recipe(r) for r in recipes]
+        if goal != "all":
+            rated = [r for r in rated if _recipe_matches_dietary_goal(r, goal)]
+        if recommend_source is not None:
+            rated = [r for r in rated if _matches_recipe_source(r, recommend_source)]
         if sort_by_protein:
-            matches.sort(key=lambda match: match[1], reverse=True)
-        recipes = [recipe for recipe, _ in matches]
+            rated.sort(key=lambda recipe: recipe.estimated_protein_grams, reverse=True)
+        recipes = rated
 
     if sort_by == "fastest":
         recipes.sort(key=_recipe_minutes)
@@ -632,7 +661,11 @@ def list_recipes(
     elif sort_by == "cheapest":
         recipes.sort(key=_recipe_reference_cost_key)
     end = offset + limit if limit is not None else None
-    return [rate_recipe(recipe).model_copy(deep=True) for recipe in recipes[offset:end]]
+    results = []
+    for recipe in recipes[offset:end]:
+        rated_recipe = recipe if recipe.social_ratings else rate_recipe(recipe)
+        results.append(rated_recipe.model_copy(update=_copy_recipe_fields(rated_recipe)))
+    return results
 
 
 @app.get("/api/v1/recipes/best-value", response_model=BestValueDishesResponse, tags=["Recipes & Presets"])
@@ -826,8 +859,16 @@ def get_user_preferences(request: Request) -> UserPreferences:
     return store.get_preferences(openid)
 
 
+def _validate_food_lists(req: MealPlanRequest | UserPreferences | EngineLocatedSwapDishRequest) -> None:
+    if len(req.excluded_ingredients) > MAX_EXCLUSIONS or len(req.pantry_ingredients) > 256:
+        raise HTTPException(status_code=422, detail=f"忌口最多 {MAX_EXCLUSIONS} 项，冰箱食材最多 256 项。")
+    if any(len(name) > MAX_FOOD_NAME_LENGTH for items in (req.excluded_ingredients, req.pantry_ingredients) for name in items):
+        raise HTTPException(status_code=422, detail=f"每项食材或忌口最多 {MAX_FOOD_NAME_LENGTH} 个字符。")
+
+
 @app.put("/api/v1/preferences", response_model=UserPreferences, tags=["Preferences"])
 def update_user_preferences(prefs: UserPreferences, request: Request) -> UserPreferences:
+    _validate_food_lists(prefs)
     store, _, openid = get_runtime(request)
     return store.save_preferences(openid, prefs)
 
@@ -930,7 +971,7 @@ def _dynamic_data_status(store: Store) -> DynamicDataStatus:
     cpi, period = get_cpi_metadata(store)
     source_counts = store.count_synced_recipes_by_source()
     return DynamicDataStatus(
-        total_recipes=len(recipes), seed_recipes=len(_load_seed_recipes()), synced_oss_recipes=sum(source_counts.values()),
+        total_recipes=len(recipes), seed_recipes=len(_seed_catalog()[1]), synced_oss_recipes=sum(source_counts.values()),
         private_recipes=len(store.list_custom_recipes()), category_counts=dict(Counter(recipe.catalog_category for recipe in recipes)),
         source_counts=source_counts,
         last_recipe_sync_at=store.last_recipe_sync_time(), market_benchmarks=store.list_market_snapshots(), cpi_yoy_pct=cpi,
@@ -964,6 +1005,7 @@ def sync_dynamic_data(req: SyncDataRequest, request: Request) -> DynamicSyncResp
 @app.post("/api/v1/plans/generate", response_model=MealPlanResponse, tags=["Core Engine"])
 @app.post("/api/v1/meal-plans/generate", response_model=MealPlanResponse, include_in_schema=False)
 def api_generate_plan(req: MealPlanRequest, request: Request) -> MealPlanResponse:
+    _validate_food_lists(req)
     store, _, openid = get_runtime(request, menu_id=req.menu_id)
     return generate_plan(req, store, openid=openid)
 
@@ -988,6 +1030,7 @@ class LocatedSwapDishRequest(EngineLocatedSwapDishRequest):
 @app.post("/api/v1/plans/swap", response_model=PlannedDish, tags=["Core Engine"])
 @app.post("/api/v1/meal-plans/swap", response_model=PlannedDish, include_in_schema=False)
 def api_swap_dish(req: LocatedSwapDishRequest, request: Request) -> PlannedDish:
+    _validate_food_lists(req)
     store, _, openid = get_runtime(request, menu_id=req.menu_id)
     return swap_dish(req, store, openid=openid)
 
@@ -1055,7 +1098,7 @@ async def handle_menu_error(request: Request, exc: MenuError) -> JSONResponse:
 
 
 def _menu_recipe_catalog(store: Store) -> dict[str, Recipe]:
-    return {recipe.id: recipe for recipe in get_all_recipes(store)}
+    return {recipe.id: recipe for recipe in _recipe_catalog(store)}
 
 
 def _menu_detail(store: Store, openid: str, snapshot: MenuSnapshot, recipes: dict[str, Recipe] | None = None) -> MenuDetail:
@@ -1239,12 +1282,36 @@ app.include_router(menu_router)
 def collab_room(request: Request, payload: Any = Body(default=None)) -> Response:
     result = handle_collab_action(_get_store(request).db_path, request.state.openid, payload)
     # A cloud-function UTF-16 slice can end on one half of a surrogate pair.
-    return Response(content=json.dumps(result, ensure_ascii=True), media_type="application/json")
+    return Response(content=json.dumps(result, ensure_ascii=True, separators=(",", ":")), media_type="application/json")
 
 
 _MAX_COLLAB_MEDIA_REQUEST_BYTES = 768 * 1024
 _VISION_WAIT_SECONDS = 15.0
 _VISION_SLOTS: RunVar[CapacityLimiter] = RunVar("local_vision_slots")
+_VISION_ADMISSION: RunVar[CapacityLimiter] = RunVar("vision_admission")
+_AGENT_ADMISSION: RunVar[CapacityLimiter] = RunVar("agent_admission")
+_AGENT_MEDIA_ADMISSION: RunVar[CapacityLimiter] = RunVar("agent_media_admission")
+
+
+def _vision_entry(handler: Callable) -> Callable:
+    """Bound local collab vision/media requests before buffering/decoding, including queued work."""
+    @wraps(handler)
+    async def admitted(request: Request) -> dict:
+        limit = _VISION_ADMISSION.get(None)
+        if limit is None:
+            limit = CapacityLimiter(10)  # Four local workers plus at most six waiting requests.
+            _VISION_ADMISSION.set(limit)
+        try:
+            limit.acquire_nowait()
+        except WouldBlock as exc:
+            raise HTTPException(status_code=429, detail="识图请求繁忙，请稍后重试") from exc
+        try:
+            return await handler(request)
+        except openai_agent.AgentBusyError as exc:
+            raise HTTPException(status_code=429, detail="识图请求繁忙，请稍后重试") from exc
+        finally:
+            limit.release()
+    return admitted
 
 
 async def _run_local_vision(func: Callable[..., dict], *args: Any, **kwargs: Any) -> dict:
@@ -1278,12 +1345,13 @@ async def _read_collab_photo_payload(request: Request) -> Any:
             raise HTTPException(status_code=413, detail="上传图片请求过大，请压缩后再试。")
         body.extend(chunk)
     try:
-        return json.loads(body.decode("utf-8"))
+        return await run_in_threadpool(json.loads, body)
     except (UnicodeDecodeError, ValueError, RecursionError) as error:
         raise HTTPException(status_code=422, detail="请提供有效的图片上传 JSON 数据。") from error
 
 
 @app.post("/api/v1/collab/media", tags=["Collaborative Menus"])
+@_vision_entry
 async def collab_media_upload(request: Request) -> dict:
     """单包或完成上传的分片可在 JSON 中附带 analyze_mode（fridge 或 recipe）和 analyze_text。
 
@@ -1294,9 +1362,10 @@ async def collab_media_upload(request: Request) -> dict:
         bool(payload.get("analyze_mode")) or payload.get("remove_bg") is True
     )
     runner = _run_local_vision if uses_vision else run_in_threadpool
+    store = await _aget_store(request)
     try:
         return await runner(
-            upload_collab_media, _get_store(request).db_path, request.state.openid, payload, validate_original=True,
+            upload_collab_media, store.db_path, request.state.openid, payload, validate_original=True,
         )
     except ValueError as error:
         raise HTTPException(status_code=422, detail=str(error)) from error
@@ -1311,6 +1380,7 @@ def collab_media_get(request: Request, media_id: str) -> dict:
 
 
 @app.post("/api/v1/collab/analyze-photo/recipe-preview", tags=["Collaborative Menus"])
+@_vision_entry
 async def collab_recipe_preview(request: Request) -> dict:
     """仅识别用户主动提交的缩略图，不写入菜单、照片库或外部服务。"""
     payload = await _read_collab_photo_payload(request)
@@ -1318,7 +1388,7 @@ async def collab_recipe_preview(request: Request) -> dict:
     if not isinstance(encoded, str) or len(encoded) > 76000:
         raise HTTPException(status_code=422, detail="请提供压缩的菜品缩略图。")
     try:
-        data = decode_collab_image(payload.get("mime"), encoded)
+        data = await run_in_threadpool(decode_collab_image, payload.get("mime"), encoded)
         with openai_agent.image_decode_errors():
             return await _run_local_vision(preview_recipe, data)
     except ValueError as error:
@@ -1326,6 +1396,7 @@ async def collab_recipe_preview(request: Request) -> dict:
 
 
 @app.post("/api/v1/collab/analyze-photo", tags=["Collaborative Menus"])
+@_vision_entry
 async def collab_analyze_photo(request: Request) -> dict:
     payload = await _read_collab_photo_payload(request)
     if not isinstance(payload, dict):
@@ -1335,13 +1406,14 @@ async def collab_analyze_photo(request: Request) -> dict:
         raise HTTPException(status_code=422, detail="识图模式必须为 fridge 或 recipe。")
     if not isinstance(note, str):
         raise HTTPException(status_code=422, detail="补充说明必须为文字。")
+    store = await _aget_store(request)
     source = payload
     if "media_id" in payload:
-        source = await run_in_threadpool(get_collab_media, _get_store(request).db_path, payload["media_id"], openid=request.state.openid)
+        source = await run_in_threadpool(get_collab_media, store.db_path, payload["media_id"], openid=request.state.openid)
         if source is None:
             raise HTTPException(status_code=404, detail="找不到这张图片。")
     try:
-        data = decode_collab_image(source.get("mime"), source.get("data_base64"))
+        data = await run_in_threadpool(decode_collab_image, source.get("mime"), source.get("data_base64"))
         # Legacy general-purpose external providers stay disabled on collab routes;
         # only the authorized sueyp_agent OpenAI vision integration may run here.
         with openai_agent.image_decode_errors():
@@ -1352,7 +1424,7 @@ async def collab_analyze_photo(request: Request) -> dict:
                 text=note,
                 allow_external=False,
                 allow_openai=True,
-                db_path=_get_store(request).db_path,
+                db_path=store.db_path,
                 openid=request.state.openid,
             )
     except ValueError as error:
@@ -1392,7 +1464,7 @@ def _saved_basket_details(recipe_ids: list[str], servings: int, recipes: dict[st
 @app.get("/api/v1/baskets", response_model=list[SavedBasketItem], tags=["Saved Baskets"])
 def list_baskets(request: Request) -> list[SavedBasketItem]:
     store, _, openid = get_runtime(request)
-    recipes = {recipe.id: recipe for recipe in get_all_recipes(store)}
+    recipes = {recipe.id: recipe for recipe in _recipe_catalog(store)}
     baskets = [*store.list_saved_baskets(openid), *_BUILTIN_BASKETS]
     return [basket.model_copy(update=_saved_basket_details(basket.recipe_ids, basket.servings, recipes)) for basket in baskets]
 
@@ -1400,7 +1472,7 @@ def list_baskets(request: Request) -> list[SavedBasketItem]:
 @app.post("/api/v1/baskets", response_model=SavedBasketItem, tags=["Saved Baskets"])
 def create_basket(req: SavedBasketCreate, request: Request) -> SavedBasketItem:
     store, _, openid = get_runtime(request)
-    recipes = {recipe.id: recipe for recipe in get_all_recipes(store)}
+    recipes = {recipe.id: recipe for recipe in _recipe_catalog(store)}
     for recipe_id in req.recipe_ids:
         if recipe_id not in recipes:
             raise HTTPException(status_code=400, detail=f"菜谱不存在：{recipe_id}")
@@ -1451,12 +1523,13 @@ def save_price_calibration(obs: PriceObservationCreate, request: Request) -> Pri
 def save_batch_price_calibrations(req: BatchPriceCalibrationRequest, request: Request) -> BatchPriceCalibrationResponse:
     """保存用户实测包装价，沿用单条校准的用户和平台范围。单条保存失败时继续处理其他项。"""
     store, _, openid = get_runtime(request)
-    saved = []
-    for index, item in enumerate(req.items):
-        try:
-            saved.append(store.upsert_price_observation(openid, item))
-        except (sqlite3.Error, ValueError) as exc:
-            logging.getLogger(__name__).warning("Price calibration failed at item %d (%s)", index, type(exc).__name__)
+    saved = store.upsert_price_observations_best_effort(
+        openid,
+        req.items,
+        on_error=lambda index, exc: logging.getLogger(__name__).warning(
+            "Price calibration failed at item %d (%s)", index, type(exc).__name__,
+        ),
+    )
     return BatchPriceCalibrationResponse(calibrated_count=len(saved), items=saved)
 
 
@@ -1497,7 +1570,7 @@ def add_cooking_log(log_in: CookingLogCreate, request: Request) -> CookingLog:
 
     def resolve_usages() -> list[tuple[str, float, str]]:
         store.set_recipe_catalog_scope(openid, log_in.menu_id)
-        by_id = {r.id: r for r in get_all_recipes(store)}
+        by_id = {r.id: r for r in _recipe_catalog(store)}
         usages: list[tuple[str, float, str]] = []
         for rid in log_in.recipe_ids:
             if rid in by_id:
@@ -1519,8 +1592,9 @@ def get_savings_report(request: Request, days: int = Query(default=7, ge=7, le=3
     points_by_date = {day: DailySavingsPoint(date=day.isoformat(), label=day.strftime("%m/%d")) for day in month_dates}
     dish_ratings: dict[str, list[int]] = defaultdict(list)
 
-    # SQLite LIMIT -1 includes every check-in, even when the ledger's recent list is full.
-    for log in store.list_cooking_logs(openid, limit=-1):
+    # Bound the scan to the 30-day window via idx_cooking_logs_created (with a 1-day buffer for naive timestamps).
+    since_utc = (datetime.combine(month_dates[0], datetime.min.time(), _CHINA_TIME).astimezone(timezone.utc) - timedelta(days=1)).strftime("%Y-%m-%dT%H:%M:%S")
+    for log in store.list_cooking_logs(openid, limit=-1, since=since_utc):
         logged_at = datetime.fromisoformat(log.created_at)
         if logged_at.tzinfo is None:
             logged_at = logged_at.replace(tzinfo=timezone.utc)
@@ -1610,7 +1684,10 @@ def ai_inspire(req: AIInspireRequest, request: Request) -> AIInspireResponse:
 @app.post("/api/v1/ai/fridge-recipe", response_model=AIFridgeRecipeResponse, tags=["AI Chef"])
 def ai_fridge_recipe(req: AIFridgeRecipeRequest, request: Request) -> AIFridgeRecipeResponse:
     store, llm, openid = get_runtime(request)
-    return llm.create_fridge_recipe(req, store=store, openid=openid)
+    try:
+        return llm.create_fridge_recipe(req, store=store, openid=openid)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail="现有食材无法生成符合忌口要求的菜谱，请换一组食材。") from exc
 
 
 @app.post("/api/v1/ai/ask", response_model=AIChefAskResponse, tags=["AI Chef"])
@@ -1622,6 +1699,74 @@ def ai_ask_chef(req: AIChefAskRequest, request: Request) -> AIChefAskResponse:
 # ==================== OpenAI Family Dining Agent (sueyp_agent) ====================
 
 _MAX_AGENT_JSON_BYTES = 64 * 1024
+
+
+def _agent_entry(seconds: float, *, media_bounded: bool = False) -> Callable:
+    """Bound agent routes independently from local collab vision guards, sharing a single deadline."""
+    def decorate(handler: Callable) -> Callable:
+        @wraps(handler)
+        async def bounded(request: Request) -> dict[str, Any]:
+            agent_limit = _AGENT_ADMISSION.get(None)
+            if agent_limit is None:
+                agent_limit = CapacityLimiter(16)
+                _AGENT_ADMISSION.set(agent_limit)
+            try:
+                agent_limit.acquire_nowait()
+            except WouldBlock as exc:
+                raise HTTPException(status_code=429, detail="AI 请求繁忙，请稍后重试。") from exc
+            media_limit: CapacityLimiter | None = None
+            if media_bounded:
+                content_length = request.headers.get("content-length")
+                is_small_text = False
+                if content_length is not None:
+                    try:
+                        is_small_text = int(content_length) <= _MAX_AGENT_JSON_BYTES
+                    except ValueError:
+                        is_small_text = False
+                if not is_small_text:
+                    media_limit = _AGENT_MEDIA_ADMISSION.get(None)
+                    if media_limit is None:
+                        media_limit = CapacityLimiter(8)
+                        _AGENT_MEDIA_ADMISSION.set(media_limit)
+                    try:
+                        media_limit.acquire_nowait()
+                    except WouldBlock as exc:
+                        agent_limit.release()
+                        raise HTTPException(status_code=429, detail="AI 请求繁忙，请稍后重试。") from exc
+            loop = asyncio.get_running_loop()
+            deadline = loop.time() + seconds
+            request.state.agent_deadline = time.monotonic() + seconds
+            try:
+                async with asyncio.timeout_at(deadline):
+                    result = await handler(request)
+                    # Budget is optional telemetry. Do not lose a finished result to a locked ledger.
+                    try:
+                        async with asyncio.timeout_at(min(deadline - 0.02, loop.time() + 0.2)):
+                            store = await _aget_store(request)
+                            remaining = await asyncio.to_thread(openai_agent.remaining_budget_usd, store.db_path)
+                            if remaining is not None:
+                                meta = result.get("meta")
+                                if not isinstance(meta, dict):
+                                    meta = {}
+                                    result["meta"] = meta
+                                meta["remaining_usd"] = remaining
+                    except (TimeoutError, sqlite3.Error, OSError):
+                        pass
+                    return result
+            except TimeoutError as exc:
+                if request.url.path.endswith("/plan"):
+                    return {"engine": "fallback", "reason": "timeout", "message": "排菜超时，请稍后重试。", "dishes": []}
+                raise HTTPException(status_code=504, detail="处理超时，请稍后重试。") from exc
+            except openai_agent.AgentBusyError as exc:
+                raise HTTPException(status_code=429, detail="AI 请求繁忙，请稍后重试。") from exc
+            except openai_agent.ImageInputError as exc:
+                raise HTTPException(status_code=422, detail=str(exc)) from exc
+            finally:
+                if media_limit is not None:
+                    media_limit.release()
+                agent_limit.release()
+        return bounded
+    return decorate
 
 
 class _AgentPlanInput(BaseModel):
@@ -1643,7 +1788,7 @@ class _AgentPlanInput(BaseModel):
 
 
 class _AgentParseFridgeInput(BaseModel):
-    text: str = Field(..., min_length=1, max_length=1500)
+    text: str = Field(..., min_length=1)
 
 
 class _AgentApplyActionInput(BaseModel):
@@ -1698,15 +1843,19 @@ def api_agent_status(request: Request) -> dict[str, Any]:
 
 
 @app.post("/api/v1/agent/plan", tags=["Dining Agent"])
+@_agent_entry(14.0)
 async def api_agent_plan(request: Request) -> dict[str, Any]:
+    plan_deadline = request.state.agent_deadline
     raw_payload = await _read_bounded_json(request, max_bytes=_MAX_AGENT_JSON_BYTES)
     if not isinstance(raw_payload, dict):
         raise HTTPException(status_code=422, detail="请提供有效的排菜参数。")
     try:
         req = _AgentPlanInput.model_validate(raw_payload)
-    except ValidationError as exc:
-        raise HTTPException(status_code=422, detail="排菜参数格式无效，请检查人数、荤素比例或模式。") from exc
-    store = _get_store(request)
+        if req.date and datetime.strptime(req.date, "%Y-%m-%d").date().isoformat() != req.date:
+            raise ValueError("请选择有效的菜单日期。")
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail="排菜参数格式无效，请检查日期、人数、荤素比例或模式。") from exc
+    store = await _aget_store(request)
     openid = request.state.openid
     if not openai_agent.is_configured():
         return {"engine": "fallback", "reason": "not_configured", "dishes": []}
@@ -1724,8 +1873,8 @@ async def api_agent_plan(request: Request) -> dict[str, Any]:
     servings = req.servings if req.servings is not None else int(opts["servings"] or 2)
     meat_ratio = req.meat_ratio if req.meat_ratio is not None else int(opts["meat_ratio"])
     budget = req.budget if req.budget is not None else opts["budget"]
-    taste_avoid = req.taste_avoid_text or opts["taste_avoid_text"] or ""
-    avoid_keywords = list(req.avoid_keywords or opts["avoid_keywords"] or [])
+    taste_avoid = "。".join(dict.fromkeys(t for t in (req.taste_avoid_text, opts["taste_avoid_text"]) if t))
+    avoid_keywords = list(dict.fromkeys([*req.avoid_keywords, *(str(k) for k in opts["avoid_keywords"])]))
     kept_titles = list(req.kept_titles or [d["title"] for d in context["day_dishes"] if d.get("pinned") or not d.get("planned")])
     recent_titles = list(dict.fromkeys([*req.recent_titles, *context["recent_titles"]]))
     favorites = list(dict.fromkeys([*req.favorite_recipes, *context["recipes"]]))
@@ -1744,9 +1893,13 @@ async def api_agent_plan(request: Request) -> dict[str, Any]:
             kept_titles=kept_titles,
             recent_titles=recent_titles,
             user_prompt=req.prompt,
+            target_date=context["target_date"],
             db_path=store.db_path,
             openid=openid,
+            deadline=plan_deadline,
         )
+    except openai_agent.AgentBusyError:
+        raise
     except openai_agent.OpenAIQuotaError as exc:
         return {"engine": "fallback", "reason": exc.code, "message": str(exc), "dishes": []}
     except Exception as exc:
@@ -1755,6 +1908,7 @@ async def api_agent_plan(request: Request) -> dict[str, Any]:
 
 
 @app.post("/api/v1/agent/parse-fridge", tags=["Dining Agent"])
+@_agent_entry(12.0)
 async def api_agent_parse_fridge(request: Request) -> dict[str, Any]:
     raw_payload = await _read_bounded_json(request, max_bytes=_MAX_AGENT_JSON_BYTES)
     if not isinstance(raw_payload, dict):
@@ -1763,53 +1917,56 @@ async def api_agent_parse_fridge(request: Request) -> dict[str, Any]:
         req = _AgentParseFridgeInput.model_validate(raw_payload)
     except ValidationError as exc:
         raise HTTPException(status_code=422, detail="请先输入要放入冰箱的食材描述。") from exc
-    text = req.text.strip()
+    text = req.text.strip()[:1200]
     if not text:
         raise HTTPException(status_code=422, detail="请先输入要放入冰箱的食材描述。")
-    store = _get_store(request)
-    openid = request.state.openid
-    if openai_agent.is_configured():
+    store = await _aget_store(request)
+    parsed = LLMOrchestrator.parse_fridge_text(text, strict=True)
+    result = None
+    if not parsed and openai_agent.is_configured():
         try:
-            result = await openai_agent.parse_fridge_natural_text_async(text, db_path=store.db_path, openid=openid)
-            result["action"] = {
-                "id": "act_parse_" + secrets.token_hex(6),
-                "type": "update_fridge",
-                "title": f"放入冰箱（{len(result['items'])} 项）",
-                "summary": result["summary"],
-                "payload": {"added": result["items"], "removed_names": []},
-            }
-            return result
-        except (openai_agent.OpenAIQuotaError, Exception) as exc:
+            result = await openai_agent.parse_fridge_natural_text_async(
+                text, db_path=store.db_path, openid=request.state.openid, deadline=request.state.agent_deadline,
+            )
+        except openai_agent.AgentBusyError:
+            raise
+        except Exception as exc:
             logging.getLogger(__name__).warning("Agent fridge parse fallback (%s)", type(exc).__name__)
-    try:
-        parsed = LLMOrchestrator.parse_fridge_text(text)
-    except ValidationError as exc:
-        raise HTTPException(status_code=422, detail="食材描述格式无效，请精简后再试。") from exc
-    items = [
-        {"name": p.name, "amount": p.amount, "unit": p.unit, "storedDate": p.stored_at or ""}
-        for p in parsed
-    ]
-    return {
-        "engine": "rule_parser",
-        "summary": f"已用本地规则识别 {len(items)} 项食材",
-        "items": items,
-        "action": {
-            "id": "act_parse_rule_" + secrets.token_hex(6),
+    if result is None:
+        try:
+            parsed = parsed or LLMOrchestrator.parse_fridge_text(text)
+        except (ValueError, OverflowError) as exc:
+            raise HTTPException(status_code=422, detail="食材描述格式无效，请精简后再试。") from exc
+        items = [
+            {"name": p.name, "amount": p.amount, "unit": p.unit, "storedDate": p.stored_at or ""}
+            for p in parsed
+        ]
+        result = {"engine": "rule_parser", "summary": f"已用本地规则识别 {len(items)} 项食材", "items": items}
+    items = result["items"]
+    result["action"] = None
+    if len(items) > 25:
+        result["summary"] = "一次最多放入 25 项食材，请分批录入。"
+    elif items:
+        result["action"] = {
+            "id": "act_parse_" + secrets.token_hex(6),
             "type": "update_fridge",
             "title": f"放入冰箱（{len(items)} 项）",
-            "summary": f"本地解析 {len(items)} 项食材",
+            "summary": result["summary"],
             "payload": {"added": items, "removed_names": []},
-        } if items else None,
-    }
+        }
+    else:
+        result["summary"] = "未识别出食材，请按「番茄3个」的格式重新输入。"
+    return result
 
 
 @app.post("/api/v1/agent/import-recipe", tags=["Dining Agent"])
+@_agent_entry(13.0, media_bounded=True)
 async def api_agent_import_recipe(request: Request) -> dict[str, Any]:
     payload = await _read_collab_photo_payload(request)
     if not isinstance(payload, dict):
         raise HTTPException(status_code=422, detail="请提供菜谱文字或照片。")
     text = str(payload.get("text") or "").strip()[:4000]
-    store = _get_store(request)
+    store = await _aget_store(request)
     openid = request.state.openid
     try:
         image_bytes = await run_in_threadpool(_extract_optional_agent_image, store.db_path, openid, payload)
@@ -1825,6 +1982,7 @@ async def api_agent_import_recipe(request: Request) -> dict[str, Any]:
         try:
             result = await openai_agent.import_recipe_async(
                 text=text, image_bytes=image_bytes, servings=servings, db_path=store.db_path, openid=openid,
+                deadline=request.state.agent_deadline,
             )
             dish = result["dish"]
             result["action"] = {
@@ -1837,13 +1995,15 @@ async def api_agent_import_recipe(request: Request) -> dict[str, Any]:
             return result
         except openai_agent.OpenAIQuotaError as exc:
             raise HTTPException(status_code=429, detail=str(exc)) from exc
-        except ValueError as exc:
-            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        except (openai_agent.AgentBusyError, openai_agent.ImageInputError):
+            raise
         except Exception as exc:
             logging.getLogger(__name__).warning("Agent import recipe fallback (%s)", type(exc).__name__)
     if not text:
+        if openai_agent.is_configured():
+            raise HTTPException(status_code=502, detail="未能从照片整理出完整菜谱，请重拍或补充文字。")
         raise HTTPException(status_code=503, detail="当前未配置 OpenAI 视觉模型，无法直接从图片反推菜谱。")
-    _, llm, _ = get_runtime(request)
+    _, llm, _ = await run_in_threadpool(get_runtime, request)
     try:
         # Pure local rule fallback: never re-dispatch a second paid LLM request after OpenAI fallback.
         imported = await run_in_threadpool(
@@ -1876,11 +2036,12 @@ async def api_agent_import_recipe(request: Request) -> dict[str, Any]:
 
 
 @app.post("/api/v1/agent/scan-fridge-batch", tags=["Dining Agent"])
+@_agent_entry(13.0, media_bounded=True)
 async def api_agent_scan_fridge_batch(request: Request) -> dict[str, Any]:
     payload = await _read_collab_photo_payload(request)
     if not isinstance(payload, dict):
         raise HTTPException(status_code=422, detail="请上传冰箱或菜篮照片。")
-    store = _get_store(request)
+    store = await _aget_store(request)
     openid = request.state.openid
     try:
         image_bytes = await run_in_threadpool(_extract_optional_agent_image, store.db_path, openid, payload)
@@ -1915,11 +2076,13 @@ async def api_agent_scan_fridge_batch(request: Request) -> dict[str, Any]:
             } if items else None,
         }
     try:
-        result = await openai_agent.scan_fridge_batch_async(image_bytes, note=note, db_path=store.db_path, openid=openid)
+        result = await openai_agent.scan_fridge_batch_async(
+            image_bytes, note=note, db_path=store.db_path, openid=openid, deadline=request.state.agent_deadline,
+        )
     except openai_agent.OpenAIQuotaError as exc:
         raise HTTPException(status_code=429, detail=str(exc)) from exc
-    except ValueError as exc:
-        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except (openai_agent.AgentBusyError, openai_agent.ImageInputError):
+        raise
     except Exception as exc:
         logging.getLogger(__name__).warning("Batch fridge scan failed (%s)", type(exc).__name__)
         raise HTTPException(status_code=502, detail="批量盘点暂时不可用，请稍后重试或使用单件拍照。") from exc
@@ -1935,6 +2098,7 @@ async def api_agent_scan_fridge_batch(request: Request) -> dict[str, Any]:
 
 
 @app.post("/api/v1/agent/chat", tags=["Dining Agent"])
+@_agent_entry(dining_agent._AGENT_CHAT_DEADLINE_SECONDS, media_bounded=True)
 async def api_agent_chat(request: Request) -> dict[str, Any]:
     payload = await _read_collab_photo_payload(request)
     if not isinstance(payload, dict):
@@ -1952,7 +2116,7 @@ async def api_agent_chat(request: Request) -> dict[str, Any]:
     if raw_fridge_scope not in ("auto", "local", "personal_cloud", "room"):
         raise HTTPException(status_code=422, detail="冰箱作用域格式无效。")
     message = str(payload.get("message") or "").strip()
-    store = _get_store(request)
+    store = await _aget_store(request)
     openid = request.state.openid
     try:
         image_bytes = await run_in_threadpool(_extract_optional_agent_image, store.db_path, openid, payload)
@@ -1966,6 +2130,7 @@ async def api_agent_chat(request: Request) -> dict[str, Any]:
             db_path=store.db_path,
             openid=openid,
             message=message,
+            deadline=request.state.agent_deadline,
             history=history,
             room_code=raw_room_code,
             fridge_room_code=raw_fridge_room_code,
@@ -1974,8 +2139,10 @@ async def api_agent_chat(request: Request) -> dict[str, Any]:
             image_bytes=image_bytes,
             fridge_scope=raw_fridge_scope,  # type: ignore[arg-type]
         )
+    except openai_agent.ImageInputError:
+        raise
     except ValueError as exc:
-        raise HTTPException(status_code=422, detail=str(exc)) from exc
+        raise HTTPException(status_code=422, detail="日期或对话参数无效，请检查后重试。") from exc
 
 
 @app.post("/api/v1/agent/apply-action", tags=["Dining Agent"])
@@ -1987,7 +2154,7 @@ async def api_agent_apply_action(request: Request) -> dict[str, Any]:
         req = _AgentApplyActionInput.model_validate(raw_payload)
     except ValidationError as exc:
         raise HTTPException(status_code=422, detail="缺少操作类型或有效负载。") from exc
-    store = _get_store(request)
+    store = await _aget_store(request)
     try:
         return await run_in_threadpool(
             dining_agent.apply_agent_action,
@@ -2001,6 +2168,8 @@ async def api_agent_apply_action(request: Request) -> dict[str, Any]:
         )
     except dining_agent.ActionValidationError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except dining_agent.ActionConflictError as exc:
+        return JSONResponse(status_code=400, content={"detail": str(exc), "code": exc.code})
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except Exception as exc:

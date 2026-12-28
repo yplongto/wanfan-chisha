@@ -631,7 +631,8 @@ def test_real_u2netp_and_mobileclip_models(monkeypatch: pytest.MonkeyPatch, tmp_
     titled = photo_vision.analyze_food_photo(soup, mode="recipe", text="番茄豆腐汤")
     assert titled["engine"] == "mobileclip"
     assert "番茄豆腐汤" not in {item["name"] for item in titled["ingredients"]}
-    assert photo_vision._U2NET_SESSION is session
+    # MobileCLIP evicts U2NetP across all platforms to enforce mutually-exclusive heavy residency.
+    assert photo_vision._U2NET_SESSION is None
     options = photo_vision._session_options()
     assert options.intra_op_num_threads == (min(3, os.cpu_count() or 1) if sys.platform == "darwin" else 1)
     assert options.inter_op_num_threads == 1

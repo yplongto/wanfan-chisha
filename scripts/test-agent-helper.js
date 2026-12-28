@@ -769,7 +769,7 @@ test('P0-1: parseTasteAvoidText handles conjunctions, family subjects, action ve
   assert.equal(c1.excludeSeafood, true)
 
   const c2 = parseTasteAvoidText('我不吃葱蒜而且对坚果过敏，同时老公不要放香菜，并且牛奶不过敏')
-  assert.deepEqual(c2.avoidKeywords, ['葱蒜', '坚果', '香菜'])
+  assert.deepEqual(c2.avoidKeywords, ['葱', '蒜', '坚果', '香菜'])
   assert.ok(!c2.avoidKeywords.includes('牛奶'))
 
   // 2. Subject & verb stripping with or without "对"
@@ -783,7 +783,7 @@ test('P0-1: parseTasteAvoidText handles conjunctions, family subjects, action ve
     ['宝宝吃到大豆会过敏', ['大豆']],
     ['家里老人忌口内脏', ['内脏']],
     ['孕妇不要吃海鲜', ['海鲜']],
-    ['爸妈不吃牛羊，妈妈不放胡萝卜，爸爸免放香菇', ['牛羊', '胡萝卜', '香菇']]
+    ['爸妈不吃牛羊，妈妈不放胡萝卜，爸爸免放香菇', ['牛肉', '羊肉', '胡萝卜', '香菇']]
   ]
   for (const [raw, expected] of cases) {
     assert.deepEqual(parseTasteAvoidText(raw).avoidKeywords, expected, raw)
@@ -1064,4 +1064,427 @@ test('P2-1 & P1-7 & P2-9: fullstack-adapter lives in agent subpackage, maps buil
   assert.equal(posterRetryRes, 'saved-on-retry')
 })
 
+test('LLM speedup: agent chat uses single-hop inline JPEG when UTF-8 payload fits under 86 KiB and falls back to ephemeral chunk upload when large', async t => {
+  const api = require('../miniprogram/utils/backend-client')
+  const media = require('../miniprogram/utils/media-sync')
+  const { AGENT_CTX_KEY } = require('../miniprogram/agent/helper')
 
+  const storage = new Map()
+  let capturedPageDef = null
+  const origPage = global.Page
+  const origWx = global.wx
+  const origIsConfigured = api.isConfigured
+  const origAgentChat = api.agentChat
+  const origPreparePhoto = media.preparePhotoForSync
+
+  let fakeBase64 = 'A'.repeat(20000)
+  const sentPayloads = []
+  let ephemeralUploadCalls = 0
+  let compressImageCalls = 0
+
+  global.Page = def => { capturedPageDef = def }
+  global.wx = {
+    getStorageSync: k => storage.get(k),
+    setStorageSync: (k, v) => storage.set(k, v),
+    removeStorageSync: k => storage.delete(k),
+    showToast: () => {},
+    compressImage: () => { compressImageCalls++ },
+    createOffscreenCanvas: () => ({
+      width: 0,
+      height: 0,
+      createImage() {
+        const img = { width: 800, height: 600 }
+        Object.defineProperty(img, 'src', {
+          set() { setImmediate(() => img.onload && img.onload()) }
+        })
+        return img
+      },
+      getContext: () => ({ drawImage() {} }),
+      toDataURL: () => `data:image/jpeg;base64,${fakeBase64}`
+    })
+  }
+  api.isConfigured = () => true
+  api.agentChat = async payload => {
+    sentPayloads.push(payload)
+    return { reply: '已识别', actions: [] }
+  }
+  media.preparePhotoForSync = async (_path, _remote, opts) => {
+    ephemeralUploadCalls++
+    assert.equal(opts.ephemeral, true)
+    assert.equal(opts.removeBg, false)
+    return 'collab-media://mt_0123456789abcdef'
+  }
+  t.after(() => {
+    global.Page = origPage
+    global.wx = origWx
+    api.isConfigured = origIsConfigured
+    api.agentChat = origAgentChat
+    media.preparePhotoForSync = origPreparePhoto
+    delete require.cache[require.resolve('../miniprogram/agent/index.js')]
+  })
+
+  delete require.cache[require.resolve('../miniprogram/agent/index.js')]
+  require('../miniprogram/agent/index.js')
+
+  const page = {
+    ...capturedPageDef,
+    data: JSON.parse(JSON.stringify(capturedPageDef.data)),
+    setData(patch) {
+      for (const [k, v] of Object.entries(patch)) {
+        if (k.startsWith('messages[')) {
+          const idx = Number(k.match(/^messages\[(\d+)\]/)[1])
+          this.data.messages[idx] = v
+        } else {
+          this.data[k] = v
+        }
+      }
+    },
+    loadStatus() {}
+  }
+  storage.set(AGENT_CTX_KEY, { storageKey: 'k1', menuDate: '2026-12-27', fridgeItems: [{ name: '番茄' }] })
+  page.onLoad()
+
+  // 1. Small chat payload + compact JPEG -> inline data_base64 directly (0 extra upload round-trips!)
+  await page.sendTextMessage('看看这张照片', 'wxfile://tmp/small.jpg')
+  assert.equal(ephemeralUploadCalls, 0)
+  assert.equal(compressImageCalls, 0)
+  assert.equal(sentPayloads[0].data_base64, fakeBase64)
+  assert.equal(sentPayloads[0].media_id, undefined)
+
+  // 2. Oversized canvas output -> skips wx.compressImage fallback in preferInline and uses ephemeral chunk upload
+  fakeBase64 = 'B'.repeat(80000)
+  await page.sendTextMessage('再看一张大图', 'wxfile://tmp/big.jpg')
+  assert.equal(compressImageCalls, 0)
+  assert.equal(ephemeralUploadCalls, 1)
+  assert.equal(sentPayloads[1].media_id, 'mt_0123456789abcdef')
+  assert.equal(sentPayloads[1].data_base64, undefined)
+
+  // 3. Large Chinese text payload (> 60 KiB UTF-8) leaves < 28 KiB inline room -> routes directly to ephemeral upload
+  fakeBase64 = 'C'.repeat(20000)
+  const heavyChinese = '中'.repeat(21000) // 63,000 UTF-8 bytes
+  await page.sendTextMessage(heavyChinese, 'wxfile://tmp/heavy-text.jpg')
+  assert.equal(ephemeralUploadCalls, 2)
+  assert.equal(sentPayloads[2].media_id, 'mt_0123456789abcdef')
+  assert.equal(sentPayloads[2].data_base64, undefined)
+
+  // 4. If ephemeral upload fails AND fallback compressed image exceeds remaining UTF-8 budget,
+  //    sendTextMessage must NEVER send a >100 KiB request body.
+  media.preparePhotoForSync = async () => { throw new Error('network error') }
+  global.wx.compressImage = opts => {
+    compressImageCalls++
+    opts.success({ tempFilePath: 'wxfile://tmp/compressed.jpg' })
+  }
+  global.wx.getFileSystemManager = () => ({
+    readFileSync: () => 'D'.repeat(120000),
+    unlink: () => {}
+  })
+  fakeBase64 = 'E'.repeat(120000)
+  const beforeCount = sentPayloads.length
+  await page.sendTextMessage('普通文字', 'wxfile://tmp/upload-fail-huge.jpg')
+  assert.equal(sentPayloads.length, beforeCount)
+  assert.match(page.data.messages[page.data.messages.length - 1].content, /过大|精简/)
+})
+
+test('UX & reliability: backend structured error/code parsing, agent offline banner & status recovery, and debounced market radar caching', async t => {
+  const api = require('../miniprogram/utils/backend-client')
+  const { fullstackControls, fullstackData } = require('../miniprogram/agent/fullstack-controls')
+  const { AGENT_CTX_KEY } = require('../miniprogram/agent/helper')
+
+  // 1. backend-client extracts structured detail.message/code and friendly 503/429 messages
+  const origWx = global.wx
+  const origPage = global.Page
+  let nextResponse = { statusCode: 409, data: { detail: { code: 'FRIDGE_CONFLICT', message: '冰箱库存已被其他成员更新' } } }
+  global.wx = {
+    getStorageSync: () => '',
+    setStorageSync() {},
+    removeStorageSync() {},
+    showToast() {},
+    cloud: {
+      callContainer(opts) {
+        opts.success(nextResponse)
+      }
+    }
+  }
+  t.after(() => {
+    global.wx = origWx
+    global.Page = origPage
+    delete require.cache[require.resolve('../miniprogram/agent/index.js')]
+  })
+
+  await assert.rejects(
+    () => api.agentApplyAction({ action_id: 'a1' }),
+    err => err.code === 'FRIDGE_CONFLICT' && err.status === 409 && err.message === '冰箱库存已被其他成员更新'
+  )
+  nextResponse = { statusCode: 503, data: '' }
+  await assert.rejects(
+    () => api.agentStatus(),
+    err => err.status === 503 && /启动|繁忙/.test(err.message)
+  )
+  nextResponse = { statusCode: 429, data: '' }
+  await assert.rejects(
+    () => api.agentStatus(),
+    err => err.status === 429 && /频繁/.test(err.message)
+  )
+
+  // 2. Agent page distinguishes roomOffline from readOnly and recovers status bar after transient failure
+  let capturedDef = null
+  global.Page = def => { capturedDef = def }
+  delete require.cache[require.resolve('../miniprogram/agent/index.js')]
+  require('../miniprogram/agent/index.js')
+
+  let statusShouldFail = true
+  t.mock.method(api, 'isConfigured', () => true)
+  t.mock.method(api, 'agentStatus', async () => {
+    if (statusShouldFail) throw new Error('offline')
+    return { ready: true, remaining_usd: 4.5, models: { main: 'gpt-5' } }
+  })
+  t.mock.method(api, 'agentChat', async () => ({
+    reply: '今晚吃番茄炒蛋',
+    actions: [],
+    meta: { model: 'gpt-5', cache_hit: true, estimated_usd: 0, latency_ms: 420 }
+  }))
+
+  const storage = new Map()
+  storage.set(AGENT_CTX_KEY, { storageKey: 'k1', roomCode: 'ROOM1234', canEdit: false, roomOffline: true, menuDate: '2026-12-27' })
+  global.wx.getStorageSync = k => storage.get(k)
+  global.wx.setStorageSync = (k, v) => storage.set(k, v)
+
+  const page = {
+    ...capturedDef,
+    data: JSON.parse(JSON.stringify(capturedDef.data)),
+    setData(patch) {
+      for (const [k, v] of Object.entries(patch)) {
+        const m = k.match(/^messages\[(\d+)\]\.(\w+)$/)
+        if (m) this.data.messages[Number(m[1])][m[2]] = v
+        else if (k.startsWith('messages[')) {
+          const idx = Number(k.match(/^messages\[(\d+)\]/)[1])
+          this.data.messages[idx] = v
+        } else this.data[k] = v
+      }
+    }
+  }
+  page.onLoad()
+  assert.equal(page.data.roomOffline, true)
+  assert.equal(page.data.readOnly, true)
+  await new Promise(r => setImmediate(r))
+  assert.equal(page.data.statusReady, false)
+  assert.match(page.data.statusText, /重试/)
+
+  // When a live chat succeeds after transient status outage, status bar recovers immediately and refreshes quota
+  statusShouldFail = false
+  await page.sendTextMessage('推荐一道快手菜')
+  await new Promise(r => setImmediate(r))
+  assert.equal(page.data.statusReady, true)
+  assert.match(page.data.statusText, /4\.50/)
+
+  // 3. Fullstack market auto-load reuses cached radar on ingredient toggle, avoids zero-recipe refetch loop, and debounces rapid toggles
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  let groceryCalls = 0
+  let radarCalls = 0
+  t.mock.method(api, 'getGrocery', async () => {
+    groceryCalls++
+    return { servings: 2, platform_quotes: [], pricing_disclaimer: '参考' }
+  })
+  t.mock.method(api, 'getPriceRadar', async () => {
+    radarCalls++
+    return { city: '杭州', items: [], disclaimer: '参考' }
+  })
+  const marketPage = {
+    ...fullstackControls,
+    storageKey: 'k1',
+    data: {
+      ...JSON.parse(JSON.stringify(fullstackData)),
+      tab: 'compare',
+      fridgeStatus: 'ready',
+      basketScope: 'menu',
+      area: '杭州',
+      hidePantry: true,
+      planOptions: { servings: 2 },
+      shopping: [{ name: '番茄', alreadyHave: false }]
+    },
+    currentMenuRoom: () => null,
+    activeMenuDishes: () => [{ id: 'd1', recipeId: 'tomato-eggs', title: '番茄炒蛋' }],
+    setData(patch) { Object.assign(this.data, patch) }
+  }
+  // First automatic load fires immediately (1 grocery + 1 radar)
+  await marketPage.loadBackendMarket({ automatic: true })
+  assert.equal(groceryCalls, 1)
+  assert.equal(radarCalls, 1)
+
+  // Duplicate auto-load with identical basket is skipped
+  await marketPage.loadBackendMarket({ automatic: true })
+  assert.equal(groceryCalls, 1)
+  assert.equal(radarCalls, 1)
+
+  // Rapid ingredient toggles keep radar visible and debounce to 1 grocery call & 0 extra radar calls
+  marketPage.data.shopping = [{ name: '番茄', alreadyHave: true }]
+  marketPage.syncBackendMarket()
+  assert.ok(marketPage.data.backendRadar, 'radar must stay visible across same-city basket toggles')
+  marketPage.loadBackendMarket({ automatic: true })
+  marketPage.data.shopping = [{ name: '番茄', alreadyHave: false }, { name: '鸡蛋', alreadyHave: true }]
+  marketPage.syncBackendMarket()
+  marketPage.loadBackendMarket({ automatic: true })
+  assert.equal(groceryCalls, 1, 'rapid toggles should wait for debounce window')
+  t.mock.timers.tick(260)
+  await new Promise(r => setImmediate(r))
+  assert.equal(marketPage.data.backendMarketLoading, false)
+  assert.equal(groceryCalls, 2)
+  assert.equal(radarCalls, 1, 'same-city automatic refresh must reuse cached radar')
+
+  // Manual refresh refreshes both grocery and radar
+  await marketPage.loadBackendMarket()
+  assert.equal(groceryCalls, 3)
+  assert.equal(radarCalls, 2)
+})
+
+
+
+test('本地同批次增删同义食材拒绝确认，历史队列只从变更前的库存解析删除', () => {
+  for (const [added, removed] of [['番茄', '西红柿'], ['西红柿', '番茄'], ['马铃薯', '土豆'], ['奶酪', '芝士'], ['番茄', '番茄']]) {
+    const incoming = [{ name: added, amount: 2, unit: '个' }]
+    assert.throws(() => helper.normalizeLocalAction({ type: 'update_fridge' },
+      { added: incoming, removed_names: [removed] }, '2026-12-27'), /同时放入和移除/)
+    for (const existing of [[], [{ name: added, status: 'review' }], [{ name: removed }]]) {
+      const result = helper.mergeLocalFridgeItems(existing, incoming, [removed], '2026-12-27')
+      assert.deepEqual(result.map(row => [row.name, row.amount]), [[added, 2]])
+      if (existing[0]?.status) assert.equal(result[0].status, 'review')
+    }
+  }
+})
+
+function dietPage(t, options = {}) {
+  const api = require('../miniprogram/utils/backend-client')
+  const original = { Page: global.Page, wx: global.wx }
+  const modulePath = require.resolve('../miniprogram/agent/index')
+  let def
+  global.Page = value => { def = value }
+  const storage = new Map()
+  global.wx = {
+    getStorageSync: key => storage.get(key), setStorageSync: (key, value) => storage.set(key, value),
+    showToast() {}
+  }
+  t.after(() => { Object.assign(global, original); delete require.cache[modulePath] })
+  delete require.cache[modulePath]
+  require(modulePath)
+  const page = {
+    ...def, data: structuredClone(def.data), _cardPayloads: new Map(),
+    setData(patch) {
+      for (const [path, value] of Object.entries(patch)) {
+        const keys = path.replace(/\[(\d+)\]/g, '.$1').split('.')
+        const key = keys.pop()
+        keys.reduce((parent, part) => parent[part], this.data)[key] = value
+      }
+    }
+  }
+  page.applyContext({ storageKey: 'k', sessionEpoch: helper.getSessionEpoch(), menuDate: '2026-12-27',
+    fridgeScope: 'local', planOptions: options })
+  const add = actions => page.appendMessage({ role: 'assistant', content: '方案', actions })
+  const confirm = (msgId, cardIdx = 0) => page.confirmAction({ currentTarget: { dataset: { msgId, cardIdx } } })
+  const actions = id => page.data.messages.find(m => m.id === id).actions
+  return { api, page, add, confirm, actions, storage }
+}
+
+test('三类 AI 菜单和菜谱卡逐次核对过敏原与全素约束，阻止写入队列', async t => {
+  const { page, add, confirm, actions, storage } = dietPage(t, { meatRatio: 50, tasteAvoidText: '纯素，忌口（花生、虾蟹、黄豆）' })
+  assert.equal(page.ctx.planOptions.allVeg, true)
+  assert.deepEqual(page.ctx.planOptions.avoidKeywords, ['花生', '虾', '蟹', '黄豆'])
+  for (const type of ['add_dishes', 'replace_planned_dishes', 'save_recipes']) {
+    const field = type === 'save_recipes' ? 'recipes' : 'dishes'
+    for (const text of ['不能不放花生', '不可不放花生', '不含糖的花生酱', '不放葱再撒花生碎',
+      '去皮花生', '花生去红衣', '去虾线', '加生抽', '加蟹黄', '加骨汤', '加瑶柱', '加蚝油', '淋蛋液', '拌芝士', '加猪肉']) {
+      const id = add([{ id: type + text, type, payload: { [field]: [{ title: '拌菜', steps: [{ text }] }] } }])
+      await confirm(id)
+      assert.match(actions(id)[0].error, /忌口/, type + text)
+      assert.equal(actions(id)[0].applied, undefined)
+    }
+  }
+  assert.equal(storage.has(helper.AGENT_DELTA_KEY), false)
+})
+
+test('新增饮食约束立即复核历史卡片，安全卡保留，冲突与无法核实的卡片过期', async t => {
+  const { api, page, add, confirm, actions, storage } = dietPage(t)
+  const payloads = []
+  let release
+  t.mock.method(api, 'agentChat', payload => {
+    payloads.push(payload)
+    return new Promise(resolve => { release = resolve })
+  })
+  const dish = name => ({ title: '拌菜', ingredients: [{ name }] })
+  const id = add([
+    { id: 'menu', type: 'add_dishes', payload: { dishes: [dish('花生酱')] } },
+    { id: 'plan', type: 'replace_planned_dishes', payload: { dishes: [dish('海米')] } },
+    { id: 'unknown', type: 'save_recipes', payload: { recipes: [{ title: '秘制酱汁' }] } },
+    { id: 'vegan', type: 'save_recipes', payload: { recipes: [dish('瑶柱')] } },
+    { id: 'safe', type: 'add_dishes', payload: { dishes: [dish('青菜')] } },
+    { id: 'done', type: 'add_dishes', applied: true, payload: { dishes: [dish('花生')] } },
+    { id: 'stock', type: 'update_fridge', payload: { added: [{ name: '虾仁' }] } }
+  ])
+  const cards = actions(id)
+  assert.ok(cards.every(c => c.dietVersion === 0 && !c.payload))
+  let task = page.sendTextMessage('另外，我对花生过敏且不吃虾蟹')
+  for (const i of [0, 1, 2, 6]) {
+    assert.equal(cards[i].expired, true)
+    assert.match(cards[i].error, /饮食要求/)
+  }
+  for (const i of [3, 4, 5]) assert.ok(!cards[i].expired)
+  release({ reply: '收到' })
+  await task
+  assert.deepEqual(payloads[0].context.plan_options.avoidKeywords, ['花生', '虾', '蟹'])
+  task = page.sendTextMessage('改成严格素食')
+  assert.equal(cards[3].expired, true)
+  assert.equal(payloads[1].context.plan_options.meatRatio, 0)
+  assert.deepEqual(payloads[1].context.plan_options.avoidKeywords, ['花生', '虾', '蟹'])
+  release({ reply: '更新菜单', actions: [{ id: 'bad-new', type: 'add_dishes', payload: { dishes: [dish('骨汤')] } }] })
+  await task
+  const fresh = page.data.messages.at(-1)
+  assert.equal(fresh.actions[0].dietVersion, 2)
+  await confirm(fresh.id)
+  assert.equal(fresh.actions[0].expired, true)
+  for (const i of [0, 1, 2, 3, 5, 6]) await confirm(id, i)
+  assert.equal(storage.has(helper.AGENT_DELTA_KEY), false)
+  await confirm(id, 4)
+  assert.equal(cards[4].applied, true)
+  assert.deepEqual(storage.get(helper.AGENT_DELTA_KEY).map(q => q.actionId), ['safe'])
+})
+
+test('聊天请求失败和上下文重复下发不能清除已声明的过敏要求', async t => {
+  const { page, api, add, actions, confirm, storage } = dietPage(t)
+  t.mock.method(api, 'agentChat', async () => { throw Error('offline') })
+  const card = { id: 'soy', type: 'add_dishes', payload: { dishes: [{ title: '素鸡', ingredients: [{ name: '豆腐' }] }] } }
+  const id = add([card])
+  await page.sendTextMessage('我对黄豆过敏')
+  assert.equal(actions(id)[0].expired, true)
+  page.applyContext({ storageKey: 'k', sessionEpoch: helper.getSessionEpoch(), fridgeScope: 'local' })
+  const again = add([card])
+  await confirm(again)
+  assert.equal(actions(again)[0].expired, true)
+  assert.equal(storage.has(helper.AGENT_DELTA_KEY), false)
+})
+
+test('每日配额独立于月余额，旧状态请求和普通正余额回包都不能解除限制', async t => {
+  const { api, page } = dietPage(t)
+  let release
+  t.mock.method(api, 'isConfigured', () => true)
+  t.mock.method(api, 'agentStatus', () => new Promise(resolve => { release = resolve }))
+  const old = page.loadStatus()
+  page.setData(page.quotaPatch({ remaining_usd: 25 }, { error_code: 'daily_limit_reached' }))
+  assert.equal(page.dailyLimitReached, true)
+  for (const meta of [{ remaining_usd: 20 }, { model: 'chef', cache_hit: true }, { estimated_usd: 0.01 }]) {
+    page.setData(page.quotaPatch(meta))
+    assert.equal(page.data.statusReady, false)
+    assert.match(page.data.statusText, /今日 AI 配额/)
+  }
+  release({ ready: true, remaining_usd: 23, user_daily_calls: 1, user_daily_limit: 5 })
+  await old
+  assert.equal(page.data.statusReady, false)
+  assert.match(page.data.statusText, /今日 AI 配额/)
+  const fresh = page.loadStatus({ retry: true })
+  release({ ready: true, remaining_usd: 23, user_daily_calls: 0, user_daily_limit: 5 })
+  await fresh
+  assert.equal(page.data.statusReady, true)
+  const out = page.loadStatus()
+  release({ ready: false, remaining_usd: 23, user_daily_calls: 5, user_daily_limit: 5 })
+  await out
+  assert.equal(page.data.statusReady, false)
+  assert.match(page.data.statusText, /今日 AI 配额/)
+})

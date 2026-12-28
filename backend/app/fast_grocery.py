@@ -39,6 +39,7 @@ def descriptor(pixels: np.ndarray) -> np.ndarray:
     """Pool texture and regional color separately so shape alone cannot identify a drink."""
     import cv2
 
+    cv2.setNumThreads(1)
     h, w = pixels.shape[:2]
     scale = _SIDE / max(h, w)
     width, height = max(1, round(w * scale)), max(1, round(h * scale))

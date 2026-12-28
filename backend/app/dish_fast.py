@@ -189,7 +189,10 @@ def _reliable_mask(mask: np.ndarray, *, plated: bool = True) -> bool:
     fg = float(np.mean(mask > 0.45))
     core = float(np.mean(mask[c0:c1, c0:c1] > 0.65))
     uncertain = float(np.mean(mask * (1.0 - mask)))
-    if not (0.03 < fg < (0.93 if plated else 0.94) and uncertain < (0.085 if plated else 0.115)):
+    unc_ok = uncertain < (0.085 if plated else 0.115) or (
+        not plated and fg > 0.12 and core > 0.55 and uncertain < 0.160
+    )
+    if not (0.03 < fg < (0.93 if plated else 0.94) and unc_ok):
         return False
     if (plated and fg > 0.11 and core > 0.68) or (not plated and core > 0.35):
         return True
@@ -230,6 +233,91 @@ def _can_refine_mask(rgb: Image.Image) -> bool:
     return min(rgb.size) >= 96 and max(rgb.size) <= min(rgb.size) * 2.2
 
 
+def needs_matte_fusion(rgb: Image.Image, mask: np.ndarray, *, plated: bool = False) -> bool:
+    """Only spend a second local inference on diffuse, low-contrast, or severed-handle boundaries."""
+    import cv2
+
+    if not _can_refine_mask(rgb) or not _valid_mask(mask):
+        return False
+    s = mask.shape[0]
+    c0, c1 = round(s * 0.30), round(s * 0.70)
+    core = float(np.mean(mask[c0:c1, c0:c1] > 0.65))
+    unc_map = mask * (1.0 - mask)
+    unc = float(np.mean(unc_map))
+    fg = (mask >= .5).view(np.uint8)
+    boundary = cv2.morphologyEx(fg, cv2.MORPH_GRADIENT, None) > 0
+    b_cnt = int(np.count_nonzero(boundary))
+    if core < .72:
+        if unc > .048:
+            return True
+    else:
+        # Crisp close-up subjects with a solid core only carry normal boundary antialiasing;
+        # require genuinely diffuse interior uncertainty or a compressed-range washed-out matte.
+        b_rad = max(3, round(s * .018))
+        b_k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * b_rad + 1, 2 * b_rad + 1))
+        b_band = cv2.dilate(boundary.astype(np.uint8), b_k) > 0
+        nonedge_unc = float(np.mean(unc_map * (~b_band)))
+        washed_out = float(mask.min()) > .03 and float(mask.max()) < .97 and unc > .045
+        if nonedge_unc > .085 or washed_out:
+            return True
+    if b_cnt < 16:
+        return False
+    pixels = cv2.resize(np.asarray(rgb), mask.shape[::-1], interpolation=cv2.INTER_AREA)
+    contrast = cv2.morphologyEx(pixels, cv2.MORPH_GRADIENT, None, iterations=2).max(axis=2)
+    low_b = boundary & (contrast < 20)
+    low_cnt = int(np.count_nonzero(low_b))
+    if low_cnt / b_cnt >= .35:
+        return True
+    low_u8 = low_b.astype(np.uint8)
+    # A long contiguous low-contrast arc (e.g. pale cap/handle against pale wall)
+    # can miss the 35% global perimeter threshold yet still drop part of the subject.
+    min_arc = max(16, round(s * .45))
+    if low_cnt >= min_arc:
+        n_cc, lab_cc, _, _ = cv2.connectedComponentsWithStats(
+            cv2.dilate(low_u8, np.ones((3, 3), np.uint8)), connectivity=8,
+        )
+        if n_cc > 1 and int(np.bincount(lab_cc[low_b], minlength=n_cc)[1:].max(initial=0)) >= min_arc:
+            return True
+    # A severed same-color handle (e.g. white kettle handle against white wall/microwave)
+    # leaves a coherent weak probability halo attached to a low-contrast boundary cut.
+    # Skip on plated dishes so a soft white bowl rim never triggers food-only U2NetP trimming.
+    if not plated and low_cnt >= 4:
+        min_far = max(16, round(s * s * .006))
+        rad = max(3, round(s * .03))
+        k_rad = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * rad + 1, 2 * rad + 1))
+        low_zone = cv2.dilate(low_u8, k_rad) > 0
+        d_fg = cv2.distanceTransform(1 - fg, cv2.DIST_L2, 5)
+        rim = max(2.0, s * .018)
+        min_reach = s * .095
+        # Probe 0.08 before 0.05 so faint 0.05..0.08 background fog cannot merge into the
+        # handle component and dilute its color match below 55%.
+        for weak_lo in (.08, .05):
+            weak = (mask >= weak_lo) & (mask < .50)
+            if int(np.count_nonzero(weak)) < min_far:
+                continue
+            nw, lw, st, _ = cv2.connectedComponentsWithStats(weak.astype(np.uint8), connectivity=8)
+            for cid in range(1, nw):
+                if st[cid, cv2.CC_STAT_AREA] < min_far:
+                    continue
+                comp = lw == cid
+                if not np.any(comp & low_zone):
+                    continue
+                far = comp & (d_fg >= rim)
+                far_cnt = int(np.count_nonzero(far))
+                if far_cnt < min_far or float(d_fg[far].max()) < min_reach:
+                    continue
+                touch = cv2.dilate(comp.astype(np.uint8), k_rad) > 0
+                anchor = low_b & touch
+                if not np.any(anchor):
+                    continue
+                anchor_rgb = np.median(pixels[anchor], axis=0)
+                matched = np.abs(pixels[far].astype(np.float32) - anchor_rgb).max(axis=1) <= 38.0
+                m_cnt = int(np.count_nonzero(matched))
+                if m_cnt >= min_far and m_cnt / far_cnt >= .55 and float(d_fg[far][matched].max()) >= min_reach:
+                    return True
+    return False
+
+
 def _refine_guided_mask(rgb: Image.Image, alpha_low: np.ndarray, *, use_plate_rim: bool) -> Image.Image | None:
     if not _can_refine_mask(rgb):
         return None
@@ -255,7 +343,7 @@ def _refine_guided_mask(rgb: Image.Image, alpha_low: np.ndarray, *, use_plate_ri
 
 
 def primary_mask_and_box(
-    rgb: Image.Image, pred: FastPrediction | None,
+    rgb: Image.Image, pred: FastPrediction | None, *, fused: np.ndarray | None = None,
 ) -> tuple[np.ndarray | None, tuple[int, int, int, int] | None]:
     """Refine once at photo resolution for OCR, visual focus and cutout."""
     if not _can_refine_mask(rgb) or pred is None or not _reliable_mask(pred.alpha, plated=False):
@@ -263,7 +351,7 @@ def primary_mask_and_box(
     try:
         from app import cutout_polish
 
-        guided = cutout_polish.rgb_guided_alpha(rgb, pred.alpha)
+        guided = cutout_polish.rgb_guided_alpha(rgb, pred.alpha if fused is None else fused)
         alpha, box = cutout_polish.isolate_primary_subject(guided, rgb=rgb)
         return (alpha, box) if box is not None else (None, None)
     except Exception as error:

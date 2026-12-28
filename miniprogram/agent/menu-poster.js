@@ -365,6 +365,19 @@ function paintMenuPoster(canvas, dishes, _nickname, assets = {}, posterDate = ne
   return height / width
 }
 
+async function loadPosterAssets(paths, load, isCurrent) {
+  const values = new Map()
+  let next = 0
+  async function worker() {
+    while (next < paths.length && isCurrent()) {
+      const path = paths[next++]
+      try { values.set(path, await load(path)) } catch (_) { /* Draw the placeholder instead. */ }
+    }
+  }
+  await Promise.all(Array.from({ length: Math.min(4, paths.length) }, worker))
+  return values
+}
+
 const menuShareData = {
   menuShareOpen: false,
   menuShareLoading: false,
@@ -385,6 +398,14 @@ const menuShareControls = {
     if (!sourceDishes.length) return wx.showToast({ title: '先添加一道菜再分享吧。', icon: 'none' })
     const request = {}
     this.menuShareRequest = request
+    const isCurrent = () => !this.unloaded && this.menuShareRequest === request
+    const fail = () => {
+      if (!isCurrent()) return
+      this.leaveSharePage()
+      wx.showToast({ title: '图片生成失败，请重试。', icon: 'none' })
+    }
+    // Cover missing setData/selector callbacks as well as stalled downloads and canvas export.
+    request.timer = setTimeout(fail, 3000)
     this.shareReturnTab = ['menu', 'fridge', 'recipes'].includes(tab) ? tab : 'recipes'
     this.cancelDishSwipe()
     this.setData({
@@ -396,25 +417,32 @@ const menuShareControls = {
       swipeOpen: '',
       menuSheet: false
     }, async () => {
-      wx.pageScrollTo({ scrollTop: 0, duration: 0 })
+      if (!isCurrent()) return
       try {
+        wx.pageScrollTo({ scrollTop: 0, duration: 0 })
         const canvas = await new Promise(resolve => wx.createSelectorQuery()
           .select('#menu-share-canvas').fields({ node: true }, result => resolve(result?.node)).exec())
-        if (this.menuShareRequest !== request || !canvas) return
-        const resolvedDishes = await Promise.all(sourceDishes.map(async dish => {
+        if (!isCurrent()) return
+        if (!canvas) throw new Error('无法打开图片画布。')
+        clearTimeout(request.timer)
+        request.timer = setTimeout(fail, 18000)
+        const refs = sourceDishes.map(dish => {
           const photo = String(dish.photo || '').trim()
-          if (photo) return dish
-          const ref = String(dish.photoRef || '').trim()
-          if (!mediaSync.isMediaRef(ref)) return dish
-          const local = await mediaSync.resolveMediaRef(ref).catch(() => '')
-          return local ? { ...dish, photo: local } : dish
-        }))
-        if (this.menuShareRequest !== request) return
-        const uniquePhotos = [...new Set(resolvedDishes.map(dish => String(dish.photo || '').trim()).filter(Boolean))]
-        const [header, asterisk, ...loadedPhotos] = await Promise.all([
+          return photo || String(dish.photoRef || '').trim()
+        })
+        const missing = [...new Set(refs.filter(ref => mediaSync.isMediaRef(ref)))]
+        const resolved = await loadPosterAssets(missing, ref => mediaSync.resolveMediaRef(ref), isCurrent)
+        if (!isCurrent()) return
+        const resolvedDishes = sourceDishes.map((dish, index) => {
+          const ref = refs[index]
+          const photo = mediaSync.isMediaRef(ref) ? resolved.get(ref) || '' : String(dish.photo || '').trim()
+          return { ...dish, photo }
+        })
+        const uniquePhotos = [...new Set(resolvedDishes.map(dish => dish.photo).filter(Boolean))]
+        const [header, asterisk, loadedPhotos] = await Promise.all([
           loadCanvasImage(canvas, HEADER_ASSET),
           loadCanvasImage(canvas, ASTERISK_ASSET),
-          ...uniquePhotos.map(photoPath => loadCanvasImage(canvas, photoPath)),
+          loadPosterAssets(uniquePhotos, path => loadCanvasImage(canvas, path), isCurrent),
           typeof document !== 'undefined' && document.fonts && typeof document.fonts.load === 'function'
             ? Promise.race([
               Promise.all([
@@ -425,18 +453,18 @@ const menuShareControls = {
             ])
             : Promise.resolve()
         ])
-        if (this.menuShareRequest !== request) return
-        const dishPhotos = {}
-        uniquePhotos.forEach((photoPath, idx) => {
-          if (loadedPhotos[idx]) dishPhotos[photoPath] = loadedPhotos[idx]
-        })
+        if (!isCurrent()) return
+        const dishPhotos = Object.create(null)
+        loadedPhotos.forEach((img, path) => { if (img) dishPhotos[path] = img })
         const ratio = paintMenuPoster(canvas, resolvedDishes, nickname, { header, asterisk, dishPhotos }, posterDate)
         const path = await new Promise((resolve, reject) => wx.canvasToTempFilePath({
           canvas, fileType: 'png',
           destWidth: canvas.width, destHeight: canvas.height,
           success: ({ tempFilePath }) => resolve(tempFilePath), fail: reject
         }))
-        if (this.menuShareRequest === request) {
+        if (isCurrent()) {
+          if (!path) throw new Error('图片导出失败。')
+          clearTimeout(request.timer)
           const winInfo = wx.getWindowInfo ? wx.getWindowInfo() : (wx.getSystemInfoSync ? wx.getSystemInfoSync() : { windowWidth: 375, windowHeight: 667 })
           const winWidth = winInfo.windowWidth || 375
           const winHeight = winInfo.windowHeight || 667
@@ -445,14 +473,13 @@ const menuShareControls = {
           this.setData({ menuShareImage: path, menuShareHeight: Math.min(Math.ceil(width * ratio), maxHeight), menuShareLoading: false })
         }
       } catch (_) {
-        if (this.menuShareRequest !== request) return
-        this.leaveSharePage()
-        wx.showToast({ title: '图片生成失败，请重试。', icon: 'none' })
+        fail()
       }
     })
   },
 
   leaveSharePage() {
+    clearTimeout(this.menuShareRequest?.timer)
     this.menuShareRequest = null
     this.setData({
       ...menuShareData,

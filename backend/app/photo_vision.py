@@ -14,6 +14,7 @@ import time
 import zlib
 from collections.abc import Callable, Iterable
 from concurrent.futures import ThreadPoolExecutor
+from contextvars import ContextVar
 from dataclasses import dataclass
 from functools import lru_cache
 from io import BytesIO
@@ -39,6 +40,7 @@ _LOG = logging.getLogger(__name__)
 _MODEL_LOCK = threading.RLock()
 _OPENAI_VISION_POOL = ThreadPoolExecutor(max_workers=2, thread_name_prefix="openai-vision")
 _OPENAI_VISION_ADMISSION = threading.BoundedSemaphore(2)
+_OCR_SUBJECT_BOX: ContextVar[tuple[int, int, int, int] | None] = ContextVar("ocr_subject_box", default=None)
 _U2NET_SESSION = None
 _U2NET_PATH: Path | None = None
 _MOBILECLIP_SESSION = None
@@ -275,18 +277,11 @@ def _release_package_reader() -> bool:
     return True
 
 
-def _release_recipe_encoder(*, force: bool = False) -> bool:
-    # Keep the optimized graph warm across label reads unless force-evicted
-    # before allocating a mutually-exclusive heavy ONNX runtime (U2NetP / RapidOCR).
+def _release_recipe_encoder() -> bool:
     global _MOBILECLIP_SESSION, _MOBILECLIP_PATH
     if _MOBILECLIP_SESSION is None:
         return False
-    if not force and os.getenv("VISION_CACHE_MOBILECLIP") == "1":
-        return False
     _MOBILECLIP_SESSION = _MOBILECLIP_PATH = None
-    gc.collect(0)
-    if _MALLOC_TRIM is not None:
-        _MALLOC_TRIM(ctypes.c_size_t(0))
     return True
 
 
@@ -298,31 +293,20 @@ def _release_u2net_session() -> bool:
     return True
 
 
-def _evict_for(target: str) -> None:
-    """Enforce mutually-exclusive heavy ONNX residency on Linux / memory-tight hosts (0.5 GB RAM guard)."""
-    trimmed = False
-    linux_tight = _MALLOC_TRIM is not None
-    if target == "u2net":
-        trimmed = _release_recipe_encoder(force=linux_tight) or trimmed
-        if linux_tight:
-            trimmed = _release_package_reader() or trimmed
-            trimmed = dish_fast.release() or trimmed
-    elif target == "ocr":
-        if linux_tight:
-            trimmed = _release_u2net_session() or trimmed
-            trimmed = _release_recipe_encoder(force=True) or trimmed
-            trimmed = dish_fast.release() or trimmed
-    elif target == "mobileclip":
-        if linux_tight:
-            trimmed = _release_package_reader() or trimmed
-            trimmed = _release_u2net_session() or trimmed
-    elif target == "dish_fast":
-        if linux_tight:
-            trimmed = _release_package_reader() or trimmed
-            trimmed = _release_u2net_session() or trimmed
-    if trimmed:
+def _evict_for(target: Literal["u2net", "dish_fast", "mobileclip", "ocr"]) -> None:
+    """Only the requested graph may stay warm, independently of the host allocator."""
+    released = False
+    if target != "mobileclip":
+        released = _release_recipe_encoder() or released
+    if target != "ocr":
+        released = _release_package_reader() or released
+    if target != "u2net":
+        released = _release_u2net_session() or released
+    if target != "dish_fast":
+        released = dish_fast.release() or released
+    if released:
         gc.collect(0)
-        if linux_tight:
+        if _MALLOC_TRIM is not None:
             _MALLOC_TRIM(ctypes.c_size_t(0))
 
 
@@ -348,8 +332,6 @@ def _run_model(path: Path, inputs: Iterable[np.ndarray], *,
             trimmed = True
         if mobileclip:
             _evict_for("mobileclip")
-            if not detailed and dish_fast.release():
-                trimmed = True
         if mobileclip and (not keep_clip or path != _MOBILECLIP_PATH) and _MOBILECLIP_SESSION is not None:
             _MOBILECLIP_SESSION = _MOBILECLIP_PATH = None
             trimmed = True
@@ -411,7 +393,7 @@ def _read_image(image_bytes: bytes) -> Image.Image:
             raise ValueError("无法读取图片。") from error
 
 
-def _model_mask(rgb: Image.Image, path: Path) -> Image.Image | None:
+def _model_probability(rgb: Image.Image, path: Path) -> np.ndarray | None:
     side = 256 if path.name == "u2netp_recipe_256.onnx" else 320
     pixels = np.asarray(rgb.resize((side, side), Image.Resampling.BILINEAR), dtype=np.float32)
     pixels /= 255.0
@@ -422,10 +404,42 @@ def _model_mask(rgb: Image.Image, path: Path) -> Image.Image | None:
     low, high = float(output.min()), float(output.max())
     if not math.isfinite(high - low) or high - low < 1e-6:
         return None
-    normalized = (output - low) / (high - low)
+    return (output - low) / (high - low)
+
+
+def _model_mask(rgb: Image.Image, path: Path) -> Image.Image | None:
+    normalized = _model_probability(rgb, path)
+    if normalized is None:
+        return None
     transition = np.clip((normalized - 0.18) / (0.62 - 0.18), 0.0, 1.0)
     alpha = (255 * transition**2 * (3 - 2 * transition)).astype(np.uint8)
     return Image.fromarray(alpha).resize(rgb.size, Image.Resampling.LANCZOS).filter(ImageFilter.GaussianBlur(0.6))
+
+
+def _fusion_probability(
+    rgb: Image.Image, pred: dish_fast.FastPrediction | None, attempted: set[str], *, parallel: bool, plated: bool,
+) -> np.ndarray | None:
+    """Use one additional graph at most, before any full-resolution refinement."""
+    if attempted or getattr(pred, "alpha", None) is None:
+        return None
+    try:
+        if not parallel and not (dish_fast._reliable_mask(pred.alpha, plated=plated)
+                                 and dish_fast.needs_matte_fusion(rgb, pred.alpha, plated=plated)):
+            return None
+        path = _find_model("u2netp.onnx") if not plated else (
+            _find_model("u2netp_recipe_256.onnx") or _find_model("u2netp.onnx")
+        )
+        if path is None:
+            return None
+        attempted.add("recipe" if path.name == "u2netp_recipe_256.onnx" else "u2net")
+        # _run_model holds _MODEL_LOCK and calls _evict_for("u2net")
+        # before allocating the session. Only the small FPN output survives.
+        u2 = _model_probability(rgb, path)
+        if u2 is not None and .01 < np.mean(u2 >= .45) < .97:
+            return cutout_polish.fuse_fpn_u2net(pred.alpha, u2, rgb)
+    except Exception as error:
+        _LOG.warning("Optional U2NetP fusion unavailable (%s)", type(error).__name__)
+    return None
 
 
 def _border_mask(rgb: Image.Image) -> Image.Image:
@@ -458,7 +472,7 @@ def _usable_mask(alpha: Image.Image | np.ndarray) -> bool:
 
 
 def _refine_generated_mask(
-    rgb: Image.Image, alpha: Image.Image, *, max_work: int = 360, min_contrast: float = 14.,
+    rgb: Image.Image, alpha: Image.Image, *, max_work: int = 448, min_contrast: float = 14.,
 ) -> Image.Image:
     """Keep the last usable segmentation if optional edge refinement fails."""
     try:
@@ -485,6 +499,40 @@ def _usable_cropped_mask(mask: Image.Image | np.ndarray) -> bool:
         and np.isfinite(pixels).all() and pixels.min() >= 0 and pixels.max() <= 255
         and np.count_nonzero(pixels >= 96) >= 16
     )
+
+
+def _valid_cutout(
+    mask: Image.Image, bbox: tuple[int, int, int, int] | None, size: tuple[int, int], *,
+    subject_box: tuple[int, int, int, int] | None = None,
+) -> bool:
+    """Check the polished crop against the original image, before adding a rim."""
+    if bbox is None or not _usable_cropped_mask(mask):
+        return False
+    w, h = size
+    x0, y0, x1, y1 = bbox
+    if not (0 <= x0 < x1 <= w and 0 <= y0 < y1 <= h):
+        return False
+    foreground = np.asarray(mask) > 128
+    density = float(foreground.mean())
+    area = density * (x1 - x0) * (y1 - y0)
+    minimum = .03 * w * h
+    if subject_box is not None:
+        left, top, right, bottom = subject_box
+        if not (0 <= left < right <= w and 0 <= top < bottom <= h):
+            return False
+        # Polish can downsample the crop. Count actual foreground in the
+        # intersection before the encoder recenters it and adds a white rim.
+        mh, mw = foreground.shape
+        sx, sy = mw / (x1 - x0), mh / (y1 - y0)
+        ix0, iy0 = max(0, round((left - x0) * sx)), max(0, round((top - y0) * sy))
+        ix1, iy1 = min(mw, round((right - x0) * sx)), min(mh, round((bottom - y0) * sy))
+        if ix1 <= ix0 or iy1 <= iy0:
+            return False
+        minimum = .015 * (right - left) * (bottom - top)
+        overlap = np.count_nonzero(foreground[iy0:iy1, ix0:ix1]) / (sx * sy)
+        if overlap < max(16, minimum, .15 * area):
+            return False
+    return density >= .025 and max(16, minimum) <= area <= .97 * w * h
 
 
 def _cutout_canvas(image: Image.Image, size: int, *, sticker: bool = False) -> Image.Image:
@@ -540,24 +588,20 @@ def _encode_generated_cutout(subject: Image.Image, side: int, *, fast: bool) -> 
 
 def _encode_fast_cutout(
     rgb: Image.Image, mask: Image.Image, *, isolated: bool = False, single_subject: bool = True,
+    plated: bool = False, subject_box: tuple[int, int, int, int] | None = None,
 ) -> tuple[bytes, bool, Image.Image]:
     import cv2
 
     cv2.setNumThreads(1)
     # Primary-subject isolation + foreground edge decontamination + HD studio brightening
-    pol_rgb, pol_mask, _ = cutout_polish.polish_cutout(
-        rgb, mask, isolate=not isolated, single_subject=single_subject, enhance=True,
+    pol_rgb, pol_mask, bbox = cutout_polish.polish_cutout(
+        rgb, mask, isolate=not isolated, single_subject=single_subject or plated, allow_close_neighbors=plated, enhance=True,
         crop_output=True, target_max_side=600,
     )
+    if not _valid_cutout(pol_mask, bbox, rgb.size, subject_box=subject_box):
+        raise ValueError("Unusable primary subject")
     mask_np = np.asarray(pol_mask)
     x, y, width, height = cv2.boundingRect(mask_np)
-    if not width or not height:
-        # Defensive fallback to un-isolated mask if isolation stripped everything
-        pol_rgb, pol_mask = rgb, mask
-        mask_np = np.asarray(pol_mask)
-        x, y, width, height = cv2.boundingRect(mask_np)
-        if not width or not height:
-            raise ValueError("Empty mask")
     density = cv2.countNonZero(mask_np) / max(width, height)**2
     # Dense packages generally fit the byte budget on a smaller canvas.
     side = 448 if density > .56 else 512
@@ -595,7 +639,9 @@ def _recipe_mask(rgb: Image.Image, base: Path) -> Image.Image | None:
 
 def _cutout_png(image: Image.Image, *, allow_fast: bool = False, familiar: bool = False,
                 plated: bool = False, fast_pred=None, single_subject: bool = False,
-                isolated_alpha: np.ndarray | None = None) -> tuple[bytes, bool, Image.Image]:
+                isolated_alpha: np.ndarray | None = None,
+                subject_box: tuple[int, int, int, int] | None = None,
+                attempted_masks: frozenset[str] = frozenset()) -> tuple[bytes, bool, Image.Image]:
     rgb = image if image.mode == "RGB" else image.convert("RGB")
     alpha = image.getchannel("A") if image.mode == "RGBA" else None
     generated = alpha is None or alpha.getextrema() == (255, 255)
@@ -604,11 +650,17 @@ def _cutout_png(image: Image.Image, *, allow_fast: bool = False, familiar: bool 
         if allow_fast and (fast_pred is not None or isolated_alpha is not None):
             try:
                 if isolated_alpha is not None:
-                    return _encode_fast_cutout(rgb, Image.fromarray(isolated_alpha), isolated=True)
-                mask = (dish_fast.mask_from_prediction(rgb, fast_pred) if plated
-                        else dish_fast.ingredient_mask_from_prediction(rgb, fast_pred))
+                    return _encode_fast_cutout(rgb, Image.fromarray(isolated_alpha), isolated=True, subject_box=subject_box)
+                attempts = set(attempted_masks)
+                fused = _fusion_probability(rgb, fast_pred, attempts, parallel=False, plated=plated)
+                attempted_masks = frozenset(attempts)
+                if fused is not None:
+                    mask = dish_fast._refine_guided_mask(rgb, fused, use_plate_rim=plated)
+                else:
+                    mask = (dish_fast.mask_from_prediction(rgb, fast_pred) if plated
+                            else dish_fast.ingredient_mask_from_prediction(rgb, fast_pred))
                 if mask is not None:
-                    return _encode_fast_cutout(rgb, mask, single_subject=single_subject)
+                    return _encode_fast_cutout(rgb, mask, single_subject=single_subject, plated=plated, subject_box=subject_box)
             except Exception as error:
                 _LOG.warning("Fast backbone matte unavailable (%s)", type(error).__name__)
         if allow_fast and min(rgb.size) >= 96:
@@ -617,19 +669,19 @@ def _cutout_png(image: Image.Image, *, allow_fast: bool = False, familiar: bool 
                 if mask is None:
                     mask = closeup_mask(rgb, familiar=familiar)
                 if mask is not None:
-                    return _encode_fast_cutout(rgb, mask, single_subject=single_subject)
+                    return _encode_fast_cutout(rgb, mask, single_subject=single_subject, plated=plated, subject_box=subject_box)
             except Exception as error:
                 _LOG.warning("Fast matte unavailable (%s)", type(error).__name__)
         if plated and allow_fast:
             try:
-                alpha = plate_matte.predict(rgb)
-                if alpha is not None:
-                    return _encode_fast_cutout(rgb, alpha, single_subject=single_subject)
+                mask = plate_matte.predict(rgb)
+                if mask is not None:
+                    return _encode_fast_cutout(rgb, mask, single_subject=single_subject, plated=True, subject_box=subject_box)
             except Exception as error:
                 _LOG.warning("Plate mask unavailable (%s)", type(error).__name__)
-        if alpha is None and (path := _find_model("u2netp.onnx")) is not None:
+        if alpha is None and "u2net" not in attempted_masks and (path := _find_model("u2netp.onnx")) is not None:
             try:
-                if plated:
+                if plated and "recipe" not in attempted_masks:
                     alpha = _recipe_mask(rgb, path)
                 if alpha is None:
                     alpha = _model_mask(rgb, path)
@@ -644,22 +696,27 @@ def _cutout_png(image: Image.Image, *, allow_fast: bool = False, familiar: bool 
         if alpha is not None:
             alpha = _refine_generated_mask(rgb, alpha)
             try:
-                pol_rgb, pol_alpha, _ = cutout_polish.polish_cutout(
-                    rgb, alpha, isolate=True, single_subject=single_subject, enhance=True,
+                pol_rgb, pol_alpha, bbox = cutout_polish.polish_cutout(
+                    rgb, alpha, isolate=True, single_subject=single_subject or plated, allow_close_neighbors=plated, enhance=True,
+                    crop_output=True, target_max_side=600,
                 )
-                if _usable_mask(pol_alpha):
-                    rgb, alpha = pol_rgb, pol_alpha
-            except Exception:
-                pass
+            except Exception as error:
+                _LOG.warning("Cutout polish unavailable (%s)", type(error).__name__)
+            else:
+                if _valid_cutout(pol_alpha, bbox, rgb.size, subject_box=subject_box):
+                    pol_rgb.putalpha(pol_alpha)
+                    return _encode_generated_cutout(pol_rgb, 512, fast=False)
+                alpha = None
 
     box = alpha.getbbox() if alpha is not None else None
-    if alpha is not None:
-        image = rgb
-        image.putalpha(alpha)
-        if box is not None:
-            image = image.crop(box)
+    if generated and box and subject_box and not _valid_cutout(alpha.crop(box), box, rgb.size, subject_box=subject_box):
+        box = None
+    if box is not None:
+        image = image.crop(box)
+        if generated:
+            image.putalpha(alpha.crop(box))
     else:
-        image = rgb.convert("RGBA")
+        image = image.convert("RGBA")
 
     cutout = box is not None
     if generated and cutout:
@@ -736,9 +793,17 @@ def _package_reader(factory):
     )
 
 
+def _subject_text_boxes(points: np.ndarray, box: tuple[int, int, int, int]) -> np.ndarray:
+    """Use original-image OCR bounds before ranking, so clutter cannot displace subject text."""
+    low, high = points.min(axis=1), points.max(axis=1)
+    overlap = np.maximum(0, np.minimum(high, box[2:]) - np.maximum(low, box[:2]))
+    return overlap.prod(axis=1) >= np.maximum(1., (high - low).prod(axis=1) * .25)
+
+
 def _read_label(ocr, rgb: Image.Image, *, side: int = 544) -> list[tuple[str, float]]:
     import cv2
 
+    cv2.setNumThreads(1)
     # Detect text at lower cost, then rectify the selected boxes on the original.
     # Bound the cost of a dense ingredients table and keep the original reading order.
     source = cv2.cvtColor(np.asarray(rgb), cv2.COLOR_RGB2BGR)
@@ -755,6 +820,8 @@ def _read_label(ocr, rgb: Image.Image, *, side: int = 544) -> list[tuple[str, fl
     heights = np.linalg.norm(points[:, 3] - points[:, 0], axis=1)
     widths = np.linalg.norm(points[:, 1] - points[:, 0], axis=1)
     valid = (heights > 3) & (widths > 3) & (widths <= heights * 22) & (heights <= widths * 22)
+    if (box := _OCR_SUBJECT_BOX.get()) is not None:
+        valid &= _subject_text_boxes(points, box)
     if not valid.any():
         return []
     heights, widths = heights[valid], widths[valid]
@@ -795,6 +862,12 @@ def _ocr_extract_lines(rgb: Image.Image, *, allow_second_pass: bool = True) -> l
                             return extra + [line for line in lines if line[0] not in extra_words]
                 return lines
             results, _ = ocr(rgb)
+            if (box := _OCR_SUBJECT_BOX.get()) is not None:
+                results = [line for line in results or [] if line[0] is not None]
+                if not results:
+                    return []
+                valid = _subject_text_boxes(np.asarray([line[0] for line in results], dtype=np.float32), box)
+                results = [line for line, keep in zip(results, valid) if keep]
             return [(text, float(score)) for _, text, score in results or []]
         except Exception as error:
             _package_reader.cache_clear()
@@ -1134,12 +1207,22 @@ def _clear_fridge_view(output: np.ndarray, *, extended: bool) -> bool:
         return False
 
 
+class _RecipeViews(np.ndarray):
+    """Carry the early-exit vote with this exact, validated single view only."""
+    unified: tuple
+
+
 def _visual_features(rgb: Image.Image, path: Path, *, single_subject: bool, recipe: bool = False,
                      preview: bool = False) -> np.ndarray:
     def encode(source: Path, *, extended: bool = False) -> np.ndarray:
         inputs = _vision_inputs(rgb, single_subject=single_subject)
+        early_vote = []
         if recipe:
-            enough = (lambda x: recipe_subject.clear_dish(x, preview=True)) if preview else recipe_subject.clear_dish
+            def enough(x):
+                if extended:
+                    return recipe_subject.clear_dish(x, preview=preview, unified_out=early_vote)
+                return recipe_subject.clear_dish(x, preview=preview)
+
             outputs = _run_model(source, inputs, enough=enough)
         elif single_subject and _run_model is _REAL_RUN_MODEL:
             outputs = _run_model(source, inputs, enough=lambda x: _clear_fridge_view(x, extended=extended))
@@ -1168,6 +1251,9 @@ def _visual_features(rgb: Image.Image, path: Path, *, single_subject: bool, reci
         if not np.isfinite(norms).all() or (norms == 0).any():
             raise ValueError("Invalid MobileCLIP embeddings")
         embedding /= norms
+        if early_vote and features.shape == (1, 3072):
+            features = features.view(_RecipeViews)
+            features.unified = early_vote[0]
         return features if recipe else embedding
 
     if getattr(path, "name", None) == "mobileclip2_s0_dishes_optimized.onnx":
@@ -1191,6 +1277,11 @@ def _visual_features(rgb: Image.Image, path: Path, *, single_subject: bool, reci
     return encode(path)
 
 
+@lru_cache(maxsize=1)
+def _pantry_prior(names: tuple[str, ...]) -> np.ndarray:
+    return np.array([_VISUAL_PRIOR_PENALTY.get(name, 0.) for name in names], dtype=np.float32)
+
+
 def _pantry_scores(normalized: np.ndarray) -> np.ndarray:
     """Calibrated safety scores, shared by reject, early exit, recipe and fast paths."""
     names, _, embeddings = _ingredient_embeddings()
@@ -1198,7 +1289,7 @@ def _pantry_scores(normalized: np.ndarray) -> np.ndarray:
     real_names, _, _, shift = _ingredient_embeddings_full()
     if shift is not None and names == real_names and len(shift) == len(names):
         scores = scores - shift
-    scores -= np.array([_VISUAL_PRIOR_PENALTY.get(name, 0.0) for name in names], dtype=np.float32)
+    scores -= _pantry_prior(tuple(names))
     return scores
 
 
@@ -1461,6 +1552,24 @@ def _recognize_package(image: Image.Image, *, allow_second_pass: bool = True) ->
         return _PackageItems([], "", has_raw_text=True)
 
 
+def _read_full_package(image: Image.Image, box: tuple[int, int, int, int] | None) -> list[PhotoIngredient]:
+    # Keep the detector's original scale while tolerating a slightly clipped label.
+    if box is None:
+        return _recognize_package(image, allow_second_pass=False)
+    x0, y0, x1, y1 = box
+    pad = min(16, max(4, round(min(x1 - x0, y1 - y0) * .06)))
+    token = _OCR_SUBJECT_BOX.set((x0 - pad, y0 - pad, x1 + pad, y1 + pad))
+    try:
+        return _recognize_package(image, allow_second_pass=False)
+    finally:
+        _OCR_SUBJECT_BOX.reset(token)
+
+
+def _needs_package_amount(item: PhotoIngredient) -> bool:
+    return (item.get("amount") is None
+            and _photo_ingredient_kind(item["name"], item.get("kind")) == "食材")
+
+
 def _local_analysis(image: Image.Image, recognized: list[PhotoIngredient], *, mode: str, text: str, single_subject: bool) -> dict:
     typed = _text_ingredients(text, mode=mode) if text else []
     # OCR sometimes truncates 小米椒 to 小米. A red package by itself
@@ -1477,15 +1586,11 @@ def _local_analysis(image: Image.Image, recognized: list[PhotoIngredient], *, mo
     if recognized:
         return {"ingredients": _merge_ingredients([*recognized, *typed], mode=mode), "engine": "ocr"}
     rgb = _on_white(image)
-    if mode == "recipe" and not _has_detail(rgb):
-        return {"engine": "fallback", "ingredients": typed}
+    if ((mode == "recipe" and not _has_detail(rgb))
+            or (mode == "fridge" and not single_subject and not _has_fridge_detail(rgb))):
+        return {"engine": "fallback", "ingredients": _merge_ingredients(typed, mode=mode)}
     if (path := _mobileclip_model()) is not None:
         try:
-            # The detector and reader are no longer needed. Avoid overlapping
-            # their sessions with the largest model on small Linux containers.
-            if _MALLOC_TRIM is not None and _release_package_reader():
-                gc.collect(0)
-                _MALLOC_TRIM(ctypes.c_size_t(0))
             if mode == "fridge" and not single_subject:
                 predicted = _mobileclip_ingredients(rgb, path, single_subject=False, allow_examples=True)
             else:
@@ -1605,8 +1710,21 @@ def _may_have_label(image: Image.Image) -> bool:
 
 
 def _has_detail(rgb: Image.Image) -> bool:
-    gray = np.asarray(rgb.resize((48, 48)).convert("L"), dtype=np.int16)
-    return np.count_nonzero(np.abs(np.diff(gray)) > 8) >= 12
+    pixels = np.asarray(rgb.resize((48, 48)).convert("RGB"), dtype=np.int16)
+    return sum(np.count_nonzero(np.abs(np.diff(pixels, axis=axis)).max(axis=2) > 8)
+               for axis in (0, 1)) >= 12
+
+
+def _has_fridge_detail(rgb: Image.Image) -> bool:
+    """Reject flat frames before the five-view encoder or a color-only guess."""
+    thumb = rgb.resize((48, 48), Image.Resampling.BILINEAR)
+    gray = np.asarray(thumb.convert("L"), dtype=np.int16)
+    pixels = np.asarray(thumb, dtype=np.int16)
+    if gray.std() < 4 and pixels.std(axis=(0, 1)).max() < 6:
+        return False
+    # Channel gradients also retain subjects whose hue changes at constant luminance.
+    return sum(np.count_nonzero(np.abs(np.diff(pixels, axis=axis)).max(axis=2) > 6)
+               for axis in (0, 1)) >= 12
 
 
 def _pepper_stir_fry(rgb, views, subject):
@@ -1645,14 +1763,13 @@ def _recipe_analysis(image: Image.Image, text: str, *, preview: bool = False,
     rgb = _subject_rgb(image)
     if rgb is None:
         return {"engine": "fallback", "ingredients": typed}
-    match = _fast_subject(image)
     path = _mobileclip_model()
     views = None
     block_guesses = False
     # Fast end-to-end RepViT-M0.9 path (~11ms Mac / ~25ms Linux): handles confident
     # in-distribution dishes immediately without loading 45MB MobileCLIP2-S0,
     # and passes logits + semantic mask forward when MobileCLIP2 ensemble or cutout runs.
-    has_detail = not match and min(rgb.size) >= 64 and _has_detail(rgb)
+    has_detail = min(rgb.size) >= 64 and _has_detail(rgb)
     if has_detail and (path is None or path.is_file()):
         try:
             if fast_pred is None:
@@ -1675,13 +1792,12 @@ def _recipe_analysis(image: Image.Image, text: str, *, preview: bool = False,
             _LOG.warning("Fast recipe model unavailable (%s)", type(error).__name__)
     if has_detail and path:
         try:
-            if _MALLOC_TRIM is not None and _release_package_reader():
-                gc.collect(0)
-                _MALLOC_TRIM(ctypes.c_size_t(0))
             views = _visual_features(rgb, path, single_subject=True, recipe=True, preview=preview)
             pantry = _pantry_scores(views[:, :512])
             names, units, _ = _ingredient_embeddings()
             eval_kwargs = {"preview": preview}
+            if isinstance(views, _RecipeViews):
+                eval_kwargs["unified"] = views.unified
             if fast_pred is not None:
                 eval_kwargs["fast_pred"] = fast_pred
             subject, block_guesses = recipe_subject.evaluate(views, pantry, names, _HOUSEHOLD_PRODUCTS, **eval_kwargs)
@@ -1699,6 +1815,7 @@ def _recipe_analysis(image: Image.Image, text: str, *, preview: bool = False,
             _LOG.warning("Recipe subject unavailable (%s)", type(error).__name__)
     # Only run the full OCR reader for a package or an unresolved subject.
     recognized = _recognize_package(image)
+    match = None if recognized else _fast_subject(image)
     if recognized or match:
         items = recognized or [_grocery_item(match.name, match.similarity)]
         result = {"engine": "ocr" if recognized else "grocery",
@@ -1853,13 +1970,20 @@ def _encode_nosh_pro_sticker(subject: Image.Image, *, start_side: int = 640) -> 
     return png, applied
 
 
-def _raw_fpn_alpha(rgb: Image.Image, pred: dish_fast.FastPrediction | None, mode: str) -> np.ndarray | None:
-    """No center prior or fitted plate ellipse before the semantic box arrives."""
+def _raw_fpn_alpha(
+    rgb: Image.Image, pred: dish_fast.FastPrediction | None, mode: str, *, attempted: set[str] | None = None,
+    parallel: bool = False,
+) -> np.ndarray | None:
+    """Keep all objects until semantic selection. Local box retries use only FPN."""
     if pred is None or not dish_fast._valid_mask(pred.alpha):
         return None
     mask = pred.alpha
     if mask.max() < .65 or np.mean(mask > .45) > .97 or np.mean(mask * (1 - mask)) > .115:
         return None
+    if attempted is not None:
+        fused = _fusion_probability(rgb, pred, attempted, parallel=parallel, plated=mode == "recipe")
+        if fused is not None:
+            mask = fused
     guided = cutout_polish.rgb_guided_alpha(rgb, mask)
     if np.count_nonzero(guided >= 96) < 16 or np.mean(guided > 128) > .97:
         return None
@@ -1872,6 +1996,7 @@ class _FullContextMatte:
     alpha: np.ndarray | None
     fast_pred: dish_fast.FastPrediction | None
     source: Literal["fpn", "u2net", "border"] | None
+    attempted_masks: frozenset[str] = frozenset()
 
     @property
     def fpn_pred(self) -> dish_fast.FastPrediction | None:
@@ -1879,26 +2004,31 @@ class _FullContextMatte:
         return self.fast_pred if self.source == "fpn" else None
 
 
-def _precompute_matte(rgb: Image.Image, mode: str) -> _FullContextMatte:
+def _precompute_matte(
+    rgb: Image.Image, mode: str, *, waiting_for_vision: Callable[[], bool] = lambda: True,
+) -> _FullContextMatte:
     """Keep every plausible foreground component until we know the user's subject."""
     fast_pred = None
+    attempted: set[str] = set()
     if min(rgb.size) >= 64 and _has_detail(rgb):
         try:
             _evict_for("dish_fast")
             fast_pred = dish_fast.predict(rgb)
-            raw = _raw_fpn_alpha(rgb, fast_pred, mode)
+            raw = _raw_fpn_alpha(rgb, fast_pred, mode, attempted=attempted, parallel=waiting_for_vision())
             if raw is not None:
-                return _FullContextMatte(rgb, raw, fast_pred, "fpn")
+                return _FullContextMatte(rgb, raw, fast_pred, "fpn", frozenset(attempted))
         except Exception as error:
             _LOG.warning("Full-context FPN matte unavailable (%s)", type(error).__name__)
 
     u2_path = _find_model("u2netp.onnx")
     alpha_img: Image.Image | None = None
-    if u2_path is not None:
+    if u2_path is not None and "u2net" not in attempted:
         try:
-            if mode == "recipe":
+            if mode == "recipe" and "recipe" not in attempted:
+                attempted.add("recipe")
                 alpha_img = _recipe_mask(rgb, u2_path)
             if alpha_img is None:
+                attempted.add("u2net")
                 alpha_img = _model_mask(rgb, u2_path)
         except Exception as error:
             _LOG.warning("Full-context U2NetP unavailable (%s)", type(error).__name__)
@@ -1907,16 +2037,16 @@ def _precompute_matte(rgb: Image.Image, mode: str) -> _FullContextMatte:
         source = "border"
         alpha_img = _border_mask(rgb)
         if not _usable_mask(alpha_img):
-            return _FullContextMatte(rgb, None, fast_pred, None)
+            return _FullContextMatte(rgb, None, fast_pred, None, frozenset(attempted))
     alpha_img = _refine_generated_mask(rgb, alpha_img, max_work=448, min_contrast=12.)
-    return _FullContextMatte(rgb, np.asarray(alpha_img, dtype=np.uint8), fast_pred, source)
+    return _FullContextMatte(rgb, np.asarray(alpha_img, dtype=np.uint8), fast_pred, source, frozenset(attempted))
 
 
 def _full_context_raw_alpha(
     rgb: Image.Image, mode: str,
 ) -> tuple[np.ndarray | None, dish_fast.FastPrediction | None]:
     """For cutout alone, return the matte and only the prediction that produced it."""
-    matte = _precompute_matte(rgb, mode)
+    matte = _precompute_matte(rgb, mode, waiting_for_vision=lambda: False)
     return matte.alpha, matte.fpn_pred
 
 
@@ -1929,7 +2059,9 @@ def _unboxed_primary_mask(
         if fpn_pred is not None and not (dish_fast._can_refine_mask(rgb)
                                          and dish_fast._reliable_mask(fpn_pred.alpha, plated=plated)):
             return None, None
-        alpha, box = cutout_polish.isolate_primary_subject(raw, rgb=rgb, single_subject=single_subject)
+        alpha, box = cutout_polish.isolate_primary_subject(
+            raw, rgb=rgb, single_subject=single_subject or plated, allow_close_neighbors=plated,
+        )
         if box is not None and _usable_mask(alpha):
             return alpha, box
     except Exception as error:
@@ -1941,32 +2073,109 @@ def _pixel_box(rgb: Image.Image, box: list[int]) -> tuple[int, int, int, int]:
     return tuple(round(v * side / 1000) for v, side in zip(box, rgb.size * 2))
 
 
+def _expanded_box(rgb: Image.Image, box: tuple[int, int, int, int], ratio: float) -> tuple[int, int, int, int]:
+    x0, y0, x1, y1 = box
+    dx, dy = round((x1 - x0) * ratio), round((y1 - y0) * ratio)
+    return max(0, x0 - dx), max(0, y0 - dy), min(rgb.width, x1 + dx), min(rgb.height, y1 + dy)
+
+
+def _box_evidence(alpha: np.ndarray | None, box: tuple[int, int, int, int]) -> tuple[float, float, float, float]:
+    """Measure coverage, spill, sustained edge crossings and weak/competing foreground."""
+    import cv2
+
+    if alpha is None:
+        return 0., 1., 0., 0.
+    x0, y0, x1, y1 = box
+    local = alpha[y0:y1, x0:x1]
+    hits = np.count_nonzero(local >= 96)
+    strong = local >= 166
+    # Probe outside the edge to ignore antialiasing and small box rounding errors.
+    dx, dy = max(2, round(.04 * (x1 - x0))), max(2, round(.04 * (y1 - y0)))
+    crossings = [0.]
+    for plane, start, end, step, lo, hi in (
+        (alpha, y0, y1, dy, x0, x1), (alpha.T, x0, x1, dx, y0, y1),
+    ):
+        if start >= step:
+            crossings.append(np.mean(np.min(plane[start - step:start + 1, lo:hi], axis=0) >= 166))
+        if end + step <= len(plane):
+            crossings.append(np.mean(np.min(plane[end - 1:end + step, lo:hi], axis=0) >= 166))
+    _, _, stats, _ = cv2.connectedComponentsWithStats(strong.view(np.uint8), connectivity=8)
+    largest = stats[1:, cv2.CC_STAT_AREA].max(initial=0)
+    pollution = (hits - largest) / max(1, hits)
+    return hits / local.size, 1 - hits / max(1, np.count_nonzero(alpha >= 96)), max(crossings), pollution
+
+
+def _box_envelope(cv2, gated: np.ndarray, box: tuple[int, int, int, int]) -> np.ndarray:
+    """Feather the outer tenth, exempting confident paths to thin extensions."""
+    x0, y0, x1, y1 = box
+    bw, bh = x1 - x0, y1 - y0
+    yy, xx = np.ogrid[:gated.shape[0], :gated.shape[1]]
+    dx = np.maximum(x0 - xx, xx - x1 + 1).astype(np.float32) / bw
+    dy = np.maximum(y0 - yy, yy - y1 + 1).astype(np.float32) / bh
+    distance = np.maximum(dx, dy)
+    envelope = cutout_polish._smoothstep((.22 - distance) / .10)
+    high = (gated >= 166).view(np.uint8)
+    outside = (distance > 0) & (high > 0)
+    # A wide outside core (e.g. another cup) stops propagation, even if
+    # a confident neck connects it to the selected subject.
+    radius = max(3, round(min(bw, bh) * .055))
+    core = cv2.morphologyEx(outside.view(np.uint8), cv2.MORPH_OPEN, None, iterations=radius,
+                           borderType=cv2.BORDER_CONSTANT, borderValue=0)
+    high[core > 0] = 0
+    n, labels = cv2.connectedComponents(high, connectivity=8)
+    if n > 1:
+        hits = np.bincount(labels[y0:y1, x0:x1].ravel(), minlength=n)
+        main = 1 + np.argmax(hits[1:])
+        if hits[main] >= 4:
+            envelope[labels == main] = 1.
+    return np.rint(gated * envelope).astype(np.uint8)
+
+
+def _clean_box_edges(cv2, rgb: Image.Image, region: tuple[int, int, int, int], gated: np.ndarray) -> None:
+    """Remove only supported exterior shadows and thin bridges in box-local coordinates."""
+    h, w = gated.shape
+    if min(w, h) < 24:
+        return
+    scale = min(1., 320 / max(h, w))
+    size = max(1, round(w * scale)), max(1, round(h * scale))
+    work = cv2.resize(gated, size, interpolation=cv2.INTER_AREA) if scale < 1 else gated
+    binary = (work >= 96).astype(np.uint8)
+    drop = np.zeros_like(binary)
+    if np.any((work > 0) & (work < 166)):
+        pixels = np.asarray(rgb.crop(region))
+        if scale < 1:
+            pixels = cv2.resize(pixels, size, interpolation=cv2.INTER_AREA)
+        _, shadow = cutout_polish._edge_and_shadow(pixels, work)
+        drop[shadow] = 1
+        binary[shadow] = 0
+    # Only transfer explicit removals. Resampling the whole support would
+    # erase one-pixel straws and handles that disappear at working resolution.
+    drop |= binary - cutout_polish._detach_neck_appendages(binary)
+    if drop.any():
+        if scale < 1:
+            drop = cv2.resize(drop, (w, h), interpolation=cv2.INTER_NEAREST)
+        gated[drop != 0] = 0
+
+
 def _apply_subject_box_guidance(
     raw_alpha: np.ndarray | None, rgb: Image.Image, subject_box: list[int], mode: str,
 ) -> np.ndarray | None:
     """Score real foreground pixels, then detach clutter even within a single component."""
     import cv2
 
+    cv2.setNumThreads(1)
     w, h = rgb.size
-    x0, y0, x1, y1 = _pixel_box(rgb, subject_box)
+    box = _pixel_box(rgb, subject_box)
+    x0, y0, x1, y1 = box
     bw, bh = x1 - x0, y1 - y0
     if min(bw, bh) < 2:
         return None
-    inside = np.s_[y0:y1, x0:x1]
-
-    def evidence(alpha):
-        if alpha is None:
-            return 0., 1.
-        core = alpha >= 96
-        hits = np.count_nonzero(core[inside])
-        return hits / (bw * bh), 1 - hits / max(1, np.count_nonzero(core))
-
-    coverage, spill = evidence(raw_alpha)
-    if coverage < .22:
+    coverage, spill, edge_cut, pollution = _box_evidence(raw_alpha, box)
+    if coverage < .22 or edge_cut > .28 or pollution > .35:
         # Retry only the FPN. Never recursively run the whole matte stack.
-        px, py = round(.45 * bw), round(.45 * bh)
-        left, top = max(0, x0 - px), max(0, y0 - py)
-        right, bottom = min(w, x1 + px), min(h, y1 + py)
+        left, top, right, bottom = _expanded_box(rgb, box, .45)
+        if (left, top, right, bottom) == (0, 0, w, h):
+            left, top, right, bottom = _expanded_box(rgb, box, .18)
         if (left, top, right, bottom) != (0, 0, w, h):
             try:
                 crop = rgb.crop((left, top, right, bottom))
@@ -1978,9 +2187,11 @@ def _apply_subject_box_guidance(
                 if local is not None:
                     candidate = np.zeros((h, w), np.uint8)
                     candidate[top:bottom, left:right] = local
-                    local_coverage, local_spill = evidence(candidate)
-                    if local_coverage * (1 - local_spill) > coverage * (1 - spill):
-                        raw_alpha, coverage, spill = candidate, local_coverage, local_spill
+                    cov, outside, cut, noise = _box_evidence(candidate, box)
+                    score = cov * (1 - outside) * (1 - noise) * (1 - .4 * cut)
+                    baseline = coverage * (1 - spill) * (1 - pollution) * (1 - .4 * edge_cut)
+                    if score > baseline and cov >= min(.22, .8 * coverage):
+                        raw_alpha, coverage = candidate, cov
             except Exception as error:
                 _LOG.warning("Local subject FPN unavailable (%s)", type(error).__name__)
 
@@ -1988,15 +2199,15 @@ def _apply_subject_box_guidance(
     min_box_hits = max(16, int(bw * bh * 0.015))
     if raw_alpha is None or coverage * bw * bh < min_box_hits:
         return None
-    gated = raw_alpha.copy()
-    if spill > 0 or np.count_nonzero(raw_alpha) > np.count_nonzero(raw_alpha[inside]):
-        px, py = round(.12 * bw), round(.12 * bh)
-        outside = np.ones((h, w), np.uint8)
-        outside[max(0, y0 - py):y1 + py, max(0, x0 - px):x1 + px] = 0
-        distance = cv2.distanceTransform(outside, cv2.DIST_L2, 5)
-        falloff = max(2., min(bw, bh) * .12)
-        envelope = cutout_polish._smoothstep(1 - distance / falloff)
-        gated = np.rint(gated * envelope).astype(np.uint8)
+    # Bound the expensive distance and component maps to the useful envelope.
+    region = _expanded_box(rgb, box, .22)
+    left, top, right, bottom = region
+    gated = raw_alpha[top:bottom, left:right].copy()
+    x0, x1, y0, y1 = x0 - left, x1 - left, y0 - top, y1 - top
+    inside = np.s_[y0:y1, x0:x1]
+    _clean_box_edges(cv2, rgb, region, gated)
+    if np.count_nonzero(gated) > np.count_nonzero(gated[inside]):
+        gated = _box_envelope(cv2, gated, (x0, y0, x1, y1))
 
     # Select the primary subject inside the semantic box by box-centered overlap,
     # preventing an adjacent side object that also touches the box from staying attached.
@@ -2024,7 +2235,8 @@ def _apply_subject_box_guidance(
     primary_box = stats[best_cid]
     px0, py0 = int(primary_box[cv2.CC_STAT_LEFT]), int(primary_box[cv2.CC_STAT_TOP])
     px1, py1 = px0 + int(primary_box[cv2.CC_STAT_WIDTH]), py0 + int(primary_box[cv2.CC_STAT_HEIGHT])
-    near_pad = max(8, int(min(bw, bh) * 0.10))
+    primary_area = int(primary_box[cv2.CC_STAT_AREA])
+    near_pad = max(4, round(min(bw, bh) * .06))
     for cid in range(1, n):
         if cid == best_cid:
             continue
@@ -2034,19 +2246,27 @@ def _apply_subject_box_guidance(
             continue
         cx0, cy0 = int(stats[cid, cv2.CC_STAT_LEFT]), int(stats[cid, cv2.CC_STAT_TOP])
         cx1, cy1 = cx0 + int(stats[cid, cv2.CC_STAT_WIDTH]), cy0 + int(stats[cid, cv2.CC_STAT_HEIGHT])
-        close = not (cx1 < px0 - near_pad or cx0 > px1 + near_pad or cy1 < py0 - near_pad or cy0 > py1 + near_pad)
-        if close and area >= int(stats[best_cid, cv2.CC_STAT_AREA]) * 0.04 and area <= int(stats[best_cid, cv2.CC_STAT_AREA]) * 0.65:
-            # Verify it is not a detached tall strip along the box edge
-            if min(cx1 - cx0, cy1 - cy0) >= 6:
-                dist = math.hypot(float(centroids[cid][0]) - box_cx, float(centroids[cid][1]) - box_cy) / box_diag
-                if dist < 0.42:
-                    keep[cid] = True
+        gap = max(cx0 - px1, px0 - cx1, cy0 - py1, py0 - cy1, 0)
+        if gap > near_pad:
+            continue
+        aligned = min(cx1, px1) > max(cx0, px0) or min(cy1, py1) > max(cy0, py0)
+        short, long = sorted((cx1 - cx0, cy1 - cy0))
+        dist = math.hypot(centroids[cid, 0] - box_cx, centroids[cid, 1] - box_cy) / box_diag
+        part = .04 * primary_area <= area <= .65 * primary_area and short >= 6 and dist < .42
+        paired = .35 * primary_area <= area <= 1.5 * primary_area and dist < .4
+        slender = long >= max(short * 3, .08 * min(bw, bh)) and gap <= max(3, near_pad * .6)
+        if part or (aligned and h_in >= .8 * area and (paired or slender)):
+            keep[cid] = True
     support = cv2.dilate(keep[labels].astype(np.uint8), np.ones((7, 7), np.uint8))
     gated[(support == 0) | ((labels > 0) & ~keep[labels])] = 0
     if np.count_nonzero((gated >= 96)[inside]) < min_box_hits:
         return None
-    cutout_polish.fill_enclosed_holes(gated)
-    return gated
+    cutout_polish.fill_enclosed_holes(gated, rgb.crop(region))
+    if gated.shape == (h, w):
+        return gated
+    out = np.zeros((h, w), np.uint8)
+    out[top:bottom, left:right] = gated
+    return out
 
 
 def _box_guided_hd_cutout(
@@ -2054,20 +2274,23 @@ def _box_guided_hd_cutout(
     subject_box: list[int] | None,
     *,
     mode: str,
-    precomputed: tuple[Image.Image, np.ndarray | None] | None = None,
+    precomputed: _FullContextMatte | tuple[Image.Image, np.ndarray | None] | None = None,
     fpn_pred: dish_fast.FastPrediction | None = None,
 ) -> tuple[bytes, bool]:
     """Render the requested subject in original coordinates, including distant subjects."""
     with _MODEL_LOCK:
-        if precomputed is not None:
-            rgb, raw = precomputed
-        else:
+        if precomputed is None:
             image = _read_image(image_bytes)
             if image.mode == "RGBA" and image.getchannel("A").getextrema() != (255, 255):
                 png, cutout, _ = _cutout_png(image, allow_fast=True, plated=(mode == "recipe"))
                 return png, cutout
-            rgb = _on_white(image)
-            raw, fpn_pred = _full_context_raw_alpha(rgb, mode)
+            precomputed = _precompute_matte(_on_white(image), mode, waiting_for_vision=lambda: False)
+        if isinstance(precomputed, _FullContextMatte):
+            rgb, raw, fpn_pred = precomputed.rgb, precomputed.alpha, precomputed.fpn_pred
+            attempted_masks = precomputed.attempted_masks
+        else:
+            rgb, raw = precomputed
+            attempted_masks = frozenset()
 
         box = openai_agent._clean_subject_box(subject_box)
         if box:
@@ -2094,17 +2317,22 @@ def _box_guided_hd_cutout(
                 bbox = mask.getbbox()
                 if bbox is not None:
                     polished, mask = rgb.crop(bbox), mask.crop(bbox)
-            if bbox is not None and _usable_cropped_mask(mask):
+            if _valid_cutout(mask, bbox, rgb.size, subject_box=_pixel_box(rgb, box) if box else None):
                 polished.putalpha(mask)
                 return _encode_nosh_pro_sticker(polished, start_side=640)
 
         # If both predictions missed, keep any last-resort segmentation
         # inside the semantic crop. Never restore an unrelated central object.
-        if box:
-            region = _pixel_box(rgb, box)
-            if region[2] > region[0] and region[3] > region[1]:
+        retry_box = _pixel_box(rgb, box) if box else None
+        if retry_box:
+            region = _expanded_box(rgb, retry_box, .18)
+            if region != (0, 0, *rgb.size) and region[2] > region[0] and region[3] > region[1]:
+                x0, y0, x1, y1 = retry_box
+                retry_box = (x0 - region[0], y0 - region[1], x1 - region[0], y1 - region[1])
                 rgb = rgb.crop(region)
-        png, cutout, _ = _cutout_png(rgb, allow_fast=True, plated=(mode == "recipe"), single_subject=mode == "fridge")
+                attempted_masks = frozenset()
+        png, cutout, _ = _cutout_png(rgb, allow_fast=True, plated=(mode == "recipe"),
+                                     single_subject=mode == "fridge", attempted_masks=attempted_masks, subject_box=retry_box)
         return png, cutout
 
 
@@ -2131,34 +2359,35 @@ def cutout_and_analyze_photo(
             with _MODEL_LOCK:
                 decoded_image = _read_image(image_bytes)
                 supplied_alpha = decoded_image.mode == "RGBA" and decoded_image.getchannel("A").getextrema() != (255, 255)
-                orig_rgb = None if supplied_alpha else _on_white(decoded_image).copy()
-            vision_deadline = time.monotonic() + 10.5
+                orig_rgb = _on_white(decoded_image)
+            vision_deadline = time.monotonic() + 8.5
 
-            def _run_openai_vision() -> dict | None:
+            def _run_openai_vision(rgb: Image.Image) -> dict | None:
                 try:
                     return openai_agent.analyze_photo_vision(
                         image_bytes,
+                        predecoded_rgb=rgb,
                         mode=mode,  # type: ignore[arg-type]
                         text=text,
                         db_path=db_path,
                         openid=openid,
-                        timeout_s=10.5,
+                        timeout_s=8.5,
                         deadline=vision_deadline,
                     )
                 finally:
                     _OPENAI_VISION_ADMISSION.release()
 
             # Ownership of admission token transfers to the worker task once submitted.
-            future = _OPENAI_VISION_POOL.submit(_run_openai_vision)
+            future = _OPENAI_VISION_POOL.submit(_run_openai_vision, orig_rgb)
             admitted = False
-            if orig_rgb is not None:
+            if not supplied_alpha:
                 with _MODEL_LOCK:
                     try:
-                        precomputed = _precompute_matte(orig_rgb, mode)
+                        precomputed = _precompute_matte(orig_rgb, mode, waiting_for_vision=lambda: not future.done())
                     except Exception as error:
                         _LOG.warning("Full-context matte unavailable (%s)", type(error).__name__)
                         precomputed = _FullContextMatte(orig_rgb, None, None, None)
-            wait_s = max(0.25, vision_deadline - time.monotonic() + 0.5)
+            wait_s = max(0., vision_deadline - time.monotonic())
             try:
                 ai_result = future.result(timeout=wait_s)
             except Exception as error:
@@ -2167,14 +2396,13 @@ def cutout_and_analyze_photo(
                 _LOG.warning("OpenAI vision failed, falling back to local pipeline (%s)", type(error).__name__)
                 ai_result = None
             if ai_result:
-                subject_box = ai_result.get("subject_box")
-                png, cutout = _box_guided_hd_cutout(
-                    image_bytes,
-                    subject_box,
-                    mode=mode,
-                    precomputed=(precomputed.rgb, precomputed.alpha) if precomputed is not None else None,
-                    fpn_pred=precomputed.fpn_pred if precomputed is not None else None,
-                )
+                if supplied_alpha:
+                    with _MODEL_LOCK:
+                        png, cutout, _ = _cutout_png(decoded_image, allow_fast=True, plated=mode == "recipe")
+                else:
+                    png, cutout = _box_guided_hd_cutout(
+                        image_bytes, ai_result.get("subject_box"), mode=mode, precomputed=precomputed,
+                    )
                 return png, cutout, _merge_openai_vision_result(ai_result, mode=mode, text=text)
         finally:
             if admitted:
@@ -2182,8 +2410,8 @@ def cutout_and_analyze_photo(
 
     with _MODEL_LOCK:
         image = decoded_image if decoded_image is not None else _read_image(image_bytes)
+        attempted_masks = precomputed.attempted_masks if precomputed is not None else frozenset()
         if mode == "recipe":
-            # _cutout_png can mutate the RGB image. Rank the original first.
             fast_holder: list = []
             pre_fast_pred = precomputed.fast_pred if precomputed is not None else None
             try:
@@ -2199,16 +2427,16 @@ def cutout_and_analyze_photo(
             mask_pred = fast_holder[0] if fast_holder else pre_fast_pred
             if precomputed is not None and precomputed.alpha is not None:
                 fallback_alpha, _ = _unboxed_primary_mask(
-                    precomputed.rgb, precomputed.alpha, precomputed.fpn_pred, single_subject=False, plated=plated,
+                    precomputed.rgb, precomputed.alpha, precomputed.fpn_pred, single_subject=True, plated=plated,
                 )
                 # Never retry a rejected matte through the unisolated FPN path.
                 mask_pred = None
             png, cutout, _ = _cutout_png(image, allow_fast=True, familiar=analysis.get("engine") == "grocery",
-                                          plated=plated, fast_pred=mask_pred,
-                                          isolated_alpha=fallback_alpha)
+                                          plated=plated, single_subject=True, fast_pred=mask_pred,
+                                          isolated_alpha=fallback_alpha, attempted_masks=attempted_masks)
             return png, cutout, analysis
         match = _fast_subject(image)
-        orig_rgb = precomputed.rgb if precomputed is not None else (_on_white(image).copy() if not match else None)
+        orig_rgb = precomputed.rgb if precomputed is not None else (_on_white(image) if not match else None)
         fast_pred = precomputed.fast_pred if precomputed is not None and not match else None
         raw_alpha = precomputed.alpha if precomputed is not None else None
         isolated_alpha = pbox = ocr_crop = None
@@ -2223,7 +2451,13 @@ def cutout_and_analyze_photo(
                     _evict_for("dish_fast")
                     fast_pred = dish_fast.predict(orig_rgb)
                 if raw_alpha is None:
-                    isolated_alpha, pbox = dish_fast.primary_mask_and_box(orig_rgb, fast_pred)
+                    attempts = set(attempted_masks)
+                    fused = _fusion_probability(orig_rgb, fast_pred, attempts, parallel=False, plated=False)
+                    attempted_masks = frozenset(attempts)
+                    if fused is None:
+                        isolated_alpha, pbox = dish_fast.primary_mask_and_box(orig_rgb, fast_pred)
+                    else:
+                        isolated_alpha, pbox = dish_fast.primary_mask_and_box(orig_rgb, fast_pred, fused=fused)
                 if isolated_alpha is not None:
                     ocr_crop = cutout_polish.masked_ocr_crop(orig_rgb, isolated_alpha, pbox)
             except Exception as error:
@@ -2269,15 +2503,15 @@ def cutout_and_analyze_photo(
             # A single full-image pass can recover clipped packaging. Skip the redundant
             # full-image pass ONLY when the subject crop is fresh produce AND crop OCR saw zero raw text.
             if ocr_crop is not None and (not unpacked_produce or crop_had_text) and (
-                not recognized or any(it.get("amount") is None for it in recognized)
+                not recognized or any(_needs_package_amount(it) for it in recognized)
             ):
-                full_items = _recognize_package(image, allow_second_pass=False)
+                full_items = _read_full_package(image, pbox)
                 if not recognized:
                     recognized = full_items
                 else:
                     by_name = {it["name"]: it for it in full_items if it.get("amount") is not None}
                     for item in recognized:
-                        if item.get("amount") is None and (full := by_name.get(item["name"])):
+                        if _needs_package_amount(item) and (full := by_name.get(item["name"])):
                             if isinstance(recognized, _PackageItems) and not recognized.accepts_amount(full["amount"], full["unit"]):
                                 continue
                             item.update(amount=full["amount"], unit=full["unit"] or item["unit"])
@@ -2290,7 +2524,8 @@ def cutout_and_analyze_photo(
         if len(recognized) == 1 and recognized[0]["name"] == "小米":
             original = ImageOps.pad(_on_white(image), (512, 512), color="white")
         png, cutout, canvas = _cutout_png(image, allow_fast=True, familiar=bool(match), single_subject=True,
-                                         fast_pred=fast_pred if raw_alpha is None else None, isolated_alpha=isolated_alpha)
+                                         fast_pred=fast_pred if raw_alpha is None else None, isolated_alpha=isolated_alpha,
+                                         attempted_masks=attempted_masks)
         del image
         try:
             if match and not recognized:
@@ -2298,11 +2533,13 @@ def cutout_and_analyze_photo(
             elif not recognized and fast_analysis is not None:
                 analysis = fast_analysis
             else:
-                # Only the visual fallback needs a blurred background. OCR hits
-                # and confident fast predictions need no extra image processing.
+                # Only blur/crop the surround when a smaller subject (<45% of frame) sits amid
+                # table/kitchen clutter; close-up produce piles & grocery cartons need full context.
                 fg_focus = None
-                if not recognized and orig_rgb is not None and isolated_alpha is not None:
-                    fg_focus = cutout_polish.soft_foreground_focus(orig_rgb, isolated_alpha, pbox)
+                if not recognized and orig_rgb is not None and isolated_alpha is not None and pbox is not None:
+                    frame_area = max(1, orig_rgb.width * orig_rgb.height)
+                    if (pbox[2] - pbox[0]) * (pbox[3] - pbox[1]) < frame_area * 0.45:
+                        fg_focus = cutout_polish.soft_foreground_focus(orig_rgb, isolated_alpha, pbox)
                 analysis = _local_analysis(original or fg_focus or orig_rgb or canvas, recognized,
                                            mode=mode, text=text, single_subject=True)
             if not match and not recognized and fast_pred is not None:
@@ -2345,6 +2582,7 @@ def analyze_food_photo(
         try:
             ai_result = openai_agent.analyze_photo_vision(
                 image_bytes,
+                predecoded_rgb=rgb,
                 mode=mode,  # type: ignore[arg-type]
                 text=text,
                 db_path=db_path,

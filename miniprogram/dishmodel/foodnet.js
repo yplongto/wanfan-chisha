@@ -1,6 +1,6 @@
 // MobileOne-S0 INT8 + FPN Matte. CLIP lives in the v2 head or the v3 vocabulary.
 const kernels = require('../utils/vision-kernels')
-let net, vocabMod, vocabPending
+let net, vocabMod, vocabPending, wasmLoading
 const refinementInputs = new WeakMap()
 
 function decode(b64) {
@@ -360,13 +360,32 @@ function promote128(voc, p1, gap) {
 
 // Full-space cosine thresholds follow backend/app/recipe_subject.py,
 // calibrated on internal training pools for INT8 512-d embeddings.
-function promote512(voc, p1, gap, inDistOk, protoRankGap, scene) {
+function openFoodEvidence(voc, p1, protoRankGap, scene) {
+  return !!voc.uName && (p1 < .62 || protoRankGap > .04) && (!scene || scene.nonfood < .35) &&
+    (voc.uRawSim ?? voc.uSim) >= voc.bestNonFoodSim + .015 && voc.uSim > voc.sTextSim + .012 &&
+    (voc.affinity == null || voc.affinity >= .44)
+}
+
+function dominantOpenDish(voc, scene) {
+  const uRaw = voc.uRawSim ?? voc.uSim
+  return !!voc.uName && (!scene || scene.nonfood < .35) &&
+    (voc.affinity == null || voc.affinity >= .44) &&
+    voc.uSim >= .200 && uRaw >= (voc.debiased ? .175 : 0) &&
+    uRaw >= voc.bestNonFoodSim + .018 &&
+    voc.uSim >= voc.bestKSim + .025 &&
+    voc.uSim > voc.sTextSim + .045 &&
+    (voc.uSim - (voc.u2Sim ?? -2) >= .004 || voc.uSim >= .265)
+}
+
+function promote512(voc, p1, gap, inDistOk, protoRankGap, scene, domOpen) {
   const strong = voc.protoSim >= voc.p50 && p1 >= 0.80 && gap >= 1.8 && voc.sTextSim >= voc.uSim - 0.018
+  if (strong) return false
+  if (domOpen) return true
   const confident = inDistOk && p1 >= 0.62 && gap >= 1.45
   const uRaw = voc.uRawSim ?? voc.uSim
-  const uRawFloor = voc.debiased ? 0.198 : 0
-  const uFloor = confident ? 0.248 : (inDistOk ? 0.235 : 0.228)
-  const kMargin = confident ? 0.024 : (inDistOk ? 0.006 : 0.004)
+  const uRawFloor = voc.debiased ? (inDistOk ? 0.198 : 0.185) : 0
+  const uFloor = confident ? 0.248 : (inDistOk ? 0.235 : 0.215)
+  const kMargin = confident ? 0.024 : (inDistOk ? 0.012 : 0.002)
   // Allow a close known-label rival only when both independent rejection
   // signals agree with the open dish and the supervised class is uncertain.
   const ambiguous = p1 < .45 && gap < .85
@@ -374,7 +393,7 @@ function promote512(voc, p1, gap, inDistOk, protoRankGap, scene) {
     (!scene || scene.nonfood < .28) && (voc.affinity == null || voc.affinity >= .44) &&
     voc.uSim > voc.sTextSim + .028 && uRaw >= voc.bestNonFoodSim + .025 &&
     voc.uSim >= voc.bestKSim - (ambiguous ? .010 : 0)
-  return !strong && voc.uSim >= uFloor &&
+  return voc.uSim >= uFloor &&
     uRaw >= uRawFloor &&
     uRaw >= voc.bestNonFoodSim + 0.012 &&
     voc.uSim > voc.sTextSim + (confident ? 0.024 : 0.014) &&
@@ -402,7 +421,8 @@ function decide(first, second, options) {
   const { top, second: sec, third, p1, gap } = softmaxTop(logits)
   const sName = names[top]
   const vocEngine = options?.vocab || vocabMod
-  const voc = vocEngine?.evaluateOpenVocab ? vocEngine.evaluateOpenVocab(clip, top, sName, names, features) : null
+  const views = second?.gap && first.gap ? [first.gap, second.gap] : null
+  const voc = vocEngine?.evaluateOpenVocab?.(clip, top, sName, names, features, views)
   if (!voc && (p1 < 0.75 || gap < 1.8)) return { needObjectCheck: true, mask: first.mask }
   const full = voc?.dim === 512
   const sc = second ? sceneProbs(features) : (first.scene ?? sceneProbs(features))
@@ -433,12 +453,16 @@ function decide(first, second, options) {
       : (voc.topGroup !== '菜品' && voc.topSim >= 0.16 && voc.topSim >= voc.bestDishSim - 0.005) ||
         (voc.bestNonFoodSim >= 0.135 && dishMargin < 0.165) ||
         (voc.bestNonFoodSim >= 0.225 && dishMargin < 0.24)
-    const weakOod = full ? !inDistOk && rawBestDish < 0.215 && (p1 < 0.72 || dishMargin < 0.022)
+    const supported = full && openFoodEvidence(voc, p1, protoRankGap, sc)
+    const domOpen = full && dominantOpenDish(voc, sc)
+    const clearOpen = domOpen || (supported && voc.uSim >= .215 && (voc.uRawSim ?? voc.uSim) >= .185 &&
+      voc.topGroup === '菜品' && (voc.uSim >= .265 || voc.uSim - (voc.u2Sim ?? -2) >= .004))
+    const weakOod = full ? !clearOpen && !inDistOk && rawBestDish < 0.215 && (p1 < 0.72 || dishMargin < 0.022)
       : p1 < 0.42 && voc.protoSim < voc.p15 - 0.08 && voc.bestDishSim < 0.16
     if (nonFood || weakOod) {
       return { needObjectCheck: true, mask: first.mask }
     }
-    const promote = full ? promote512(voc, p1, gap, inDistOk, protoRankGap, sc) : promote128(voc, p1, gap)
+    const promote = full ? promote512(voc, p1, gap, inDistOk, protoRankGap, sc, domOpen) : promote128(voc, p1, gap)
     if (voc.uName && promote) {
       if (!options?.focus && first.table) return { table: true, source: 'table' }
       // Preserve a corroborated familiar rival and seek the second crop
@@ -483,7 +507,10 @@ function decide(first, second, options) {
 }
 
 function warmup() {
-  kernels.warmup?.()
+  const pending = kernels.warmup?.()
+  if (pending && !kernels.active?.() && !wasmLoading) {
+    wasmLoading = Promise.resolve(pending).then(() => { wasmLoading = null }, () => { wasmLoading = null })
+  }
   const fresh = net === undefined
   const model = load()
   if (model && !fresh) {
@@ -500,7 +527,7 @@ function decidePantry(first, second, options) {
   if (!vocEngine?.evaluatePantry) return null
   const features = second?.gap ? avgVec(first.gap, second.gap) : first.gap
   const sc = second ? sceneProbs(features) : (first.scene ?? sceneProbs(features))
-  const res = vocEngine.evaluatePantry(features, sc)
+  const res = vocEngine.evaluatePantry(features, sc, second?.gap ? [first.gap, second.gap] : null)
   if (!res) return null
   return { ...res, mask: first.mask }
 }
@@ -509,6 +536,12 @@ function available() {
   return !!load()
 }
 
-module.exports = { available, load, loadVocab, warmup, infer, decide, decidePantry, isTable, sceneProbs, runJS,
+function ready() {
+  const model = load()
+  return !!model && !!kernels.foodnetReady?.(model)
+}
+
+module.exports = { available, ready, load, loadVocab, warmup, infer, decide, decidePantry, isTable, sceneProbs, runJS,
+  loading: () => !!wasmLoading,
   matte80For: alpha => refinementInputs.get(alpha)?.head,
   matte80InputsFor: alpha => refinementInputs.get(alpha) }

@@ -52,6 +52,14 @@ page {
   color: #8A7162;
 }
 
+.readonly-banner {
+  padding: 14rpx 28rpx;
+  color: #81431D;
+  background: #FFEBCD;
+  font-size: 24rpx;
+  line-height: 1.5;
+}
+
 .agent-messages {
   flex: 1;
   min-height: 0;
@@ -105,7 +113,24 @@ page {
 }
 
 .bubble-loading {
+  margin-top: 16rpx;
+  align-self: flex-start;
   color: #8A7162;
+}
+
+.retry-btn {
+  margin: 16rpx 0 0;
+  padding: 0 28rpx;
+  width: fit-content;
+  line-height: 60rpx;
+  font-size: 25rpx;
+  color: #A2440C;
+  background: #FFF0DC;
+  border-radius: 30rpx;
+}
+
+.retry-btn::after {
+  border: none;
 }
 
 .msg-photo {
@@ -223,7 +248,12 @@ page {
   color: #4C8E59;
 }
 
-.msg-bottom-spacer {
+.msg-anchor {
+  height: 1px;
+  width: 1px;
+}
+
+.msg-row:last-child .msg-anchor {
   height: 24rpx;
 }
 

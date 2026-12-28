@@ -21,9 +21,9 @@ import importlib.util
 import json
 import math
 import random
-import struct
+import tempfile
 import time
-from collections import defaultdict
+from collections import Counter, defaultdict
 from functools import cache
 from pathlib import Path
 from zipfile import BadZipFile
@@ -333,12 +333,14 @@ class DeviceFoodNet(nn.Module):
         for layer in self.layers:
             layer.qat = enabled
 
-    def forward_features(self, x: torch.Tensor):
+    def forward_features(self, x: torch.Tensor, *, matte_only: bool = False):
         taps = {}
         for idx, layer in enumerate(self.layers):
             x = layer(x)
             if idx in self.tap_indices:
                 taps[idx] = x
+                if matte_only and idx == self.tap_indices[-1]:
+                    break
         return x, taps[4], taps[20], taps[40]
 
     def forward(self, x: torch.Tensor, *, with_matte: bool = False, matte_res: int = 40):
@@ -429,56 +431,95 @@ def _read_image(path: Path) -> np.ndarray | None:
 def _require_image(path: Path) -> np.ndarray:
     img = _read_image(path)
     if img is None:
-        raise ValueError(f"Image became unreadable after pool validation: {path}")
+        raise ValueError("Image became unreadable after pool validation")
     return img
+
+
+def _near_duplicate_groups(fingerprints):
+    """Exact connected components over all eight orientations, including transitive matches."""
+    parents = list(range(len(fingerprints)))
+    index = _cloud_training().PHashIndex()
+    owners = {}
+
+    def root(i):
+        while parents[i] != i:
+            parents[i] = parents[parents[i]]
+            i = parents[i]
+        return i
+
+    for i, hashes in enumerate(fingerprints):
+        for h in hashes:
+            if h in owners:
+                parents[root(i)] = root(owners[h])
+                continue
+            owners[h] = i
+            for other in index.matches(h):
+                parents[root(i)] = root(owners[other])
+            index.add(h)
+    groups = defaultdict(list)
+    for i in range(len(parents)):
+        groups[root(i)].append(i)
+    return list(groups.values())
 
 
 def split_device_samples(records: list, labels: list[str], base_dir: Path, rng: random.Random, *,
                          blind: BlindFilter | None = None):
-    """Validate once before splitting, so aliases of a dev photo cannot enter training."""
+    """Keep whole duplicate components together across classes, retaining train data for each."""
     cloud = _cloud_training()
     forbidden_classes = [label for label in labels if cloud._label(label) in cloud.FORBIDDEN_LABELS]
     if forbidden_classes:
         raise ValueError(f"Forbidden zero-shot blind labels in device training manifest: {forbidden_classes}")
     label_to_id = {label: i for i, label in enumerate(labels)}
-    by_class = defaultdict(list)
-    seen = set()
-    seen_digests = set()
     blind = blind or BlindFilter([base_dir / "manifest.json"])
     paths = [(base_dir / rel).resolve() for rel, _ in records]
     blind.excluded_paths.update(
         path for (_, label), path in zip(records, paths)
         if cloud._label(label) in cloud.FORBIDDEN_LABELS
     )
-    duplicates = 0
-    for (rel, label), path, ok in zip(records, paths, blind.allowed(paths)):
+    fingerprints, seen = {}, set()
+    samples = []
+    for (rel, label), path, ok in zip(records, paths, blind.allowed(paths, fingerprints=fingerprints)):
         if not ok or label not in label_to_id:
             continue
-        if path in seen:
-            duplicates += 1
-            continue
-        try:
-            digest = hashlib.sha256(path.read_bytes()).digest()
-        except OSError:
-            continue
-        if digest in seen_digests:
-            duplicates += 1
-            continue
-        seen.add(path)
-        seen_digests.add(digest)
-        by_class[label_to_id[label]].append(rel)
-    print(f"[Split] Skipped {duplicates} duplicate photos", flush=True)
-    empty = [label for cid, label in enumerate(labels) if not by_class[cid]]
+        digest, _ = fingerprints[path]
+        if digest not in seen:
+            seen.add(digest)
+            samples.append((rel, label_to_id[label], path))
+    counts = Counter(cid for _, cid, _ in samples)
+    empty = [label for cid, label in enumerate(labels) if not counts[cid]]
     if empty:
         raise ValueError(f"No readable training photos for classes: {empty[:6]}")
-    train_paths, dev_samples = {}, []
-    for cid, items in by_class.items():
-        rng.shuffle(items)
-        n_dev = min(len(items) - 1, 8, max(2, len(items) // 20))
-        dev_samples.extend((rel, cid) for rel in items[:n_dev])
-        train_paths[cid] = items[n_dev:]
-    if not dev_samples:
-        raise ValueError("No readable validation photos after train/dev split")
+    groups = _near_duplicate_groups([fingerprints[path][1] for _, _, path in samples])
+    print(f"[Split] {len(samples)} unique photos in {len(groups)} connected groups", flush=True)
+    rng.shuffle(groups)
+    remaining = {cid: min(n - 1, 8, max(2, n // 20)) for cid, n in counts.items()}
+    dev_indices = set()
+    # Prefer groups fitting the per-class quota. Allow an oversized group if otherwise
+    # the class would have no dev data. Never break a component to fill the quota.
+    deferred = []
+    for group in groups:
+        sizes = Counter(samples[i][1] for i in group)
+        if all(n <= remaining[cid] for cid, n in sizes.items()):
+            dev_indices.update(group)
+            for cid, n in sizes.items():
+                remaining[cid] -= n
+        elif all(remaining[cid] > 0 for cid in sizes):
+            deferred.append((group, sizes))
+    represented = {samples[i][1] for i in dev_indices}
+    for group, sizes in sorted(deferred, key=lambda item: len(item[0])):
+        if not represented.intersection(sizes) and all(n < counts[cid] for cid, n in sizes.items()):
+            dev_indices.update(group)
+            represented.update(sizes)
+    if not dev_indices:
+        raise ValueError("No independent validation photos after near-duplicate grouping")
+    train_paths = {cid: [] for cid in range(len(labels))}
+    dev_samples = []
+    for i, (rel, cid, _) in enumerate(samples):
+        if i in dev_indices:
+            dev_samples.append((rel, cid))
+        else:
+            train_paths[cid].append(rel)
+    blind.exclude_holdout((samples[i][2], fingerprints[samples[i][2]]) for i in sorted(dev_indices))
     return train_paths, dev_samples
 
 
@@ -681,12 +722,12 @@ def _check_cloud_ckpt(cloud_ckpt: Path | None):
         raise FileNotFoundError(f"--cloud-ckpt not found: {cloud_ckpt}")
 
 
-def _select_aux_clip(cache_path: Path, manifest: Path | None, dev_paths: set[Path], limit: int, *,
+def _select_aux_clip(cache_path: Path, manifest: Path | None, dev_paths: set[Path], limit: int | None, *,
                      blind=None):
     """Resolve photos against the manifest first and keep the NPZ row as the vector index."""
     if not cache_path.is_file():
         raise RuntimeError("--aux-clip-cache does not exist or is not a file")
-    if limit <= 0:
+    if limit is not None and limit <= 0:
         raise ValueError("--max-aux-photos must be positive when using --aux-clip-cache")
     bcf = _cloud_training()
     blind = blind or bcf.BlindFilter([manifest, cache_path])
@@ -708,6 +749,8 @@ def _select_aux_clip(cache_path: Path, manifest: Path | None, dev_paths: set[Pat
         groups[label].append((i, rel, label))
     if not groups:
         raise RuntimeError("--aux-clip-cache yielded 0 valid photos after path, label and blind filtering")
+    if limit is None:
+        limit = len(rows)
 
     # Round-robin without replacement. Keep every valid row when below the cap,
     # even when the smallest class has only one readable photo.
@@ -739,7 +782,7 @@ def compute_teacher_cache(cloud_onnx: Path, manifest: Path, clip_pca_out: Path,
                           aux_clip_npz: list[Path] | None = None,
                           dev_paths: set[Path] | None = None,
                           clip_dim: int = 128,
-                          max_aux_photos: int = 6000,
+                          max_aux_photos: int | None = 6000,
                           blind=None):
     """Run our trained CloudFoodNet (explicit checkpoint on MPS/CPU, otherwise ONNX) on balanced
     training photos and ENSEMBLE with MobileCLIP2-S0 unified head + TRUE MobileCLIP2 clip512
@@ -1020,20 +1063,73 @@ def foodnet_distillation_loss(logits: torch.Tensor, emb: torch.Tensor, y: torch.
     if not terms:
         return logits.sum() * 0.0
     total = sum(term * weight for term, weight in zip(terms, weights)) / torch.stack(weights).sum()
-    # Batch contrastive + frozen text-prototype ranking KL sharply boosts open-vocab dishes & fridge produce
     valid_clip = supervised_clip | auxiliary
     if emb.shape[-1] == 512 and valid_clip.any():
-        ev = emb[valid_clip]
-        tv = teacher_clip[valid_clip]
-        if dish_protos is not None and len(dish_protos):
-            total = total + 0.48 * _prototype_ranking_kl(ev, tv, dish_protos)
-        if pantry_protos is not None and len(pantry_protos):
-            total = total + 0.62 * _prototype_ranking_kl(ev, tv, pantry_protos)
-        if len(ev) >= 8:
-            sim_mat = (ev @ tv.T) * 10.0
-            target_idx = torch.arange(len(ev), device=ev.device)
-            total = total + 0.24 * F.cross_entropy(sim_mat, target_idx, label_smoothing=0.10)
+        total = total + _clip_ranking_loss(emb[valid_clip], teacher_clip[valid_clip], dish_protos, pantry_protos)
     return total
+
+
+def _clip_ranking_loss(ev, tv, dish_protos, pantry_protos):
+    total = ev.new_zeros(())
+    if dish_protos is not None and len(dish_protos):
+        total = total + 0.48 * _prototype_ranking_kl(ev, tv, dish_protos)
+    if pantry_protos is not None and len(pantry_protos):
+        total = total + 0.62 * _prototype_ranking_kl(ev, tv, pantry_protos)
+    if len(ev) >= 8:
+        sim_mat = (ev @ tv.T) * 10.0
+        target_idx = torch.arange(len(ev), device=ev.device)
+        total = total + 0.24 * F.cross_entropy(sim_mat, target_idx, label_smoothing=0.10)
+    return total
+
+
+def refine_adapter(model, labels, train_by_class, train_root, train_clip, aux_by_class, aux_root, aux_clip,
+                   dish_protos, pantry_protos, device, *, epochs, batch_size):
+    """Fit only the existing v3 MLP on exact INT8 features from this run's frozen backbone."""
+    if not isinstance(model.clip_head, ClipAdapter512) or not model.qat:
+        raise ValueError("Adapter refinement requires a 512-d QAT checkpoint")
+    if dish_protos is None or pantry_protos is None:
+        raise ValueError("Adapter refinement requires both text prototype banks")
+    model.eval().requires_grad_(False)
+    records, targets = [], []
+    for groups, root, vectors in ((train_by_class, train_root, train_clip), (aux_by_class, aux_root, aux_clip)):
+        for rows in groups.values():
+            for rel, _, index, *_ in rows:
+                if vectors is None or not 0 <= index < len(vectors):
+                    raise ValueError("Missing teacher target for adapter refinement")
+                records.append((root / rel, len(targets)))
+                targets.append(vectors[index])
+    targets = np.asarray(targets, dtype=np.float32)
+    if (not records or targets.shape != (len(records), 512) or not np.isfinite(targets).all()
+            or np.any(np.linalg.norm(targets, axis=1) < 1e-6)):
+        raise ValueError("Invalid CLIP targets for adapter refinement")
+    with tempfile.TemporaryDirectory() as folder:
+        weights = Path(folder) / "foodnet-weights.js"
+        weights.write_bytes(_weights_js(_device_model_payload(copy.deepcopy(model).cpu(), labels)))
+        gaps = _cloud_training()._scene.extract_gaps(records, weights, strict_wasm=True)
+    if gaps.shape != (len(targets), 1024) or not np.isfinite(gaps).all():
+        raise ValueError("Missing or invalid WASM GAP features for adapter refinement")
+    x = torch.from_numpy(gaps)
+    y = F.normalize(torch.from_numpy(targets), dim=1)
+    adapter = model.clip_head.train().requires_grad_(True)
+    opt = torch.optim.AdamW(adapter.parameters(), lr=3e-4, weight_decay=0.01)
+    for epoch in range(epochs):
+        opt.param_groups[0]["lr"] = 3e-4 * (0.1 + 0.9 * math.cos(math.pi * epoch / (2 * epochs)) ** 2)
+        total = 0.0
+        for idx in torch.randperm(len(x)).split(batch_size):
+            teacher = y[idx].to(device)
+            student = adapter(x[idx].to(device), qat=True)
+            loss = 3.4 * (1.0 - (student * teacher).sum(dim=1)).mean()
+            loss = loss + _clip_ranking_loss(student, teacher, dish_protos, pantry_protos)
+            value = loss.item()
+            if not math.isfinite(value):
+                raise FloatingPointError("Non-finite adapter refinement loss")
+            opt.zero_grad(set_to_none=True)
+            loss.backward()
+            torch.nn.utils.clip_grad_norm_(adapter.parameters(), 2.0, error_if_nonfinite=True)
+            opt.step()
+            total += value * len(idx)
+        print(f"[Adapter] epoch {epoch + 1}/{epochs}, n={len(x)}, loss={total / len(x):.4f}", flush=True)
+    adapter.eval()
 
 
 def evaluate(model: DeviceFoodNet, loader: DataLoader, device: torch.device):
@@ -1159,16 +1255,17 @@ def train_device_matte(model: DeviceFoodNet, matte_manifest: Path | None, teache
             y0 = (160 - nh) // 2
             canvas_img[y0:y0 + nh] = cv2.resize(rgb, (160, nh), interpolation=cv2.INTER_AREA)
             canvas_msk[y0:y0 + nh] = cv2.resize(mask, (160, nh), interpolation=cv2.INTER_AREA)
-            imgs.append(canvas_img)
-            mask = canvas_msk
+            image, mask = canvas_img, canvas_msk
         else:
             side = max(1, round(min(w, h) * 0.94))
             x0, y0 = (w - side) // 2, (h - side) // 2
-            imgs.append(cv2.resize(rgb[y0:y0 + side, x0:x0 + side], (160, 160), interpolation=cv2.INTER_AREA))
+            image = cv2.resize(rgb[y0:y0 + side, x0:x0 + side], (160, 160), interpolation=cv2.INTER_AREA)
             mask = mask[y0:y0 + side, x0:x0 + side]
-        # Keep only 6,400 uint8 bytes per target. Derive 40px supervision in the batch
-        # after compositing/flipping so both losses always see exactly the same scene.
-        masks.append(cv2.resize(mask, (80, 80), interpolation=cv2.INTER_AREA))
+        # 55k raw RGB frames alone would take over 4 GB on a shared-memory device.
+        # Keep the 80px target lossless and derive the 40px target after augmentation.
+        image, mask = _cloud_training()._encode_matte_pair(image, cv2.resize(mask, (80, 80), interpolation=cv2.INTER_AREA))
+        imgs.append(image)
+        masks.append(mask)
 
     if matte_manifest and teacher_onnx:
         import onnxruntime as ort
@@ -1214,7 +1311,7 @@ def train_device_matte(model: DeviceFoodNet, matte_manifest: Path | None, teache
             if bgr is None or msk is None:
                 continue
             fg = float((msk > 127).mean())
-            if 0.025 < fg < 0.94:
+            if 0.003 < fg < 0.94:
                 add_pair(bgr[:, :, ::-1], msk)
                 h_kept += 1
         print(f"[Device Matte] Added {h_kept} human foreground masks from {hm.name}", flush=True)
@@ -1249,7 +1346,7 @@ def train_device_matte(model: DeviceFoodNet, matte_manifest: Path | None, teache
             if random.random() < 0.5:
                 bx, by80, bg80 = bx.flip(3), by80.flip(3), bg80.flip(3)
             with torch.no_grad():
-                _, s0, s1, s2 = model.forward_features(bx)
+                _, s0, s1, s2 = model.forward_features(bx, matte_only=True)
             opt.zero_grad(set_to_none=True)
             pred40 = model.matte_head(s0.float(), s1.float(), s2.float())
             loss40 = matte_loss(pred40, F.avg_pool2d(by80, 2), F.avg_pool2d(bg80, 2),
@@ -1277,20 +1374,22 @@ def train_device_matte(model: DeviceFoodNet, matte_manifest: Path | None, teache
         model.matte_uninitialized = False
 
 
-def export_miniprogram(model: DeviceFoodNet, labels: list[str], pca_npz: Path,
-                       out_model_js: Path, out_vocab_js: Path,
-                       class_centers: np.ndarray, class_limits: np.ndarray, *,
-                       recipe_subjects_npz: Path | None = None,
-                       ingredient_embeddings_npz: Path | None = None,
-                       global_center: np.ndarray | None = None,
-                       debias_beta: float = 0.0,
-                       pantry_debias_beta: float = 0.55):
-    """Pack quantized INT8 MobileOne-S0 + heads + FPN matte into compact JS modules (< 2 MiB each)."""
-    require_trained_matte(model.matte_uninitialized)
-    model = model.cpu().eval()
-    model.set_qat(True)
-    is_v3 = isinstance(model.clip_head, ClipAdapter512)
+def pack_i8(lin: nn.Linear | nn.Conv2d):
+    # Flatten per output channel, keeping the RGB residual convolutions in OIHW.
+    w = lin.weight.detach().flatten(1).contiguous().numpy()
+    b = lin.bias.detach().contiguous().numpy()
+    s_w = np.maximum(np.abs(w).max(axis=1), 1e-6) / 127.0
+    w_q = np.clip(np.rint(w / s_w[:, None]), -127, 127).astype(np.int8)
+    return {
+        "w": base64.b64encode(np.ascontiguousarray(w_q).tobytes()).decode("ascii"),
+        "s": base64.b64encode(np.ascontiguousarray(s_w, dtype="<f4").tobytes()).decode("ascii"),
+        "b": base64.b64encode(np.ascontiguousarray(b, dtype="<f4").tobytes()).decode("ascii"),
+    }
 
+
+def _device_model_payload(model: DeviceFoodNet, labels: list[str]) -> dict:
+    """One quantizer and byte layout for both WASM training features and published weights."""
+    is_v3 = isinstance(model.clip_head, ClipAdapter512)
     # Pack all 43 backbone convs sequentially in binary blobs:
     # weights_bin: concatenated int8 weights (NHWC-friendly layout!)
     #   - stem (layer 0): [out, 3, 3, 3] -> [out, 27]
@@ -1354,18 +1453,6 @@ def export_miniprogram(model: DeviceFoodNet, labels: list[str], pca_npz: Path,
 
     last_s_in = s_in  # scale of layer 42 uint8 outputs (6.0 / 255.0)
 
-    def pack_i8(lin: nn.Linear | nn.Conv2d):
-        # Flatten per output channel, keeping the RGB residual convolutions in OIHW.
-        w = lin.weight.detach().flatten(1).contiguous().numpy()
-        b = lin.bias.detach().contiguous().numpy()
-        s_w = np.maximum(np.abs(w).max(axis=1), 1e-6) / 127.0
-        w_q = np.clip(np.rint(w / s_w[:, None]), -127, 127).astype(np.int8)
-        return {
-            "w": base64.b64encode(np.ascontiguousarray(w_q).tobytes()).decode("ascii"),
-            "s": base64.b64encode(np.ascontiguousarray(s_w, dtype="<f4").tobytes()).decode("ascii"),
-            "b": base64.b64encode(np.ascontiguousarray(b, dtype="<f4").tobytes()).decode("ascii"),
-        }
-
     # Fold BN in DeviceFPNMatte and export compact float/int8 weights
     def fold_conv_bn(seq: nn.Sequential):
         c, bn = seq[0], seq[1]
@@ -1416,15 +1503,47 @@ def export_miniprogram(model: DeviceFoodNet, labels: list[str], pca_npz: Path,
             for i, conv in enumerate((model.matte80.conv1, model.matte80.conv2), 1)
             for key, value in pack_i8(conv).items()
         }
-    js_model = ("// Generated by scripts/build-device-foodnet.py\nmodule.exports=" +
-                json.dumps(model_payload, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
+    return model_payload
+
+
+def _weights_js(payload: dict) -> bytes:
+    return ("// Generated by scripts/build-device-foodnet.py\nmodule.exports=" +
+            json.dumps(payload, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
+
+
+def export_miniprogram(model: DeviceFoodNet, labels: list[str], pca_npz: Path | None,
+                       out_model_js: Path, out_vocab_js: Path,
+                       class_centers: np.ndarray, class_limits: np.ndarray, *,
+                       recipe_subjects_npz: Path | None = None,
+                       ingredient_embeddings_npz: Path | None = None,
+                       global_center: np.ndarray | None = None,
+                       debias_beta: float = 0.0,
+                       pantry_debias_beta: float = 0.55):
+    """Pack quantized INT8 MobileOne-S0 + heads + FPN matte into compact JS modules (< 2 MiB each)."""
+    require_trained_matte(model.matte_uninitialized)
+    model = model.cpu().eval()
+    model.set_qat(True)
+    is_v3 = isinstance(model.clip_head, ClipAdapter512)
+
+    model_payload = _device_model_payload(model, labels)
+    same_backbone = False
+    if out_model_js.is_file():
+        _, old_model = _cloud_training()._scene.parse_weights_js(out_model_js)
+        same_backbone = all(old_model.get(k) == model_payload[k]
+                            for k in ("v", "layers", "lastScale", "w", "b", "s"))
+        if same_backbone:
+            # Independently fitted GAP heads remain valid after matte or adapter refinement.
+            for key in ("table", "scene"):
+                if key in old_model:
+                    model_payload[key] = old_model[key]
+    js_model = _weights_js(model_payload)
     out_model_js.parent.mkdir(parents=True, exist_ok=True)
     stage_model = out_model_js.with_suffix(".js.stage")
     stage_model.write_bytes(js_model)
     model_bytes = stage_model.stat().st_size
     if model_bytes != len(js_model):
         raise IOError(f"foodnet export size changed while writing: {len(js_model)} -> {model_bytes} bytes")
-    print(f"[Device Export] staged {out_model_js.name}: exact_bytes={model_bytes} ({model_bytes/1048576:.3f} MiB) | backbone_raw={len(w_bin):,} B", flush=True)
+    print(f"[Device Export] staged {out_model_js.name}: exact_bytes={model_bytes} ({model_bytes/1048576:.3f} MiB)", flush=True)
 
     # Export open-vocab prototypes (v3: lossless 512-d + 2-layer MLP adapter; v2: PCA-128) into dishvocab!
     if is_v3:
@@ -1508,8 +1627,15 @@ def export_miniprogram(model: DeviceFoodNet, labels: list[str], pca_npz: Path,
                 vocab_payload["pB"] = base64.b64encode(np.ascontiguousarray(raw_pb - p_med, dtype="<f4").tobytes()).decode("ascii")
                 vocab_payload["pDebiasBeta"] = float(pantry_debias_beta)
             print(f"[Device Export] Packed {len(p_names)} pantry 512-d prototypes into vocab-weights.js", flush=True)
-    js_vocab = ("// Generated by scripts/build-device-foodnet.py\nmodule.exports=" +
-                json.dumps(vocab_payload, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
+    if is_v3 and same_backbone and out_vocab_js.is_file():
+        _, old_vocab = _cloud_training()._scene.parse_weights_js(out_vocab_js)
+        if all(old_vocab.get(k) == vocab_payload.get(k) for k in ("dim", "mlp1", "mlp2", "pNames")):
+            for key in ("pVisIdx", "pVisW", "pVisS", "pVisCenter"):
+                if key in old_vocab:
+                    vocab_payload[key] = old_vocab[key]
+        elif "pVisW" in old_vocab:
+            print("[Device Export] Adapter or catalog changed. Rebuild visual prototypes with --inject-device.", flush=True)
+    js_vocab = _weights_js(vocab_payload)
     out_vocab_js.parent.mkdir(parents=True, exist_ok=True)
     stage_vocab = out_vocab_js.with_suffix(".js.stage")
     stage_vocab.write_bytes(js_vocab)
@@ -1533,10 +1659,75 @@ def export_miniprogram(model: DeviceFoodNet, labels: list[str], pca_npz: Path,
     print(f"[Device Export] Atomically published {out_model_js.name} + {out_vocab_js.name}: vocab_bytes={vocab_bytes} ({vocab_bytes/1048576:.3f} MiB) | vocab={len(v_names)} dim={v_vec.shape[1]}", flush=True)
 
 
+def _finish_device(args, model, labels, best_state, best_top1, best_q, train_by_class, rng, blind, device):
+    # Train Device FPN Matte Head (backbone frozen, QAT active so features match WASM!)
+    if (args.matte_manifest or args.human_matte_manifest) and args.matte_epochs > 0:
+        train_device_matte(model, args.matte_manifest, args.teacher_matte, device, epochs=args.matte_epochs,
+                           human_matte_manifests=args.human_matte_manifest,
+                           max_human_masks=args.max_masks_per_manifest, clutter_prob=args.clutter_prob, blind=blind)
+        if not (torch.count_nonzero(model.matte80.conv2.weight) or torch.count_nonzero(model.matte80.conv2.bias)):
+            raise RuntimeError("Refusing to export: matte80.conv2 is all-zero after matte training")
+
+    if not args.skip_export:
+        require_trained_matte(model.matte_uninitialized)
+    args.save.parent.mkdir(parents=True, exist_ok=True)
+    save_payload = {"names": labels, "clip_dim": args.clip_dim, "best_top1": best_top1, "best_qat": best_q,
+                    "matte_uninitialized": model.matte_uninitialized,
+                    "state_dict": {k: v.cpu() for k, v in model.state_dict().items()}}
+    # Keep the best pre-reparameterization state so a future --resume-train
+    # invocation can continue Stage 1 without attempting to reverse 43 convs.
+    if best_state is not None:
+        save_payload["train_state_dict"] = {k: v.cpu() for k, v in best_state.items()}
+    torch.save(save_payload, args.save)
+
+    if args.skip_export:
+        return
+
+    # Compute per-class prototypes for on-device OOD detection
+    proto_samples = []
+    for cid in sorted(train_by_class):
+        pool = train_by_class[cid]
+        proto_samples.extend(rng.sample(pool, min(80, len(pool))))
+    ploader = DataLoader(DeviceDataset(args.manifest.parent, proto_samples, train=False), batch_size=128,
+                         num_workers=4, collate_fn=collate_device_batch)
+    model.eval()
+    embs_by = defaultdict(list)
+    with torch.no_grad():
+        for x, y, _, _ in filter(None, ploader):
+            x = x.to(device, memory_format=torch.channels_last)
+            _, emb = model(x, with_matte=False)
+            for row, cid in zip(emb.cpu().numpy(), y.numpy()):
+                embs_by[int(cid)].append(row)
+    centers = np.zeros((len(labels), args.clip_dim), dtype=np.float32)
+    limits = np.zeros((3, len(labels)), dtype=np.float32)
+    for cid in range(len(labels)):
+        mat = np.stack(embs_by[cid], axis=0)
+        c = mat.mean(axis=0)
+        c /= max(float(np.linalg.norm(c)), 1e-8)
+        centers[cid] = c
+        sims = mat @ c
+        limits[0, cid] = float(np.quantile(sims, 0.15))
+        limits[1, cid] = float(np.quantile(sims, 0.50))
+        limits[2, cid] = float(np.quantile(sims, 0.85))
+    g_center = centers.mean(axis=0)
+    g_center /= max(float(np.linalg.norm(g_center)), 1e-8)
+
+    export_miniprogram(
+        model, labels, args.pca_cache,
+        ROOT / "miniprogram/dishmodel/foodnet-weights.js",
+        ROOT / "miniprogram/dishvocab/vocab-weights.js",
+        centers, limits,
+        recipe_subjects_npz=args.recipe_subjects,
+        ingredient_embeddings_npz=args.ingredient_embeddings,
+        global_center=g_center,
+        debias_beta=args.debias_beta,
+    )
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("manifest", type=Path)
-    parser.add_argument("--cloud-onnx", type=Path, required=True)
+    parser.add_argument("--cloud-onnx", type=Path, default=ROOT / "backend/app/data/dish_fast.onnx")
     parser.add_argument("--cloud-ckpt", type=Path, help="Use this CloudFoodNet .pt teacher on MPS or CPU instead of ONNX")
     parser.add_argument("--clip-cache", type=Path, help="Optional clip_cache_203.npz for true MobileCLIP2 clip512 + ensemble")
     parser.add_argument("--aux-clip-manifest", type=Path,
@@ -1546,8 +1737,16 @@ def main():
     parser.add_argument("--unified-clip", type=Path, default=ROOT / "backend/app/data/dish_unified_clip.npz")
     parser.add_argument("--recipe-subjects", type=Path, default=ROOT / "backend/app/data/recipe_subjects.npz")
     parser.add_argument("--ingredient-embeddings", type=Path, default=ROOT / "backend/app/data/ingredient_embeddings.npz")
-    parser.add_argument("--teacher-cache", type=Path, required=True)
-    parser.add_argument("--pca-cache", type=Path, required=True)
+    parser.add_argument("--teacher-cache", type=Path)
+    parser.add_argument("--pca-cache", type=Path)
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument("--matte-only", action="store_true", help="Train only the 40px and 80px matte heads")
+    modes.add_argument("--refine-adapter-only", action="store_true",
+                       help="Train only ClipAdapter512 from a frozen QAT checkpoint on exact WASM GAPs")
+    parser.add_argument("--resume-qat", type=Path, help="Final QAT checkpoint for either head-only mode")
+    parser.add_argument("--adapter-epochs", type=int,
+                        help="Refine after QAT (default off, or 4 epochs with --refine-adapter-only)")
+    parser.add_argument("--skip-export", action="store_true", help="Save checkpoint without publishing JS weights")
     parser.add_argument("--matte-manifest", type=Path)
     parser.add_argument("--human-matte-manifest", type=Path, action="append", default=[])
     parser.add_argument("--matte-epochs", type=int, default=26, help="Device FPN matte training epochs")
@@ -1571,11 +1770,34 @@ def main():
     parser.add_argument("--resume-train", nargs="?", const="__SAVE__", default=None, metavar="CHECKPOINT",
                         help="Resume Stage-1 weights from CHECKPOINT, or from --save when supplied without a path")
     args = parser.parse_args()
-    if args.teacher_cache.suffix != ".npz":
+    head_only = args.matte_only or args.refine_adapter_only
+    if args.resume_qat and (not head_only or args.resume_train):
+        parser.error("--resume-qat requires a head-only mode and cannot be combined with --resume-train")
+    if head_only and not (args.resume_qat or args.resume_train):
+        parser.error("Head-only training requires --resume-qat CHECKPOINT")
+    if args.adapter_epochs is None:
+        args.adapter_epochs = 4 if args.refine_adapter_only else 0
+    if args.adapter_epochs < 0 or (args.refine_adapter_only and not args.adapter_epochs):
+        parser.error("Expected a positive --adapter-epochs for adapter refinement")
+    if args.adapter_epochs and (args.matte_only or args.clip_dim != 512):
+        parser.error("Adapter refinement requires --clip-dim 512 and cannot run with --matte-only")
+    if args.adapter_epochs and any(not p.is_file() for p in args.aux_clip_npz):
+        parser.error("Missing --aux-clip-npz input for adapter refinement")
+    has_matte_src = bool(args.matte_manifest or args.human_matte_manifest)
+    if args.matte_only and (not has_matte_src or args.matte_epochs <= 0):
+        parser.error("--matte-only requires masks or a matte teacher and positive --matte-epochs")
+    if args.refine_adapter_only and has_matte_src:
+        parser.error("--refine-adapter-only does not train matte heads")
+    if not args.matte_only and not (args.teacher_cache and args.pca_cache):
+        parser.error("--teacher-cache and --pca-cache are required for teacher distillation")
+    if args.matte_only and not args.skip_export and args.clip_dim == 128 and not args.pca_cache:
+        parser.error("Exporting a 128-d model requires --pca-cache")
+    if args.teacher_cache and args.teacher_cache.suffix != ".npz":
         args.teacher_cache = args.teacher_cache.with_name(args.teacher_cache.name + ".npz")
-    if args.pca_cache.suffix != ".npz":
+    if args.pca_cache and args.pca_cache.suffix != ".npz":
         args.pca_cache = args.pca_cache.with_name(args.pca_cache.name + ".npz")
-    _check_cloud_ckpt(args.cloud_ckpt)
+    if not args.matte_only:
+        _check_cloud_ckpt(args.cloud_ckpt)
     if not 0.0 <= args.clutter_prob <= 1.0:
         parser.error("--clutter-prob must be in [0, 1]")
     if bool(args.matte_manifest) ^ bool(args.teacher_matte):
@@ -1588,11 +1810,25 @@ def main():
 
     records = json.loads(args.manifest.read_text())
     labels = sorted({lbl for _, lbl in records})
-    resume_arg = args.resume_train
+    resume_arg = args.resume_qat or args.resume_train
     resume_path = args.save if resume_arg == "__SAVE__" else (Path(resume_arg) if resume_arg else None)
     best_top1 = 0.0
     best_state = matte_state = matte80_state = None
-    if resume_path:
+    if head_only:
+        payload = torch.load(resume_path, map_location="cpu", weights_only=False)
+        if (payload.get("names") != labels or payload.get("clip_dim", args.clip_dim) != args.clip_dim
+                or not isinstance(payload.get("state_dict"), dict)):
+            raise ValueError("Expected a QAT state_dict with matching class order and clip_dim")
+        model = DeviceFoodNet(len(labels), clip_dim=args.clip_dim, pretrained=False)
+        model.load_state_dict(payload["state_dict"], strict=True)
+        model.set_qat(True)
+        model.to(device, memory_format=torch.channels_last).eval()
+        matte_state = trained_matte_state(payload)
+        model.matte_uninitialized = matte_state is None
+        best_top1, best_q = payload.get("best_top1"), payload.get("best_qat")
+        best_state = payload.get("train_state_dict")
+        del payload
+    elif resume_path:
         if not resume_path.is_file():
             raise ValueError(f"Resume checkpoint not found: {resume_path}")
         payload = torch.load(resume_path, map_location="cpu", weights_only=False)
@@ -1607,21 +1843,25 @@ def main():
             }
         del payload
         print(f"[Resume] Loaded Stage-1 checkpoint {resume_path}, best_top1={best_top1}", flush=True)
-    has_matte_src = bool((args.matte_manifest and args.teacher_matte) or args.human_matte_manifest)
-    if not (has_matte_src and args.matte_epochs > 0):
+    if not args.skip_export and not (has_matte_src and args.matte_epochs > 0):
         require_trained_matte(matte_state is None)
 
     blind = _cloud_training().training_filter(args, records=records)
     rng = random.Random(2026)
     train_paths, dev_samples = split_device_samples(records, labels, args.manifest.parent, rng, blind=blind)
     dev_paths = {(args.manifest.parent / rel).resolve() for rel, _ in dev_samples}
-    blind.excluded_paths.update(dev_paths)
+    if args.matte_only:
+        train_by_class = {cid: [(rel, cid, -1) for rel in paths] for cid, paths in train_paths.items()}
+        return _finish_device(args, model, labels, best_state, best_top1, best_q, train_by_class, rng, blind, device)
+    # A refinement pass needs a target for every train row, including rows outside
+    # the ordinary balanced epoch and rows absent from the MobileCLIP cache.
+    teacher_per_class = max(map(len, train_paths.values())) if args.adapter_epochs else args.per_class
     compute_teacher_cache(
         args.cloud_onnx, args.manifest, args.pca_cache, args.teacher_cache, args.recipe_subjects,
         labels=labels, train_paths=train_paths, aux_clip_npz=args.aux_clip_npz, dev_paths=dev_paths,
-        per_class=args.per_class, cloud_ckpt=args.cloud_ckpt, clip_cache=args.clip_cache, unified_clip=args.unified_clip,
+        per_class=teacher_per_class, cloud_ckpt=args.cloud_ckpt, clip_cache=args.clip_cache, unified_clip=args.unified_clip,
         aux_clip_manifest=args.aux_clip_manifest, aux_clip_cache=args.aux_clip_cache,
-        clip_dim=args.clip_dim, max_aux_photos=args.max_aux_photos, blind=blind,
+        clip_dim=args.clip_dim, max_aux_photos=None if args.adapter_epochs else args.max_aux_photos, blind=blind,
     )
 
     with np.load(args.teacher_cache, allow_pickle=False) as tcache:
@@ -1696,11 +1936,6 @@ def main():
         rng.shuffle(epoch_samples)
         return epoch_samples
 
-    dev_loader = preload_eval_loader(args.manifest.parent, dev_samples, "Dev")
-    pool = [sample for items in train_by_class.values() for sample in items]
-    calibration = random.Random(2026).sample(pool, min(5 * 128, len(pool)))
-    cal_loader = preload_eval_loader(args.manifest.parent, calibration, "Calibration")
-
     # Frozen text prototype banks for 512-d open-vocab dish + pantry ranking-geometry KL distillation
     dish_protos = pantry_protos = None
     if args.clip_dim == 512:
@@ -1711,6 +1946,20 @@ def main():
             with np.load(args.ingredient_embeddings, allow_pickle=False) as ie:
                 pantry_protos = torch.from_numpy(ie["embeddings"].astype(np.float32)).to(device)
         print(f"[Proto-KL] Device 512-d text-prototype KL enabled (dish={0 if dish_protos is None else len(dish_protos)}, pantry={0 if pantry_protos is None else len(pantry_protos)})", flush=True)
+
+    def run_adapter(net):
+        refine_adapter(net, labels, train_by_class, args.manifest.parent, t_clip,
+                       aux_by_class, aux_base_dir, aux_clip, dish_protos, pantry_protos, device,
+                       epochs=args.adapter_epochs, batch_size=args.batch_size)
+
+    if args.refine_adapter_only:
+        run_adapter(model)
+        return _finish_device(args, model, labels, best_state, best_top1, best_q, train_by_class, rng, blind, device)
+
+    dev_loader = preload_eval_loader(args.manifest.parent, dev_samples, "Dev")
+    pool = [sample for items in train_by_class.values() for sample in items]
+    calibration = random.Random(2026).sample(pool, min(5 * 128, len(pool)))
+    cal_loader = preload_eval_loader(args.manifest.parent, calibration, "Calibration")
 
     # Phase 1: Train single-branch 43-conv+BN MobileOne-S0 (folds exactly to 43 Conv2d).
     if not resume_path:
@@ -1902,64 +2151,9 @@ def main():
     model.to(device, memory_format=torch.channels_last)
     model.set_qat(True)
 
-    # Train Device FPN Matte Head (backbone frozen, QAT active so features match WASM!)
-    if has_matte_src and args.matte_epochs > 0:
-        train_device_matte(model, args.matte_manifest, args.teacher_matte, device, epochs=args.matte_epochs,
-                           human_matte_manifests=args.human_matte_manifest,
-                           max_human_masks=args.max_masks_per_manifest, clutter_prob=args.clutter_prob, blind=blind)
-        if not (torch.count_nonzero(model.matte80.conv2.weight) or torch.count_nonzero(model.matte80.conv2.bias)):
-            raise RuntimeError("Refusing to export v9: matte80.conv2 is all-zero after matte training")
-
-    require_trained_matte(model.matte_uninitialized)
-    args.save.parent.mkdir(parents=True, exist_ok=True)
-    save_payload = {"names": labels, "clip_dim": args.clip_dim, "best_top1": best_top1, "best_qat": best_q,
-                    "matte_uninitialized": model.matte_uninitialized,
-                    "state_dict": {k: v.cpu() for k, v in model.state_dict().items()}}
-    # Keep the best pre-reparameterization state so a future --resume-train
-    # invocation can continue Stage 1 without attempting to reverse 43 convs.
-    if best_state is not None:
-        save_payload["train_state_dict"] = {k: v.cpu() for k, v in best_state.items()}
-    torch.save(save_payload, args.save)
-
-    # Compute per-class 128-d prototypes for on-device OOD detection
-    proto_samples = []
-    for cid in sorted(train_by_class):
-        pool = train_by_class[cid]
-        proto_samples.extend(rng.sample(pool, min(80, len(pool))))
-    ploader = DataLoader(DeviceDataset(args.manifest.parent, proto_samples, train=False), batch_size=128,
-                         num_workers=4, collate_fn=collate_device_batch)
-    model.eval()
-    embs_by = defaultdict(list)
-    with torch.no_grad():
-        for x, y, _, _ in filter(None, ploader):
-            x = x.to(device, memory_format=torch.channels_last)
-            _, emb = model(x, with_matte=False)
-            for row, cid in zip(emb.cpu().numpy(), y.numpy()):
-                embs_by[int(cid)].append(row)
-    centers = np.zeros((len(labels), args.clip_dim), dtype=np.float32)
-    limits = np.zeros((3, len(labels)), dtype=np.float32)
-    for cid in range(len(labels)):
-        mat = np.stack(embs_by[cid], axis=0)
-        c = mat.mean(axis=0)
-        c /= max(float(np.linalg.norm(c)), 1e-8)
-        centers[cid] = c
-        sims = mat @ c
-        limits[0, cid] = float(np.quantile(sims, 0.15))
-        limits[1, cid] = float(np.quantile(sims, 0.50))
-        limits[2, cid] = float(np.quantile(sims, 0.85))
-    g_center = centers.mean(axis=0)
-    g_center /= max(float(np.linalg.norm(g_center)), 1e-8)
-
-    export_miniprogram(
-        model, labels, args.pca_cache,
-        ROOT / "miniprogram/dishmodel/foodnet-weights.js",
-        ROOT / "miniprogram/dishvocab/vocab-weights.js",
-        centers, limits,
-        recipe_subjects_npz=args.recipe_subjects,
-        ingredient_embeddings_npz=args.ingredient_embeddings,
-        global_center=g_center,
-        debias_beta=args.debias_beta,
-    )
+    if args.adapter_epochs:
+        run_adapter(model)
+    _finish_device(args, model, labels, best_state, best_top1, best_q, train_by_class, rng, blind, device)
 
 
 if __name__ == "__main__":

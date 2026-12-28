@@ -5,17 +5,22 @@ import hashlib
 import json
 import logging
 import math
+import os
 import re
 import secrets
 import sqlite3
+import threading
 import time
 from collections.abc import Callable, Iterable, Iterator
 from contextlib import closing, contextmanager
 from datetime import date, datetime, timedelta, timezone
 from typing import Any
 
+from fastapi import HTTPException
+
 from app import openai_agent
 from app.db_sync import schedule_sync
+from app.store import strict_fridge_key
 from app.ingredient_icons import load_ingredient_icon_b64, match_ingredient_media_ref
 from app.photo_vision import cutout_and_analyze_photo, remove_background_to_png
 
@@ -36,8 +41,15 @@ _MEDIA_TYPES = ("image/jpeg", "image/png", "image/webp")
 _PHASES = ("prep", "active_fry", "parallel_cook", "wait", "marinate")
 _JS_WHITESPACE = "\x09\x0a\x0b\x0c\x0d\x20\xa0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a\u2028\u2029\u202f\u205f\u3000\ufeff"
 _DAY_PATTERN = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}")
+_HEX_NUM_RE = re.compile(r"0(?:[xX][0-9a-fA-F]+|[oO][0-7]+|[bB][01]+)")
+_DEC_NUM_RE = re.compile(r"[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?")
+_DISH_ID_RE = re.compile(r"[A-Za-z0-9_-]{1,64}")
+_PHOTO_URL_RE = re.compile(r"(?:cloud://|/assets/|https://)[^\s]+")
+_CODE_RE = re.compile(r"[A-HJ-NP-Z2-9]{8}")
+_UPLOAD_ID_RE = re.compile(r"[A-Za-z0-9_-]{8,64}")
+_BASE64_CHUNK_RE = re.compile(r"[A-Za-z0-9+/=]+")
 _WRITE_ACTIONS = (
-    "create", "createMenu", "renameMenu", "deleteMenu", "deleteAccount", "join", "changeFridge", "batchFridge",
+    "create", "createMenu", "renameMenu", "deleteMenu", "deleteAccount", "join", "changeFridge", "batchFridge", "updateFridge",
     "add", "addBatch", "update", "setPinned", "applyPlan", "remove",
     "addRecipe", "addRecipeBatch", "updateRecipe", "removeRecipe", "setMemberPermission",
 )
@@ -100,9 +112,9 @@ def _truthy(value: Any) -> bool:
 def _number_from_text(value: str) -> float:
     text = value.strip(_JS_WHITESPACE)
     try:
-        if re.fullmatch(r"0(?:[xX][0-9a-fA-F]+|[oO][0-7]+|[bB][01]+)", text):
+        if _HEX_NUM_RE.fullmatch(text):
             return float(int(text, 0))
-        if re.fullmatch(r"[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?", text):
+        if _DEC_NUM_RE.fullmatch(text):
             return float(text)
     except OverflowError:
         pass
@@ -153,7 +165,7 @@ def _clean_step(value: Any) -> Json:
 
 
 def _check_dish_id(value: Any) -> str:
-    if not isinstance(value, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", value):
+    if not isinstance(value, str) or not _DISH_ID_RE.fullmatch(value):
         raise _invalid("菜品编号无效，请重新打开菜品。")
     return value
 
@@ -164,7 +176,7 @@ def _clean_photo(value: Any) -> str:
         return ""
     if photo.startswith(_MEDIA_PREFIX):
         return photo if _MEDIA_ID_PATTERN.fullmatch(photo[len(_MEDIA_PREFIX):]) else ""
-    return photo if re.fullmatch(r"(?:cloud://|/assets/|https://)[^\s]+", photo) else ""
+    return photo if _PHOTO_URL_RE.fullmatch(photo) else ""
 
 
 def _clean_dish(value: Any, *, generate_id: bool = False) -> Json:
@@ -220,7 +232,7 @@ def _public_dishes(dishes: list[Json]) -> list[Json]:
 
 def _check_code(value: Any) -> str:
     code = value.strip(_JS_WHITESPACE).upper() if isinstance(value, str) else ""
-    if not re.fullmatch(r"[A-HJ-NP-Z2-9]{8}", code):
+    if not _CODE_RE.fullmatch(code):
         raise RoomError("INVALID_CODE", "请输入 8 位菜单邀请码。")
     return code
 
@@ -234,6 +246,13 @@ def _check_day(value: Any) -> str:
         except ValueError:
             pass
     raise _invalid("请选择有效的菜单日期。")
+
+
+PANTRY_CATEGORIES = frozenset({"粮油", "粮油干货", "粮油调料", "调味品", "厨房常备调料", "干货", "米面粮油"})
+_FRIDGE_CATEGORIES = PANTRY_CATEGORIES | {
+    "蔬果生鲜", "肉禽海鲜", "蛋奶豆品", "熟食冷冻", "肉禽", "肉禽水产", "水产", "水产海鲜",
+    "肉禽蛋", "新鲜蔬菜", "豆制品与菌菇", "蔬菜", "水果", "蛋奶", "豆制品", "菌菇", "其他", "生活用品",
+}
 
 
 def _clean_fridge_items(value: Any, *, require_date: bool) -> list[Json]:
@@ -254,8 +273,9 @@ def _clean_fridge_items(value: Any, *, require_date: bool) -> list[Json]:
         stored_date = item.get("storedDate")
         if require_date or (stored_date is not None and stored_date != ""):
             ingredient["storedDate"] = _check_day(stored_date)
-        if item.get("category") == "生活用品":
-            ingredient["category"] = "生活用品"
+        category = item.get("category")
+        if isinstance(category, str) and category.strip() in _FRIDGE_CATEGORIES:
+            ingredient["category"] = category.strip()
         if item.get("kind") == "生活用品":
             ingredient["kind"] = "生活用品"
         if item.get("status") == "review":
@@ -275,6 +295,8 @@ def _merge_fridge_item(known: Json, item: Json, raw: Json) -> Json:
         **stored, "storedDate": item["storedDate"], "photo": item.get("photo", known.get("photo")),
         **({"remark": remark} if remark else {}),
     }
+    if category := item.get("category") or known.get("category"):
+        merged["category"] = category
     for field in ("kind", "category"):
         if item.get(field) == "生活用品" or known.get(field) == "生活用品":
             merged[field] = "生活用品"
@@ -326,24 +348,96 @@ def _has_personal_seed(event: Json) -> bool:
     return event.get("code") in (None, "") and event.get("seed") is not None and event["seed"] != []
 
 
+def _photo_ids(entries: Iterable[Json]) -> set[str]:
+    return {
+        photo[len(_MEDIA_PREFIX):] for entry in entries
+        if isinstance(entry, dict) and isinstance(photo := entry.get("photo"), str)
+        and photo.startswith(_MEDIA_PREFIX + "m_") and _MEDIA_ID_PATTERN.fullmatch(photo[len(_MEDIA_PREFIX):])
+    }
+
+
+def _room_photo_ids(room: Json) -> set[str]:
+    groups = [room.get("dishes", []), room.get("recipes", []), *room.get("dayMenus", {}).values()]
+    return _photo_ids(entry for group in groups for entry in group)
+
+
+def _index_photos(db: sqlite3.Connection, code: str, ids: set[str], *, fridge: bool = False) -> None:
+    # A photo can be shared by both a dish and the fridge. Clearing one source
+    # must neither revoke the other nor require reading the other JSON document.
+    source = 2 if fridge else 1
+    db.execute("DELETE FROM collab_media_refs WHERE code = ? AND sources = ?", (code, source))
+    db.execute("UPDATE collab_media_refs SET sources = ? WHERE code = ? AND sources = 3", (3 - source, code))
+    db.executemany(
+        """INSERT INTO collab_media_refs (media_id, code, sources) VALUES (?, ?, ?)
+           ON CONFLICT(media_id, code) DO UPDATE SET sources = sources | excluded.sources""",
+        ((media_id, code, source) for media_id in ids),
+    )
+
+
+def _index_room(db: sqlite3.Connection, code: str, room: Json, updated: str) -> None:
+    db.execute("DELETE FROM collab_room_members WHERE code = ?", (code,))
+    if room.get("retired"):
+        db.execute("DELETE FROM collab_room_meta WHERE code = ?", (code,))
+        db.execute("DELETE FROM collab_media_refs WHERE code = ?", (code,))
+        return
+    members = room.get("members", [])
+    db.executemany(
+        """INSERT INTO collab_room_members (identity, code, is_owner, can_edit, updated_at, member_id)
+           VALUES (?, ?, ?, ?, ?, ?)""",
+        ((m["identity"], code, i == 0, i == 0 or m.get("canEdit", True) is not False, updated, m["id"])
+         for i, m in enumerate(members)),
+    )
+    db.execute(
+        """INSERT INTO collab_room_meta (code, revision, fridge_revision, updated_at, name, account_menu, independent, member_count)
+           VALUES (?, ?, 0, ?, ?, ?, ?, ?)
+           ON CONFLICT(code) DO UPDATE SET revision = excluded.revision, updated_at = excluded.updated_at,
+           name = excluded.name, account_menu = excluded.account_menu, independent = excluded.independent,
+           member_count = excluded.member_count""",
+        (code, room.get("revision", 0), updated, _json(room.get("name", "")), bool(room.get("accountMenu")),
+         bool(room.get("independent")), len(members)),
+    )
+    _index_photos(db, code, _room_photo_ids(room))
+
+
+def day_plan_digest(dishes: list[Json]) -> str:
+    canonical = json.dumps(_public_dishes(dishes), sort_keys=True, ensure_ascii=True, separators=(",", ":"))
+    return hashlib.sha256(canonical.encode()).hexdigest()
+
+
+def _resolve_removals(names: Iterable[str], stock: dict[str, Json], *, allow_synonyms: bool = False) -> list[str]:
+    if not allow_synonyms:
+        return list(dict.fromkeys(name for name in names if name in stock))
+    # Prefer the exact stock key if a household keeps both variants separately.
+    aliases = {strict_fridge_key(name): name for name in reversed(stock)}
+    return list(dict.fromkeys(
+        actual for name in names if (actual := name if name in stock else aliases.get(strict_fridge_key(name)))
+    ))
+
+
 class _Rooms:
-    def __init__(self, db: sqlite3.Connection, openid: str):
+    def __init__(self, db: sqlite3.Connection, openid: str, *, allow_synonym_removal: bool = False):
         self.db = db
         self.openid = openid
         self.identity = hashlib.sha256(f"dinner-member:{openid}".encode()).hexdigest()
+        self.allow_synonym_removal = allow_synonym_removal
         self.changed_dishes = 0
         self.removed_dishes = 0
+        self.changed_items: list[Json] = []
+        self.removed_names: list[str] = []
+        self.fridge_code: str | None = None
 
     def _room(self, code: str) -> Json | None:
         row = self.db.execute("SELECT payload FROM collab_rooms WHERE code = ?", (code,)).fetchone()
         return json.loads(row[0]) if row else None
 
     def _save_room(self, code: str, room: Json) -> None:
+        updated = datetime.now(timezone.utc).isoformat()
         self.db.execute(
             """INSERT INTO collab_rooms (code, payload, updated_at) VALUES (?, ?, ?)
                ON CONFLICT(code) DO UPDATE SET payload = excluded.payload, updated_at = excluded.updated_at""",
-            (code, _json(room), datetime.now(timezone.utc).isoformat()),
+            (code, _json(room), updated),
         )
+        _index_room(self.db, code, room, updated)
 
     def _member(self, room: Json) -> Json | None:
         return next((member for member in room["members"] if member["identity"] == self.identity), None)
@@ -442,21 +536,14 @@ class _Rooms:
                 media_ids.add(photo[len(_MEDIA_PREFIX):])
         if not media_ids:
             return
-        if not self.db.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'collab_media'").fetchone():
-            return
-        readable_refs: set[str] | None = None
-        for media_id in media_ids:
-            row = self.db.execute("SELECT owner_id FROM collab_media WHERE media_id = ?", (media_id,)).fetchone()
-            if row is None:
-                continue
-            owner_id = row[0]
-            if not self.openid or owner_id == self.openid:
-                continue
-            if self.db.execute("SELECT 1 FROM collab_media_owners WHERE media_id = ? AND openid = ?", (media_id, self.openid)).fetchone():
-                continue
-            if readable_refs is None:
-                readable_refs = _collect_member_readable_refs(self.db, self.openid)
-            if f"{_MEDIA_PREFIX}{media_id}" not in readable_refs:
+        ids_list = list(media_ids)
+        placeholders = ",".join("?" for _ in ids_list)
+        rows = self.db.execute(
+            f"SELECT media_id, owner_id FROM collab_media WHERE media_id IN ({placeholders})",
+            ids_list,
+        ).fetchall()
+        for media_id, owner_id in rows:
+            if not _can_read_user_media(self.db, self.openid, owner_id, media_id):
                 raise RoomError("MEDIA_FORBIDDEN", "无权引用该照片。")
 
     def _create(self, event: Json, *, independent: bool) -> Json:
@@ -494,13 +581,9 @@ class _Rooms:
 
     def _list_menus(self) -> list[Json]:
         rows = self.db.execute(
-            """SELECT room.code, room.payload -> '$.name', member.key = 0,
-                      member.key = 0 OR json_type(member.value, '$.canEdit') IS NOT 'false',
-                      json_extract(room.payload, '$.accountMenu'), json_extract(room.payload, '$.independent'),
-                      json_array_length(room.payload, '$.members')
-               FROM collab_rooms AS room
-               JOIN json_each(room.payload, '$.members') AS member ON json_extract(member.value, '$.identity') = ?
-               ORDER BY room.code""",
+            """SELECT m.code, r.name, m.is_owner, m.can_edit, r.account_menu, r.independent, r.member_count
+               FROM collab_room_members m JOIN collab_room_meta r ON r.code = m.code
+               WHERE m.identity = ? ORDER BY m.code""",
             (self.identity,),
         )
         return [
@@ -591,13 +674,11 @@ class _Rooms:
     def _delete_account(self) -> None:
         for _ in range(8):
             entries = self.db.execute(
-                """SELECT code, payload FROM collab_rooms
-                   WHERE EXISTS (SELECT 1 FROM json_each(payload, '$.members') AS m WHERE json_extract(m.value, '$.identity') = ?)
-                   ORDER BY code LIMIT 5""",
+                """SELECT code FROM collab_room_members WHERE identity = ? ORDER BY code LIMIT 5""",
                 (self.identity,),
             ).fetchall()
-            for code, payload in entries:
-                room = json.loads(payload)
+            for (code,) in entries:
+                room, _ = self._read_room(code)
                 member_id = self._require_member(self._member(room))["id"]
                 members = room["members"]
                 if len(members) == 1 or (room.get("accountMenu") and members[0]["id"] == member_id):
@@ -633,15 +714,24 @@ class _Rooms:
         # The caller commits the completed batches before asking the user to retry.
         raise RoomError("DELETE_PENDING", "还有共享资料需要清除，请再试一次。")
 
+    def _membership(self, code: str) -> tuple | None:
+        return self.db.execute(
+            """SELECT r.revision, r.fridge_revision, m.member_id, m.can_edit, r.member_count
+               FROM collab_room_members m JOIN collab_room_meta r ON r.code = m.code
+               WHERE m.identity = ? AND m.code = ?""", (self.identity, code),
+        ).fetchone()
+
     def _resolve_fridge(self, raw_code: Any, *, require_edit: bool = False) -> str:
         if raw_code in (None, ""):
             return _fridge_key("personal", self.openid)
         code = _check_code(raw_code)
+        # Legacy writers may change membership without updating the lookup index.
         room, member = self._read_room(code)
         if require_edit:
             self._require_editor(room, member)
         else:
             self._require_member(member)
+        self.fridge_code = code
         return _fridge_key("menu", code)
 
     def _fridge(self, key: str, *, known_revision: int | None = None) -> Json:
@@ -654,16 +744,32 @@ class _Rooms:
 
     def _save_fridge(self, key: str, items: list[Json], revision: int) -> Json:
         snapshot = {"items": items, "revision": revision}
+        updated = datetime.now(timezone.utc).isoformat()
         self.db.execute(
             """INSERT INTO collab_fridges (fridge_key, payload, updated_at) VALUES (?, ?, ?)
                ON CONFLICT(fridge_key) DO UPDATE SET payload = excluded.payload, updated_at = excluded.updated_at""",
-            (key, _json(snapshot), datetime.now(timezone.utc).isoformat()),
+            (key, _json(snapshot), updated),
         )
+        if self.fridge_code:
+            self.db.execute(
+                "UPDATE collab_room_meta SET fridge_revision = ?, fridge_updated_at = ? WHERE code = ?",
+                (revision, updated, self.fridge_code),
+            )
+            _index_photos(self.db, self.fridge_code, _photo_ids(items), fridge=True)
         return snapshot
 
     def _get_fridge(self, event: Json) -> Json:
         key = self._resolve_fridge(event.get("code"), require_edit=False)
-        snapshot = self._fridge(key, known_revision=event.get("knownRevision"))
+        revision = event.get("sinceRevision", event.get("knownRevision"))
+        if type(revision) is int and not _has_personal_seed(event):
+            # A legacy writer may have updated the fridge without touching its room.
+            row = self.db.execute(
+                "SELECT json_extract(payload, '$.revision') FROM collab_fridges WHERE fridge_key = ?", (key,),
+            ).fetchone()
+            current_revision = row[0] if row else 0
+            if revision == current_revision:
+                return {"unchanged": True, "revision": revision}
+        snapshot = self._fridge(key, known_revision=revision)
         if snapshot["revision"] or not _has_personal_seed(event):
             return snapshot
         cleaned_seed = _clean_fridge_items(event["seed"], require_date=False)
@@ -677,20 +783,29 @@ class _Rooms:
         current = self._fridge(key)
         _check_fridge_revision(current, event)
         raw_added = event.get("added") or []
-        raw_removed = event.get("removed") or []
+        raw_removed = event.get("removed", event.get("removed_names", []))
         if not isinstance(raw_added, list) or not isinstance(raw_removed, list):
             raise _invalid("请提供有效的冰箱批量更新参数。")
         added = _clean_fridge_items(raw_added, require_date=True) if raw_added else []
         self._authorize_media_refs(added)
-        removed = [_clean_text(name, 36, "食材名") for name in raw_removed[:_MAX_FRIDGE_ITEMS]]
+        if len(raw_removed) > _MAX_FRIDGE_ITEMS:
+            raise _invalid("一次最多移除 80 种食材。")
+        removed = [_clean_text(name, 36, "食材名") for name in raw_removed]
         removed = [name for name in removed if name]
         if not added and not removed:
             raise _invalid("请填写要放入或移除的食材。")
-        by_name = {item["name"]: item for item in current["items"]}
+        if {strict_fridge_key(i["name"]) for i in added}.intersection(map(strict_fridge_key, removed)):
+            raise _invalid("同一批次不能同时放入和移除同一种食材。")
+        before = {item["name"]: item for item in current["items"]}
+        self.removed_names = _resolve_removals(
+            removed, before, allow_synonyms=self.allow_synonym_removal or "expectedRevision" in event,
+        )
+        by_name = before.copy()
         for item, raw in zip(added, raw_added, strict=True):
             by_name[item["name"]] = _merge_fridge_item(by_name.get(item["name"], {}), item, raw)
-        for name in removed:
-            by_name.pop(name, None)
+        for name in self.removed_names:
+            del by_name[name]
+        self.changed_items = [item for name, item in by_name.items() if before.get(name) != item]
         if len(by_name) > _MAX_FRIDGE_ITEMS:
             raise RoomError("FRIDGE_FULL", "冰箱最多记录 80 种食材，移除一项后再添加。")
         items = list(by_name.values())
@@ -731,6 +846,8 @@ class _Rooms:
             if (items[index].get("kind") == "生活用品" or items[index].get("category") == "生活用品") and not raw_item.get("kind") and not raw_item.get("category"):
                 item["kind"] = "生活用品"
                 item["category"] = "生活用品"
+            if "category" not in item and item["name"] == original_name and items[index].get("category"):
+                item["category"] = items[index]["category"]
             existing_photo = items[index]["photo"]
             if "photo" not in raw_item and existing_photo != match_ingredient_media_ref(original_name):
                 item["photo"] = existing_photo
@@ -752,9 +869,19 @@ class _Rooms:
             items = list(by_name.values())
         return current if items == current["items"] else self._save_fridge(key, items, current["revision"] + 1)
 
-    def _change_dishes(self, code: str, day: Any, change: DishChange, *, recipes: bool = False) -> Json:
+    def _change_dishes(
+        self, code: str, day: Any, change: DishChange, *, recipes: bool = False, plan: Json | None = None,
+    ) -> Json:
         room, member = self._read_room(code)
         member = self._require_editor(room, member)
+        if plan is not None and "expectedRevision" in plan:
+            expected = plan["expectedRevision"]
+            unchanged_day = (
+                room.get("accountMenu") and "expectedDayDigest" in plan
+                and plan["expectedDayDigest"] == day_plan_digest(room["dayMenus"].get(_check_day(day), []))
+            )
+            if type(expected) is not int or (expected != room["revision"] and not (unchanged_day and 0 < expected < room["revision"])):
+                raise RoomError("PLAN_CONFLICT", "菜单已被其他成员更新，请刷新后重新排菜。")
         if recipes:
             dishes = change(room.get("recipes", []), member)
             patch = {} if dishes is None else {"recipes": dishes}
@@ -881,7 +1008,7 @@ class _Rooms:
             self.removed_dishes = len(dishes) + self.changed_dishes - len(kept)
             return None if _json(kept) == _json(dishes) else kept
 
-        return self._change_dishes(code, event.get("date"), change)
+        return self._change_dishes(code, event.get("date"), change, plan=event)
 
     def _remove(self, code: str, event: Json, *, recipes: bool = False) -> Json:
         def change(dishes: list[Json], member: Json) -> list[Json] | None:
@@ -911,7 +1038,7 @@ class _Rooms:
                 return self._get_fridge(event)
             case "changeFridge":
                 return self._change_fridge(event)
-            case "batchFridge":
+            case "batchFridge" | "updateFridge":
                 return self._batch_fridge(event)
 
         code = _check_code(event.get("code"))
@@ -921,19 +1048,18 @@ class _Rooms:
             case "join":
                 return self._join(code, event.get("name"))
             case "get":
-                room, member = self._read_room(code, distinguish_deleted=event.get("distinguishDeleted") is True)
-                member = self._require_member(member)
-                revision = event.get("knownRevision")
-                if type(revision) is int and revision == room["revision"]:
-                    can_edit = self._member_can_edit(room, member)
-                    count = len(room["members"])
+                revision = event.get("sinceRevision", event.get("knownRevision"))
+                if type(revision) is int and (membership := self._membership(code)) and membership[0] == revision:
+                    _, _, member_id, editable, count = membership
+                    can_edit = bool(editable)
                     known_count = event.get("knownMemberCount", count)
                     if type(known_count) is int and known_count == count and event.get("knownCanEdit", can_edit) is can_edit:
                         return {
                             "unchanged": True, "code": code, "revision": revision,
-                            "selfId": member["id"], "canEdit": can_edit, "memberCount": count,
+                            "selfId": member_id, "canEdit": can_edit, "memberCount": count,
                         }
-                return self._public_room(code, room, member)
+                room, member = self._read_room(code, distinguish_deleted=event.get("distinguishDeleted") is True)
+                return self._public_room(code, room, self._require_member(member))
             case "renameMenu":
                 return self._rename(code, event)
             case "setMemberPermission":
@@ -957,22 +1083,103 @@ class _Rooms:
                 raise RoomError("INVALID_ACTION", "无法识别的菜单操作。")
 
 
+_SCHEMA_LOCK = threading.Lock()
+_SCHEMA_CACHE: dict[tuple[str, int, int], int] = {}
+
+
+def _init_collab_schema(db: sqlite3.Connection) -> None:
+    db.execute("CREATE TABLE IF NOT EXISTS collab_rooms (code TEXT PRIMARY KEY, payload TEXT NOT NULL, updated_at TEXT NOT NULL)")
+    db.execute("CREATE TABLE IF NOT EXISTS collab_fridges (fridge_key TEXT PRIMARY KEY, payload TEXT NOT NULL, updated_at TEXT NOT NULL)")
+    _ensure_media_table(db)
+    _ensure_agent_idempotency_table(db)
+    db.execute("""CREATE TABLE IF NOT EXISTS collab_room_members (
+        identity TEXT, code TEXT, is_owner INTEGER, can_edit INTEGER, updated_at TEXT, member_id TEXT,
+        PRIMARY KEY (identity, code))""")
+    db.execute("CREATE INDEX IF NOT EXISTS idx_collab_room_members_code ON collab_room_members(code)")
+    db.execute("""CREATE TABLE IF NOT EXISTS collab_room_meta (
+        code TEXT PRIMARY KEY, revision INTEGER, fridge_revision INTEGER, updated_at TEXT,
+        name TEXT, account_menu INTEGER, independent INTEGER, member_count INTEGER)""")
+    db.execute("""CREATE TABLE IF NOT EXISTS collab_media_refs (
+        media_id TEXT, code TEXT, sources INTEGER NOT NULL DEFAULT 1, PRIMARY KEY (media_id, code))""")
+    db.execute("CREATE INDEX IF NOT EXISTS idx_collab_media_refs_code ON collab_media_refs(code)")
+    db.execute("CREATE INDEX IF NOT EXISTS idx_collab_media_chunks_created ON collab_media_chunks(created_at)")
+    db.execute("CREATE INDEX IF NOT EXISTS idx_collab_media_uploads_created ON collab_media_uploads(created_at)")
+    for table, additions in (
+        ("collab_room_meta", (("fridge_updated_at", "TEXT"),)),
+        ("collab_media_chunks", (("remove_bg", "INTEGER NOT NULL DEFAULT 0"), ("ephemeral", "INTEGER NOT NULL DEFAULT 0"))),
+        ("collab_media_uploads", (("cutout", "INTEGER"), ("analysis", "TEXT"), ("ephemeral", "INTEGER NOT NULL DEFAULT 0"))),
+    ):
+        columns = {row[1] for row in db.execute(f"PRAGMA table_info({table})")}
+        for column, definition in additions:
+            if column not in columns:
+                db.execute(f"ALTER TABLE {table} ADD COLUMN {column} {definition}")
+
+    # One room at a time, in the same transaction as schema creation. Older
+    # writers only update the source tables, so rebuild stale metadata too.
+    for code, raw, updated in db.execute(
+        """SELECT r.code, r.payload, r.updated_at FROM collab_rooms r
+           LEFT JOIN collab_room_meta m ON r.code = m.code
+           WHERE m.updated_at IS NOT r.updated_at""",
+    ):
+        room = json.loads(raw)
+        _index_room(db, code, room, updated)
+    # Menu and fridge writes have independent clocks. A missing row also
+    # invalidates the former fridge references, even when the menu is unchanged.
+    for code, revision, updated in db.execute("SELECT code, fridge_revision, fridge_updated_at FROM collab_room_meta"):
+        fkey = _fridge_key("menu", code)
+        row = db.execute(
+            "SELECT json_extract(payload, '$.revision'), updated_at FROM collab_fridges WHERE fridge_key = ?",
+            (fkey,),
+        ).fetchone()
+        current, modified = row or (0, None)
+        if current == revision and modified == updated:
+            continue
+        payload_row = db.execute("SELECT payload FROM collab_fridges WHERE fridge_key = ?", (fkey,)).fetchone() if row else None
+        payload = payload_row[0] if payload_row else None
+        db.execute("UPDATE collab_room_meta SET fridge_revision = ?, fridge_updated_at = ? WHERE code = ?",
+                   (current, modified, code))
+        _index_photos(db, code, _photo_ids(json.loads(payload)["items"]) if payload else set(), fridge=True)
+
+
 @contextmanager
-def _ephemeral_media_transaction(db_path: str) -> Iterator[sqlite3.Connection]:
-    """Local transaction for short-lived ephemeral vision media that must NOT trigger COS sync."""
+def _collab_transaction(db_path: str, *, sync: bool = True) -> Iterator[sqlite3.Connection]:
     with closing(sqlite3.connect(db_path, timeout=5.0)) as db:
-        db.execute("PRAGMA busy_timeout = 5000")
+        if sync:
+            db.execute("PRAGMA synchronous = NORMAL")
+        db.execute("PRAGMA temp_store = MEMORY")
+        stat = os.stat(db_path)
+        key = (os.path.abspath(db_path), stat.st_dev, stat.st_ino)
+        version = db.execute("PRAGMA schema_version").fetchone()[0]
+        if _SCHEMA_CACHE.get(key) != version:
+            with _SCHEMA_LOCK:
+                if _SCHEMA_CACHE.get(key) != db.execute("PRAGMA schema_version").fetchone()[0]:
+                    db.execute("PRAGMA journal_mode = WAL").fetchone()
+                    with db:
+                        db.execute("BEGIN IMMEDIATE")
+                        _init_collab_schema(db)
+                        version = db.execute("PRAGMA schema_version").fetchone()[0]
+                    if len(_SCHEMA_CACHE) >= 32:
+                        _SCHEMA_CACHE.pop(next(iter(_SCHEMA_CACHE)))
+                    _SCHEMA_CACHE[key] = version
+        before = db.total_changes
         with db:
             yield db
-
-
-@contextmanager
-def _collab_transaction(db_path: str) -> Iterator[sqlite3.Connection]:
-    with closing(sqlite3.connect(db_path)) as db:
-        with db:
-            yield db
-        if db.total_changes:
+        if sync and db.total_changes != before:
             schedule_sync(db_path)
+
+
+def read_room_and_fridge_snapshot(db_path: str, code: str, identity: str) -> Json:
+    """Read the public room and its shared stock from one authenticated SQLite snapshot."""
+    if not identity:
+        raise RoomError("AUTH_REQUIRED", "请打开微信小程序后重试。")
+    code = _check_code(code)
+    with _collab_transaction(db_path, sync=False) as db:
+        db.execute("BEGIN")
+        rooms = _Rooms(db, identity)
+        room, member = rooms._read_room(code)
+        public = rooms._public_room(code, room, rooms._require_member(member))
+        fridge = rooms._fridge(_fridge_key("menu", code))
+        return {"room": public, "fridge": fridge, "room_revision": public["revision"], "fridge_revision": fridge["revision"]}
 
 
 def _ensure_agent_idempotency_table(db: sqlite3.Connection) -> None:
@@ -989,6 +1196,7 @@ def _ensure_agent_idempotency_table(db: sqlite3.Connection) -> None:
     cols = {row[1] for row in db.execute("PRAGMA table_info(agent_applied_actions)")}
     if "scope_key" not in cols:
         db.execute("ALTER TABLE agent_applied_actions ADD COLUMN scope_key TEXT NOT NULL DEFAULT ''")
+    db.execute("CREATE INDEX IF NOT EXISTS idx_agent_applied_actions_created ON agent_applied_actions(created_at)")
 
 
 def handle_collab_action(
@@ -1007,12 +1215,6 @@ def handle_collab_action(
         action = payload.get("action")
         writing = action in _WRITE_ACTIONS or (action == "getFridge" and _has_personal_seed(payload)) or idempotency is not None
         with _collab_transaction(db_path) as db:
-            db.execute("PRAGMA busy_timeout = 5000")
-            db.execute("PRAGMA journal_mode = WAL").fetchone()
-            db.execute("CREATE TABLE IF NOT EXISTS collab_rooms (code TEXT PRIMARY KEY, payload TEXT NOT NULL, updated_at TEXT NOT NULL)")
-            db.execute("CREATE TABLE IF NOT EXISTS collab_fridges (fridge_key TEXT PRIMARY KEY, payload TEXT NOT NULL, updated_at TEXT NOT NULL)")
-            if idempotency is not None:
-                _ensure_agent_idempotency_table(db)
             db.execute("BEGIN IMMEDIATE" if writing else "BEGIN")
             try:
                 if idempotency is not None:
@@ -1027,13 +1229,18 @@ def handle_collab_action(
                             raise RoomError("ACTION_CONFLICT", "该操作编号已被用于其他目标或内容，请重新生成确认卡片。")
                         parsed = json.loads(row[1])
                         if isinstance(parsed, dict):
+                            if action in ("getFridge", "updateFridge", "batchFridge", "changeFridge"):
+                                _Rooms(db, openid)._resolve_fridge(payload.get("code"), require_edit=action != "getFridge")
                             return {"__idempotent_replay__": {**parsed, "idempotent_replay": True}}
-                rooms = _Rooms(db, openid)
+                rooms = _Rooms(db, openid, allow_synonym_removal=idempotency is not None)
                 room_result = rooms.handle(payload)
                 out: dict[str, Any] = {"room": room_result}
                 # The agent and its replay receipt must use the same in-transaction counts.
                 if response_builder is not None and action in ("applyPlan", "addBatch"):
                     out.update(changed_dishes=rooms.changed_dishes, removed_dishes=rooms.removed_dishes)
+                if action == "updateFridge" or (action == "batchFridge" and response_builder is not None):
+                    out.update(added=rooms.changed_items, removed=rooms.removed_names,
+                               added_count=len(rooms.changed_items), removed_count=len(rooms.removed_names))
                 if idempotency is not None:
                     user_hash, action_id, scope_key = idempotency
                     built = response_builder(out) if response_builder is not None else out
@@ -1213,14 +1420,6 @@ def _save_media(db: sqlite3.Connection, openid: str, mime: str, data: bytes, cut
 
 
 def _completed_media_upload(db: sqlite3.Connection, upload: tuple[str, str], mode: str | None) -> Json | None:
-    # Both callers hold BEGIN IMMEDIATE, including when upgrading a restored snapshot.
-    columns = {column[1] for column in db.execute("PRAGMA table_info(collab_media_uploads)")}
-    if "cutout" not in columns:
-        db.execute("ALTER TABLE collab_media_uploads ADD COLUMN cutout INTEGER")
-    if "analysis" not in columns:
-        db.execute("ALTER TABLE collab_media_uploads ADD COLUMN analysis TEXT")
-    if "ephemeral" not in columns:
-        db.execute("ALTER TABLE collab_media_uploads ADD COLUMN ephemeral INTEGER NOT NULL DEFAULT 0")
     row = db.execute(
         """SELECT u.media_id, u.mime, u.size_bytes, u.cutout,
                   CASE WHEN u.cutout IS NOT NULL AND u.size_bytes <= ? THEN COALESCE(m.data_base64, t.data_base64) END, u.analysis
@@ -1257,7 +1456,7 @@ def _upload_media_chunk(
     validate_original: bool = True,
 ) -> Json:
     upload_id = payload.get("upload_id")
-    if not isinstance(upload_id, str) or not re.fullmatch(r"[A-Za-z0-9_-]{8,64}", upload_id):
+    if not isinstance(upload_id, str) or not _UPLOAD_ID_RE.fullmatch(upload_id):
         raise ValueError("图片分片上传编号无效。")
     total_chunks = payload.get("total_chunks")
     if type(total_chunks) is not int or not 1 <= total_chunks <= 16:
@@ -1266,20 +1465,13 @@ def _upload_media_chunk(
     if type(chunk_index) is not int or not 0 <= chunk_index < total_chunks:
         raise ValueError("图片分片序号无效。")
     encoded = payload.get("data_base64")
-    if not isinstance(encoded, str) or not 1 <= len(encoded) <= 80000 or not re.fullmatch(r"[A-Za-z0-9+/=]+", encoded):
+    if not isinstance(encoded, str) or not 1 <= len(encoded) <= 80000 or not _BASE64_CHUNK_RE.fullmatch(encoded):
         raise ValueError("图片分片必须是有效的 Base64，且长度不能超过 80000。")
 
     upload = (openid, upload_id)
-    tx_ctx = _ephemeral_media_transaction if ephemeral else _collab_transaction
-    with tx_ctx(db_path) as db:
-        _ensure_media_table(db)
+    # Ephemeral staging chunks stay local; permanent chunks stay durable on commit.
+    with _collab_transaction(db_path, sync=not ephemeral) as db:
         db.execute("BEGIN IMMEDIATE")
-        # Check and migrate under the same write lock so upgrades can accept concurrent uploads.
-        chunk_cols = {column[1] for column in db.execute("PRAGMA table_info(collab_media_chunks)")}
-        if "remove_bg" not in chunk_cols:
-            db.execute("ALTER TABLE collab_media_chunks ADD COLUMN remove_bg INTEGER NOT NULL DEFAULT 0")
-        if "ephemeral" not in chunk_cols:
-            db.execute("ALTER TABLE collab_media_chunks ADD COLUMN ephemeral INTEGER NOT NULL DEFAULT 0")
         now = datetime.now(timezone.utc)
         cutoff = (now - timedelta(minutes=30)).isoformat()
         completed = _completed_media_upload(db, upload, mode)
@@ -1321,8 +1513,7 @@ def _upload_media_chunk(
     mime, data, cutout, analysis = _prepare_media(
         mime, assembled, remove_bg, mode, text, db_path=db_path, openid=openid, validate_original=validate_original,
     )
-    with tx_ctx(db_path) as db:
-        _ensure_media_table(db)
+    with _collab_transaction(db_path, sync=not ephemeral) as db:
         db.execute("BEGIN IMMEDIATE")
         completed = _completed_media_upload(db, upload, mode)
         if completed is not None:
@@ -1368,70 +1559,48 @@ def upload_collab_media(
         mime, payload.get("data_base64"), remove_bg, analyze_mode, analyze_text,
         db_path=db_path, openid=openid, validate_original=validate_original,
     )
-    if ephemeral:
-        # Ephemeral uploads are short-lived vision inputs; avoid triggering COS sync on temp media alone.
-        with closing(sqlite3.connect(db_path, timeout=5.0)) as db:
-            db.execute("PRAGMA busy_timeout = 5000")
-            with db:
-                _ensure_media_table(db)
-                return {**_save_media(db, openid, mime, data, cutout, ephemeral=True), **analysis}
-    with _collab_transaction(db_path) as db:
-        _ensure_media_table(db)
-        return {**_save_media(db, openid, mime, data, cutout), **analysis}
+    with _collab_transaction(db_path, sync=not ephemeral) as db:
+        db.execute("BEGIN IMMEDIATE")
+        return {**_save_media(db, openid, mime, data, cutout, ephemeral=ephemeral), **analysis}
 
 
-def _collect_member_readable_refs(db: sqlite3.Connection, openid: str) -> set[str]:
-    refs: set[str] = set()
-    identity = hashlib.sha256(f"dinner-member:{openid}".encode()).hexdigest()
-    has_rooms = db.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'collab_rooms'").fetchone()
-    if not has_rooms:
-        return refs
-    has_fridges = bool(db.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'collab_fridges'").fetchone())
-    room_rows = db.execute("SELECT code, payload FROM collab_rooms WHERE payload LIKE ?", (f"%{identity}%",)).fetchall()
-    member_room_codes: list[str] = []
-    for code, raw in room_rows:
-        try:
-            room = json.loads(raw)
-        except json.JSONDecodeError:
-            continue
-        if room.get("retired"):
-            continue
-        members = room.get("members") if isinstance(room.get("members"), list) else []
-        if not any(isinstance(m, dict) and m.get("identity") == identity for m in members):
-            continue
-        collections = [room.get("dishes"), room.get("recipes")]
-        day_menus = room.get("dayMenus")
-        if isinstance(day_menus, dict):
-            collections.extend(day_menus.values())
-        for entries in collections:
-            if isinstance(entries, list):
-                for item in entries:
-                    if isinstance(item, dict) and isinstance(item.get("photo"), str):
-                        refs.add(item["photo"])
-        member_room_codes.append(code)
-    if has_fridges:
-        for code in member_room_codes:
-            fridge_row = db.execute("SELECT payload FROM collab_fridges WHERE fridge_key = ?", (_fridge_key("menu", code),)).fetchone()
-            if not fridge_row:
-                continue
-            try:
-                fridge = json.loads(fridge_row[0])
-            except json.JSONDecodeError:
-                continue
-            items = fridge.get("items") if isinstance(fridge, dict) else None
-            if isinstance(items, list):
-                for item in items:
-                    if isinstance(item, dict) and isinstance(item.get("photo"), str):
-                        refs.add(item["photo"])
-    return refs
-
-
-def _can_read_user_media(db: sqlite3.Connection, openid: str, owner_id: str, media_id: str, ref: str) -> bool:
+def _can_read_user_media(db: sqlite3.Connection, openid: str, owner_id: str, media_id: str) -> bool:
     if not openid or owner_id == openid:
         return True
     if db.execute("SELECT 1 FROM collab_media_owners WHERE media_id = ? AND openid = ?", (media_id, openid)).fetchone():
         return True
-    return ref in _collect_member_readable_refs(db, openid)
+    identity = hashlib.sha256(f"dinner-member:{openid}".encode()).hexdigest()
+    # Use the index to prioritize candidates. Access is granted only by a
+    # current membership and an exact photo field in this transaction's snapshot.
+    candidates = db.execute(
+        """SELECT m.code, r.payload FROM collab_room_members m
+           JOIN collab_rooms r ON r.code = m.code
+           LEFT JOIN collab_media_refs refs ON refs.code = m.code AND refs.media_id = ?
+           WHERE m.identity = ? ORDER BY refs.media_id IS NULL""", (media_id, identity),
+    )
+    for code, raw in candidates:
+        in_room_raw = media_id in raw
+        fridge_row = None
+        if not in_room_raw:
+            fridge_row = db.execute(
+                "SELECT payload FROM collab_fridges WHERE fridge_key = ? AND instr(payload, ?) > 0",
+                (_fridge_key("menu", code), media_id),
+            ).fetchone()
+            if fridge_row is None:
+                continue
+        room = json.loads(raw)
+        if room.get("retired") or not any(m.get("identity") == identity for m in room.get("members", [])):
+            continue
+        if in_room_raw and media_id in _room_photo_ids(room):
+            return True
+        if fridge_row is None:
+            fridge_row = db.execute(
+                "SELECT payload FROM collab_fridges WHERE fridge_key = ? AND instr(payload, ?) > 0",
+                (_fridge_key("menu", code), media_id),
+            ).fetchone()
+        if fridge_row and media_id in _photo_ids(json.loads(fridge_row[0]).get("items", [])):
+            return True
+    return False
 
 
 def get_collab_media(db_path: str, media_id: str, openid: str | None = None) -> dict | None:
@@ -1441,9 +1610,8 @@ def get_collab_media(db_path: str, media_id: str, openid: str | None = None) -> 
     if media_id.startswith("ing_"):
         media = load_ingredient_icon_b64(media_id.removeprefix("ing_"))
     elif media_id.startswith("mt_"):
-        with closing(sqlite3.connect(db_path, timeout=5.0)) as db:
-            db.execute("PRAGMA busy_timeout = 5000")
-            _ensure_media_table(db)
+        with _collab_transaction(db_path, sync=False) as db:
+            db.execute("BEGIN")
             row = db.execute(
                 "SELECT mime, data_base64, owner_id, expires_at FROM collab_media_temp WHERE media_id = ?",
                 (media_id,),
@@ -1457,14 +1625,13 @@ def get_collab_media(db_path: str, media_id: str, openid: str | None = None) -> 
                 return None
             media = (mime, data_base64)
     else:
-        with closing(sqlite3.connect(db_path, timeout=5.0)) as db:
-            db.execute("PRAGMA busy_timeout = 5000")
-            _ensure_media_table(db)
+        with _collab_transaction(db_path, sync=False) as db:
+            db.execute("BEGIN")
             row = db.execute("SELECT mime, data_base64, owner_id FROM collab_media WHERE media_id = ?", (media_id,)).fetchone()
             if row is None:
                 return None
             mime, data_base64, owner_id = row
-            if openid is not None and not _can_read_user_media(db, openid, owner_id, media_id, ref):
+            if openid is not None and not _can_read_user_media(db, openid, owner_id, media_id):
                 return None
             media = (mime, data_base64)
     if media is None:

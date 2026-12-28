@@ -2,7 +2,7 @@ const api = require('../utils/backend-client')
 const {
   adaptRecipeListItem, adaptRecipeDetail, adaptBlindBoxResponse, adaptBudgetOptimizeResponse,
   adaptGroceryResponse, adaptCitiesByRegion, adaptPriceRadar, adaptTimelineResponse,
-  adaptSavingsReport, buildGroceryPayload, hashSeedToInt
+  adaptSavingsReport, buildGroceryPayload, hashSeedToInt, resolveBackendRecipeId
 } = require('./fullstack-adapter')
 const { deductFridgeStock, money, shoppingList } = require('../utils/shopping')
 const rooms = require('../utils/room-client')
@@ -20,7 +20,7 @@ const message = error => error?.message || '服务暂不可用，请稍后重试
 const notify = (title, icon = 'none') => wx.showToast({ title, icon })
 const menuLocked = ({ saving, planSaving, roomBusy, deletingDish }) => saving || planSaving || roomBusy || deletingDish
 const servingsOf = value => Math.max(1, Math.min(8, Math.round(Number(value) || 2)))
-const idsOf = dishes => dishes.map(dish => dish.backendRecipeId).filter(Boolean)
+const idsOf = dishes => dishes.map(resolveBackendRecipeId).filter(Boolean)
 const outcome = promise => promise.then(value => ({ value }), error => ({ error: message(error) }))
 
 function groupsOfCities(cities) {
@@ -53,8 +53,10 @@ function draftFromDish(dish) {
 }
 
 function menuSignature(dishes) {
-  return JSON.stringify(dishes.map(({ id, backendRecipeId, title, version, pinned, ingredients }) =>
-    [id, backendRecipeId, title, version, pinned, ingredients]))
+  return JSON.stringify(dishes.map(dish => [
+    dish.id, resolveBackendRecipeId(dish), dish.title, dish.version, dish.pinned, dish.ingredients,
+    dish.quickPack?.selected ?? dish.quickPackSelected
+  ]))
 }
 
 const fullstackData = {
@@ -75,33 +77,15 @@ const fullstackControls = {
   async probeBackendHealth(force = false) {
     const base = api.getApiBaseUrl()
     const ok = api.isConfigured()
+    if (!force && this.data.backendChecking && this.data.backendAddress === base) return
     const token = {}
     this.backendHealthToken = token
     this.setData({ backendAddress: base, backendConfigured: ok, backendHealth: null, backendChecking: ok })
     if (!ok) return
     const health = await api.checkHealth(force).catch(error => ({ ok: false, error: message(error) }))
     if (token !== this.backendHealthToken) return
-    this.setData({ backendHealth: health, backendChecking: false })
-    if (!health.ok) return
-
-    const [metrics, cities] = await Promise.all([
-      health.recipesCount == null || health.llmReady == null
-        ? api.request({ path: '/api/v1/metrics', timeout: 8000 }).catch(() => null) : null,
-      health.cityCount == null
-        ? api.request({ path: '/api/v1/location/cities', timeout: 8000 }).catch(() => null) : null
-    ])
-    if (token !== this.backendHealthToken) return
-    if (Array.isArray(cities)) this.backendCityGroups = groupsOfCities(cities)
-    const mode = metrics?.llm_stats?.dispatch_mode
-    const llmReady = health.llmReady ?? (mode ? mode === 'live_llm' : null)
-    this.setData({
-      backendHealth: {
-        ...health,
-        recipesCount: health.recipesCount ?? metrics?.recipe_count ?? null,
-        cityCount: health.cityCount ?? (Array.isArray(cities) ? cities.length : null),
-        llmLabel: llmReady == null ? '未知' : llmReady ? '在线' : '本地解析'
-      }
-    })
+    const llmLabel = health.llmReady == null ? '未知' : health.llmReady ? '在线' : '本地解析'
+    this.setData({ backendHealth: { ...health, llmLabel }, backendChecking: false })
   },
 
   editBackendAddress(event) {
@@ -119,10 +103,13 @@ const fullstackControls = {
     this.setData({ fullstackError: '', backendHistory: null, backendReport: null, backendReportError: '', backendReportsLoading: false })
     this.resetBackendMarket()
     void this.probeBackendHealth(true)
-    if (this.data.tab === 'settings') void this.loadBackendReports()
   },
 
   releaseFullstack() {
+    if (this._backendMarketTimer) {
+      clearTimeout(this._backendMarketTimer)
+      this._backendMarketTimer = null
+    }
     this.fullstackRequest = null
     this.backendHealthToken = null
     this.backendMarketRequest = null
@@ -308,7 +295,8 @@ const fullstackControls = {
   optimizeFullstackBudget() {
     if (this.data.fullstackBusy || this.data.fullstackWriting) return
     const dishes = this.activeMenuDishes()
-    const eligible = dishes.filter(dish => dish.backendRecipeId)
+    const eligible = dishes.map(dish => ({ ...dish, backendRecipeId: resolveBackendRecipeId(dish) }))
+      .filter(dish => dish.backendRecipeId)
     this.fullstackOptimizationContext = null
     this.setData({ fullstackOptimization: null })
     if (!eligible.length || eligible.length > 12) {
@@ -487,9 +475,21 @@ const fullstackControls = {
   pickFullstackCity(event) {
     const city = this.data.fullstackCities.find(item => item.code === event.currentTarget.dataset.code)
     if (!city || !this.saveLocal({ backendCity: city })) return
-    this.setData({ backendCity: city })
-    this.resetBackendMarket()
-    this.closeFullstack()
+    if (this._backendMarketTimer) {
+      clearTimeout(this._backendMarketTimer)
+      this._backendMarketTimer = null
+    }
+    this.backendMarketRequest = null
+    this._backendMarketAttemptedKey = null
+    this._backendRadarCity = null
+    this.fullstackRequest = null
+    this.fullstackOptimizationContext = null
+    this.fullstackCookingContext = null
+    this.setData({
+      backendCity: city,
+      fullstackSheet: '', fullstackBusy: false, fullstackError: '',
+      backendMarketLoading: false, backendMarketError: '', backendGrocery: null, backendRadar: null
+    })
     return this.loadBackendMarket()
   },
 
@@ -505,29 +505,85 @@ const fullstackControls = {
     return { payload, city, uncovered: dishes.length - payload.recipe_ids.length }
   },
 
-  resetBackendMarket() {
+  resetBackendMarket({ keepRadar = false } = {}) {
+    if (this._backendMarketTimer) {
+      clearTimeout(this._backendMarketTimer)
+      this._backendMarketTimer = null
+    }
     this.backendMarketRequest = null
-    this.setData({ backendMarketLoading: false, backendMarketError: '', backendGrocery: null, backendRadar: null })
+    this._backendMarketAttemptedKey = null
+    if (!keepRadar) this._backendRadarCity = null
+    const patch = {}
+    if (this.data.backendMarketLoading) patch.backendMarketLoading = false
+    if (this.data.backendMarketError) patch.backendMarketError = ''
+    if (this.data.backendGrocery) patch.backendGrocery = null
+    if (!keepRadar && this.data.backendRadar) patch.backendRadar = null
+    if (Object.keys(patch).length) this.setData(patch)
   },
 
   syncBackendMarket() {
-    if (this.backendMarketRequest && this.backendMarketRequest.key !== JSON.stringify(this.backendMarketInput())) this.resetBackendMarket()
+    if (this.data.tab !== 'compare') this._backendMarketHasRun = false
+    if (!this.backendMarketRequest && !this._backendMarketAttemptedKey) return
+    const input = this.backendMarketInput()
+    const key = JSON.stringify(input)
+    if ((this.backendMarketRequest && this.backendMarketRequest.key !== key) ||
+        (this._backendMarketAttemptedKey && this._backendMarketAttemptedKey !== key)) {
+      const keepRadar = Boolean(this.data.backendRadar && this._backendRadarCity === (input.city || ''))
+      this.resetBackendMarket({ keepRadar })
+    }
   },
 
-  async loadBackendMarket() {
-    if (!api.isConfigured() || this.data.backendMarketLoading) return
+  async loadBackendMarket(opts) {
+    if (!api.isConfigured()) return
+    const automatic = opts?.automatic === true
     const input = this.backendMarketInput()
-    const request = { key: JSON.stringify(input) }
+    const key = JSON.stringify(input)
+    if (automatic && this._backendMarketAttemptedKey === key) return
+    if (this.data.backendMarketLoading && this.backendMarketRequest?.key === key) return
+    if (this._backendMarketTimer) {
+      clearTimeout(this._backendMarketTimer)
+      this._backendMarketTimer = null
+    }
+    if (automatic && this._backendMarketHasRun && !opts?._debounced) {
+      const timer = setTimeout(() => {
+        this._backendMarketTimer = null
+        if (!this.unloaded && !this.fullstackReleased && this.data.tab === 'compare' && this.data.fridgeStatus === 'ready') {
+          void this.loadBackendMarket({ automatic: true, _debounced: true })
+        }
+      }, 250)
+      if (timer && typeof timer.unref === 'function') timer.unref()
+      this._backendMarketTimer = timer
+      return
+    }
+    const request = { key }
     this.backendMarketRequest = request
-    this.setData({ backendMarketLoading: true, backendMarketError: '', backendGrocery: null, backendRadar: null })
+    this._backendMarketAttemptedKey = key
+    this._backendMarketHasRun = true
     const { payload, city, uncovered } = input
+    const cityKey = city || ''
+    const reuseRadar = automatic && Boolean(this.data.backendRadar && this._backendRadarCity === cityKey)
     const count = payload.recipe_ids.length
+    if (!count && reuseRadar) {
+      this.setData({
+        backendMarketLoading: false,
+        backendMarketError: '加入精选菜谱后可查看同城比价。',
+        backendGrocery: null
+      })
+      return
+    }
+    this.setData({
+      backendMarketLoading: true,
+      backendMarketError: '',
+      backendGrocery: null,
+      ...(reuseRadar ? {} : { backendRadar: null })
+    })
     const [quote, radar] = await Promise.all([
       count && count <= 60 ? outcome(api.getGrocery(payload).then(adaptGroceryResponse)) : {},
-      outcome(api.getPriceRadar({ city }).then(adaptPriceRadar))
+      reuseRadar ? {} : outcome(api.getPriceRadar({ city }).then(adaptPriceRadar))
     ])
     if (this.backendMarketRequest !== request) return
     const strategy = quote.value?.bestBuyStrategy
+    if (radar.value) this._backendRadarCity = cityKey
     this.setData({
       backendMarketLoading: false,
       backendMarketError: [
@@ -546,17 +602,20 @@ const fullstackControls = {
           }))
         }
       } : null,
-      backendRadar: radar.value ? {
-        disclaimer: radar.value.disclaimer,
-        items: radar.value.items.map(item => ({
-          ...item, price: yuan(item.currentPackPriceCents), drop: yuan(item.dropAmountCents)
-        }))
-      } : null
+      ...(reuseRadar ? {} : {
+        backendRadar: radar.value ? {
+          disclaimer: radar.value.disclaimer,
+          items: radar.value.items.map(item => ({
+            ...item, price: yuan(item.currentPackPriceCents), drop: yuan(item.dropAmountCents)
+          }))
+        } : null
+      })
     })
   },
 
   async loadBackendReports() {
-    if (!api.isConfigured() || this.data.backendReportsLoading) return
+    // Older home pages still call this when opening settings. Fetch only for the report sheet.
+    if (this.data.fullstackSheet !== 'reports' || !api.isConfigured() || this.data.backendReportsLoading) return
     const token = {}
     this.backendReportToken = token
     this.setData({ backendReportsLoading: true, backendReportError: '' })

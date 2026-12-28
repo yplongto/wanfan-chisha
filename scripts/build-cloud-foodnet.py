@@ -101,6 +101,29 @@ def _phashes(small: np.ndarray) -> list[int]:
     return np.packbits(coeff > median, axis=1).view(">u8").ravel().tolist()
 
 
+class PHashIndex:
+    """Exact radius-six search for both blind exclusion and train/dev grouping."""
+
+    # At distance <= 6 at least one of four disjoint 16-bit bands has <= 1 error.
+    # Probe its 17 possible keys and verify the entire hash, avoiding large 9-bit buckets.
+    probes = (0, *(1 << bit for bit in range(16)))
+
+    def __init__(self):
+        self.bands = [defaultdict(list) for _ in range(4)]
+
+    def add(self, h):
+        for band, index in enumerate(self.bands):
+            index[(h >> (16 * band)) & 0xffff].append(h)
+
+    def matches(self, h):
+        for band, index in enumerate(self.bands):
+            key = (h >> (16 * band)) & 0xffff
+            for bit in self.probes:
+                for other in index.get(key ^ bit, ()):
+                    if (h ^ other).bit_count() <= 6:
+                        yield other
+
+
 class BlindFilter:
     """One exclusion table and bounded image decoding shared by all pools in a training run."""
 
@@ -119,28 +142,37 @@ class BlindFilter:
         checksum = hashlib.sha256()
         for digest in sorted(self._sha):
             checksum.update(digest)
-        # With <= 6 bit differences at least one of these 7 disjoint bands is identical.
-        self._bands = [(9 * k, 0x3ff if k == 6 else 0x1ff, defaultdict(list)) for k in range(7)]
+        self._phash_index = PHashIndex()
         for h in sorted(hashes):
             checksum.update(h.to_bytes(8, "big"))
-            for shift, mask, index in self._bands:
-                index[(h >> shift) & mask].append(h)
+            self._phash_index.add(h)
         self.fingerprint = {"sha256": len(self._sha), "phash": len(hashes), "digest": checksum.hexdigest()}
         print(f"[ZeroLeak] Loaded {len(self._sha)} SHA-256 and {len(hashes)} pHashes", flush=True)
 
-    def _collision(self, photo):
+    def _collision(self, photo, hashes=None):
         digest, small = photo
         if digest in self._sha:
             return True
-        if self.fingerprint["phash"]:
-            for h in _phashes(small):
-                for shift, mask, index in self._bands:
-                    for other in index.get((h >> shift) & mask, ()):
-                        if (h ^ other).bit_count() <= 6:
-                            return True
+        if self.fingerprint["phash"] or "holdout" in self.fingerprint:
+            for h in (hashes if hashes is not None else _phashes(small)):
+                if next(self._phash_index.matches(h), None) is not None:
+                    return True
         return False
 
-    def allowed(self, paths: list[Path]) -> list[bool]:
+    def exclude_holdout(self, photos):
+        """Apply the same radius to later auxiliary and matte pools, even for path aliases."""
+        checksum = hashlib.sha256()
+        for path, (digest, hashes) in photos:
+            self.excluded_paths.add(path)
+            self._sha.add(digest)
+            checksum.update(digest)
+            for h in sorted(set(hashes)):
+                checksum.update(h.to_bytes(8, "big"))
+                self._phash_index.add(h)
+        self.fingerprint["holdout"] = checksum.hexdigest()
+        self._cache.clear()
+
+    def allowed(self, paths: list[Path], *, fingerprints=None) -> list[bool]:
         # Cache decisions, never pixels. Bound pending futures even on Python < 3.14.
         result = []
         excluded = 0
@@ -158,24 +190,27 @@ class BlindFilter:
                         result.append(None)
                         continue
                     key = (str(path), st.st_mtime_ns, st.st_size)
-                    if key not in self._cache:
+                    if key not in self._cache or fingerprints is not None:
                         pending.append((len(result), path, key))
                     result.append(self._cache.get(key))
-                for (i, _, key), photo in zip(pending, pool.map(_read_fingerprint_input, (p for _, p, _ in pending))):
-                    result[i] = self._cache[key] = None if photo is None else not self._collision(photo)
+                for (i, path, key), photo in zip(pending, pool.map(_read_fingerprint_input, (p for _, p, _ in pending))):
+                    hashes = tuple(_phashes(photo[1])) if photo is not None and fingerprints is not None else None
+                    result[i] = self._cache[key] = None if photo is None else not self._collision(photo, hashes)
+                    if result[i] and fingerprints is not None:
+                        fingerprints[path] = (photo[0], hashes)
         dropped = result.count(False) - excluded
         print(f"[ZeroLeak] dropped {dropped} blind collisions, {excluded} excluded, "
               f"{result.count(None)} unreadable of {len(paths)}", flush=True)
         return [bool(ok) for ok in result]
 
-    def manifest_rows(self, manifest: Path, *, masks=False, rows=None):
+    def manifest_rows(self, manifest: Path, *, masks=False, rows=None, fingerprints=None):
         if rows is None:
             rows = json.loads(manifest.read_text())
         paths = [(manifest.parent / row[0]).resolve() for row in rows]
         label_idx = 2 if masks else 1
         self.excluded_paths.update(p for p, row in zip(paths, rows)
                                    if len(row) > label_idx and _label(row[label_idx]) in FORBIDDEN_LABELS)
-        return [row for row, ok in zip(rows, self.allowed(paths)) if ok]
+        return [row for row, ok in zip(rows, self.allowed(paths, fingerprints=fingerprints)) if ok]
 
     def register_caches(self, caches: list[Path]):
         # Collect metadata bans before admitting rows, including aliases in earlier caches.
@@ -264,7 +299,10 @@ class FPNMatteHead(nn.Module):
             self.up_refine = nn.Conv2d(16, 1, 1)
         if out_res == 224:
             self.refine224 = nn.Sequential(
-                nn.Conv2d(4, 8, 3, padding=1), nn.ReLU(inplace=True), nn.Conv2d(8, 1, 1),
+                nn.Conv2d(4, 16, 3, padding=1), nn.ReLU(inplace=True),
+                nn.Conv2d(16, 16, 3, padding=1, groups=16, bias=False),
+                nn.Conv2d(16, 16, 1), nn.ReLU(inplace=True),
+                nn.Conv2d(16, 1, 1),
             )
             nn.init.zeros_(self.refine224[-1].weight)
             nn.init.zeros_(self.refine224[-1].bias)
@@ -336,7 +374,7 @@ class CloudFoodNet(nn.Module):
 
 
 def load_cloud_state(model: CloudFoodNet, checkpoint: dict) -> bool:
-    """Restore the base FPN atomically. An absent R17 residual is an identity upgrade."""
+    """Restore the base FPN atomically. A changed residual starts at the upsampled 112px logits."""
     state = checkpoint["state_dict"]
     expected = {f"matte_head.{k}": v.shape for k, v in model.matte_head.state_dict().items()}
     saved = {k: v.shape for k, v in state.items() if k.startswith("matte_head.")}
@@ -347,9 +385,14 @@ def load_cloud_state(model: CloudFoodNet, checkpoint: dict) -> bool:
         state = {k: v for k, v in state.items() if not k.startswith("matte_head.")}
     elif saved != expected:
         if any(k.startswith(refine) for k in saved) and any(k.startswith(refine) for k in expected):
-            raise ValueError("Incomplete or incompatible refine224 checkpoint")
+            if not any(saved[k] != expected[k] for k in saved.keys() & expected.keys() if k.startswith(refine)):
+                raise ValueError("Incomplete refine224 checkpoint")
+            print("[Matte] refine224 shape changed, retaining backbone and 112px FPN", flush=True)
         state = {k: v for k, v in state.items() if not k.startswith(refine)}
         if hasattr(model.matte_head, "refine224"):
+            for layer in model.matte_head.refine224:
+                if isinstance(layer, nn.Conv2d):
+                    layer.reset_parameters()
             nn.init.zeros_(model.matte_head.refine224[-1].weight)
             nn.init.zeros_(model.matte_head.refine224[-1].bias)
     missing, unexpected = model.load_state_dict(state, strict=False)
@@ -600,8 +643,13 @@ class MattePool:
         canvas = self._get_img(bg).astype(np.float32) / 255.0
         negatives = np.zeros((self.side, self.side), np.float32)
         size = random.uniform(0.30, 0.86)
-        cx, cy = random.uniform(0.36, 0.64), random.uniform(0.36, 0.64)
-        if random.random() < 0.82:
+        offset = min(0.10, (1.0 - size) / 2 - 0.02)
+        cx, cy = (random.uniform(0.5 - offset, 0.5 + offset) for _ in range(2))
+        pale = random.random() < 0.15
+        if pale:
+            # Keep faint tabletop texture. Lighten premultiplied RGB below without changing alpha.
+            canvas = canvas * 0.08 + random.uniform(0.82, 0.91)
+        elif random.random() < 0.82:
             count = random.randint(1, 2)
             candidates = random.sample(self.clean, min(len(self.clean), count + 2))
             donors = [j for j in candidates if j != i and j != bg][:count]
@@ -621,6 +669,9 @@ class MattePool:
 
         subject = self._warp_layer(i, size, cx, cy)
         alpha = subject[:, :, 3]
+        if pale:
+            subject[:, :, :3] *= 0.14
+            subject[:, :, :3] += random.uniform(0.79, 0.86) * alpha[:, :, None]
         if random.random() < 0.35:
             shadow = self._shadow(alpha)
             canvas *= 1.0 - random.uniform(0.22, 0.55) * shadow[:, :, None]
@@ -659,11 +710,14 @@ class MattePool:
 
 def matte_loss(logits: torch.Tensor, target: torch.Tensor, hard_bg: torch.Tensor, *,
                kernel: int = 5, edge_weight: float = 2.6, grad_weight: float = 0.6) -> torch.Tensor:
-    """Shared FPN/RGB supervision. Only pure interiors and known background get extra weight."""
+    """Protect foreground filaments and missed contours while still penalizing visible clutter."""
     prob = logits.sigmoid()
     avg = F.avg_pool2d(target, kernel, stride=1, padding=kernel // 2)
     interior = F.max_pool2d(1.0 - target, kernel, stride=1, padding=kernel // 2) < 0.02
     weights = 1.0 + edge_weight * (target - avg).abs()
+    # A thin handle has little local foreground support. Increase its gradient most
+    # when the prediction misses it, without pushing soft edges toward opaque alpha.
+    weights += 3.5 * (target - avg).clamp_min(0.0) * (target - prob.detach()).clamp_min(0.0)
     weights += interior * (0.45 + 0.85 * (1.0 - prob.detach()))
     # Target-zero BCE explicitly suppresses false positives on visible donors and shadows.
     weights += 1.8 * hard_bg * (target == 0)
@@ -673,53 +727,54 @@ def matte_loss(logits: torch.Tensor, target: torch.Tensor, hard_bg: torch.Tensor
     return bce + dice.mean() + grad_weight * grad
 
 
-def _encode_matte_pair(rgb_224: np.ndarray, mask_224: np.ndarray) -> tuple[bytes, bytes]:
-    ok_i, buf_i = cv2.imencode(".jpg", rgb_224[:, :, ::-1], [cv2.IMWRITE_JPEG_QUALITY, 92])
-    ok_m, buf_m = cv2.imencode(".png", mask_224, [cv2.IMWRITE_PNG_COMPRESSION, 1])
+def _encode_matte_pair(rgb: np.ndarray, mask: np.ndarray) -> tuple[bytes, bytes]:
+    ok_i, buf_i = cv2.imencode(".jpg", rgb[:, :, ::-1], [cv2.IMWRITE_JPEG_QUALITY, 92])
+    ok_m, buf_m = cv2.imencode(".png", mask, [cv2.IMWRITE_PNG_COMPRESSION, 1])
     if not (ok_i and ok_m):
         raise RuntimeError("Failed encoding compact matte pair")
     return buf_i.tobytes(), buf_m.tobytes()
 
 
-def train_matte(model: CloudFoodNet, matte_manifest: Path, teacher_onnx: Path, device: torch.device,
+def train_matte(model: CloudFoodNet, matte_manifest: Path | None, teacher_onnx: Path | None, device: torch.device,
                 epochs: int = 24, human_matte_manifests: list[Path] | None = None,
                 max_per_manifest: int = 30000, clutter_prob: float = 0.40, *, blind: BlindFilter | None = None):
-    import onnxruntime as ort
-
-    out_res = getattr(model.matte_head, "out_res", 56)
-    opts = ort.SessionOptions()
-    opts.intra_op_num_threads = 3
-    sess = ort.InferenceSession(str(teacher_onnx), sess_options=opts, providers=["CPUExecutionProvider"])
-    inp_name = sess.get_inputs()[0].name
-    mean = np.array([0.485, 0.456, 0.406], np.float32)
-    std = np.array([0.229, 0.224, 0.225], np.float32)
     blind = blind or BlindFilter([matte_manifest, *(human_matte_manifests or [])])
-    rows = blind.manifest_rows(matte_manifest)
-    print(f"[Matte {out_res}x{out_res}] Preparing teacher masks from {len(rows)} photos...", flush=True)
+    out_res = getattr(model.matte_head, "out_res", 56)
     imgs_224, masks_out = [], []
-    for i, (rel, _) in enumerate(rows):
-        bgr = cv2.imread(str(matte_manifest.parent / rel))
-        if bgr is None:
-            continue
-        rgb = bgr[:, :, ::-1]
-        r256 = cv2.resize(rgb, (256, 256), interpolation=cv2.INTER_LINEAR)
-        x = (r256.astype(np.float32) / 255.0 - mean) / std
-        m = sess.run(None, {inp_name: np.ascontiguousarray(x.transpose(2, 0, 1)[None])})[0][0, 0]
-        lo, hi = float(m.min()), float(m.max())
-        if hi - lo < 1e-5:
-            continue
-        norm = (m - lo) / (hi - lo)
-        z = np.clip((norm - 0.18) / 0.44, 0.0, 1.0)
-        soft = z * z * (3.0 - 2.0 * z)
-        if 0.05 < float((soft > 0.5).mean()) < 0.96:
-            ib, mb = _encode_matte_pair(
-                cv2.resize(rgb, (224, 224), interpolation=cv2.INTER_AREA),
-                np.rint(cv2.resize(soft, (224, 224), interpolation=cv2.INTER_AREA) * 255.0).astype(np.uint8),
-            )
-            imgs_224.append(ib)
-            masks_out.append(mb)
-        if (i + 1) % 1000 == 0:
-            print(f"  [Matte] Teacher masks {i + 1}/{len(rows)} (kept {len(imgs_224)})", flush=True)
+    if matte_manifest and teacher_onnx:
+        import onnxruntime as ort
+
+        opts = ort.SessionOptions()
+        opts.intra_op_num_threads = 3
+        sess = ort.InferenceSession(str(teacher_onnx), sess_options=opts, providers=["CPUExecutionProvider"])
+        inp_name = sess.get_inputs()[0].name
+        mean = np.array([0.485, 0.456, 0.406], np.float32)
+        std = np.array([0.229, 0.224, 0.225], np.float32)
+        rows = blind.manifest_rows(matte_manifest)
+        print(f"[Matte {out_res}x{out_res}] Preparing teacher masks from {len(rows)} photos...", flush=True)
+        for i, (rel, _) in enumerate(rows):
+            bgr = cv2.imread(str(matte_manifest.parent / rel))
+            if bgr is None:
+                continue
+            rgb = bgr[:, :, ::-1]
+            r256 = cv2.resize(rgb, (256, 256), interpolation=cv2.INTER_LINEAR)
+            x = (r256.astype(np.float32) / 255.0 - mean) / std
+            m = sess.run(None, {inp_name: np.ascontiguousarray(x.transpose(2, 0, 1)[None])})[0][0, 0]
+            lo, hi = float(m.min()), float(m.max())
+            if hi - lo < 1e-5:
+                continue
+            norm = (m - lo) / (hi - lo)
+            z = np.clip((norm - 0.18) / 0.44, 0.0, 1.0)
+            soft = z * z * (3.0 - 2.0 * z)
+            if 0.05 < float((soft > 0.5).mean()) < 0.96:
+                ib, mb = _encode_matte_pair(
+                    cv2.resize(rgb, (224, 224), interpolation=cv2.INTER_AREA),
+                    np.rint(cv2.resize(soft, (224, 224), interpolation=cv2.INTER_AREA) * 255.0).astype(np.uint8),
+                )
+                imgs_224.append(ib)
+                masks_out.append(mb)
+            if (i + 1) % 1000 == 0:
+                print(f"  [Matte] Teacher masks {i + 1}/{len(rows)} (kept {len(imgs_224)})", flush=True)
 
     for m_idx, hm in enumerate(human_matte_manifests or []):
         if not hm or not hm.exists():
@@ -738,7 +793,8 @@ def train_matte(model: CloudFoodNet, matte_manifest: Path, teacher_onnx: Path, d
             if bgr is None or msk is None:
                 continue
             fg = float((msk > 127).mean())
-            if 0.025 < fg < 0.94:
+            # Narrow, human-annotated subjects can occupy well under 2.5% of the frame.
+            if 0.003 < fg < 0.94:
                 ib, mb = _encode_matte_pair(
                     cv2.resize(bgr[:, :, ::-1], (224, 224), interpolation=cv2.INTER_AREA),
                     cv2.resize(msk, (224, 224), interpolation=cv2.INTER_AREA),
@@ -762,6 +818,10 @@ def train_matte(model: CloudFoodNet, matte_manifest: Path, teacher_onnx: Path, d
     model.matte_head.train()
 
     import concurrent.futures as _cf
+    import gc as _gc
+    _gc.collect()
+    if device.type == "mps":
+        torch.mps.empty_cache()
     opt = torch.optim.AdamW(model.matte_head.parameters(), lr=4.0e-3, weight_decay=1e-2)
     t_m0 = time.time()
     with _cf.ThreadPoolExecutor(max_workers=4) as batch_exec:
@@ -772,7 +832,7 @@ def train_matte(model: CloudFoodNet, matte_manifest: Path, teacher_onnx: Path, d
             perm = np.random.permutation(n)
             total_loss = 0.0
             steps = 0
-            batch_size = 64 if out_res == 224 else 128
+            batch_size = 32 if out_res == 224 else 128
             for start in range(0, n, batch_size):
                 idx = perm[start:start + batch_size]
                 bx, by, hard_bg = pool.batch(idx, flip_vertical=random.random() < 0.25,
@@ -794,8 +854,7 @@ def train_matte(model: CloudFoodNet, matte_manifest: Path, teacher_onnx: Path, d
                 opt.step()
                 total_loss += loss_value
                 steps += 1
-            if (epoch + 1) % 2 == 0 or epoch == epochs - 1:
-                print(f"  [Matte] Epoch {epoch + 1}/{epochs}: loss={total_loss / max(1, steps):.4f} ({time.time() - t_m0:.1f}s)", flush=True)
+            print(f"  [Matte] Epoch {epoch + 1}/{epochs}: loss={total_loss / max(1, steps):.4f} ({time.time() - t_m0:.1f}s)", flush=True)
 
 
 def export_onnx(model: CloudFoodNet, labels: list[str], out_onnx: Path, out_meta: Path, *,
@@ -1021,6 +1080,37 @@ def append_aux_clip_caches(paths: list[Path], vectors: np.ndarray | None, groups
     return np.concatenate(parts, axis=0)
 
 
+def _finish_cloud(args, model, labels, best_top1, matte_uninitialized, train_by_class, blind, device):
+    # Stage 3: Train the FPN and optional RGB refinement (backbone frozen)
+    if (args.matte_manifest or args.human_matte_manifest) and args.matte_epochs > 0:
+        train_matte(model, args.matte_manifest, args.teacher_matte, device, epochs=args.matte_epochs,
+                    human_matte_manifests=args.human_matte_manifest, max_per_manifest=args.max_masks_per_manifest,
+                    clutter_prob=args.clutter_prob, blind=blind)
+        matte_uninitialized = False
+        best_state = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
+        args.save.parent.mkdir(parents=True, exist_ok=True)
+        torch.save({"names": labels, "state_dict": best_state, "dev_top1": best_top1,
+                    "matte_uninitialized": matte_uninitialized}, args.save)
+
+    if args.skip_export:
+        print("Skipping ONNX export (--skip-export).", flush=True)
+        return
+    if matte_uninitialized:
+        raise RuntimeError(
+            f"Refusing to export ONNX with an uninitialized {args.matte_res}px matte head. "
+            "Supply human masks or a matte teacher and a positive --matte-epochs."
+        )
+
+    # Compute per-class prototypes & export ONNX
+    centers, limits, gc = compute_prototypes(model, args.manifest.parent, train_by_class, device)
+    export_onnx(
+        model, labels,
+        args.export_dir / "dish_fast.onnx",
+        args.export_dir / "dish_fast_meta.npz",
+        prototypes=centers, limits=limits, global_center=gc,
+    )
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("manifest", type=Path, help="Training manifest JSON [[rel_path, label], ...]")
@@ -1036,7 +1126,9 @@ def main():
     parser.add_argument("--ingredient-embeddings", type=Path, default=ROOT / "backend/app/data/ingredient_embeddings.npz",
                         help="Frozen pantry text prototypes for fridge prototype-distribution KL distillation")
     parser.add_argument("--matte-manifest", type=Path, help="Matte training manifest JSON")
-    parser.add_argument("--matte-res", type=int, choices=(112, 224), default=112,
+    parser.add_argument("--matte-only", action="store_true",
+                        help="Resume the frozen cloud checkpoint and train only the matte head (default 224px)")
+    parser.add_argument("--matte-res", type=int, choices=(112, 224),
                         help="Matte output size (224 adds a zero-initialized RGB residual to the 112 FPN)")
     parser.add_argument("--human-matte-manifest", type=Path, action="append", default=[],
                         help="Optional human foreground mask manifest JSON(s) [[img, mask], ...]")
@@ -1054,6 +1146,12 @@ def main():
     parser.add_argument("--skip-export", action="store_true", help="Skip ONNX export after training")
     parser.add_argument("--export-dir", type=Path, default=ROOT / "backend/app/data")
     args = parser.parse_args()
+    args.matte_res = args.matte_res or (224 if args.matte_only else 112)
+    if bool(args.matte_manifest) != bool(args.teacher_matte):
+        parser.error("--matte-manifest and --teacher-matte must be supplied together")
+    if args.matte_only and (not args.resume or args.matte_epochs <= 0 or
+                            not (args.matte_manifest or args.human_matte_manifest)):
+        parser.error("--matte-only requires --resume, positive --matte-epochs and masks or a matte teacher")
     if not 0.0 <= args.clutter_prob <= 1.0:
         parser.error("--clutter-prob must be in [0, 1]")
 
@@ -1073,7 +1171,7 @@ def main():
     clip_targets = None
     teacher_logits = None
     path_to_clip = {}
-    if args.clip_cache and args.clip_cache.exists():
+    if not args.matte_only and args.clip_cache and args.clip_cache.exists():
         data = np.load(args.clip_cache, allow_pickle=False)
         clip_targets = data["clip512"]
         for i, p in enumerate(data["paths"].tolist()):
@@ -1120,6 +1218,15 @@ def main():
     aux_base_dir = args.manifest.parent
     aux_by_class: dict[str, list[tuple]] = defaultdict(list)
     blind.excluded_paths.update((args.manifest.parent / rel).resolve() for rel, _, _ in dev_samples)
+    if args.matte_only:
+        ckpt = torch.load(args.resume, map_location="cpu", weights_only=False)
+        if list(ckpt.get("names", ())) != labels:
+            raise ValueError("Resume checkpoint class names mismatch")
+        model = CloudFoodNet(len(labels), pretrained=False, out_res=args.matte_res)
+        uninitialized = load_cloud_state(model, ckpt)
+        model.to(device, memory_format=torch.channels_last)
+        return _finish_cloud(args, model, labels, float(ckpt.get("dev_top1", 0.0)), uninitialized,
+                             train_by_class, blind, device)
     if args.aux_clip_cache:
         with np.load(args.aux_clip_cache, allow_pickle=False) as ad:
             aux_clip512 = ad["clip512"]
@@ -1346,34 +1453,7 @@ def main():
         model.load_state_dict(best_state)
         model.to(device, memory_format=torch.channels_last)
 
-    # Stage 3: Train the FPN and optional RGB refinement (backbone frozen)
-    if args.matte_manifest and args.teacher_matte and args.matte_epochs > 0:
-        train_matte(model, args.matte_manifest, args.teacher_matte, device, epochs=args.matte_epochs,
-                    human_matte_manifests=args.human_matte_manifest, max_per_manifest=args.max_masks_per_manifest,
-                    clutter_prob=args.clutter_prob, blind=blind)
-        matte_uninitialized = False
-        best_state = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
-        args.save.parent.mkdir(parents=True, exist_ok=True)
-        torch.save({"names": labels, "state_dict": best_state, "dev_top1": best_top1,
-                    "matte_uninitialized": matte_uninitialized}, args.save)
-
-    if args.skip_export:
-        print("Skipping ONNX export (--skip-export).", flush=True)
-        return
-    if matte_uninitialized:
-        raise RuntimeError(
-            f"Refusing to export ONNX with an uninitialized {args.matte_res}px matte head. "
-            "Pass --matte-manifest, --teacher-matte and a positive --matte-epochs to train it first."
-        )
-
-    # Compute per-class prototypes & export ONNX
-    centers, limits, gc = compute_prototypes(model, args.manifest.parent, train_by_class, device)
-    export_onnx(
-        model, labels,
-        args.export_dir / "dish_fast.onnx",
-        args.export_dir / "dish_fast_meta.npz",
-        prototypes=centers, limits=limits, global_center=gc,
-    )
+    _finish_cloud(args, model, labels, best_top1, matte_uninitialized, train_by_class, blind, device)
 
 
 if __name__ == "__main__":

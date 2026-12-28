@@ -30,7 +30,11 @@ def _reliable(mask: np.ndarray) -> bool:
 def _plate_rim(cv2, gray, mask):
     """Repair scalloped edges only when the image supports an almost complete ellipse."""
     solid = (mask > .45).astype(np.uint8)
-    outlines, _ = cv2.findContours(solid, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)
+    # Fit the plate, excluding slender protrusions from the fit only.
+    radius = min(7, max(2, round(min(gray.shape) * .018)))
+    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * radius + 1, 2 * radius + 1))
+    plate = cv2.morphologyEx(solid, cv2.MORPH_OPEN, kernel)
+    outlines, _ = cv2.findContours(plate, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)
     if not outlines:
         return None
     contour = max(outlines, key=cv2.contourArea)
@@ -50,7 +54,15 @@ def _plate_rim(cv2, gray, mask):
     edge = outline > 0
     if not edge.any() or near[edge].mean() < .91:
         return None
-    return cv2.ellipse(np.zeros_like(solid), ellipse, 255, -1, cv2.LINE_AA)
+    rim = cv2.ellipse(np.zeros_like(solid), ellipse, 255, -1, cv2.LINE_AA)
+    original = np.rint(np.clip(mask, 0, 1) * 255).astype(np.uint8)
+    # Repair just the rim. Preserve interior holes and confident extensions
+    # attached to the plate, without admitting a separate object nearby.
+    interior = cv2.erode(oval, kernel) > 0
+    rim[interior] = original[interior]
+    _, labels = cv2.connectedComponents(solid, connectivity=8)
+    main = np.bincount(labels[interior & (solid > 0)]).argmax()
+    return np.maximum(rim, np.where((labels == main) & (mask >= .65), original, 0))
 
 
 def predict(rgb: Image.Image) -> Image.Image | None:
@@ -59,7 +71,8 @@ def predict(rgb: Image.Image) -> Image.Image | None:
     cv2.setNumThreads(1)
     if min(rgb.size) < 96 or max(rgb.size) > min(rgb.size) * 2:
         return None
-    small = cv2.resize(np.asarray(rgb), (80, 80), interpolation=cv2.INTER_AREA)
+    pixels = np.asarray(rgb)
+    small = cv2.resize(pixels, (80, 80), interpolation=cv2.INTER_AREA)
     if np.ptp(small) < 24 or np.max(small.std(axis=(0, 1))) < 10:
         return None
     x = np.empty((1, 5, 80, 80), np.float32)
@@ -69,10 +82,12 @@ def predict(rgb: Image.Image) -> Image.Image | None:
     mask = _session().run(["alpha"], {"image": x})[0][0, 0]
     if not _reliable(mask):
         return None
-    # Smooth the low-resolution output in source coordinates, then snap
-    # the opacity transition towards luminance edges using a guided filter.
-    height, width = rgb.height, rgb.width
-    gray = cv2.cvtColor(np.asarray(rgb), cv2.COLOR_RGB2GRAY)
+    # Estimate the local linear model and check the rim on a bounded grid.
+    # Apply the upsampled coefficients to source luminance for crisp edges.
+    scale = min(1., 360 / max(rgb.size))
+    width, height = round(rgb.width * scale), round(rgb.height * scale)
+    source = cv2.cvtColor(pixels, cv2.COLOR_RGB2GRAY)
+    gray = cv2.resize(source, (width, height), interpolation=cv2.INTER_AREA) if scale < 1 else source
     y = gray.astype(np.float32) / 255
     alpha = cv2.resize(mask, (width, height), interpolation=cv2.INTER_LINEAR)
     kernel = max(5, round(min(height, width) / 80) * 2 + 1)
@@ -82,9 +97,18 @@ def predict(rgb: Image.Image) -> Image.Image | None:
 
     lum, fg = mean(y), mean(alpha)
     a = (mean(y * alpha) - lum * fg) / (mean(y * y) - lum * lum + .003)
-    guided = mean(a) * y + mean(fg - a * lum)
+    slope, offset = mean(a), mean(fg - a * lum)
+    guided = slope * y + offset
     rim = _plate_rim(cv2, gray, guided)
     if rim is not None:
+        if scale < 1:
+            rim = cv2.resize(rim, rgb.size, interpolation=cv2.INTER_LINEAR)
         return Image.fromarray(rim)
-    z = np.clip((guided - .25) / .4, 0, 1)
+    if scale < 1:
+        guided = cv2.resize(slope, rgb.size, interpolation=cv2.INTER_LINEAR)
+        cv2.multiply(guided, source, dst=guided, scale=1 / 255, dtype=cv2.CV_32F)
+        guided += cv2.resize(offset, rgb.size, interpolation=cv2.INTER_LINEAR)
+    guided -= .25
+    guided /= .4
+    z = np.clip(guided, 0, 1, out=guided)
     return Image.fromarray(np.rint(255 * z**2 * (3 - 2 * z)).astype(np.uint8))

@@ -1,5 +1,5 @@
 <view class="agent-page">
-  <view class="agent-status-bar">
+  <view class="agent-status-bar" bindtap="retryStatus">
     <view class="status-left">
       <view class="status-dot {{statusReady ? 'dot-live' : 'dot-fallback'}}"></view>
       <text class="status-title">{{statusText}}</text>
@@ -7,12 +7,15 @@
     <text class="status-meta">{{contextMeta}}</text>
   </view>
 
+  <view wx:if="{{roomOffline}}" class="readonly-banner">共享菜单待同步，暂仅支持咨询，返回首页重连后可写入。</view>
+  <view wx:elif="{{readOnly}}" class="readonly-banner">你是只读成员，可以咨询 AI 厨师，无法修改共享菜单或冰箱。</view>
   <scroll-view class="agent-messages" scroll-y="{{true}}" scroll-into-view="{{scrollTarget}}" scroll-with-animation="{{true}}">
     <view class="msg-list">
-      <view wx:for="{{messages}}" wx:key="id" id="msg-{{item.id}}" class="msg-row {{item.role === 'user' ? 'msg-user' : 'msg-assistant'}}">
+      <view wx:for="{{messages}}" wx:key="id" wx:for-index="msgIdx" class="msg-row {{item.role === 'user' ? 'msg-user' : 'msg-assistant'}}">
         <view class="msg-bubble {{item.role === 'user' ? 'bubble-user' : 'bubble-assistant'}}">
           <image wx:if="{{item.image}}" class="msg-photo" src="{{item.image}}" mode="aspectFill" />
           <text class="msg-text" user-select="{{true}}">{{item.content}}</text>
+          <button wx:if="{{item.isError && item.retryPayload}}" class="retry-btn" data-msg-id="{{item.id}}" bindtap="retryMessage" disabled="{{busy || confirming}}">重试</button>
           <text wx:if="{{item.metaLabel}}" class="msg-meta">{{item.metaLabel}}</text>
         </view>
 
@@ -36,22 +39,19 @@
               data-card-idx="{{cardIdx}}"
               bindtap="confirmAction"
               loading="{{card.applying}}"
-              disabled="{{card.applied || card.applying || busy}}"
-            >{{card.applied ? '已写入 ✓' : card.confirmLabel}}</button>
+              disabled="{{readOnly || card.applied || card.expired || card.applying || confirming || busy}}"
+            >{{card.applied ? '已写入 ✓' : card.expired ? '卡片已过期' : roomOffline ? '共享菜单待同步' : readOnly ? '仅查看，无法修改共享菜单' : card.error ? '重试' : card.confirmLabel}}</button>
           </view>
         </view>
-      </view>
-
-      <view wx:if="{{busy}}" id="msg-loading" class="msg-row msg-assistant">
-        <view class="msg-bubble bubble-assistant bubble-loading">
+        <view wx:if="{{busy && msgIdx === messages.length - 1}}" class="msg-bubble bubble-assistant bubble-loading">
           <text class="msg-text">{{busyText}}</text>
         </view>
+        <view id="msg-{{item.id}}" class="msg-anchor"></view>
       </view>
-      <view id="msg-bottom" class="msg-bottom-spacer"></view>
     </view>
   </scroll-view>
 
-  <view wx:if="{{quickReplies.length && !busy}}" class="quick-replies">
+  <view wx:if="{{quickReplies.length && !busy && !confirming}}" class="quick-replies">
     <scroll-view scroll-x="{{true}}" class="quick-scroll">
       <view class="quick-row">
         <button wx:for="{{quickReplies}}" wx:key="*this" class="quick-reply-chip" data-text="{{item}}" bindtap="sendQuickReply">{{item}}</button>
@@ -62,7 +62,7 @@
   <view class="quick-bar">
     <scroll-view scroll-x="{{true}}" class="quick-scroll">
       <view class="quick-row">
-        <button wx:for="{{quickPrompts}}" wx:key="id" class="tool-chip" data-id="{{item.id}}" bindtap="tapQuickPrompt" disabled="{{busy}}">{{item.label}}</button>
+        <button wx:for="{{quickPrompts}}" wx:key="id" class="tool-chip" data-id="{{item.id}}" bindtap="tapQuickPrompt" disabled="{{busy || confirming}}">{{item.label}}</button>
       </view>
     </scroll-view>
   </view>
@@ -74,7 +74,7 @@
       <button class="attached-clear" bindtap="clearAttachedImage">移除</button>
     </view>
     <view class="composer-row">
-      <button class="composer-icon-btn" bindtap="pickAttachImage" disabled="{{busy}}" aria-label="附照片">📷</button>
+      <button class="composer-icon-btn" bindtap="pickAttachImage" disabled="{{busy || confirming}}" aria-label="附照片">📷</button>
       <input
         class="composer-input"
         value="{{draft}}"
@@ -83,26 +83,36 @@
         placeholder="说需求：如「清冰箱做2道快手菜」或发菜照…"
         bindinput="editDraft"
         bindconfirm="sendMessage"
-        disabled="{{busy}}"
+        disabled="{{busy || confirming}}"
       />
-      <button class="composer-send-btn" bindtap="sendMessage" disabled="{{busy || (!draft && !pendingImage)}}">发送</button>
+      <button class="composer-send-btn" bindtap="sendMessage" disabled="{{busy || confirming || (!draft && !pendingImage)}}">发送</button>
     </view>
   </view>
 
-  <view wx:if="{{pasteSheet}}" class="paste-overlay" bindtap="closePasteSheet">
+  <view wx:if="{{pasteSheet || fridgeSheet}}" class="paste-overlay" bindtap="closePasteSheet">
     <view class="paste-sheet" catchtap="stopTap">
       <view class="paste-head">
-        <text class="paste-title">粘贴菜谱文案导入</text>
+        <text class="paste-title">{{fridgeSheet ? '文字入库' : '粘贴菜谱文案导入'}}</text>
         <button class="paste-close" bindtap="closePasteSheet">×</button>
       </view>
       <textarea
+        wx:if="{{fridgeSheet}}"
+        class="paste-textarea"
+        value="{{fridgeText}}"
+        maxlength="1200"
+        placeholder="例如：番茄3个、鸡蛋6枚、牛奶500ml"
+        bindinput="editFridgeText"
+      />
+      <textarea
+        wx:else
         class="paste-textarea"
         value="{{pasteText}}"
         maxlength="3000"
         placeholder="粘贴小红书、下厨房或聊天里的菜谱做法，AI 会自动拆成食材清单和步骤，一键存入拿手菜…"
         bindinput="editPasteText"
       />
-      <button class="paste-submit" bindtap="submitPasteRecipe" loading="{{busy}}" disabled="{{busy || !pasteText}}">AI 解析菜谱</button>
+      <button wx:if="{{fridgeSheet}}" class="paste-submit" bindtap="submitQuickFridgeText" loading="{{busy}}" disabled="{{busy || confirming || !fridgeText}}">解析食材</button>
+      <button wx:else class="paste-submit" bindtap="submitPasteRecipe" loading="{{busy}}" disabled="{{busy || confirming || !pasteText}}">AI 解析菜谱</button>
     </view>
   </view>
 </view>

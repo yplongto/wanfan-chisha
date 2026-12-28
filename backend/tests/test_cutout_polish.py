@@ -416,7 +416,7 @@ def test_fridge_reuses_guided_mask_and_limits_full_ocr_to_one_pass(monkeypatch, 
     monkeypatch.setattr(cutout_polish, "rgb_guided_alpha", refine)
     _, applied, result = photo_vision.cutout_and_analyze_photo(data, mode="fridge")
     assert applied and len(calls) == 1
-    assert photo_vision._MOBILECLIP_SESSION is warm
+    assert photo_vision._MOBILECLIP_SESSION is None
     assert [side for _, side in reads] == [480, 672, 544]
     assert reads[0][0] == reads[1][0] != reads[2][0] == (900, 800)
     item, = result["ingredients"]
@@ -643,3 +643,534 @@ def test_fridge_uses_focused_photo_and_only_reports_clear_pets_separately(monkey
     assert image.getpixel((image.width // 2, image.height // 2)) == (221, 185, 125)
     assert result["engine"] == "mobileclip" and result["ingredients"] == []
     assert result.get("subject") == ({"name": "猫", "kind": "宠物", "source": "semantic"} if hit else None)
+
+
+@pytest.mark.parametrize("size", [4, 18])
+def test_color_evidence_separates_openings_from_label_dropouts(size):
+    alpha = np.zeros((180, 180), np.uint8)
+    alpha[15:165, 15:165] = 255
+    rgb = np.full((*alpha.shape, 3), (230, 223, 212), np.uint8)
+    rgb[alpha > 0] = (158, 61, 27)
+    opening = np.s_[60:60 + size, 54:54 + size]
+    dropout = np.s_[100:100 + size, 113:113 + size]
+    alpha[opening] = alpha[dropout] = 0
+    rgb[opening] = (228, 218, 207)
+    holes = cutout_polish.fill_enclosed_holes(alpha, rgb=rgb)
+    assert holes[opening].all() and not holes[dropout].any()
+    assert not alpha[opening].any() and np.all(alpha[dropout] == 255)
+    cleaned, _ = cutout_polish.isolate_primary_subject(alpha, rgb=rgb)
+    assert not cleaned[opening].any()
+
+
+@pytest.mark.parametrize("sticker", [cutout_polish.add_sticker_border, cutout_polish.add_nosh_pro_sticker])
+def test_sticker_only_backs_exterior_with_white_and_shadow(sticker):
+    rgba = np.zeros((160, 160, 4), np.uint8)
+    rgba[22:138, 22:138, :3] = np.random.default_rng(20).integers(40, 200, (116, 116, 3), np.uint8)
+    rgba[22:138, 22:138, 3] = 255
+    rgba[61:75, 65:95, 3] = 0
+    rgba[60, 65:95, 3] = 80
+    result = np.asarray(sticker(Image.fromarray(rgba)))
+    assert result.shape == rgba.shape and np.all(result[20, 80] == 255)
+    assert not result[61:75, 65:95].any()
+    assert result[60, 80, 3] == 80
+    assert result[-1, 80, 3] < result[149, 80, 3] or result[-1, 80, 3] == 0
+
+
+def test_guidance_keeps_high_confidence_handle_beyond_base_padding(monkeypatch):
+    alpha = np.zeros((400, 400), np.uint8)
+    alpha[90:310, 100:260] = 255
+    alpha[133:141, 258:293] = alpha[254:262, 258:293] = 238
+    alpha[133:262, 285:293] = 238
+    alpha[150:247, 295:385] = 255
+    rgb = Image.fromarray(np.where(alpha[..., None] > 0, [188, 190, 182], [233, 233, 233]).astype(np.uint8))
+    monkeypatch.setattr(dish_fast, "predict", lambda _: None)
+    guided = photo_vision._apply_subject_box_guidance(alpha, rgb, [250, 225, 650, 775], "fridge")
+    assert np.all(guided[133:262, 290] >= 225)
+    assert not guided[:, 295:].any() and guided[210, 275] == 0
+
+
+@pytest.mark.parametrize("fault", ["edge", "pollution"])
+def test_box_rechecks_truncation_or_contamination_with_context(monkeypatch, fault):
+    alpha = np.zeros((400, 400), np.uint8)
+    alpha[120:280, 120:280] = 250
+    if fault == "edge":
+        alpha[145:255, 280:370] = 250
+    else:
+        alpha[100:300, 100:300] = 127
+        alpha[135:265, 135:265] = 250
+    calls = []
+    monkeypatch.setattr(dish_fast, "predict", lambda im: calls.append(im.size))
+    guided = photo_vision._apply_subject_box_guidance(alpha, Image.new("RGB", (400, 400)),
+                                                      [250, 250, 750, 750], "fridge")
+    assert calls == [(380, 380)] and guided[200, 200] == 250
+
+
+def test_low_contrast_thin_stem_and_loop_survive_refinement():
+    alpha = np.zeros((320, 320), np.float32)
+    alpha[65:255, 92:220] = 1
+    alpha[29:65, 154:156] = .75
+    alpha[78:84, 220:315] = alpha[231:237, 220:315] = .96
+    alpha[78:237, 280:315] = .96
+    pixels = np.full((*alpha.shape, 3), 235, np.uint8)
+    pixels[alpha > 0] = 230
+    guided = cutout_polish.rgb_guided_alpha(pixels, alpha)
+    assert np.all(guided[32:65, 154] >= 170)
+    cleaned, _ = cutout_polish.isolate_primary_subject(guided, rgb=pixels)
+    assert cleaned[155, 308] > 200 and cleaned[155, 245] == 0
+    assert np.all(cleaned[80, 215:296] >= 160)
+
+
+@pytest.mark.parametrize("axis", [0, 1])
+def test_detail_detects_isoluminant_stripes_in_both_axes(axis):
+    pixels = np.full((48, 48, 3), [255, 0, 0], np.uint8)
+    pixels.swapaxes(0, axis)[::2] = (0, 130, 0)
+    assert photo_vision._has_detail(Image.fromarray(pixels))
+    assert not photo_vision._has_detail(Image.new("RGB", (48, 48), "blue"))
+
+
+def test_fusion_gates_disconnected_clutter_and_keeps_handle_and_pale_core():
+    fpn = np.zeros((224, 224), np.float32)
+    fpn[50:192, 60:150] = .99
+    fpn[30:50, 98:115] = .96
+    u2 = np.zeros_like(fpn)
+    u2[50:192, 60:150] = 1
+    u2[71:77, 148:181] = u2[148:154, 148:181] = 1
+    u2[71:154, 175:181] = 1
+    u2[60:140, 186:222] = 1
+    u2[:46, :45] = 1
+    fused = cutout_polish.fuse_fpn_u2net(fpn, u2)
+    assert fused.shape == fpn.shape and fused.dtype == np.float32
+    assert np.isfinite(fused).all() and 0 <= fused.min() <= fused.max() <= 1
+    assert fused[40, 105] > .65 and fused[88, 178] > .7
+    assert fused[85, 205] < .15 and fused[23, 22] < .15 and fused[100, 160] < .2
+
+
+@pytest.mark.parametrize("producer", ["fast_matte", "closeup_mask"])
+def test_classical_masks_keep_horizontal_and_rectangular_openings(producer):
+    rgb = Image.new("RGB", (320, 320), "white")
+    draw = ImageDraw.Draw(rgb)
+    draw.rounded_rectangle((60, 30, 260, 280), 20, fill="maroon")
+    draw.rectangle((130, 53, 184, 79), fill="white")
+    draw.ellipse((119, 185, 196, 219), fill="white")
+    mask = getattr(photo_vision, producer)(rgb)
+    assert mask is not None and mask.getpixel((150, 68)) == mask.getpixel((150, 204)) == 0
+    assert mask.getpixel((150, 110)) == 255
+
+
+def test_guided_downsampling_preserves_small_true_opening_through_sticker():
+    alpha = np.zeros((960, 960), np.uint8)
+    alpha[200:760, 200:760] = 255
+    alpha[477:483, 477:483] = 0
+    pixels = np.full((*alpha.shape, 3), 222, np.uint8)
+    pixels[alpha > 0] = 182
+    pixels[320:395, 270:690] = (174, 81, 37)
+    rgb = Image.fromarray(pixels)
+    refined = photo_vision._refine_generated_mask(rgb, Image.fromarray(alpha))
+    assert refined.getpixel((480, 480)) < 16
+    png, applied = photo_vision._box_guided_hd_cutout(
+        b"", [208, 208, 792, 792], mode="fridge", precomputed=(rgb, np.asarray(refined)),
+    )
+    result = Image.open(BytesIO(png))
+    assert applied and result.getpixel((result.width // 2, result.height // 2))[3] < 20
+
+
+def test_frame_touching_bicolor_loop_survives_both_neck_filters():
+    alpha = np.zeros((320, 320), np.uint8)
+    alpha[40:280, 94:213] = 255
+    alpha[82:91, 213:] = alpha[220:229, 213:] = 195
+    alpha[82:229, 280:] = 255
+    rgb = np.full((*alpha.shape, 3), 230, np.uint8)
+    rgb[alpha > 0] = 110
+    rgb[40:280, 94:213] = (180, 90, 10)
+    cleaned, box = cutout_polish.isolate_primary_subject(alpha, rgb=rgb)
+    assert box == (94, 40, 320, 280)
+    assert cleaned[160, 313] == 255 and cleaned[160, 246] == 0
+
+
+def test_edge_decontamination_does_not_darken_light_edge_from_another_surface():
+    alpha = np.zeros((80, 80), np.uint8)
+    rgb = np.full((*alpha.shape, 3), (235, 230, 220), np.uint8)
+    alpha[20:60, 20:60] = 255
+    rgb[20:60, 20:60] = (12, 29, 120)
+    alpha[19, 20:60] = 100
+    fixed = cutout_polish.decontaminate_edges(rgb, alpha)
+    assert fixed[19, 40, 0] > 220 and fixed[19, 40, 1] > 215
+
+
+def test_rim_repairs_only_plate_edge_and_keeps_spoon_and_hole():
+    import cv2
+
+    prob = cv2.circle(np.zeros((320, 320), np.float32), (160, 160), 115, 1., -1)
+    prob[158:162, 270:311] = 1
+    prob[144:156, 144:156] = 0
+    prob[55:65, 50:60] = 1
+    gray = np.where(prob > 0, 200, 50).astype(np.uint8)
+    rim = photo_vision.plate_matte._plate_rim(cv2, gray, prob)
+    assert rim is not None and rim[160, 307] == 255
+    assert rim[150, 150] == rim[60, 55] == 0
+
+
+def test_unboxed_plate_prunes_distant_tableware_but_keeps_sauce():
+    alpha = np.zeros((320, 320), np.uint8)
+    alpha[72:248, 72:235] = 255
+    alpha[121:159, 254:292] = 255
+    alpha[4:48, 6:52] = 255
+    cleaned, box = photo_vision._unboxed_primary_mask(
+        Image.new("RGB", (320, 320)), alpha, None, single_subject=False, plated=True,
+    )
+    assert box == (72, 72, 292, 248) and cleaned[133, 265] == 255
+    assert not cleaned[:48].any()
+
+
+@pytest.mark.parametrize("fault", ["no_bbox", "speck", "full"])
+def test_both_encoders_decline_degenerate_polish_and_hd_fallback_has_context(monkeypatch, fault):
+    rgb = Image.new("RGB", (400, 400))
+    alpha = np.zeros((400, 400), np.uint8)
+    alpha[100:300, 100:300] = 255
+    result = np.full_like(alpha, 255)
+    bbox = None if fault == "no_bbox" else (0, 0, 400, 400)
+    if fault == "speck":
+        result.fill(0)
+        result[152:157, 152:157] = 255
+    monkeypatch.setattr(cutout_polish, "polish_cutout", lambda *a, **kw: (rgb, Image.fromarray(result), bbox))
+    with pytest.raises(ValueError):
+        photo_vision._encode_fast_cutout(rgb, Image.fromarray(alpha))
+    monkeypatch.setattr(photo_vision, "_cutout_png", lambda image, **kw: (str(image.size).encode(), False, image))
+    assert photo_vision._box_guided_hd_cutout(
+        b"", [250, 250, 750, 750], mode="fridge", precomputed=(rgb, alpha),
+    ) == (b"(272, 272)", False)
+
+
+@pytest.mark.parametrize("scenario", ["easy", "uncertain", "pale", "missing", "broken", "parallel"])
+def test_fusion_runs_one_optional_graph_before_guidance(monkeypatch, scenario):
+    import onnxruntime as ort
+
+    mask = np.zeros((224, 224), np.float32)
+    mask[56:168, 56:168] = 1
+    rgb = Image.new("RGB", (224, 224), "white")
+    rgb.paste((245, 245, 245) if scenario == "pale" else (175, 75, 45), (56, 56, 168, 168))
+    if scenario in {"uncertain", "missing", "broken"}:
+        mask = .88 * mask + .06
+    pred = SimpleNamespace(alpha=mask)
+    events = []
+
+    class Session:
+        def __init__(self, path, **kwargs):
+            events.append(Path(path).name)
+
+        def get_inputs(self):
+            return [SimpleNamespace(name="image")]
+
+        get_outputs = get_inputs
+
+        def run(self, outputs, inputs):
+            side = inputs["image"].shape[-1]
+            if scenario == "broken":
+                raise RuntimeError("optional graph failed")
+            result = np.zeros((1, 1, side, side), np.float32)
+            result[:, :, side // 4:3 * side // 4, side // 4:3 * side // 4] = 1
+            return [result]
+
+    monkeypatch.setattr(ort, "InferenceSession", Session)
+    monkeypatch.setattr(photo_vision, "_U2NET_SESSION", None)
+    monkeypatch.setattr(photo_vision, "_U2NET_PATH", None)
+    monkeypatch.setattr(photo_vision, "_evict_for", events.append)
+    monkeypatch.setattr(photo_vision, "_find_model", lambda name: None if scenario == "missing" else Path(name))
+    monkeypatch.setattr(dish_fast, "predict", lambda _: events.append("predict") or pred)
+    guided = cutout_polish.rgb_guided_alpha
+    monkeypatch.setattr(cutout_polish, "rgb_guided_alpha",
+                        lambda rgb, prob, **kw: events.append(prob.shape) or guided(rgb, prob, **kw))
+    if scenario == "parallel":
+        matte = photo_vision._precompute_matte(rgb, "fridge")
+        assert matte.fast_pred is pred and matte.alpha[100, 100] > 200
+        assert events == ["dish_fast", "predict", "u2net", "u2netp.onnx", (320, 320)]
+    else:
+        _, applied, _ = photo_vision._cutout_png(rgb, allow_fast=True, fast_pred=pred, plated=True)
+        assert applied
+        if scenario in {"easy", "missing"}:
+            assert events == [(224, 224)]
+        else:
+            side = 224 if scenario == "broken" else 256
+            assert events == ["u2net", "u2netp_recipe_256.onnx", (side, side)]
+
+
+def test_needs_matte_fusion_catches_contiguous_low_contrast_arc_and_severed_handle():
+    # 1. Contiguous low-contrast cap arc (~18% of perimeter, below 35% global threshold)
+    rgb = np.full((224, 224, 3), (232, 228, 220), np.uint8)
+    rgb[110:, :] = (40, 50, 60)  # dark lower background -> high contrast on lower 75% of boundary
+    mask = np.zeros((224, 224), np.float32)
+    mask[40:184, 62:162] = 1.0
+    rgb[40:110, 62:162] = (224, 220, 212)  # pale beige cap matching upper wall
+    rgb[110:184, 62:162] = (205, 165, 50)  # golden lower body (high contrast)
+    assert dish_fast.needs_matte_fusion(Image.fromarray(rgb), mask)
+
+    # 2. High-contrast subject with no weak halo stays on fast FPN-only path
+    rgb_easy = np.full((224, 224, 3), (35, 45, 55), np.uint8)
+    rgb_easy[40:184, 62:162] = (220, 170, 90)
+    assert not dish_fast.needs_matte_fusion(Image.fromarray(rgb_easy), mask)
+
+    # 3. Severed white kettle handle: dark background around body, tiny white-on-white cut
+    #    at handle attachment, and same-color weak halo (0.10) extending along the handle.
+    rgb_kettle = np.full((224, 224, 3), (45, 45, 48), np.uint8)
+    rgb_kettle[50:175, 55:145] = (218, 218, 215)  # white kettle body
+    rgb_kettle[60:155, 145:180] = (214, 214, 210)  # white handle outside FPN mask
+    rgb_kettle[75:140, 150:166] = (45, 45, 48)  # dark handle opening
+    mask_k = np.zeros((224, 224), np.float32)
+    mask_k[50:175, 55:145] = 1.0
+    mask_k[60:74, 145:176] = 0.12
+    mask_k[60:155, 166:180] = 0.10
+    mask_k[140:155, 145:176] = 0.12
+    assert dish_fast.needs_matte_fusion(Image.fromarray(rgb_kettle), mask_k)
+
+    # 4. Different-color weak background halo (e.g. dark green sign behind orange subject) does NOT trigger
+    rgb_sign = np.full((224, 224, 3), (45, 45, 48), np.uint8)
+    rgb_sign[50:175, 55:145] = (210, 130, 60)  # orange subject
+    rgb_sign[60:76, 142:150] = (205, 128, 62)  # small low-contrast touch
+    rgb_sign[60:155, 150:182] = (35, 95, 40)  # dark green background sign
+    assert not dish_fast.needs_matte_fusion(Image.fromarray(rgb_sign), mask_k)
+
+    # 5. Faint 0.05..0.07 background fog touching a 0.08+ severed white handle still triggers,
+    #    while plated=True skips severed-handle probing so white bowl rims stay unbroken.
+    rgb_fog = rgb_kettle.copy()
+    rgb_fog[75:140, 145:166] = (45, 45, 48)  # dark handle opening meets body -> low_arc < min_arc
+    mask_fog = mask_k.copy()
+    mask_fog[155:210, 135:215] = 0.06  # large dark-background fog blob merging with handle at 0.05
+    assert dish_fast.needs_matte_fusion(Image.fromarray(rgb_fog), mask_fog, plated=False)
+    assert not dish_fast.needs_matte_fusion(Image.fromarray(rgb_fog), mask_fog, plated=True)
+
+    # 6. Crisp solid-core subject with only boundary antialiasing stays on fast FPN path.
+    cv2_mod = pytest.importorskip("cv2")
+    crisp = np.zeros((224, 224), np.float32)
+    crisp[28:196, 28:196] = 1.0
+    crisp = cv2_mod.GaussianBlur(crisp, (15, 15), 2.5)
+    rgb_crisp = np.full((224, 224, 3), (35, 45, 55), np.uint8)
+    rgb_crisp[28:196, 28:196] = (215, 160, 50)
+    assert not dish_fast.needs_matte_fusion(Image.fromarray(rgb_crisp), crisp)
+
+
+def test_fuse_fpn_u2net_heals_same_color_cap_dropout_without_leaking_background():
+    fpn = np.zeros((224, 224), np.float32)
+    fpn[60:190, 75:145] = 0.95  # bottle body + left cap
+    fpn[60:95, 125:145] = 0.22  # low-contrast dropout notch on top-right of beige cap
+    u2 = np.zeros_like(fpn)
+    # U2NetP merges the bottle with a huge blue water jug behind it -> dominant_background conflict!
+    u2[15:195, 70:195] = 0.98
+    rgb = np.full((224, 224, 3), (235, 232, 228), np.uint8)
+    rgb[15:195, 70:195] = (55, 115, 195)  # blue water jug behind bottle
+    rgb[60:190, 75:145] = (205, 198, 178)  # uniform beige bottle cap & body
+    fused = cutout_polish.fuse_fpn_u2net(fpn, u2, rgb)
+    assert fused[75, 134] > 0.65  # same-color beige cap notch healed
+    assert fused[30, 120] < 0.15  # blue water jug above cap stays suppressed
+    assert fused[120, 175] < 0.15  # blue water jug to the right stays suppressed
+
+
+def test_competing_cores_detaches_diagonal_mug_and_side_blister_without_splitting_cap():
+    # 1. Centered bagel (with interior hole!) bridged to a solid round off-center coffee mug
+    alpha = np.zeros((320, 240), np.uint8)
+    rgb = np.full((320, 240, 3), (80, 72, 65), np.uint8)
+    cv2_mod = pytest.importorskip("cv2")
+    cv2_mod.circle(alpha, (105, 145), 52, 255, -1)
+    cv2_mod.circle(alpha, (105, 145), 14, 0, -1)  # bagel hole
+    rgb[alpha > 0] = (195, 135, 75)
+    # Bridge + dark-rimmed coffee mug at bottom-right (diagonal offset, near right edge)
+    alpha[165:195, 130:162] = 255
+    cv2_mod.circle(alpha, (186, 204), 38, 255, -1)
+    mug = np.zeros((320, 240), np.uint8)
+    cv2_mod.circle(mug, (186, 204), 38, 1, -1)
+    rgb[mug > 0] = (28, 28, 30)  # dark mug rim
+    inner_mug = np.zeros((320, 240), np.uint8)
+    cv2_mod.circle(inner_mug, (186, 204), 32, 1, -1)
+    rgb[inner_mug > 0] = (232, 226, 212)  # milky coffee interior
+    cleaned, _ = cutout_polish.isolate_primary_subject(alpha, rgb=rgb)
+    assert cleaned[115, 105] == 255  # bagel preserved
+    assert cleaned[145, 105] == 0  # bagel hole preserved
+    assert cleaned[204, 186] == 0  # off-center coffee mug detached
+
+    # 2. Small low-confidence exterior side-blister separated by a sharp color edge is pruned
+    sp_alpha = np.zeros((320, 240), np.uint8)
+    sp_rgb = np.full((320, 240, 3), (235, 232, 225), np.uint8)
+    sp_alpha[70:255, 70:155] = 255
+    sp_rgb[70:255, 70:155] = (225, 225, 222)  # white spray bottle
+    sp_alpha[112:136, 155:176] = 175  # low-confidence pen sliver on right
+    sp_rgb[112:136, 155:176] = (40, 65, 175)  # blue pen color -> sharp gradient
+    sp_clean, _ = cutout_polish.isolate_primary_subject(sp_alpha, rgb=sp_rgb)
+    assert sp_clean[160, 110] == 255
+    assert sp_clean[124, 166] == 0
+
+    # 3. Co-axial contrasting bottle cap aligned on top of bottle is NEVER split
+    cap_alpha = np.zeros((320, 240), np.uint8)
+    cap_rgb = np.full((320, 240, 3), (235, 232, 225), np.uint8)
+    cap_alpha[105:265, 75:165] = 255
+    cap_rgb[105:265, 75:165] = (190, 150, 40)  # golden oil bottle body
+    cap_alpha[52:105, 85:155] = 255
+    cap_rgb[52:105, 85:155] = (45, 48, 52)  # dark contrasting cap directly above center
+    cap_clean, _ = cutout_polish.isolate_primary_subject(cap_alpha, rgb=cap_rgb)
+    assert cap_clean[75, 120] == 255 and cap_clean[180, 120] == 255
+
+    # 4. Rival-band neck detaches diagonally offset near-edge mug even when a taller
+    #    column on the opposite side of main makes full-frame vertical projection flat.
+    flat_alpha = np.zeros((320, 240), np.uint8)
+    flat_rgb = np.full((320, 240, 3), (80, 72, 65), np.uint8)
+    flat_alpha[85:230, 70:148] = 255  # tall centered column
+    flat_rgb[85:230, 70:148] = (195, 135, 75)
+    flat_alpha[165:210, 148:162] = 255  # narrow bridge inside mug's row band
+    flat_alpha[155:225, 162:225] = 255  # shorter near-edge mug (height 70 < 145)
+    flat_rgb[155:225, 162:225] = (28, 28, 30)  # dark rim -> sharp gradient >= 52
+    flat_rgb[163:217, 170:217] = (232, 226, 212)
+    flat_clean, _ = cutout_polish.isolate_primary_subject(flat_alpha, rgb=flat_rgb)
+    assert flat_clean[140, 110] == 255  # centered main preserved
+    assert flat_clean[190, 195] == 0    # diagonally offset mug detached via band neck
+
+
+def test_cutout_analysis_skips_foreground_focus_for_closeup_subject(monkeypatch):
+    from app import photo_vision
+
+    rgb = Image.new("RGB", (200, 200), (210, 180, 140))
+    buf = BytesIO()
+    rgb.save(buf, format="JPEG")
+    payload = buf.getvalue()
+    seen_sff: list[tuple[int, int, int, int]] = []
+
+    monkeypatch.setattr(photo_vision, "_fast_subject", lambda _img: None)
+    monkeypatch.setattr(photo_vision, "_has_detail", lambda _img: True)
+    monkeypatch.setattr(photo_vision, "_evict_for", lambda _t: None)
+    monkeypatch.setattr(photo_vision.dish_fast, "predict", lambda _rgb: object())
+    monkeypatch.setattr(photo_vision, "_fusion_probability", lambda *_a, **_kw: None)
+    monkeypatch.setattr(photo_vision, "_fast_fridge_analysis", lambda *_a, **_kw: None)
+    monkeypatch.setattr(photo_vision, "_recognize_package", lambda *_a, **_kw: [])
+    monkeypatch.setattr(photo_vision, "_read_full_package", lambda *_a, **_kw: [])
+    monkeypatch.setattr(photo_vision, "_cutout_png", lambda *_a, **_kw: (b"png", True, rgb))
+    monkeypatch.setattr(photo_vision, "_local_analysis", lambda *_a, **_kw: {"ingredients": [], "engine": "mobileclip"})
+    monkeypatch.setattr(photo_vision, "_prefer_pet", lambda *_a, **_kw: None)
+    monkeypatch.setattr(cutout_polish, "masked_ocr_crop", lambda *_a, **_kw: None)
+    monkeypatch.setattr(
+        cutout_polish,
+        "soft_foreground_focus",
+        lambda _rgb, _a, box: seen_sff.append(box) or _rgb,
+    )
+
+    alpha = np.full((200, 200), 255, dtype=np.uint8)
+    # Close-up subject (150x150 = 56.25% >= 45%) keeps full original context.
+    monkeypatch.setattr(photo_vision.dish_fast, "primary_mask_and_box", lambda *_a, **_kw: (alpha, (25, 25, 175, 175)))
+    photo_vision.cutout_and_analyze_photo(payload, mode="fridge")
+    assert seen_sff == []
+
+    # Small cluttered-table subject (80x80 = 16% < 45%) still uses foreground focus.
+    monkeypatch.setattr(photo_vision.dish_fast, "primary_mask_and_box", lambda *_a, **_kw: (alpha, (60, 60, 140, 140)))
+    photo_vision.cutout_and_analyze_photo(payload, mode="fridge")
+    assert seen_sff == [(60, 60, 140, 140)]
+
+
+@pytest.mark.parametrize("producer", ["fast_matte", "closeup_mask"])
+@pytest.mark.parametrize("print_type", ["barcode", "text"])
+def test_small_white_label_keeps_paper_while_plain_handle_stays_open(producer, print_type):
+    rgb = Image.new("RGB", (320, 320), "white")
+    draw = ImageDraw.Draw(rgb)
+    draw.rounded_rectangle((60, 30, 260, 280), 20, fill="maroon")
+    for y in (55, 175):
+        draw.rectangle((107, y, 213, y + 34), fill="white")
+    if print_type == "barcode":
+        for x in range(130, 199, 5):
+            draw.rectangle((x, 181, x + 1, 201), fill="black")
+    else:
+        draw.text((135, 186), "500 ml", fill="black")
+    alpha = getattr(photo_vision, producer)(rgb)
+    assert alpha is not None
+    assert alpha.getpixel((120, 72)) == 0
+    assert np.min(np.asarray(alpha)[179:206, 112:209]) > 240
+
+
+@pytest.mark.parametrize("route", ["fast", "model", "polish_error"])
+@pytest.mark.parametrize("inside", [False, True])
+def test_region_retry_checks_original_box_before_centering_sticker(monkeypatch, route, inside):
+    rgb = Image.new("RGB", (600, 400), "white")
+    # Original box (300,100)-(540,300) starts at (43,36) in the 18% padded retry.
+    mask = Image.new("L", (326, 272))
+    mask.paste(255, (85, 60, 225, 210) if inside else (5, 40, 34, 232))
+    monkeypatch.setattr(photo_vision, "_apply_subject_box_guidance", lambda *a: None)
+    monkeypatch.setattr(photo_vision, "fast_matte", lambda _: mask if route == "fast" else None)
+    monkeypatch.setattr(photo_vision, "closeup_mask", lambda *a, **kw: None)
+    monkeypatch.setattr(photo_vision, "_find_model", lambda _: Path("u2netp.onnx"))
+    monkeypatch.setattr(photo_vision, "_model_mask", lambda *a: mask)
+    monkeypatch.setattr(photo_vision, "_refine_generated_mask", lambda _, alpha: alpha)
+    if route == "polish_error":
+        def fail(*a, **kw):
+            raise RuntimeError("optional polish unavailable")
+        monkeypatch.setattr(cutout_polish, "polish_cutout", fail)
+    png, applied = photo_vision._box_guided_hd_cutout(
+        b"", [500, 250, 900, 750], mode="fridge", precomputed=(rgb, None),
+    )
+    assert applied is inside
+    assert Image.open(BytesIO(png)).mode == "RGBA"
+
+
+def test_subject_overlap_measures_alpha_in_resized_crop_not_just_intersecting_bounds():
+    mask = Image.new("L", (300, 200), 255)
+    mask.paste(0, (40, 20, 260, 180))
+    assert not photo_vision._valid_cutout(mask, (50, 100, 950, 700), (960, 800),
+                                          subject_box=(200, 200, 800, 600))
+    mask.paste(255, (51, 35, 249, 165))
+    assert photo_vision._valid_cutout(mask, (50, 100, 950, 700), (960, 800),
+                                      subject_box=(200, 200, 800, 600))
+
+
+@pytest.mark.parametrize("target", ["u2net", "dish_fast", "ocr", "mobileclip"])
+def test_onnx_eviction_keeps_only_requested_model_without_malloc_trim(monkeypatch, target):
+    from functools import lru_cache
+
+    monkeypatch.setenv("VISION_CACHE_MOBILECLIP", "1")
+    monkeypatch.setattr(photo_vision, "_MALLOC_TRIM", None)
+    monkeypatch.setattr(photo_vision, "_MOBILECLIP_SESSION", object())
+    monkeypatch.setattr(photo_vision, "_MOBILECLIP_PATH", Path("mobileclip2_s0_dishes_optimized.onnx"))
+    monkeypatch.setattr(photo_vision, "_U2NET_SESSION", object())
+    monkeypatch.setattr(photo_vision, "_U2NET_PATH", Path("u2netp.onnx"))
+    reader = lru_cache(maxsize=1)(object)
+    session = lru_cache(maxsize=1)(object)
+    reader()
+    session()
+    monkeypatch.setattr(photo_vision, "_package_reader", reader)
+    monkeypatch.setattr(dish_fast, "_session", session)
+    photo_vision._evict_for(target)
+    assert (photo_vision._MOBILECLIP_SESSION is not None) == (target == "mobileclip")
+    assert (photo_vision._MOBILECLIP_PATH is not None) == (target == "mobileclip")
+    assert (photo_vision._U2NET_SESSION is not None) == (target == "u2net")
+    assert (photo_vision._U2NET_PATH is not None) == (target == "u2net")
+    assert reader.cache_info().currsize == int(target == "ocr")
+    assert session.cache_info().currsize == int(target == "dish_fast")
+
+
+def test_fusion_releases_fast_graph_before_u2net_construction_without_trim(monkeypatch):
+    from functools import lru_cache
+    import weakref
+
+    import onnxruntime as ort
+
+    class Session:
+        def __init__(self, *args, **kwargs):
+            events.append(fast_ref() is None)
+
+        def get_inputs(self):
+            return [SimpleNamespace(name="input")]
+
+        get_outputs = get_inputs
+
+        def run(self, outputs, inputs):
+            return [prob[None, None]]
+
+    events = []
+    prob = np.zeros((320, 320), np.float32)
+    prob[80:240, 80:240] = 1
+    cached = lru_cache(maxsize=1)(lambda: np.zeros(1))
+    fast_ref = weakref.ref(cached())
+    assert fast_ref() is not None
+    monkeypatch.setattr(dish_fast, "_session", cached)
+    monkeypatch.setattr(photo_vision, "_U2NET_SESSION", None)
+    monkeypatch.setattr(photo_vision, "_U2NET_PATH", None)
+    monkeypatch.setattr(photo_vision, "_MALLOC_TRIM", None)
+    monkeypatch.setattr(photo_vision, "_find_model", Path)
+    monkeypatch.setattr(ort, "InferenceSession", Session)
+    result = photo_vision._fusion_probability(
+        Image.new("RGB", (320, 320)), SimpleNamespace(alpha=prob), set(), parallel=True, plated=False,
+    )
+    assert events == [True]
+    assert result is not None and result[160, 160] > .9

@@ -319,7 +319,7 @@ def _evaluate_unified(views: np.ndarray, fallback: dict | None, *, preview: bool
 
 
 def evaluate(views: np.ndarray, pantry: np.ndarray, names: list[str], household: set[str], *,
-             preview: bool = False, fast_pred=None) -> tuple[dict | None, bool]:
+             preview: bool = False, fast_pred=None, unified=None) -> tuple[dict | None, bool]:
     """The flag blocks ingredient guesses for an explicitly excluded scene."""
     fallback = _semantic(views[:, :512], pantry, names, household)
     if fallback and fallback["kind"] == "忽略":
@@ -332,7 +332,8 @@ def evaluate(views: np.ndarray, pantry: np.ndarray, names: list[str], household:
     # into RAM and second-guess unified non-food/OOD rejections).
     if views.shape[1] == 3072:
         try:
-            unified = dish_detail.unified_scores(views, preview=preview)
+            if unified is None:
+                unified = dish_detail.unified_scores(views, preview=preview)
             if unified is not None:
                 return _evaluate_unified(
                     views, fallback, preview=preview, fast_pred=fast_pred, _unified=unified,
@@ -604,7 +605,7 @@ def _trained(views: np.ndarray, fallback: dict | None, *, preview: bool = False)
     return result
 
 
-def clear_dish(features: np.ndarray, *, preview: bool = False) -> bool:
+def clear_dish(features: np.ndarray, *, preview: bool = False, unified_out: list | None = None) -> bool:
     """Skip a center crop only for strongly separated, in-domain dishes."""
     if features.shape not in ((1, 512), (1, 3072)):
         return False
@@ -620,7 +621,7 @@ def clear_dish(features: np.ndarray, *, preview: bool = False) -> bool:
                 if float(np.dot(row, u_gc)) < (0.44 if preview else 0.50):
                     return False
                 s = u_scores[0]
-                best, second = int(np.argsort(-s)[0]), int(np.argsort(-s)[1])
+                best, second = np.argsort(-s)[:2]
                 probs = _softmax(s)
                 gap = float(s[best] - s[second])
                 if probs[best] < (0.72 if preview else 0.78) or gap < (1.2 if preview else 1.5):
@@ -634,6 +635,8 @@ def clear_dish(features: np.ndarray, *, preview: bool = False) -> bool:
                 u_raw_floor = 0.200 if ov["debiased"] else 0.0
                 if ov["u_name"] and ov["u_sim"] >= 0.23 and ov["u_raw_sim"] >= u_raw_floor and ov["u_sim"] > s_sim:
                     return False
+                if unified_out is not None:
+                    unified_out.append(unified)
                 return True
         labels, center, weights, bias = _dish_head()
         if np.dot(row, center) < (.48 if preview else .55) * np.linalg.norm(center):

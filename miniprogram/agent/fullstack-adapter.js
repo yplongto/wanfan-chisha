@@ -209,13 +209,17 @@ function adaptDish(recipe) {
     cheapestPlatformId: platformId(recipe.cheapest_platform_id), cheapestPlatformName: text(recipe.cheapest_platform_name)
   }
   const ready = recipe.ready_to_cook
+  const selected = recipe.quickPack?.selected ?? recipe.quickPackSelected ?? recipe.use_ready_to_cook
+  if (selected === true) dish.quickPackSelected = true
   if (ready?.sku_keyword) {
     const packs = Math.ceil(dish.servings / dish.baseServings)
     dish.quickPack = {
       keyword: ready.sku_keyword, packs, amount: packs, unit: '包',
       priceText: priceText(yuanToCents(number(ready.estimated_price) * packs)),
-      selected: recipe.use_ready_to_cook === true
+      selected: selected === true
     }
+  } else if (recipe.quickPack?.keyword) {
+    dish.quickPack = { ...recipe.quickPack, selected: selected === true }
   }
   return dish
 }
@@ -515,7 +519,12 @@ function buildGeneratePlanPayload(plannerState = {}, options = {}) {
     .map(item => text(item).replace(/^不吃/, '').trim()).filter(item => item !== '无忌口')
   if (input.avoidSpicy || parsed.avoidSpicy) avoids.push('辣椒', '小米辣', '泡椒', '剁椒', '尖椒', '杭椒', '花椒', '藤椒')
   if (input.excludeSeafood || parsed.excludeSeafood) avoids.push('海鲜')
-  const excluded = avoids.flatMap(item => Object.hasOwn(AVOID_CATEGORY_PATTERNS, item) ? AVOID_CATEGORY_PATTERNS[item].source.split('|') : [item])
+  if (rawRatio === 0) avoids.push('全素')
+  const excluded = avoids.flatMap(item => {
+    if (!Object.hasOwn(AVOID_CATEGORY_PATTERNS, item)) return [item]
+    const terms = AVOID_CATEGORY_PATTERNS[item].source.split('|').filter(part => part && !/[()[\]?*+\\^$]/.test(part))
+    return [item, ...terms]
+  })
   return {
     ...locationFields(input),
     mode, days: mode === 'weekly' ? boundedInt(input.days, 1, 7, 5) : 1, servings: boundedInt(input.servings, 1, 8, 2),
@@ -545,6 +554,14 @@ function resolveBackendRecipeId(dish) {
   return ''
 }
 
+function usesQuickPack(dish) {
+  const selected = dish.quickPack?.selected ?? dish.quickPackSelected
+  if (selected != null) return selected === true
+  // Older asMenuDish records carry only the single pack and its fixed preparation step.
+  return dish.ingredients?.length === 1 && dish.steps?.length === 1 &&
+    dish.steps[0]?.text === '核对净菜包的配料和有效期，按包装说明烹饪。'
+}
+
 function buildGroceryPayload(dishes, options = {}) {
   const selected = list(dishes).map((dish, index) => ({ dish, index, id: resolveBackendRecipeId(dish) })).filter(entry => entry.id)
   const recipeIds = selected.map(entry => entry.id)
@@ -563,7 +580,7 @@ function buildGroceryPayload(dishes, options = {}) {
     ...locationFields(options),
     recipe_ids: recipeIds, servings: boundedInt(options.servings ?? selected[0]?.dish.servings, 1, 8, 2),
     plan_days: planDays, ...(planDays > 1 ? { recipe_days: recipeDays } : {}),
-    ready_to_cook_recipe_ids: [...new Set(selected.filter(({ dish, id }) => dish.quickPack?.selected || readyIds.has(id)).map(entry => entry.id))],
+    ready_to_cook_recipe_ids: [...new Set(selected.filter(({ dish, id }) => usesQuickPack(dish) || readyIds.has(id)).map(entry => entry.id))],
     exclude_pantry_staples: options.excludePantryStaples !== false, include_next_day: options.includeNextDay !== false,
     disabled_platforms: platformIds(options.disabledPlatforms), preferred_platforms: platformIds(options.preferredPlatforms),
     member_platforms: platformIds(options.memberPlatforms),

@@ -105,15 +105,37 @@ function dot128(vec, w, row, scale) {
   return sum * scale
 }
 
-function evaluateOpenVocab(clip, topIdx, topName, expectedNames, gap) {
+// The adapter contains a ReLU. Each view has to pass through it separately.
+// vocabProject512 returns unit vectors, so their dot is also view agreement.
+function projectViews(voc, gap, views) {
+  if (!views) return { vec: kernels.vocabProject512(gap, voc) }
+  const a = kernels.vocabProject512(views[0], voc)
+  const b = kernels.vocabProject512(views[1], voc)
+  if (!a || !b) return { vec: a || b }
+  const vec = new Float32Array(512)
+  let dot = 0, norm = 0
+  for (let i = 0; i < 512; i++) {
+    dot += a[i] * b[i]
+    vec[i] = a[i] + b[i]
+    norm += vec[i] * vec[i]
+  }
+  if (!(norm > 1e-8)) return { vec: a, viewAgreement: dot }
+  const inv = 1 / Math.sqrt(norm)
+  for (let i = 0; i < 512; i++) vec[i] *= inv
+  return { vec, viewAgreement: dot }
+}
+
+function evaluateOpenVocab(clip, topIdx, topName, expectedNames, gap, views) {
   const voc = cache || load()
   if (!voc) return null
   const nCls = voc.names.length
   if (expectedNames != null && (expectedNames.length !== nCls || !Number.isInteger(topIdx) ||
       topIdx < 0 || topIdx >= nCls || expectedNames[topIdx] !== topName || voc.names[topIdx] !== topName)) return null
-  let protoSim, bestProtoSim = null, bestProtoIdx = -1, vSims, affinity = null
+  let protoSim, bestProtoSim = null, bestProtoIdx = -1, vSims, affinity = null, viewAgreement
   if (voc.dim === 512) {
-    const vec = kernels.vocabProject512(gap, voc)
+    const projected = projectViews(voc, gap, views)
+    const { vec } = projected
+    viewAgreement = projected.viewAgreement
     if (!vec) return null
     const scores = kernels.vocabDotAll(vec, voc, topIdx)
     vSims = scores.vSims
@@ -166,6 +188,7 @@ function evaluateOpenVocab(clip, topIdx, topName, expectedNames, gap) {
     }
   }
   return {
+    ...(viewAgreement != null && { viewAgreement }),
     ...(vSims && { dim: 512, affinity, debiased, bestProtoSim, bestProtoName: bestProtoIdx >= 0 ? voc.names[bestProtoIdx] : '' }),
     protoSim, p15, p50, p85,
     topName: topV >= 0 ? voc.vNames[topV] : '',
@@ -203,7 +226,9 @@ function pantryPenalty(name) {
   return 0
 }
 
-function rerankFoods(foods, head, vec, gap) {
+const packaged = /(?:奶|乳|汁|饮料|咖啡|茶|啤酒|豆浆|水|可乐|雪碧|油|醋|酒|酱|抽|糖|盐|粉|底料|蜂蜜|芝士|面包|饼干|薯片|巧克力|果干)$/
+const freshProduce = /(?:莓|桃|葡萄|车厘子|樱桃|青提|番茄|菜|瓜|椒|笋|菇|豆芽|毛豆|豆角|豌豆|四季豆|玉米|橙子|苹果|梨|香蕉|柠檬|鲜肉|鸡蛋|鸡胸肉|牛肉|虾仁)$/
+function rerankFoods(foods, head, vec, gap, names, units) {
   if (!head || foods.length < 2) return false
   const { w, s, rows, center, dim } = head
   const source = dim === 512 ? vec : gap
@@ -221,16 +246,20 @@ function rerankFoods(foods, head, vec, gap) {
     if (row == null) continue
     let dot = 0
     for (let j = 0, k = row * dim; j < dim; j++, k++) dot += input[j] * w[k]
-    candidate.rank += .05 * Math.max(-1, Math.min(1, dot * s[row] * inv))
+    const name = names?.[candidate.i]
+    const packed = packaged.test(name) || (!freshProduce.test(name) && /^(瓶|盒|罐|袋|包)$/.test(units?.[candidate.i]))
+    const weight = names ? (packed ? .050 : .085) : .05
+    candidate.visual = Math.max(-1, Math.min(1, dot * s[row] * inv))
+    candidate.rank += weight * (candidate.visual - .28)
   }
   foods.sort((a, b) => b.rank - a.rank)
   return first !== foods[0]
 }
 
-function evaluatePantry(gap, scene) {
+function evaluatePantry(gap, scene, views) {
   const voc = cache || load()
   if (!voc || voc.dim !== 512 || !voc.pW || !voc.pNames?.length) return null
-  const vec = kernels.vocabProject512(gap, voc)
+  const { vec, viewAgreement } = projectViews(voc, gap, views)
   if (!vec) return null
   const pSims = kernels.vocabDotPantry(vec, voc)
   if (!pSims) return null
@@ -250,10 +279,10 @@ function evaluatePantry(gap, scene) {
     }
     bestFood = Math.max(bestFood, raw)
     const rank = prior - (voc.pB ? voc.pRankBeta * voc.pB[i] : 0)
-    if (foods.length === 5 && rank <= foods[4].rank) continue
+    if (foods.length === 8 && rank <= foods[7].rank) continue
     foods.push({ i, rank })
     foods.sort((a, b) => b.rank - a.rank)
-    if (foods.length > 5) foods.pop()
+    if (foods.length > 8) foods.pop()
   }
   if (rawIndex < 0) return null
   // Cross-check non-food/pet subjects via the shared recipe_subjects CLIP bank (skip unneeded 203-class dots!)
@@ -272,7 +301,7 @@ function evaluatePantry(gap, scene) {
   }
   if (raw1 < .215 || (raw1 < .242 && raw1 - raw2 < .007)) return null
   const isHousehold = !!household && household.rank >= bestFood
-  const changed = !isHousehold && rerankFoods(foods, voc.pVisual, vec, gap)
+  const changed = !isHousehold && rerankFoods(foods, voc.pVisual, vec, gap, voc.pNames, voc.pUnits)
   const b1 = isHousehold ? household.i : foods[0].i
   const score = pSims[b1], margin = score - (b1 === rawIndex ? raw2 : raw1)
   if (score < .215) return null
@@ -281,6 +310,10 @@ function evaluatePantry(gap, scene) {
   const conflict = !isHousehold && scene?.nonfood >= .72 && score < .268
   if (conflict && !(score >= .235 && (scene.produce || 0) + (scene.grocery || 0) >= .12)) return null
   const alts = foods.slice(1, 3).map(row => voc.pNames[row.i])
+  const rawHousehold = rawIndex !== b1 && PANTRY_HOUSEHOLD.has(voc.pNames[rawIndex])
+  const clearVisual = !isHousehold && !rawHousehold && margin >= .012 && foods[0].visual > 0 && foods.length > 1 &&
+    foods[0].rank - foods[1].rank >= .028 && score >= .255 &&
+    (viewAgreement == null || viewAgreement >= .70) && !(scene?.nonfood >= .35)
   return {
     name,
     unit: voc.pUnits?.[b1] || '',
@@ -288,7 +321,7 @@ function evaluatePantry(gap, scene) {
     source: 'pantry',
     score,
     margin,
-    tentative: changed || conflict || score < 0.275 || margin < 0.024,
+    tentative: conflict || (!clearVisual && (changed || score < 0.275 || margin < 0.024)),
     alternatives: isHousehold ? [] : alts,
     tip: isHousehold ? '可以记录为生活用品，不参与做菜推荐。' : '这是按实拍外观识别的食材，请核对名称。'
   }
