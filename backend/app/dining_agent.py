@@ -1104,6 +1104,8 @@ async def run_agent_chat_async(
             }
             if isinstance(choice_msg.get("_responses_reasoning_items"), list) and choice_msg["_responses_reasoning_items"]:
                 assistant_msg["_responses_reasoning_items"] = choice_msg["_responses_reasoning_items"]
+                if choice_msg.get("_responses_reasoning_origin"):
+                    assistant_msg["_responses_reasoning_origin"] = choice_msg["_responses_reasoning_origin"]
             messages.append(assistant_msg)
             repeated_read = False
             had_read_tool = False

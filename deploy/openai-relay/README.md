@@ -33,7 +33,16 @@ npx wrangler deploy
 - `OPENAI_BASE_URL=https://<你的海外中转域名>/v1`
 - `OPENAI_RELAY_TOKEN=<与 RELAY_TOKEN 一致的随机串，使用自有 Worker 时填写>`
 - `OPENAI_WIRE_API=chat_completions`（中转站仅用 Responses 协议时填 `responses`）
+- `OPENAI_STREAM=false`（设为 `true` 时使用 SSE 流式接收并聚合成完整响应，适合经过 Cloudflare Tunnel 等存在空闲读超时的公网隧道）
 - `OPENAI_EXTRA_HEADERS=`（中转站需要额外请求头时填 JSON，如 `{"x-custom":"value"}`）
+- **可选：主备解耦容灾（方案 B 双路配置）**，例如主中转指向公网隧道（如 `https://api.sueyp.com/v1`）、备援指向独立 Worker 域名（如 `https://relay.sueyp.com/v1`），或者主用 `https://relay.sueyp.com/v1` 纯 7×24 解耦：
+  - `OPENAI_FALLBACK_BASE_URL=https://<备援中转域名>/v1`（直连模式下执行与主源对等的公网 HTTPS SSRF 校验，且与主源凭据严格隔离；若容器配置了出网代理，公网边界由代理层保障）
+  - `OPENAI_FALLBACK_API_KEY=<备援源 API Key>`
+  - `OPENAI_FALLBACK_RELAY_TOKEN=<备援源 X-Relay-Token，使用自有 Worker 时填写>`
+  - `OPENAI_FALLBACK_WIRE_API=chat_completions`（或 `responses`）
+  - `OPENAI_FALLBACK_STREAM=`（留空继承 `OPENAI_STREAM`）
+  - `OPENAI_FALLBACK_MODEL_MAIN` / `OPENAI_FALLBACK_MODEL_VISION` / `OPENAI_FALLBACK_MODEL_FAST`（按任务槽位自动映射主备模型，如主源 `gpt-6.2-sol`/`gpt-5.6-luna` 切换至备源 `gpt-4.1-mini`/`gpt-4o-mini`）
+  - **故障切换与计费语义**：双路开启时自动为主源分配约 60% 超时预算、为备源预留约 40% 预算；主源返回明确不可达状态（Cloudflare `530` / `521–523` / `525–526` 或建连/代理错误）时释放预扣不计费并直接切换备源，且**仅在备源调用成功后**才启用 `45s` 主源熔断冷却（备源异常时立即解除冷却防扩大故障）。对上游可能已执行的 `500`/`502`/`503`/`504`/`524` 仍保持保守超时计费保护，`524` 仅在剩余预算充足时按策略重试后再切备。
 - `OPENAI_ROUTING_PROFILE=task_v1`（按任务路由策略：`task_v1` 为默认推荐，`legacy` 为回滚模式；`task_v1` 下简单文本抽取和纯问答使用 `OPENAI_MODEL_FAST`，单件识图使用 `OPENAI_MODEL_VISION`，默认 `effort=none`。冰箱识图带备注、小字或高清图时使用 `low`。复杂排菜使用 `OPENAI_MODEL_MAIN`，长图菜谱与整箱盘点使用 `OPENAI_MODEL_VISION`）
 - `OPENAI_TASK_ROUTES_JSON=`（可选，按任务精细覆盖路由的 JSON 对象，支持任务键 `vision_fridge`/`vision_recipe`/`scan_fridge_batch`/`parse_fridge_text`/`import_recipe`/`plan_fridge`/`plan_normal`/`agent_chat`/`legacy_ask_chef`/`legacy_inspire` 与字段 `model`（支持 `main`/`fast`/`vision` 别名或具体模型名）/`effort`/`max_tokens`/`timeout_s`/`detail`/`max_side`；配置畸形时自动安全回退默认值且不记录原文）
 - `OPENAI_TIMEOUT_SECONDS=18.0`（上游调用超时基准秒数，各任务可在路由策略中收紧）

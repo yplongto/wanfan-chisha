@@ -1407,10 +1407,11 @@ def test_round2_plan_scope_household_filter_and_action_validation(agent_client, 
 
     # 1. /agent/plan honors fridge_scope='room' over forged client fridge_items AND filters household/review items in local scope
     room_code = client.post("/api/v1/collab/room", headers=headers_a, json={"action": "create", "hostName": "甲", "name": "范围锁房"}).json()["room"]["code"]
+    today_iso = openai_agent.datetime.now(openai_agent._CHINA_TZ).date().isoformat()
     client.post(
         "/api/v1/collab/room",
         headers=headers_a,
-        json={"action": "changeFridge", "code": room_code, "added": [{"name": "芦笋", "amount": 1, "unit": "把", "storedDate": "2026-12-24"}]},
+        json={"action": "changeFridge", "code": room_code, "added": [{"name": "芦笋", "amount": 1, "unit": "把", "storedDate": today_iso}]},
     )
     captured_prompts: list[str] = []
 
@@ -1510,6 +1511,7 @@ def test_round3_soy_allergy_cloud_fridge_tags_chunk_purge_and_malformed_usage(ag
 
     # 2. Cloud fridge preserves category='生活用品' and status='review' so Agent filters them out
     room_code = client.post("/api/v1/collab/room", headers=headers_a, json={"action": "create", "hostName": "甲", "name": "云冰箱过滤房"}).json()["room"]["code"]
+    today_iso = openai_agent.datetime.now(openai_agent._CHINA_TZ).date().isoformat()
     saved_fridge = client.post(
         "/api/v1/collab/room",
         headers=headers_a,
@@ -1517,9 +1519,9 @@ def test_round3_soy_allergy_cloud_fridge_tags_chunk_purge_and_malformed_usage(ag
             "action": "changeFridge",
             "code": room_code,
             "added": [
-                {"name": "漂白剂", "category": "生活用品", "storedDate": "2026-12-24"},
-                {"name": "疑似过期菜", "status": "review", "storedDate": "2026-12-24"},
-                {"name": "西兰花", "amount": 1, "unit": "颗", "storedDate": "2026-12-24"},
+                {"name": "漂白剂", "category": "生活用品", "storedDate": today_iso},
+                {"name": "疑似过期菜", "status": "review", "storedDate": today_iso},
+                {"name": "西兰花", "amount": 1, "unit": "颗", "storedDate": today_iso},
             ],
         },
     ).json()["room"]["items"]
@@ -3774,3 +3776,739 @@ def test_codex_round2_hardening_negation_scope_fridge_summary_schema_and_unicode
         db_path=db_path, openid=USER_A, message="我对花生过敏，查一下要买什么并排菜", fridge_scope="local",
     ))
     assert len(r_calls) == 3 and "6.5元" in res_rf["reply"] and "花生" not in res_rf["reply"]
+
+
+def test_relay_failover_cloudflare_530_cooldown_and_credential_isolation(monkeypatch, tmp_path):
+    db_path = str(tmp_path / "failover.db")
+    monkeypatch.setenv("OPENAI_ENABLED", "true")
+    monkeypatch.setenv("OPENAI_BASE_URL", "https://api.sueyp.com/v1")
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-primary-codex-pool")
+    monkeypatch.setenv("OPENAI_RELAY_TOKEN", "primary-only-token")
+    monkeypatch.setenv("OPENAI_EXTRA_HEADERS", '{"X-Primary-Only":"p1"}')
+    monkeypatch.setenv("OPENAI_MODEL_MAIN", "gpt-6.2-sol")
+    monkeypatch.setenv("OPENAI_MODEL_FAST", "gpt-5.6-luna")
+    monkeypatch.setenv("OPENAI_FALLBACK_BASE_URL", "https://relay.sueyp.com/v1")
+    monkeypatch.setenv("OPENAI_FALLBACK_API_KEY", "sk-fallback-official-key")
+    monkeypatch.setenv("OPENAI_FALLBACK_RELAY_TOKEN", "relay-b-secret-token")
+    monkeypatch.setenv("OPENAI_FALLBACK_EXTRA_HEADERS", '{"X-Backup-Only":"b1"}')
+    monkeypatch.setenv("OPENAI_FALLBACK_MODEL_MAIN", "gpt-4.1-mini")
+    monkeypatch.setenv("OPENAI_FALLBACK_MODEL_FAST", "gpt-4o-mini")
+
+    status0 = openai_agent.get_status(db_path, USER_A)
+    assert "fallback_relay_mode" not in status0
+    assert "primary_degraded" not in status0
+    assert "stream_enabled" not in status0
+    assert "api.sueyp.com" not in json.dumps(status0)
+    assert "relay.sueyp.com" not in json.dumps(status0)
+    assert "sk-fallback" not in json.dumps(status0)
+    diag0 = openai_agent.get_relay_diagnostics()
+    assert diag0["fallback_configured"] is True
+    assert diag0["fallback_relay_mode"] == "custom_relay"
+    assert diag0["primary_degraded"] is False
+    assert diag0["stream_enabled"] is False
+
+    seen_reqs: list[tuple[str, dict[str, str], dict[str, Any]]] = []
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        body = json.loads(req.content.decode("utf-8"))
+        hdrs = {k.lower(): v for k, v in req.headers.items()}
+        seen_reqs.append((req.url.host, hdrs, body))
+        if req.url.host == "api.sueyp.com":
+            return httpx.Response(530, text="Origin Tunnel Unreachable")
+        return httpx.Response(200, json=_chat_completion_response("fallback-ok"))
+
+    monkeypatch.setattr(openai_agent, "_TEST_SYNC_TRANSPORT", httpx.MockTransport(handler))
+    data1, meta1 = openai_agent.call_chat_sync(
+        messages=[{"role": "user", "content": "hi"}],
+        task="plan_normal",
+        model="gpt-6.2-sol",
+        db_path=db_path,
+        openid=USER_A,
+    )
+    assert data1["choices"][0]["message"]["content"] == "fallback-ok"
+    assert meta1["endpoint"] == "fallback"
+    assert meta1["model"] == "gpt-4.1-mini"
+    # Primary hit once (no wasted retry on 530), then immediately failed over to relay.sueyp.com.
+    assert [h for h, _, _ in seen_reqs] == ["api.sueyp.com", "relay.sueyp.com"]
+    fb_hdrs = seen_reqs[1][1]
+    assert fb_hdrs["authorization"] == "Bearer sk-fallback-official-key"
+    assert fb_hdrs["x-relay-token"] == "relay-b-secret-token"
+    assert fb_hdrs["x-backup-only"] == "b1"
+    assert "x-primary-only" not in fb_hdrs
+    assert seen_reqs[1][2]["model"] == "gpt-4.1-mini"
+    # 530 is non-billable: only the successful fallback call is counted in ledger.
+    assert openai_agent.get_status(db_path, USER_A)["monthly_calls"] == 1
+
+    # Second call during 45s cooldown skips primary completely and maps fast model gpt-5.6-luna -> gpt-4o-mini.
+    data2, meta2 = openai_agent.call_chat_sync(
+        messages=[{"role": "user", "content": "hi2"}],
+        task="parse_fridge_text",
+        model="gpt-5.6-luna",
+        db_path=db_path,
+        openid=USER_A,
+    )
+    assert data2["choices"][0]["message"]["content"] == "fallback-ok"
+    assert meta2["endpoint"] == "fallback"
+    assert meta2["model"] == "gpt-4o-mini"
+    assert seen_reqs[2][2]["model"] == "gpt-4o-mini"
+    assert [h for h, _, _ in seen_reqs] == ["api.sueyp.com", "relay.sueyp.com", "relay.sueyp.com"]
+    assert openai_agent.get_status(db_path, USER_A)["monthly_calls"] == 2
+
+    # Invalid private fallback URL is rejected safely (fail closed).
+    monkeypatch.setenv("OPENAI_FALLBACK_BASE_URL", "https://192.168.1.3:59833/v1")
+    assert openai_agent.load_config().fallback is None
+    assert openai_agent.get_relay_diagnostics()["fallback_configured"] is False
+
+
+def test_relay_failover_async_connect_error_and_quota_not_bypassed(monkeypatch, tmp_path):
+    db_path = str(tmp_path / "failover_async.db")
+    monkeypatch.setenv("OPENAI_ENABLED", "true")
+    monkeypatch.setenv("OPENAI_BASE_URL", "https://api.sueyp.com/v1")
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-primary-async")
+    monkeypatch.setenv("OPENAI_MODEL_MAIN", "gpt-6.3-astra")
+    monkeypatch.setenv("OPENAI_FALLBACK_BASE_URL", "https://relay.sueyp.com/v1")
+    monkeypatch.setenv("OPENAI_FALLBACK_API_KEY", "sk-fallback-async")
+    monkeypatch.setenv("OPENAI_FALLBACK_RELAY_TOKEN", "relay-async-token")
+    monkeypatch.setenv("OPENAI_FALLBACK_MODEL_MAIN", "gpt-4.1-mini")
+
+    hosts: list[str] = []
+
+    def async_handler(req: httpx.Request) -> httpx.Response:
+        hosts.append(req.url.host)
+        if req.url.host == "api.sueyp.com":
+            raise httpx.ConnectError("tunnel down", request=req)
+        body = json.loads(req.content.decode("utf-8"))
+        assert body["model"] == "gpt-4.1-mini"
+        return httpx.Response(200, json=_chat_completion_response("async-fb-ok"))
+
+    monkeypatch.setattr(openai_agent, "_TEST_ASYNC_TRANSPORT", httpx.MockTransport(async_handler))
+    data, meta = asyncio.run(openai_agent.call_chat_async(
+        messages=[{"role": "user", "content": "hello"}],
+        task="agent_chat",
+        model="gpt-6.3-astra",
+        db_path=db_path,
+        openid=USER_A,
+    ))
+    assert data["choices"][0]["message"]["content"] == "async-fb-ok"
+    assert meta["endpoint"] == "fallback"
+    assert meta["model"] == "gpt-4.1-mini"
+    assert hosts == ["api.sueyp.com", "relay.sueyp.com"]
+
+    # Local daily quota error must NEVER bypass via fallback.
+    monkeypatch.setenv("OPENAI_DAILY_USER_LIMIT", "1")
+    openai_agent._reset_runtime_caches()
+    with pytest.raises(openai_agent.OpenAIQuotaError):
+        asyncio.run(openai_agent.call_chat_async(
+            messages=[{"role": "user", "content": "over quota"}],
+            task="agent_chat",
+            db_path=db_path,
+            openid=USER_A,
+        ))
+    assert hosts == ["api.sueyp.com", "relay.sueyp.com"]
+
+
+def test_sse_streaming_chat_tools_responses_and_codex_pricing(monkeypatch, tmp_path):
+    db_path = str(tmp_path / "sse.db")
+    monkeypatch.setenv("OPENAI_ENABLED", "true")
+    monkeypatch.setenv("OPENAI_BASE_URL", "https://api.sueyp.com/v1")
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-stream-test")
+    monkeypatch.setenv("OPENAI_STREAM", "true")
+    monkeypatch.setenv("OPENAI_WIRE_API", "chat_completions")
+    monkeypatch.setenv("OPENAI_MODEL_MAIN", "gpt-6.2-sol")
+
+    # 1. Chat completions SSE with text + tool_calls fragments + usage + stream_options downgrade.
+    seen_payloads: list[dict[str, Any]] = []
+
+    def chat_sse_handler(req: httpx.Request) -> httpx.Response:
+        body = json.loads(req.content.decode("utf-8"))
+        seen_payloads.append(body)
+        if len(seen_payloads) == 1 and "stream_options" in body:
+            return httpx.Response(400, json={"error": {"message": "Unknown parameter: stream_options"}})
+        sse = (
+            'data: {"id":"c1","model":"gpt-6.2-sol","choices":[{"index":0,"delta":{"role":"assistant","content":"你"}}]}\n\n'
+            'data: {"id":"c1","model":"gpt-6.2-sol","choices":[{"index":0,"delta":{"content":"好"}}]}\n\n'
+            'data: {"id":"c1","model":"gpt-6.2-sol","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"tc1","type":"function","function":{"name":"get_fridge","arguments":"{\\"scope\\":"}}]}}]}\n\n'
+            'data: {"id":"c1","model":"gpt-6.2-sol","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"arguments":"\\"local\\"}"}}]},"finish_reason":"tool_calls"}]}\n\n'
+            'data: {"id":"c1","model":"gpt-6.2-sol","choices":[],"usage":{"prompt_tokens":30,"completion_tokens":12,"total_tokens":42}}\n\n'
+            "data: [DONE]\n\n"
+        )
+        return httpx.Response(200, headers={"content-type": "text/event-stream"}, content=sse.encode("utf-8"))
+
+    monkeypatch.setattr(openai_agent, "_TEST_SYNC_TRANSPORT", httpx.MockTransport(chat_sse_handler))
+    data, meta = openai_agent.call_chat_sync(
+        messages=[{"role": "user", "content": "hi"}],
+        task="agent_chat",
+        model="gpt-6.2-sol",
+        db_path=db_path,
+        openid=USER_A,
+    )
+    assert len(seen_payloads) == 2
+    assert seen_payloads[0]["stream"] is True and "stream_options" in seen_payloads[0]
+    assert seen_payloads[1]["stream"] is True and "stream_options" not in seen_payloads[1]
+    msg = data["choices"][0]["message"]
+    assert msg["content"] == "你好"
+    assert msg["tool_calls"][0]["id"] == "tc1"
+    assert msg["tool_calls"][0]["function"] == {"name": "get_fridge", "arguments": '{"scope":"local"}'}
+    assert meta["prompt_tokens"] == 30 and meta["completion_tokens"] == 12
+
+    # 2. Responses SSE stream with response.completed envelope.
+    monkeypatch.setenv("OPENAI_WIRE_API", "responses")
+    resp_sse = (
+        'event: response.output_text.delta\n'
+        'data: {"type":"response.output_text.delta","delta":"OK"}\n\n'
+        'event: response.completed\n'
+        'data: {"type":"response.completed","response":{"id":"resp_sse_1","model":"gpt-6.2-sol","status":"completed",'
+        '"output":[{"type":"message","status":"completed","content":[{"type":"output_text","text":"OK"}]}],'
+        '"usage":{"input_tokens":15,"output_tokens":4,"total_tokens":19}}}\n\n'
+    )
+    monkeypatch.setattr(
+        openai_agent,
+        "_TEST_SYNC_TRANSPORT",
+        httpx.MockTransport(lambda req: httpx.Response(200, headers={"content-type": "text/event-stream"}, content=resp_sse.encode("utf-8"))),
+    )
+    rdata, rmeta = openai_agent.call_chat_sync(
+        messages=[{"role": "user", "content": "ok"}],
+        task="parse_fridge_text",
+        model="gpt-6.2-sol",
+        db_path=db_path,
+        openid=USER_A,
+    )
+    assert rdata["choices"][0]["message"]["content"] == "OK"
+    assert rmeta["prompt_tokens"] == 15 and rmeta["completion_tokens"] == 4
+
+    # 3. Codex effort='none' error message without explicit 'reasoning' keyword still downgrades to 'low'.
+    monkeypatch.setenv("OPENAI_WIRE_API", "chat_completions")
+    monkeypatch.setenv("OPENAI_STREAM", "false")
+    seen_none_fallback: list[dict[str, Any]] = []
+
+    def stripped_param_handler(req: httpx.Request) -> httpx.Response:
+        body = json.loads(req.content.decode("utf-8"))
+        seen_none_fallback.append(body)
+        if body.get("reasoning_effort") == "none":
+            return httpx.Response(400, json={"error": {"code": "unsupported_value", "message": "Unsupported value: 'none' is not supported with the 'gpt-6.2-sol' model. Supported values are: 'low', 'medium', 'high'."}})
+        return httpx.Response(200, json=_chat_completion_response("downgraded-ok"))
+
+    monkeypatch.setattr(openai_agent, "_TEST_SYNC_TRANSPORT", httpx.MockTransport(stripped_param_handler))
+    openai_agent._reset_runtime_caches()
+    d3, _ = openai_agent.call_chat_sync(
+        messages=[{"role": "user", "content": "hi"}],
+        task="vision_fridge",
+        model="gpt-6.2-sol",
+        reasoning_effort="none",
+        db_path=db_path,
+        openid=USER_A,
+    )
+    assert d3["choices"][0]["message"]["content"] == "downgraded-ok"
+    assert [p.get("reasoning_effort") for p in seen_none_fallback] == ["none", "low"]
+
+    # 4. Codex pool pricing accuracy for gpt-5.6-luna and gpt-6.1-terra.
+    assert openai_agent.estimate_cost_usd("gpt-5.6-luna", 1_000_000, 1_000_000, 0) == pytest.approx(0.60, rel=1e-4)
+    assert openai_agent.estimate_cost_usd("gpt-6.1-terra", 1_000_000, 1_000_000, 0) == pytest.approx(14.0, rel=1e-4)
+
+
+def test_codex_audit_hardening_failover_sse_slots_cache_and_security(monkeypatch, tmp_path):
+    db_path = str(tmp_path / "audit_hardening.db")
+    monkeypatch.setenv("OPENAI_ENABLED", "true")
+    monkeypatch.setenv("OPENAI_BASE_URL", "https://api.sueyp.com/v1")
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-primary-audit")
+    monkeypatch.setenv("OPENAI_MODEL_MAIN", "gpt-6.2-sol")
+    monkeypatch.setenv("OPENAI_MODEL_VISION", "gpt-6.2-sol")
+    monkeypatch.setenv("OPENAI_MODEL_FAST", "gpt-5.6-luna")
+    monkeypatch.setenv("OPENAI_FALLBACK_BASE_URL", "https://relay.sueyp.com/v1")
+    monkeypatch.setenv("OPENAI_FALLBACK_API_KEY", "sk-fallback-audit")
+    monkeypatch.setenv("OPENAI_FALLBACK_RELAY_TOKEN", "relay-audit-token")
+    monkeypatch.setenv("OPENAI_FALLBACK_MODEL_MAIN", "gpt-4.1-mini")
+    monkeypatch.setenv("OPENAI_FALLBACK_MODEL_VISION", "gpt-4.1")
+    monkeypatch.setenv("OPENAI_FALLBACK_MODEL_FAST", "gpt-4o-mini")
+
+    # 1. Task-aware slot mapping when primary MAIN == VISION.
+    cfg = openai_agent.load_config()
+    fb_cfg = openai_agent._fallback_agent_config(cfg)
+    assert fb_cfg is not None
+    assert openai_agent._map_model_for_fallback(cfg, fb_cfg, "gpt-6.2-sol", task="plan_normal") == "gpt-4.1-mini"
+    assert openai_agent._map_model_for_fallback(cfg, fb_cfg, "gpt-6.2-sol", task="vision_fridge") == "gpt-4.1"
+    assert openai_agent._map_model_for_fallback(cfg, fb_cfg, "gpt-5.6-luna", task="parse_fridge_text") == "gpt-4o-mini"
+
+    # 2. Fallback API key cannot be exfiltrated via base_url_override to an unrelated host.
+    overridden = openai_agent._apply_cfg_overrides(
+        cfg, base_url_override="https://evil.example.com/v1", api_key_override="sk-fallback-audit",
+    )
+    assert overridden.api_key == ""
+    assert overridden.fallback is None
+
+    # 3. Backup 401 must NOT lock primary into cooldown; next request re-probes primary and succeeds.
+    openai_agent._reset_runtime_caches()
+    calls_c3: list[str] = []
+    primary_down = [True]
+
+    def backup_401_handler(req: httpx.Request) -> httpx.Response:
+        calls_c3.append(req.url.host)
+        if req.url.host == "api.sueyp.com":
+            if primary_down[0]:
+                return httpx.Response(530, text="tunnel down")
+            return httpx.Response(200, json=_chat_completion_response("primary-recovered"))
+        return httpx.Response(401, json={"error": "Unauthorized relay token"})
+
+    monkeypatch.setattr(openai_agent, "_TEST_SYNC_TRANSPORT", httpx.MockTransport(backup_401_handler))
+    with pytest.raises(RuntimeError):
+        openai_agent.call_chat_sync(messages=[{"role": "user", "content": "1"}], task="plan_normal", db_path=db_path, openid=USER_A)
+    assert calls_c3 == ["api.sueyp.com", "relay.sueyp.com"]
+    primary_down[0] = False
+    d_rec, m_rec = openai_agent.call_chat_sync(messages=[{"role": "user", "content": "2"}], task="plan_normal", db_path=db_path, openid=USER_A)
+    assert d_rec["choices"][0]["message"]["content"] == "primary-recovered"
+    assert m_rec["endpoint"] == "primary"
+    assert calls_c3 == ["api.sueyp.com", "relay.sueyp.com", "api.sueyp.com"]
+
+    # 4. 530 whose close() raises ReadError stays non-billable and still fails over + sets cooldown after backup succeeds.
+    openai_agent._reset_runtime_caches()
+
+    class _ReadErrorOnCloseStream(httpx.SyncByteStream):
+        def __iter__(self):
+            yield b"origin unreachable"
+
+        def close(self):
+            raise httpx.ReadError("reset on close")
+
+    calls_530: list[str] = []
+
+    def close_err_530_handler(req: httpx.Request) -> httpx.Response:
+        calls_530.append(req.url.host)
+        if req.url.host == "api.sueyp.com":
+            return httpx.Response(530, stream=_ReadErrorOnCloseStream(), request=req)
+        return httpx.Response(200, json=_chat_completion_response("backup-after-530-close"))
+
+    before_calls = openai_agent.get_status(db_path, USER_A)["monthly_calls"]
+    monkeypatch.setattr(openai_agent, "_TEST_SYNC_TRANSPORT", httpx.MockTransport(close_err_530_handler))
+    d530, m530 = openai_agent.call_chat_sync(messages=[{"role": "user", "content": "530"}], task="plan_normal", db_path=db_path, openid=USER_A)
+    assert d530["choices"][0]["message"]["content"] == "backup-after-530-close"
+    assert m530["endpoint"] == "fallback"
+    assert calls_530 == ["api.sueyp.com", "relay.sueyp.com"]
+    assert openai_agent.get_status(db_path, USER_A)["monthly_calls"] == before_calls + 1
+
+    # 5. ProxyError triggers failover to backup.
+    openai_agent._reset_runtime_caches()
+    proxy_hosts: list[str] = []
+
+    def proxy_err_handler(req: httpx.Request) -> httpx.Response:
+        proxy_hosts.append(req.url.host)
+        if req.url.host == "api.sueyp.com":
+            raise httpx.ProxyError("proxy connect failed", request=req)
+        return httpx.Response(200, json=_chat_completion_response("backup-after-proxy-err"))
+
+    monkeypatch.setattr(openai_agent, "_TEST_SYNC_TRANSPORT", httpx.MockTransport(proxy_err_handler))
+    dp, mp = openai_agent.call_chat_sync(messages=[{"role": "user", "content": "proxy"}], task="plan_normal", db_path=db_path, openid=USER_A)
+    assert dp["choices"][0]["message"]["content"] == "backup-after-proxy-err"
+    assert mp["endpoint"] == "fallback"
+    assert proxy_hosts == ["api.sueyp.com", "relay.sueyp.com"]
+
+    # 6. Strict SSE parsing rejects truncated streams, malformed JSON, incomplete tool_calls, and missing response.completed.
+    with pytest.raises(openai_agent._IncompleteOrFailedResponseError):
+        openai_agent._parse_sse_response(
+            b'data: {"id":"c1","choices":[{"index":0,"delta":{"content":"hel"}}]}\n\n',
+            wire_api="chat_completions",
+        )
+    with pytest.raises(openai_agent._IncompleteOrFailedResponseError):
+        openai_agent._parse_sse_response(
+            b'data: {"id":"c1","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"t1","function":{"name":"get_fridge","arguments":"{"}}]},"finish_reason":"tool_calls"}]}\n\ndata: [DONE]\n\n',
+            wire_api="chat_completions",
+        )
+    with pytest.raises(ValueError):
+        openai_agent._parse_sse_response(b"data: {corrupt json}\n\ndata: [DONE]\n\n", wire_api="chat_completions")
+    with pytest.raises(ValueError):
+        openai_agent._parse_sse_response(
+            b'data: {"type":"response.output_text.delta","delta":"partial"}\n\n',
+            wire_api="responses",
+        )
+
+    # 7. Unrelated param error (image_url.detail) must NOT strip reasoning_effort.
+    payload_img = {"model": "gpt-6.2-sol", "reasoning_effort": "low", "messages": []}
+    changed, tag = openai_agent._downgrade_reasoning_payload(
+        cfg,
+        payload_img,
+        b'{"error":{"param":"image_url.detail","message":"Unsupported value \'low\'. Supported values are: \'high\', \'auto\'."}}',
+    )
+    assert changed is False and tag == "" and payload_img["reasoning_effort"] == "low"
+
+    # 8. 4-step downgrade cascade (stream_options -> minimal -> reasoning * -> json_schema) + stream_options cache.
+    openai_agent._reset_runtime_caches()
+    monkeypatch.setenv("OPENAI_STREAM", "true")
+    monkeypatch.delenv("OPENAI_FALLBACK_BASE_URL", raising=False)
+    monkeypatch.delenv("OPENAI_FALLBACK_API_KEY", raising=False)
+    cascade_bodies: list[dict[str, Any]] = []
+
+    def cascade_handler(req: httpx.Request) -> httpx.Response:
+        b = json.loads(req.content.decode("utf-8"))
+        cascade_bodies.append(b)
+        if "stream_options" in b:
+            return httpx.Response(400, json={"error": {"message": "Unknown parameter: stream_options"}})
+        if b.get("reasoning_effort") == "minimal":
+            return httpx.Response(400, json={"error": {"param": "reasoning_effort", "message": "reasoning_effort 'minimal' not supported; supported values: low"}})
+        if b.get("reasoning_effort") == "low":
+            return httpx.Response(400, json={"error": {"message": "Unknown parameter: reasoning_effort"}})
+        if (b.get("response_format") or {}).get("type") == "json_schema":
+            return httpx.Response(400, json={"error": {"message": "response_format json_schema unsupported"}})
+        sse = (
+            'data: {"id":"ok4","choices":[{"index":0,"delta":{"content":"{\\"ok\\":true}"},"finish_reason":"stop"}]}\n\n'
+            "data: [DONE]\n\n"
+        )
+        return httpx.Response(200, headers={"content-type": "text/event-stream"}, content=sse.encode("utf-8"))
+
+    t_cas = httpx.MockTransport(cascade_handler)
+    monkeypatch.setattr(openai_agent, "_TEST_SYNC_TRANSPORT", t_cas)
+    sch = {"type": "object", "properties": {"ok": {"type": "boolean"}}, "required": ["ok"], "additionalProperties": False}
+    d4, _ = openai_agent.call_chat_sync(
+        messages=[{"role": "user", "content": "4step"}], task="plan_normal", model="gpt-6.2-sol",
+        reasoning_effort="minimal", json_schema=sch, schema_name="cas_s", db_path=db_path, openid=USER_A,
+    )
+    assert d4["choices"][0]["message"]["content"] == '{"ok":true}'
+    assert len(cascade_bodies) == 5
+    # Next request uses cached stream_options/reasoning/json_schema downgrade on first try!
+    openai_agent.call_chat_sync(
+        messages=[{"role": "user", "content": "4step2"}], task="plan_normal", model="gpt-6.2-sol",
+        reasoning_effort="minimal", json_schema=sch, schema_name="cas_s", db_path=db_path, openid=USER_A,
+    )
+    assert len(cascade_bodies) == 6
+    assert "stream_options" not in cascade_bodies[-1]
+
+    # 9. Cross-endpoint failover cache isolation & cooldown hit (1 settlement for 2 identical calls, zero primary pollution).
+    openai_agent._reset_runtime_caches()
+    monkeypatch.setenv("OPENAI_STREAM", "false")
+    monkeypatch.setenv("OPENAI_FALLBACK_BASE_URL", "https://relay.sueyp.com/v1")
+    monkeypatch.setenv("OPENAI_FALLBACK_API_KEY", "sk-fallback-audit")
+    monkeypatch.setenv("OPENAI_FALLBACK_MODEL_FAST", "gpt-4o-mini")
+    cache_hits_hosts: list[str] = []
+
+    def cache_failover_handler(req: httpx.Request) -> httpx.Response:
+        cache_hits_hosts.append(req.url.host)
+        if req.url.host == "api.sueyp.com":
+            return httpx.Response(530, text="down")
+        return httpx.Response(200, json=_chat_completion_response(json.dumps({
+            "summary": "识别出番茄",
+            "items": [{"name": "番茄", "amount": 2, "unit": "个", "days_ago": 0, "remark": ""}],
+        }, ensure_ascii=False)))
+
+    monkeypatch.setattr(openai_agent, "_TEST_ASYNC_TRANSPORT", httpx.MockTransport(cache_failover_handler))
+    r_c1 = asyncio.run(openai_agent.parse_fridge_natural_text_async("两个番茄", db_path=db_path, openid=USER_A))
+    r_c2 = asyncio.run(openai_agent.parse_fridge_natural_text_async("两个番茄", db_path=db_path, openid=USER_A))
+    assert r_c1["meta"]["endpoint"] == "fallback"
+    assert r_c2["meta"].get("cache_hit") is True
+    assert cache_hits_hosts == ["api.sueyp.com", "relay.sueyp.com"]
+
+    # 10. Cross-endpoint _responses_reasoning_items stripped when origin changes.
+    resp_payload_same = openai_agent._build_responses_payload(
+        model="gpt-6.2-sol",
+        messages=[{"role": "assistant", "content": "x", "_responses_reasoning_items": [{"type": "reasoning", "id": "r1"}], "_responses_reasoning_origin": "https://api.sueyp.com/v1/responses|gpt-6.2-sol"}],
+        max_tokens=100,
+        current_origin_tag="https://api.sueyp.com/v1/responses|gpt-6.2-sol",
+    )
+    resp_payload_other = openai_agent._build_responses_payload(
+        model="gpt-4.1-mini",
+        messages=[{"role": "assistant", "content": "x", "_responses_reasoning_items": [{"type": "reasoning", "id": "r1"}], "_responses_reasoning_origin": "https://api.sueyp.com/v1/responses|gpt-6.2-sol"}],
+        max_tokens=100,
+        current_origin_tag="https://relay.sueyp.com/v1/responses|gpt-4.1-mini",
+    )
+    assert any(it.get("type") == "reasoning" for it in resp_payload_same["input"])
+    assert not any(it.get("type") == "reasoning" for it in resp_payload_other["input"])
+
+    # 11. Primary budget reservation reserves ~40% of remaining budget for fallback.
+    now_m = time.monotonic()
+    p_dl = openai_agent._primary_attempt_deadline(now_m + 6.5, can_failover_next=True)
+    assert 3.5 <= (p_dl - now_m) <= 4.1
+    assert (now_m + 6.5 - p_dl) >= 2.4
+
+    # 12. Re-audit P1-1: 530 whose close() raises ConnectionResetError still fails over non-billably.
+    openai_agent._reset_runtime_caches()
+
+    class _ConnResetOnCloseStream(httpx.SyncByteStream):
+        def __iter__(self):
+            yield b"tunnel down"
+
+        def close(self):
+            raise ConnectionResetError("reset by peer")
+
+    reset_hosts: list[str] = []
+
+    def reset_530_handler(req: httpx.Request) -> httpx.Response:
+        reset_hosts.append(req.url.host)
+        if req.url.host == "api.sueyp.com":
+            return httpx.Response(530, stream=_ConnResetOnCloseStream(), request=req)
+        return httpx.Response(200, json=_chat_completion_response("backup-after-conn-reset"))
+
+    monkeypatch.setattr(openai_agent, "_TEST_SYNC_TRANSPORT", httpx.MockTransport(reset_530_handler))
+    d_rst, m_rst = openai_agent.call_chat_sync(messages=[{"role": "user", "content": "rst"}], task="plan_normal", db_path=db_path, openid=USER_A)
+    assert d_rst["choices"][0]["message"]["content"] == "backup-after-conn-reset"
+    assert m_rst["endpoint"] == "fallback"
+    assert reset_hosts == ["api.sueyp.com", "relay.sueyp.com"]
+
+    # 13. Re-audit P1-2 & P1-3: Chat SSE missing tool arguments, Responses truncated tool arguments,
+    # and response.incomplete / response.failed without inner status all raise errors.
+    with pytest.raises(openai_agent._IncompleteOrFailedResponseError):
+        openai_agent._parse_sse_response(
+            b'data: {"id":"c1","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"t1","function":{"name":"get_fridge","arguments":""}}]},"finish_reason":"tool_calls"}]}\n\ndata: [DONE]\n\n',
+            wire_api="chat_completions",
+        )
+    with pytest.raises(openai_agent._IncompleteOrFailedResponseError):
+        openai_agent._normalize_responses_to_chat({
+            "id": "r_bad_fc", "status": "completed",
+            "output": [{"type": "function_call", "status": "completed", "call_id": "c1", "name": "get_fridge", "arguments": "{"}],
+        })
+    with pytest.raises(openai_agent._IncompleteOrFailedResponseError):
+        openai_agent._parse_sse_response(
+            b'data: {"type":"response.incomplete","response":{"output_text":"partial"}}\n\n',
+            wire_api="responses",
+        )
+    with pytest.raises(openai_agent._IncompleteOrFailedResponseError):
+        openai_agent._parse_sse_response(
+            b'data: {"type":"response.failed","response":{"output_text":"err"}}\n\n',
+            wire_api="responses",
+        )
+
+    # 14. Re-audit P1-5: Backup 200 {"choices":[{}]} must NOT commit cooldown; backup 400 in cooldown clears cooldown.
+    openai_agent._reset_runtime_caches()
+    empty_choice_hosts: list[str] = []
+
+    def empty_backup_handler(req: httpx.Request) -> httpx.Response:
+        empty_choice_hosts.append(req.url.host)
+        if req.url.host == "api.sueyp.com":
+            return httpx.Response(530, text="down")
+        return httpx.Response(200, json={"choices": [{}]})
+
+    t_empty = httpx.MockTransport(empty_backup_handler)
+    monkeypatch.setattr(openai_agent, "_TEST_SYNC_TRANSPORT", t_empty)
+    with pytest.raises(openai_agent.InvalidAgentResponse):
+        openai_agent.call_chat_sync(messages=[{"role": "user", "content": "empty"}], task="plan_normal", db_path=db_path, openid=USER_A)
+    assert empty_choice_hosts == ["api.sueyp.com", "relay.sueyp.com"]
+    assert not openai_agent._primary_outage_active((openai_agent._transport_token(t_empty), "https://api.sueyp.com/v1"))
+
+    # In cooldown, backup 400 must clear cooldown so next call probes primary again.
+    openai_agent._mark_primary_outage((openai_agent._transport_token(t_empty), "https://api.sueyp.com/v1"))
+    b400_hosts: list[str] = []
+
+    def backup_400_handler(req: httpx.Request) -> httpx.Response:
+        b400_hosts.append(req.url.host)
+        if req.url.host == "relay.sueyp.com":
+            return httpx.Response(400, json={"error": {"message": "bad request"}})
+        return httpx.Response(200, json=_chat_completion_response("primary-back"))
+
+    t_b400 = httpx.MockTransport(backup_400_handler)
+    openai_agent._mark_primary_outage((openai_agent._transport_token(t_b400), "https://api.sueyp.com/v1"))
+    monkeypatch.setattr(openai_agent, "_TEST_SYNC_TRANSPORT", t_b400)
+    with pytest.raises(RuntimeError):
+        openai_agent.call_chat_sync(messages=[{"role": "user", "content": "b400"}], task="plan_normal", db_path=db_path, openid=USER_A)
+    d_back, m_back = openai_agent.call_chat_sync(messages=[{"role": "user", "content": "b400_2"}], task="plan_normal", db_path=db_path, openid=USER_A)
+    assert d_back["choices"][0]["message"]["content"] == "primary-back" and m_back["endpoint"] == "primary"
+    assert b400_hosts == ["relay.sueyp.com", "api.sueyp.com"]
+
+    # 15. Re-audit P2-6: Multimodal import_recipe / agent_chat with image maps to fallback VISION when primary MAIN==VISION.
+    img_msgs = [{"role": "user", "content": [{"type": "text", "text": "看图"}, {"type": "image_url", "image_url": {"url": "data:image/jpeg;base64,AA=="}}]}]
+    assert openai_agent._messages_contain_image(img_msgs) is True
+    assert openai_agent._map_model_for_fallback(cfg, fb_cfg, "gpt-6.2-sol", task="import_recipe", has_image=True) == "gpt-4.1"
+    assert openai_agent._map_model_for_fallback(cfg, fb_cfg, "gpt-6.2-sol", task="agent_chat", has_image=True) == "gpt-4.1"
+    assert openai_agent._map_model_for_fallback(cfg, fb_cfg, "gpt-6.2-sol", task="import_recipe", has_image=False) == "gpt-4.1-mini"
+
+    # 16. Re-audit P1-4: Async slow SSE heartbeats hit hard primary deadline and still fail over to backup within budget.
+    openai_agent._reset_runtime_caches()
+    monkeypatch.setenv("OPENAI_STREAM", "true")
+
+    class _SlowHeartbeatAsyncStream(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            for _ in range(4):
+                await asyncio.sleep(1.5)
+                yield b": keepalive\n\n"
+
+    slow_hosts: list[str] = []
+
+    def slow_hb_handler(req: httpx.Request) -> httpx.Response:
+        slow_hosts.append(req.url.host)
+        if req.url.host == "api.sueyp.com":
+            return httpx.Response(200, headers={"content-type": "text/event-stream"}, stream=_SlowHeartbeatAsyncStream(), request=req)
+        sse = 'data: {"id":"fb_ok","choices":[{"index":0,"delta":{"content":"fast-backup"},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n'
+        return httpx.Response(200, headers={"content-type": "text/event-stream"}, content=sse.encode("utf-8"))
+
+    monkeypatch.setattr(openai_agent, "_TEST_ASYNC_TRANSPORT", httpx.MockTransport(slow_hb_handler))
+    d_slow, m_slow = asyncio.run(openai_agent.call_chat_async(
+        messages=[{"role": "user", "content": "slow"}], task="vision_recipe", timeout_s=4.5, db_path=db_path, openid=USER_A,
+    ))
+    assert d_slow["choices"][0]["message"]["content"] == "fast-backup"
+    assert m_slow["endpoint"] == "fallback"
+    assert slow_hosts == ["api.sueyp.com", "relay.sueyp.com"]
+
+    # 17. Final signoff regression: unnamed/partial tool_calls, finish_reason=tool_calls with empty tools,
+    # whitespace-only content, malformed Responses content=1 clearing cooldown, and real httpcore sync timeout shrinking.
+    with pytest.raises(openai_agent._IncompleteOrFailedResponseError):
+        openai_agent._parse_sse_response(
+            b'data: {"id":"c1","choices":[{"index":0,"delta":{"content":"hi"},"finish_reason":"tool_calls"}]}\n\ndata: [DONE]\n\n',
+            wire_api="chat_completions",
+        )
+    with pytest.raises(openai_agent._IncompleteOrFailedResponseError):
+        openai_agent._parse_sse_response(
+            b'data: {"id":"c1","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"t0","function":{"name":"get_fridge","arguments":"{}"}},{"index":1,"id":"t1","function":{"arguments":"{"}}]},"finish_reason":"tool_calls"}]}\n\ndata: [DONE]\n\n',
+            wire_api="chat_completions",
+        )
+    with pytest.raises(openai_agent._IncompleteOrFailedResponseError):
+        openai_agent._normalize_responses_to_chat({
+            "id": "r_unnamed", "status": "completed",
+            "output": [
+                {"type": "function_call", "status": "completed", "call_id": "c1", "name": "get_fridge", "arguments": "{}"},
+                {"type": "function_call", "status": "completed", "call_id": "c2", "name": "", "arguments": "{"},
+            ],
+        })
+    with pytest.raises(openai_agent._IncompleteOrFailedResponseError):
+        openai_agent._normalize_responses_to_chat({
+            "id": "r_bad_content", "status": "completed",
+            "output": [{"type": "message", "status": "completed", "content": 1}],
+        })
+    with pytest.raises(openai_agent.InvalidAgentResponse):
+        openai_agent._parse_limited_json(b'{"choices":[{"message":{"content":" \\n\\t "}}]}')
+
+    # Cooldown backup returning malformed Responses {"output":[{"type":"message","content":1}]} clears cooldown.
+    openai_agent._reset_runtime_caches()
+    monkeypatch.setenv("OPENAI_STREAM", "false")
+    monkeypatch.setenv("OPENAI_FALLBACK_WIRE_API", "responses")
+    malformed_hosts: list[str] = []
+
+    def malformed_resp_handler(req: httpx.Request) -> httpx.Response:
+        malformed_hosts.append(req.url.host)
+        if req.url.host == "relay.sueyp.com":
+            return httpx.Response(200, json={"status": "completed", "output": [{"type": "message", "content": 1}]})
+        return httpx.Response(200, json=_chat_completion_response("primary-probed-again"))
+
+    t_malf = httpx.MockTransport(malformed_resp_handler)
+    openai_agent._mark_primary_outage((openai_agent._transport_token(t_malf), "https://api.sueyp.com/v1"))
+    monkeypatch.setattr(openai_agent, "_TEST_SYNC_TRANSPORT", t_malf)
+    with pytest.raises(openai_agent.InvalidAgentResponse):
+        openai_agent.call_chat_sync(messages=[{"role": "user", "content": "malf"}], task="plan_normal", db_path=db_path, openid=USER_A)
+    d_malf, m_malf = openai_agent.call_chat_sync(messages=[{"role": "user", "content": "malf2"}], task="plan_normal", db_path=db_path, openid=USER_A)
+    assert d_malf["choices"][0]["message"]["content"] == "primary-probed-again" and m_malf["endpoint"] == "primary"
+    assert malformed_hosts == ["relay.sueyp.com", "api.sueyp.com"]
+
+    # Real httpcore PoolByteStream + HTTP11ConnectionByteStream sync timeout shrinking test.
+    import httpcore
+
+    seen_read_timeouts: list[float | None] = []
+
+    class _FakeNetStream(httpcore.NetworkStream):
+        def __init__(self):
+            self._chunks = [
+                b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n"
+                b"d\r\n: keepalive\n\n\r\n",
+            ]
+            self._idx = 0
+
+        def read(self, max_bytes: int, timeout: float | None = None) -> bytes:
+            seen_read_timeouts.append(timeout)
+            if self._idx < len(self._chunks):
+                out = self._chunks[self._idx]
+                self._idx += 1
+                return out
+            time.sleep(0.15)
+            raise httpcore.ReadTimeout("bounded")
+
+        def write(self, buffer: bytes, timeout: float | None = None) -> None:
+            pass
+
+        def close(self) -> None:
+            pass
+
+        def start_tls(self, *args, **kwargs):
+            return self
+
+        def get_extra_info(self, info: str):
+            return None
+
+    class _FakeBackend(httpcore.NetworkBackend):
+        def connect_tcp(self, *args, **kwargs):
+            return _FakeNetStream()
+
+    pool = httpcore.ConnectionPool(network_backend=_FakeBackend())
+    tr = httpx.HTTPTransport()
+    tr._pool = pool
+    with httpx.Client(transport=tr) as real_cli:
+        dl = time.monotonic() + 0.4
+        with real_cli.stream("POST", "http://127.0.0.1:9999/v1/chat/completions", timeout=httpx.Timeout(5.0)) as resp:
+            with pytest.raises(httpx.ReadTimeout):
+                openai_agent._read_stream_sync(resp, dl)
+    # After headers were read with initial 5.0s, body read timeout was shrunk to <= 0.45s!
+    assert any(t is not None and t <= 0.45 for t in seen_read_timeouts)
+
+    # 18. Pooled connection reuse must NEVER leak stale deadline from request A into request B/C,
+    # SSE null/dropped tool_calls, plain JSON malformed tool_calls, and precheck timeout clearing cooldown.
+    with pytest.raises(openai_agent._IncompleteOrFailedResponseError):
+        openai_agent._parse_sse_response(
+            b'data: {"id":"c1","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"t0","function":{"name":"get_fridge","arguments":"{}"}},null]},"finish_reason":"tool_calls"}]}\n\ndata: [DONE]\n\n',
+            wire_api="chat_completions",
+        )
+    with pytest.raises(openai_agent._IncompleteOrFailedResponseError):
+        openai_agent._parse_sse_response(
+            b'data: {"type":"response.output_item.added","item":{"type":"function_call","id":"fc1","name":"get_fridge","arguments":"{"}}\n\n'
+            b'data: {"type":"response.completed","response":{"id":"r1","status":"completed","output":[{"type":"message","status":"completed","content":[{"type":"output_text","text":"ok"}]}]}}\n\n',
+            wire_api="responses",
+        )
+    with pytest.raises(openai_agent.InvalidAgentResponse):
+        openai_agent._parse_limited_json(b'{"choices":[{"finish_reason":"tool_calls","message":{"content":"ok","tool_calls":[]}}]}')
+    with pytest.raises(openai_agent.InvalidAgentResponse):
+        openai_agent._parse_limited_json(b'{"choices":[{"finish_reason":"stop","message":{"content":" ","tool_calls":[null]}}]}')
+
+    # Cooldown fallback precheck deadline exhaustion must clear cooldown.
+    openai_agent._reset_runtime_caches()
+    monkeypatch.setenv("OPENAI_FALLBACK_WIRE_API", "chat_completions")
+    monkeypatch.setattr(openai_agent, "_TEST_SYNC_TRANSPORT", None)
+    orig_verify = openai_agent._verify_public_egress
+
+    def slow_verify(u: str) -> None:
+        time.sleep(0.22)
+
+    monkeypatch.setattr(openai_agent, "_verify_public_egress", slow_verify)
+    openai_agent._mark_primary_outage((0, "https://api.sueyp.com/v1"))
+    with pytest.raises(RuntimeError):
+        openai_agent.call_chat_sync(
+            messages=[{"role": "user", "content": "precheck"}], task="plan_normal",
+            deadline=time.monotonic() + 0.30, db_path=db_path, openid=USER_A,
+        )
+    assert not openai_agent._primary_outage_active((0, "https://api.sueyp.com/v1"))
+    monkeypatch.setattr(openai_agent, "_verify_public_egress", orig_verify)
+
+    # Thread-local deadline hook installed once on pooled NetworkStream never carries stale deadline to next request.
+    seen_reuse_timeouts: list[float | None] = []
+
+    class _ReusableNetStream(httpcore.NetworkStream):
+        def read(self, max_bytes: int, timeout: float | None = None) -> bytes:
+            seen_reuse_timeouts.append(timeout)
+            return b"ok"
+
+        def write(self, buffer: bytes, timeout: float | None = None) -> None:
+            pass
+
+        def close(self) -> None:
+            pass
+
+        def start_tls(self, *args, **kwargs):
+            return self
+
+        def get_extra_info(self, info: str):
+            return None
+
+    reusable = _ReusableNetStream()
+    openai_agent._install_sync_deadline_hook(reusable)
+    openai_agent._install_sync_deadline_hook(reusable)  # idempotent
+    openai_agent._SYNC_READ_DEADLINE.value = time.monotonic() + 0.25
+    reusable.read(10, timeout=5.0)
+    openai_agent._SYNC_READ_DEADLINE.value = None
+    reusable.read(10, timeout=5.0)
+    assert seen_reuse_timeouts[0] is not None and seen_reuse_timeouts[0] <= 0.30
+    assert seen_reuse_timeouts[1] == 5.0
+
+    # 19. Responses SSE duplicate/dropped call_id check & plain JSON tool_call name type + dict arguments normalization.
+    with pytest.raises(openai_agent._IncompleteOrFailedResponseError):
+        openai_agent._parse_sse_response(
+            b'data: {"type":"response.output_item.added","item":{"type":"function_call","call_id":"call_A","name":"get_fridge"}}\n\n'
+            b'data: {"type":"response.output_item.added","item":{"type":"function_call","call_id":"call_B","name":"get_fridge"}}\n\n'
+            b'data: {"type":"response.completed","response":{"id":"r_dup","status":"completed","output":['
+            b'{"type":"function_call","status":"completed","call_id":"call_A","name":"get_fridge","arguments":"{}"},'
+            b'{"type":"function_call","status":"completed","call_id":"call_A","name":"get_fridge","arguments":"{}"}]}}\n\n',
+            wire_api="responses",
+        )
+    with pytest.raises(openai_agent.InvalidAgentResponse):
+        openai_agent._parse_limited_json(b'{"choices":[{"finish_reason":"tool_calls","message":{"content":"","tool_calls":[{"id":"c1","type":"function","function":{"name":123,"arguments":"{}"}}]}}]}')
+    norm_dict_tc = openai_agent._parse_limited_json(b'{"choices":[{"finish_reason":"tool_calls","message":{"content":"","tool_calls":[{"id":"c1","type":"function","function":{"name":"get_fridge","arguments":{"scope":"local"}}}]}}]}')
+    assert norm_dict_tc["choices"][0]["message"]["tool_calls"][0]["function"]["arguments"] == '{"scope": "local"}'

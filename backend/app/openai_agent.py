@@ -59,6 +59,13 @@ _CAPABILITY_TTL_SECONDS = 1800.0
 _CAPABILITY_CACHE_MAX_ENTRIES = 64
 _UNSUPPORTED_JSON_SCHEMA: dict[tuple[int, str, str, str, str], float] = {}
 _UNSUPPORTED_REASONING: dict[tuple[int, str, str, str, str], float] = {}
+_UNSUPPORTED_STREAM_OPTIONS: dict[tuple[int, str, str, str], float] = {}
+_PRIMARY_OUTAGE_COOLDOWN_SECONDS = 45.0
+_PRIMARY_OUTAGE_UNTIL: dict[tuple[int, str], tuple[float, float]] = {}
+_UNREACHABLE_HTTP_STATUSES = frozenset({521, 522, 523, 525, 526, 530})
+_RETRYABLE_HTTP_STATUSES = frozenset({429, 500, 502, 503, 504, 520, 524})
+_FAILOVER_HTTP_STATUSES = frozenset({401, 403, 404, 429, 500, 502, 503, 504, 520, 521, 522, 523, 524, 525, 526, 530})
+_OUTAGE_COOLDOWN_HTTP_STATUSES = frozenset({502, 503, 521, 522, 523, 525, 526, 530})
 _TRANSPORT_TOKENS: weakref.WeakKeyDictionary[Any, int] = weakref.WeakKeyDictionary()
 _TRANSPORT_SEQ = 0
 _VALID_REASONING_EFFORTS = frozenset({"none", "minimal", "low", "medium", "high"})
@@ -78,14 +85,17 @@ _MAX_CACHE_ROWS = 250
 # Pricing in USD per 1,000,000 tokens (input, cached_input, output).
 _MODEL_PRICING_PER_1M: dict[str, tuple[float, float, float]] = {
     "gpt-6-luna": (0.10, 0.01, 0.50),
+    "gpt-6.1-terra": (2.00, 0.20, 12.00),
     "gpt-6.1-sol": (3.00, 0.30, 15.00),
     "gpt-6.2-sol": (2.00, 0.10, 10.00),
     "gpt-6-sol": (2.00, 0.10, 10.00),
     "gpt-6-astra": (10.00, 0.50, 50.00),
     "gpt-6.2-astra": (10.00, 0.50, 50.00),
     "gpt-6.3-astra": (10.00, 0.50, 50.00),
+    "gpt-5.6-luna": (0.10, 0.01, 0.50),
     "gpt-5.6-sol": (5.00, 0.50, 30.00),
     "gpt-5.6-terra": (2.00, 0.20, 12.00),
+    "codex-auto-review": (2.00, 0.20, 10.00),
     "gpt-5.4-nano": (0.10, 0.01, 0.40),
     "gpt-5.4-mini": (0.40, 0.04, 1.60),
     "gpt-5.4": (2.00, 0.20, 10.00),
@@ -213,6 +223,27 @@ class _IncompleteOrFailedResponseError(ValueError):
 
 
 @dataclass(frozen=True)
+class OpenAIFallbackConfig:
+    api_key: str
+    base_url: str
+    relay_token: str = ""
+    wire_api: Literal["chat_completions", "responses"] = "chat_completions"
+    extra_headers: tuple[tuple[str, str], ...] = ()
+    model_main: str = ""
+    model_vision: str = ""
+    model_fast: str = ""
+    stream: bool = False
+
+    @property
+    def configured(self) -> bool:
+        return bool(self.api_key and self.base_url)
+
+    @property
+    def relay_mode(self) -> Literal["official", "custom_relay"]:
+        return "official" if _normalized_host(self.base_url) == "api.openai.com" else "custom_relay"
+
+
+@dataclass(frozen=True)
 class OpenAIAgentConfig:
     enabled: bool
     vision_parallel: bool
@@ -229,6 +260,8 @@ class OpenAIAgentConfig:
     extra_headers: tuple[tuple[str, str], ...] = ()
     reasoning_effort: str = "low"
     vision_detail: Literal["low", "auto", "high"] = "auto"
+    stream: bool = False
+    fallback: OpenAIFallbackConfig | None = None
 
     @property
     def configured(self) -> bool:
@@ -320,10 +353,12 @@ def _validate_base_url(raw: str) -> str:
 
 
 def _reset_runtime_caches() -> None:
-    """Clear in-process upstream capability caches (useful in tests)."""
+    """Clear in-process upstream capability and outage caches (useful in tests)."""
     with _CAPABILITY_CACHE_LOCK:
         _UNSUPPORTED_JSON_SCHEMA.clear()
         _UNSUPPORTED_REASONING.clear()
+        _UNSUPPORTED_STREAM_OPTIONS.clear()
+        _PRIMARY_OUTAGE_UNTIL.clear()
 
 
 def _transport_token(transport: Any) -> int:
@@ -461,11 +496,35 @@ def _parse_extra_headers(raw: str | None) -> tuple[tuple[str, str], ...]:
     return tuple(cleaned.values())
 
 
+def _load_fallback_config(*, default_stream: bool) -> OpenAIFallbackConfig | None:
+    fb_url_raw = os.getenv("OPENAI_FALLBACK_BASE_URL", "").strip()
+    fb_key = os.getenv("OPENAI_FALLBACK_API_KEY", "").strip()
+    if not fb_url_raw or not fb_key:
+        return None
+    try:
+        fb_url = _validate_base_url(fb_url_raw)
+    except OpenAIConfigError:
+        _LOG.warning("Ignoring invalid OPENAI_FALLBACK_BASE_URL")
+        return None
+    return OpenAIFallbackConfig(
+        api_key=fb_key,
+        base_url=fb_url,
+        relay_token=os.getenv("OPENAI_FALLBACK_RELAY_TOKEN", "").strip(),
+        wire_api=_parse_wire_api(os.getenv("OPENAI_FALLBACK_WIRE_API")),
+        extra_headers=_parse_extra_headers(os.getenv("OPENAI_FALLBACK_EXTRA_HEADERS")),
+        model_main=os.getenv("OPENAI_FALLBACK_MODEL_MAIN", "").strip(),
+        model_vision=os.getenv("OPENAI_FALLBACK_MODEL_VISION", "").strip(),
+        model_fast=os.getenv("OPENAI_FALLBACK_MODEL_FAST", "").strip(),
+        stream=_parse_bool(os.getenv("OPENAI_FALLBACK_STREAM"), default_stream),
+    )
+
+
 def load_config() -> OpenAIAgentConfig:
     api_key = os.getenv("OPENAI_API_KEY", "").strip()
     relay_token = os.getenv("OPENAI_RELAY_TOKEN", "").strip()
     extra_headers = _parse_extra_headers(os.getenv("OPENAI_EXTRA_HEADERS"))
     wire_api = _parse_wire_api(os.getenv("OPENAI_WIRE_API"))
+    stream = _parse_bool(os.getenv("OPENAI_STREAM"), False)
     base_url_raw = os.getenv("OPENAI_BASE_URL", "https://api.openai.com/v1").strip() or "https://api.openai.com/v1"
     try:
         base_url = _validate_base_url(base_url_raw)
@@ -474,6 +533,7 @@ def load_config() -> OpenAIAgentConfig:
         api_key = ""
         relay_token = ""
         extra_headers = ()
+    fallback = _load_fallback_config(default_stream=stream) if api_key else None
     return OpenAIAgentConfig(
         enabled=_parse_bool(os.getenv("OPENAI_ENABLED"), True),
         vision_parallel=_parse_bool(os.getenv("OPENAI_VISION_PARALLEL"), True),
@@ -490,6 +550,8 @@ def load_config() -> OpenAIAgentConfig:
         extra_headers=extra_headers,
         reasoning_effort=_parse_reasoning_effort(os.getenv("OPENAI_REASONING_EFFORT"), default="low"),
         vision_detail=_parse_vision_detail(os.getenv("OPENAI_VISION_DETAIL")),
+        stream=stream,
+        fallback=fallback,
     )
 
 
@@ -1127,6 +1189,8 @@ def _build_responses_payload(
     json_object: bool = False,
     tools: list[dict[str, Any]] | None = None,
     reasoning_effort: str | None = None,
+    stream: bool = False,
+    current_origin_tag: str = "",
 ) -> dict[str, Any]:
     instructions_parts: list[str] = []
     input_items: list[dict[str, Any]] = []
@@ -1154,7 +1218,9 @@ def _build_responses_payload(
             continue
         if role == "assistant":
             raw_reasoning = msg.get("_responses_reasoning_items")
-            if isinstance(raw_reasoning, list):
+            reasoning_origin = str(msg.get("_responses_reasoning_origin") or "")
+            origin_ok = (not current_origin_tag) or (not reasoning_origin) or (reasoning_origin == current_origin_tag)
+            if origin_ok and isinstance(raw_reasoning, list):
                 for r_item in raw_reasoning:
                     if isinstance(r_item, dict) and r_item.get("type") == "reasoning":
                         input_items.append(deepcopy(r_item))
@@ -1209,7 +1275,7 @@ def _build_responses_payload(
         "model": model,
         "input": input_items,
         "max_output_tokens": max_tokens,
-        "stream": False,
+        "stream": bool(stream),
     }
     if instructions_parts:
         payload["instructions"] = "\n\n".join(instructions_parts)
@@ -1294,7 +1360,10 @@ def _normalize_responses_to_chat(data: dict[str, Any]) -> dict[str, Any]:
             elif itype == "message":
                 if item_status and item_status != "completed":
                     raise _IncompleteOrFailedResponseError(f"OpenAI responses message status={item_status}", usage=usage_tuple)
-                for part in item.get("content") or ():
+                raw_parts = item.get("content")
+                if raw_parts is not None and not isinstance(raw_parts, list):
+                    raise _IncompleteOrFailedResponseError("Malformed OpenAI responses message content", usage=usage_tuple)
+                for part in raw_parts or ():
                     if not isinstance(part, dict):
                         continue
                     if part.get("type") in {"output_text", "text"} and isinstance(part.get("text"), str):
@@ -1304,19 +1373,36 @@ def _normalize_responses_to_chat(data: dict[str, Any]) -> dict[str, Any]:
                     raise _IncompleteOrFailedResponseError(f"OpenAI responses function_call status={item_status}", usage=usage_tuple)
                 name = str(item.get("name") or "").strip()
                 if not name:
-                    continue
+                    raise _IncompleteOrFailedResponseError("Missing OpenAI responses function_call name", usage=usage_tuple)
                 call_id = str(item.get("call_id") or item.get("id") or f"call_{idx + 1}").strip()
                 args = item.get("arguments")
-                args_str = args if isinstance(args, str) else json.dumps(args or {}, ensure_ascii=False)
+                if isinstance(args, dict):
+                    args_str = json.dumps(args, ensure_ascii=False)
+                elif isinstance(args, str) and args.strip():
+                    try:
+                        parsed_fc_args = json.loads(args)
+                    except ValueError as exc:
+                        raise _IncompleteOrFailedResponseError(
+                            "Truncated OpenAI responses function_call arguments", usage=usage_tuple,
+                        ) from exc
+                    if not isinstance(parsed_fc_args, dict):
+                        raise _IncompleteOrFailedResponseError(
+                            "Invalid OpenAI responses function_call arguments", usage=usage_tuple,
+                        )
+                    args_str = args
+                else:
+                    raise _IncompleteOrFailedResponseError(
+                        "Missing OpenAI responses function_call arguments", usage=usage_tuple,
+                    )
                 tool_calls.append({
                     "id": call_id,
                     "type": "function",
                     "function": {"name": name, "arguments": args_str},
                 })
     content = "".join(text_chunks)
-    if not content and isinstance(data.get("output_text"), str):
+    if not content.strip() and isinstance(data.get("output_text"), str):
         content = data["output_text"]
-    if not content and not tool_calls:
+    if not content.strip() and not tool_calls:
         raise _IncompleteOrFailedResponseError("Invalid OpenAI responses payload", usage=usage_tuple)
     msg: dict[str, Any] = {"role": "assistant", "content": content}
     if tool_calls:
@@ -1347,12 +1433,18 @@ def _build_chat_payload(
     json_object: bool = False,
     tools: list[dict[str, Any]] | None = None,
     reasoning_effort: str | None = None,
+    stream: bool = False,
+    include_stream_options: bool = True,
 ) -> dict[str, Any]:
     clean_messages = [
         {k: v for k, v in msg.items() if not str(k).startswith("_")} if isinstance(msg, dict) else msg
         for msg in messages
     ]
     payload: dict[str, Any] = {"model": model, "messages": clean_messages}
+    if stream:
+        payload["stream"] = True
+        if include_stream_options:
+            payload["stream_options"] = {"include_usage": True}
     if _is_reasoning_model(model):
         payload["max_completion_tokens"] = max_tokens
         if reasoning_effort in _VALID_REASONING_EFFORTS:
@@ -1406,6 +1498,249 @@ def _extract_reasoning_tokens(data: dict[str, Any]) -> int:
     return max(counts)
 
 
+def _iter_sse_payloads(raw_bytes: bytes) -> Iterator[str]:
+    text = raw_bytes.decode("utf-8", errors="replace")
+    data_lines: list[str] = []
+    for raw_line in text.splitlines():
+        line = raw_line.rstrip("\r")
+        if not line:
+            if data_lines:
+                yield "\n".join(data_lines)
+                data_lines.clear()
+            continue
+        if line.startswith(":"):
+            continue
+        if line.startswith("data:"):
+            val = line[5:]
+            if val.startswith(" "):
+                val = val[1:]
+            data_lines.append(val)
+    if data_lines:
+        yield "\n".join(data_lines)
+
+
+def _parse_sse_response(
+    raw_bytes: bytes,
+    *,
+    wire_api: Literal["chat_completions", "responses"] = "chat_completions",
+    max_tokens: int = 0,
+) -> dict[str, Any]:
+    if len(raw_bytes) > _MAX_RESPONSE_BYTES:
+        raise ValueError("OpenAI response exceeded byte limit")
+    if wire_api == "responses":
+        final_resp: dict[str, Any] | None = None
+        final_event_type = ""
+        usage: dict[str, Any] = {}
+        added_fc_count = 0
+        added_fc_ids: set[str] = set()
+        for payload_str in _iter_sse_payloads(raw_bytes):
+            clean = payload_str.strip()
+            if not clean or clean == "[DONE]":
+                continue
+            try:
+                ev = json.loads(clean)
+            except ValueError as exc:
+                raise ValueError("Malformed OpenAI responses SSE JSON chunk") from exc
+            if not isinstance(ev, dict):
+                raise ValueError("Invalid OpenAI responses SSE JSON chunk")
+            etype = str(ev.get("type") or "")
+            if etype == "error" or isinstance(ev.get("error"), dict):
+                raise ValueError("OpenAI responses stream error")
+            if etype == "response.output_item.added" and isinstance(ev.get("item"), dict):
+                if ev["item"].get("type") == "function_call":
+                    added_fc_count += 1
+                    fc_id = str(ev["item"].get("call_id") or ev["item"].get("id") or "").strip()
+                    if fc_id:
+                        added_fc_ids.add(fc_id)
+            elif etype in {"response.completed", "response.incomplete", "response.failed"} and isinstance(ev.get("response"), dict):
+                final_resp = ev["response"]
+                final_event_type = etype
+            elif isinstance(ev.get("response"), dict):
+                resp_obj = ev["response"]
+                if isinstance(resp_obj.get("usage"), dict) and resp_obj["usage"]:
+                    usage = resp_obj["usage"]
+        if final_resp is not None:
+            if final_event_type in {"response.incomplete", "response.failed"} and not str(final_resp.get("status") or "").strip():
+                final_resp = {**final_resp, "status": final_event_type.split(".", 1)[1]}
+            normalized = _normalize_responses_to_chat(final_resp)
+            completed_tcs = ((normalized.get("choices") or [{}])[0].get("message") or {}).get("tool_calls") or []
+            completed_ids = [str(tc.get("id") or "").strip() for tc in completed_tcs]
+            if (
+                added_fc_count > len(completed_tcs)
+                or len(set(completed_ids)) != len(completed_ids)
+                or (added_fc_ids and not added_fc_ids.issubset(set(completed_ids)))
+            ):
+                raise _IncompleteOrFailedResponseError(
+                    "Truncated or duplicate OpenAI responses SSE function_call items",
+                    usage=_extract_usage(normalized),
+                )
+            return normalized
+        u = _extract_usage({"usage": usage})
+        if u[0] > 0 or u[1] > 0:
+            raise _IncompleteOrFailedResponseError("Truncated OpenAI responses SSE stream", usage=u)
+        raise ValueError("Truncated OpenAI responses SSE stream (missing response.completed)")
+
+    resp_id = "chatcmpl-stream"
+    resp_model = ""
+    content_parts: list[str] = []
+    tool_calls_by_idx: dict[int, dict[str, Any]] = {}
+    finish_reason = ""
+    usage: dict[str, Any] = {}
+    saw_any_chunk = False
+    saw_done = False
+    for payload_str in _iter_sse_payloads(raw_bytes):
+        clean = payload_str.strip()
+        if not clean:
+            continue
+        if clean == "[DONE]":
+            saw_done = True
+            continue
+        try:
+            chunk = json.loads(clean)
+        except ValueError as exc:
+            raise ValueError("Malformed OpenAI chat SSE JSON chunk") from exc
+        if not isinstance(chunk, dict):
+            raise ValueError("Invalid OpenAI chat SSE JSON chunk")
+        if isinstance(chunk.get("error"), dict):
+            raise ValueError("OpenAI chat stream error")
+        saw_any_chunk = True
+        if chunk.get("id"):
+            resp_id = str(chunk["id"])
+        if chunk.get("model"):
+            resp_model = str(chunk["model"])
+        if isinstance(chunk.get("usage"), dict) and chunk["usage"]:
+            usage = chunk["usage"]
+        choices = chunk.get("choices")
+        if not isinstance(choices, list) or not choices:
+            continue
+        first = choices[0]
+        if not isinstance(first, dict):
+            continue
+        fr = str(first.get("finish_reason") or "").strip().lower()
+        if fr:
+            finish_reason = fr
+        delta = first.get("delta")
+        if not isinstance(delta, dict):
+            continue
+        part = delta.get("content")
+        if isinstance(part, str) and part:
+            content_parts.append(part)
+        raw_tcs = delta.get("tool_calls")
+        if raw_tcs is not None:
+            if not isinstance(raw_tcs, list):
+                raise _IncompleteOrFailedResponseError(
+                    "Malformed OpenAI chat tool_calls in SSE stream",
+                    usage=_usage_or_estimate({"usage": usage}, [], raw_bytes, truncated=True, estimate_prompt=False, max_tokens=max_tokens),
+                )
+            for tc in raw_tcs:
+                if not isinstance(tc, dict):
+                    raise _IncompleteOrFailedResponseError(
+                        "Malformed OpenAI chat tool_call item in SSE stream",
+                        usage=_usage_or_estimate({"usage": usage}, [], raw_bytes, truncated=True, estimate_prompt=False, max_tokens=max_tokens),
+                    )
+                idx = tc.get("index") if type(tc.get("index")) is int else len(tool_calls_by_idx)
+                entry = tool_calls_by_idx.setdefault(
+                    idx,
+                    {"id": "", "type": "function", "function": {"name": "", "arguments": ""}},
+                )
+                if isinstance(tc.get("id"), str) and tc["id"]:
+                    entry["id"] = tc["id"]
+                if isinstance(tc.get("type"), str) and tc["type"]:
+                    entry["type"] = tc["type"]
+                fn = tc.get("function")
+                if isinstance(fn, dict):
+                    if isinstance(fn.get("name"), str) and fn["name"]:
+                        entry["function"]["name"] += fn["name"]
+                    if isinstance(fn.get("arguments"), str) and fn["arguments"]:
+                        entry["function"]["arguments"] += fn["arguments"]
+    if not saw_any_chunk:
+        raise ValueError("Invalid OpenAI chat completion stream")
+    merged_tool_calls: list[dict[str, Any]] = []
+    for idx in sorted(tool_calls_by_idx):
+        tc = tool_calls_by_idx[idx]
+        if not tc["function"]["name"].strip():
+            raise _IncompleteOrFailedResponseError(
+                "Missing OpenAI chat tool_call name in SSE stream",
+                usage=_usage_or_estimate(
+                    {"usage": usage}, [], raw_bytes, truncated=True, estimate_prompt=False, max_tokens=max_tokens,
+                ),
+            )
+        if not tc["id"]:
+            tc["id"] = f"call_{idx + 1}"
+        merged_tool_calls.append(tc)
+    msg = {"role": "assistant", "content": "".join(content_parts)}
+    if merged_tool_calls:
+        msg["tool_calls"] = merged_tool_calls
+    data: dict[str, Any] = {
+        "id": resp_id,
+        "object": "chat.completion",
+        "model": resp_model,
+        "choices": [{
+            "index": 0,
+            "message": msg,
+            "finish_reason": finish_reason or ("tool_calls" if merged_tool_calls else "stop"),
+        }],
+        "usage": usage,
+    }
+    if finish_reason == "length":
+        raise _IncompleteOrFailedResponseError(
+            "OpenAI chat completion truncated (finish_reason=length)",
+            usage=_usage_or_estimate(data, [], raw_bytes, truncated=True, estimate_prompt=False, max_tokens=max_tokens),
+        )
+    has_valid_terminal = saw_done or finish_reason in {"stop", "tool_calls", "content_filter"}
+    if not has_valid_terminal:
+        raise _IncompleteOrFailedResponseError(
+            "Truncated OpenAI chat completion stream (missing terminal event)",
+            usage=_usage_or_estimate(data, [], raw_bytes, truncated=True, estimate_prompt=False, max_tokens=max_tokens),
+        )
+    if finish_reason == "tool_calls" and not merged_tool_calls:
+        raise _IncompleteOrFailedResponseError(
+            "Missing OpenAI chat tool_calls for finish_reason=tool_calls",
+            usage=_usage_or_estimate(data, [], raw_bytes, truncated=True, estimate_prompt=False, max_tokens=max_tokens),
+        )
+    for tc in merged_tool_calls:
+        raw_args = tc["function"]["arguments"]
+        if not isinstance(raw_args, str) or not raw_args.strip():
+            raise _IncompleteOrFailedResponseError(
+                "Missing OpenAI chat tool_call arguments in SSE stream",
+                usage=_usage_or_estimate(data, [], raw_bytes, truncated=True, estimate_prompt=False, max_tokens=max_tokens),
+            )
+        try:
+            parsed_args = json.loads(raw_args)
+        except ValueError as exc:
+            raise _IncompleteOrFailedResponseError(
+                "Truncated OpenAI chat tool_call arguments in SSE stream",
+                usage=_usage_or_estimate(data, [], raw_bytes, truncated=True, estimate_prompt=False, max_tokens=max_tokens),
+            ) from exc
+        if not isinstance(parsed_args, dict):
+            raise _IncompleteOrFailedResponseError(
+                "Invalid OpenAI chat tool_call arguments type in SSE stream",
+                usage=_usage_or_estimate(data, [], raw_bytes, truncated=True, estimate_prompt=False, max_tokens=max_tokens),
+            )
+    if not msg["content"].strip() and not merged_tool_calls:
+        u = _extract_usage(data)
+        if u[0] > 0 or u[1] > 0:
+            raise _IncompleteOrFailedResponseError("Empty OpenAI chat completion stream", usage=u)
+        raise ValueError("Empty OpenAI chat completion stream")
+    return data
+
+
+def _parse_response_bytes(
+    raw_bytes: bytes,
+    *,
+    content_type: str = "",
+    wire_api: Literal["chat_completions", "responses"] = "chat_completions",
+    stream: bool = False,
+    max_tokens: int = 0,
+) -> dict[str, Any]:
+    is_sse = "text/event-stream" in (content_type or "").lower() or (
+        stream and raw_bytes.lstrip().startswith((b"data:", b"event:", b":"))
+    )
+    if is_sse:
+        return _parse_sse_response(raw_bytes, wire_api=wire_api, max_tokens=max_tokens)
+    return _parse_limited_json(raw_bytes, wire_api=wire_api, max_tokens=max_tokens)
+
+
 def _parse_limited_json(
     raw_bytes: bytes, *, wire_api: Literal["chat_completions", "responses"] = "chat_completions",
     max_tokens: int = 0,
@@ -1421,11 +1756,60 @@ def _parse_limited_json(
     if not isinstance(choices, list) or not choices:
         raise ValueError("Invalid OpenAI chat completion response")
     first = choices[0]
-    if isinstance(first, dict) and str(first.get("finish_reason") or "").strip().lower() == "length":
+    if not isinstance(first, dict):
+        raise ValueError("Invalid OpenAI chat completion response")
+    fr = str(first.get("finish_reason") or "").strip().lower()
+    if fr == "length":
         raise _IncompleteOrFailedResponseError(
             "OpenAI chat completion truncated (finish_reason=length)",
             usage=_usage_or_estimate(data, [], raw_bytes, truncated=True, estimate_prompt=False, max_tokens=max_tokens),
         )
+    msg = first.get("message")
+    if not isinstance(msg, dict):
+        u = _extract_usage(data)
+        if u[0] > 0 or u[1] > 0:
+            raise _IncompleteOrFailedResponseError("Empty OpenAI chat completion message", usage=u)
+        raise InvalidAgentResponse("AI 返回的内容不完整，请重试。")
+    raw_content = msg.get("content")
+    has_content = isinstance(raw_content, str) and bool(raw_content.strip())
+    raw_tcs = msg.get("tool_calls")
+    has_tools = False
+    if raw_tcs is not None:
+        if not isinstance(raw_tcs, list):
+            u = _extract_usage(data)
+            if u[0] > 0 or u[1] > 0:
+                raise _IncompleteOrFailedResponseError("Malformed OpenAI chat tool_calls", usage=u)
+            raise InvalidAgentResponse("AI 返回的内容不完整，请重试。")
+        for tc in raw_tcs:
+            fn = tc.get("function") if isinstance(tc, dict) else None
+            raw_name = fn.get("name") if isinstance(fn, dict) else None
+            name = raw_name.strip() if isinstance(raw_name, str) else ""
+            raw_args = fn.get("arguments") if isinstance(fn, dict) else None
+            args_ok = False
+            if isinstance(raw_args, dict) and isinstance(fn, dict):
+                fn["arguments"] = json.dumps(raw_args, ensure_ascii=False)
+                args_ok = True
+            elif isinstance(raw_args, str) and raw_args.strip():
+                try:
+                    args_ok = isinstance(json.loads(raw_args), dict)
+                except ValueError:
+                    args_ok = False
+            if not name or not args_ok:
+                u = _extract_usage(data)
+                if u[0] > 0 or u[1] > 0:
+                    raise _IncompleteOrFailedResponseError("Malformed OpenAI chat tool_call item", usage=u)
+                raise InvalidAgentResponse("AI 返回的内容不完整，请重试。")
+        has_tools = bool(raw_tcs)
+    if fr == "tool_calls" and not has_tools:
+        u = _extract_usage(data)
+        if u[0] > 0 or u[1] > 0:
+            raise _IncompleteOrFailedResponseError("Missing tool_calls for finish_reason=tool_calls", usage=u)
+        raise InvalidAgentResponse("AI 返回的内容不完整，请重试。")
+    if not has_content and not has_tools:
+        u = _extract_usage(data)
+        if u[0] > 0 or u[1] > 0:
+            raise _IncompleteOrFailedResponseError("Empty OpenAI chat completion message", usage=u)
+        raise InvalidAgentResponse("AI 返回的内容不完整，请重试。")
     return data
 
 
@@ -1467,9 +1851,10 @@ def _chat_url(cfg: OpenAIAgentConfig) -> str:
 _NO_COOKIE_POLICY = http.cookiejar.DefaultCookiePolicy(allowed_domains=[])
 
 
-def _request_timeout(remaining: float) -> httpx.Timeout:
+def _request_timeout(remaining: float, *, fast_connect: bool = False) -> httpx.Timeout:
     bounded = max(0.15, float(remaining))
-    return httpx.Timeout(timeout=bounded, connect=min(5.0, bounded))
+    connect_cap = 3.0 if fast_connect else 5.0
+    return httpx.Timeout(timeout=bounded, connect=min(connect_cap, bounded))
 
 
 def _build_wire_payload(
@@ -1484,9 +1869,26 @@ def _build_wire_payload(
     json_object: bool = False,
     tools: list[dict[str, Any]] | None = None,
     reasoning_effort: str | None = None,
+    stream: bool | None = None,
+    include_stream_options: bool = True,
+    current_origin_tag: str = "",
 ) -> dict[str, Any]:
-    builder = _build_responses_payload if cfg.wire_api == "responses" else _build_chat_payload
-    return builder(
+    use_stream = cfg.stream if stream is None else bool(stream)
+    if cfg.wire_api == "responses":
+        return _build_responses_payload(
+            model=model,
+            messages=messages,
+            max_tokens=max_tokens,
+            temperature=temperature,
+            json_schema=json_schema,
+            schema_name=schema_name,
+            json_object=json_object,
+            tools=tools,
+            reasoning_effort=reasoning_effort,
+            stream=use_stream,
+            current_origin_tag=current_origin_tag,
+        )
+    return _build_chat_payload(
         model=model,
         messages=messages,
         max_tokens=max_tokens,
@@ -1496,6 +1898,8 @@ def _build_wire_payload(
         json_object=json_object,
         tools=tools,
         reasoning_effort=reasoning_effort,
+        stream=use_stream,
+        include_stream_options=include_stream_options,
     )
 
 
@@ -1619,7 +2023,17 @@ def _downgrade_reasoning_payload(
     lower = err_bytes.lower()
     if any(marker in lower for marker in (b"json_schema", b"invalid schema", b"response_format", b"text.format")):
         return False, ""
-    if not re.search(rb"\breasoning(?:[._]effort)?\b", lower) or not any(
+    has_reasoning_ref = bool(re.search(rb"\breasoning(?:[._]effort)?\b", lower))
+    names_other_param = bool(
+        re.search(rb'"param"\s*:\s*"(?!reasoning)[^"]+"', lower)
+        or any(tok in lower for tok in (b"image_url", b"vision_detail", b"detail", b"messages", b"tools", b"stream_options"))
+    )
+    has_effort_value_ref = (
+        (not names_other_param)
+        and (f"'{current_effort}'".encode("ascii") in lower or f'"{current_effort}"'.encode("ascii") in lower)
+        and any(tok in lower for tok in (b"supported values", b"allowed values", b"valid values"))
+    )
+    if not (has_reasoning_ref or has_effort_value_ref) or not any(
         marker in lower for marker in (
             b"unsupported", b"unknown parameter", b"unknown field", b"unrecognized", b"invalid value",
             b"invalid reasoning", b"invalid_parameter", b"unsupported_value", b"not allowed",
@@ -1700,6 +2114,13 @@ def _try_downgrade_400_payload(
     schema_name: str,
 ) -> bool:
     changed = False
+    if "stream_options" in payload and b"stream_options" in err_bytes.lower():
+        payload.pop("stream_options", None)
+        _ttl_cache_mark(
+            _UNSUPPORTED_STREAM_OPTIONS, _CAPABILITY_CACHE_LOCK, cap_prefix,
+            _CAPABILITY_TTL_SECONDS, _CAPABILITY_CACHE_MAX_ENTRIES,
+        )
+        changed = True
     r_changed, r_tag = _downgrade_reasoning_payload(cfg, payload, err_bytes)
     if r_changed:
         _ttl_cache_mark(
@@ -1803,6 +2224,51 @@ async def aclose_http_clients() -> None:
             pass
 
 
+def _find_sync_network_stream(resp: httpx.Response) -> Any:
+    """Walk httpx/httpcore sync stream wrappers (BoundSyncStream -> ResponseStream -> PoolByteStream -> HTTP11/2 -> NetworkStream)."""
+    cur: Any = getattr(resp, "stream", None)
+    seen: set[int] = set()
+    while cur is not None and id(cur) not in seen:
+        seen.add(id(cur))
+        net = getattr(cur, "_network_stream", None)
+        if net is not None:
+            return net
+        nxt = None
+        for attr in ("_stream", "_httpcore_stream", "_connection"):
+            cand = getattr(cur, attr, None)
+            if cand is not None and id(cand) not in seen:
+                nxt = cand
+                break
+        cur = nxt
+    return None
+
+
+_SYNC_READ_DEADLINE = threading.local()
+
+
+def _install_sync_deadline_hook(net_stream: Any) -> None:
+    """Install a single idempotent thread-local deadline dispatcher on a pooled httpcore NetworkStream."""
+    if net_stream is None or getattr(net_stream, "_wanfan_bounded_wrapped", False):
+        return
+    orig_read = getattr(net_stream, "read", None)
+    if not callable(orig_read):
+        return
+    import httpcore
+
+    def _thread_bounded_read(max_bytes: int, timeout: float | None = None) -> bytes:
+        dl = getattr(_SYNC_READ_DEADLINE, "value", None)
+        if dl is not None:
+            rem = dl - time.monotonic()
+            if rem <= 0:
+                raise httpcore.ReadTimeout("OpenAI response deadline exceeded")
+            eff = min(timeout, rem) if timeout is not None else rem
+            timeout = max(0.05, eff)
+        return orig_read(max_bytes, timeout=timeout)
+
+    net_stream.read = _thread_bounded_read
+    setattr(net_stream, "_wanfan_bounded_wrapped", True)
+
+
 def _read_stream_sync(resp: httpx.Response, deadline: float) -> bytes:
     encoding = resp.headers.get("content-encoding", "identity").strip().lower()
     if encoding not in {"", "identity", "gzip", "deflate"}:
@@ -1816,12 +2282,18 @@ def _read_stream_sync(resp: httpx.Response, deadline: float) -> bytes:
             if "exceeded byte limit" in str(err):
                 raise
     body = bytearray()
-    for chunk in resp.iter_bytes():
-        if time.monotonic() >= deadline:
-            raise httpx.TimeoutException("OpenAI response deadline exceeded")
-        if len(body) + len(chunk) > _MAX_RESPONSE_BYTES:
-            raise ValueError("OpenAI response exceeded byte limit")
-        body.extend(chunk)
+    _install_sync_deadline_hook(_find_sync_network_stream(resp))
+    prev_dl = getattr(_SYNC_READ_DEADLINE, "value", None)
+    _SYNC_READ_DEADLINE.value = deadline
+    try:
+        for chunk in resp.iter_bytes():
+            if time.monotonic() >= deadline:
+                raise httpx.TimeoutException("OpenAI response deadline exceeded")
+            if len(body) + len(chunk) > _MAX_RESPONSE_BYTES:
+                raise ValueError("OpenAI response exceeded byte limit")
+            body.extend(chunk)
+    finally:
+        _SYNC_READ_DEADLINE.value = prev_dl
     return bytes(body)
 
 
@@ -1854,16 +2326,20 @@ def _url_origin(url: str) -> tuple[str, str, int | None]:
 
 def _key_allowed_for_url(api_key: str, target: str, cfg: OpenAIAgentConfig) -> bool:
     # load_config clears an invalid base's key. Compare the unmasked environment
-    # value too, so an explicit override cannot reintroduce that credential.
+    # values too, so an explicit override cannot reintroduce primary or fallback credentials.
+    clean_key = api_key.strip()
     official = os.getenv("OPENAI_API_KEY", "").strip()
-    if not official or api_key.strip() != official:
-        return True
-    if not cfg.configured or cfg.api_key != official:
-        return False
+    official_fb = os.getenv("OPENAI_FALLBACK_API_KEY", "").strip()
     try:
-        return _url_origin(_validate_base_url(target)) == _url_origin(cfg.base_url)
+        target_origin = _url_origin(_validate_base_url(target))
     except (OpenAIConfigError, ValueError):
         return False
+    if official and clean_key == official:
+        return cfg.configured and cfg.api_key == official and target_origin == _url_origin(cfg.base_url)
+    if official_fb and clean_key == official_fb:
+        fb = cfg.fallback
+        return bool(fb and fb.configured and fb.api_key == official_fb and target_origin == _url_origin(fb.base_url))
+    return True
 
 
 def _apply_cfg_overrides(
@@ -1899,7 +2375,183 @@ def _apply_cfg_overrides(
         extra_headers=extra_headers,
         reasoning_effort=cfg.reasoning_effort,
         vision_detail=cfg.vision_detail,
+        stream=cfg.stream,
+        fallback=None,
     )
+
+
+def _fallback_agent_config(cfg: OpenAIAgentConfig) -> OpenAIAgentConfig | None:
+    fb = cfg.fallback
+    if fb is None or not fb.configured:
+        return None
+    fb_main = fb.model_main or cfg.model_main
+    fb_vision = fb.model_vision or fb_main
+    fb_fast = fb.model_fast or fb_main
+    return OpenAIAgentConfig(
+        enabled=cfg.enabled,
+        vision_parallel=cfg.vision_parallel,
+        api_key=fb.api_key,
+        base_url=fb.base_url,
+        relay_token=fb.relay_token,
+        model_main=fb_main,
+        model_vision=fb_vision,
+        model_fast=fb_fast,
+        monthly_budget_usd=cfg.monthly_budget_usd,
+        daily_user_limit=cfg.daily_user_limit,
+        timeout_seconds=cfg.timeout_seconds,
+        wire_api=fb.wire_api,
+        extra_headers=fb.extra_headers,
+        reasoning_effort=cfg.reasoning_effort,
+        vision_detail=cfg.vision_detail,
+        stream=fb.stream,
+        fallback=None,
+    )
+
+
+_VISION_TASKS = frozenset({"vision_fridge", "vision_recipe", "scan_fridge_batch"})
+_FAST_TASKS = frozenset({"parse_fridge_text", "legacy_ask_chef", "legacy_inspire"})
+
+
+def _messages_contain_image(messages: list[dict[str, Any]] | None) -> bool:
+    if not messages:
+        return False
+    for msg in messages:
+        if not isinstance(msg, dict):
+            continue
+        content = msg.get("content")
+        if isinstance(content, list):
+            for part in content:
+                if isinstance(part, dict) and str(part.get("type") or "") in {"image_url", "input_image"}:
+                    return True
+    return False
+
+
+def _map_model_for_fallback(
+    primary_cfg: OpenAIAgentConfig,
+    fb_cfg: OpenAIAgentConfig,
+    chosen_model: str,
+    *,
+    task: str = "",
+    has_image: bool = False,
+) -> str:
+    fb = primary_cfg.fallback
+    if fb is None:
+        return chosen_model
+    is_vision_task = has_image or task in _VISION_TASKS or "vision" in task
+    is_fast_task = task in _FAST_TASKS
+    if is_vision_task:
+        if chosen_model == primary_cfg.model_vision and fb.model_vision:
+            return fb.model_vision
+        if chosen_model == primary_cfg.model_main and fb.model_main:
+            return fb.model_main
+    elif is_fast_task:
+        if chosen_model == primary_cfg.model_fast and fb.model_fast:
+            return fb.model_fast
+        if chosen_model == primary_cfg.model_main and fb.model_main:
+            return fb.model_main
+    else:
+        if chosen_model == primary_cfg.model_main and fb.model_main:
+            return fb.model_main
+        if chosen_model == primary_cfg.model_fast and fb.model_fast:
+            return fb.model_fast
+        if chosen_model == primary_cfg.model_vision and fb.model_vision:
+            return fb.model_vision
+    if fb.model_main and chosen_model.strip().lower().startswith(("gpt-6", "gpt-5.6", "codex-")):
+        return fb.model_vision if (is_vision_task and fb.model_vision) else fb.model_main
+    return chosen_model
+
+
+def _should_failover_error(exc: Exception | None, *, observed_status: int | None = None) -> tuple[bool, bool]:
+    """Return (should_failover, mark_primary_outage_cooldown)."""
+    if observed_status in _UNREACHABLE_HTTP_STATUSES:
+        return True, True
+    if exc is None:
+        return False, False
+    if isinstance(exc, (OpenAIQuotaError, AgentBusyError, _IncompleteOrFailedResponseError, InvalidAgentResponse, ValueError)):
+        return False, False
+    if isinstance(exc, OpenAIConfigError):
+        return True, True
+    if isinstance(exc, httpx.HTTPStatusError):
+        code = exc.response.status_code
+        return code in _FAILOVER_HTTP_STATUSES, code in _OUTAGE_COOLDOWN_HTTP_STATUSES
+    if isinstance(exc, (httpx.ConnectError, httpx.ConnectTimeout, httpx.ProxyError)):
+        return True, True
+    if isinstance(exc, (httpx.ReadTimeout, httpx.WriteTimeout, httpx.ReadError, httpx.WriteError, httpx.RemoteProtocolError, httpx.TimeoutException, TimeoutError, OSError)):
+        return True, False
+    return False, False
+
+
+def _primary_outage_active(key: tuple[int, str]) -> bool:
+    now = time.monotonic()
+    with _CAPABILITY_CACHE_LOCK:
+        entry = _PRIMARY_OUTAGE_UNTIL.get(key)
+        if entry is None:
+            return False
+        _, expires_at = entry
+        if expires_at <= now:
+            _PRIMARY_OUTAGE_UNTIL.pop(key, None)
+            return False
+        return True
+
+
+def _mark_primary_outage(key: tuple[int, str], ttl_seconds: float = _PRIMARY_OUTAGE_COOLDOWN_SECONDS) -> None:
+    now = time.monotonic()
+    with _CAPABILITY_CACHE_LOCK:
+        _PRIMARY_OUTAGE_UNTIL[key] = (now, now + ttl_seconds)
+        if len(_PRIMARY_OUTAGE_UNTIL) > _CAPABILITY_CACHE_MAX_ENTRIES:
+            expired = [k for k, (_, exp) in _PRIMARY_OUTAGE_UNTIL.items() if exp <= now]
+            for k in expired:
+                _PRIMARY_OUTAGE_UNTIL.pop(k, None)
+            while len(_PRIMARY_OUTAGE_UNTIL) > _CAPABILITY_CACHE_MAX_ENTRIES:
+                oldest = min(_PRIMARY_OUTAGE_UNTIL.items(), key=lambda pair: pair[1][1])[0]
+                _PRIMARY_OUTAGE_UNTIL.pop(oldest, None)
+
+
+def _clear_primary_outage(key: tuple[int, str], *, if_older_than: float | None = None) -> None:
+    with _CAPABILITY_CACHE_LOCK:
+        entry = _PRIMARY_OUTAGE_UNTIL.get(key)
+        if entry is None:
+            return
+        marked_at, _ = entry
+        if if_older_than is not None and marked_at > if_older_than:
+            return
+        _PRIMARY_OUTAGE_UNTIL.pop(key, None)
+
+
+def _build_endpoint_targets(
+    cfg: OpenAIAgentConfig, *, chosen_model: str, transport_key: int, task: str = "", has_image: bool = False,
+) -> tuple[list[tuple[Literal["primary", "fallback"], OpenAIAgentConfig, str]], tuple[int, str], bool]:
+    outage_key = (transport_key, cfg.base_url)
+    fb_cfg = _fallback_agent_config(cfg)
+    if fb_cfg is None:
+        return [("primary", cfg, chosen_model)], outage_key, False
+    fb_model = _map_model_for_fallback(cfg, fb_cfg, chosen_model, task=task, has_image=has_image)
+    if _primary_outage_active(outage_key):
+        return [("fallback", fb_cfg, fb_model)], outage_key, True
+    return [("primary", cfg, chosen_model), ("fallback", fb_cfg, fb_model)], outage_key, False
+
+
+def _primary_attempt_deadline(call_deadline: float, *, can_failover_next: bool) -> float:
+    if not can_failover_next:
+        return call_deadline
+    now = time.monotonic()
+    avail = call_deadline - now
+    if avail >= 4.0:
+        return min(call_deadline, now + max(2.0, avail * 0.60))
+    return call_deadline
+
+
+def get_relay_diagnostics() -> dict[str, Any]:
+    """Internal diagnostics for relay topology/outage state (not exposed on public user status route)."""
+    cfg = load_config()
+    fb = cfg.fallback
+    return {
+        "relay_mode": cfg.relay_mode,
+        "stream_enabled": cfg.stream,
+        "fallback_configured": bool(fb and fb.configured),
+        "fallback_relay_mode": fb.relay_mode if (fb and fb.configured) else None,
+        "primary_degraded": _primary_outage_active((0, cfg.base_url)),
+    }
 
 
 def _usage_or_estimate(
@@ -1955,7 +2607,7 @@ def call_chat_sync(
     base_url_override: str | None = None,
     api_key_override: str | None = None,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
-    """Synchronous OpenAI Chat Completions call with atomic budget reservation, keep-alive pooling, and streaming cap."""
+    """Synchronous OpenAI Chat Completions call with atomic budget reservation, keep-alive pooling, SSE, and relay failover."""
     cfg = _apply_cfg_overrides(
         load_config(), base_url_override=base_url_override, api_key_override=api_key_override,
     )
@@ -1966,174 +2618,251 @@ def call_chat_sync(
     if call_deadline - time.monotonic() <= 0.15:
         raise RuntimeError("OpenAI call deadline already exceeded")
 
-    url = _chat_url(cfg)
-    proxy_url = None if _TEST_SYNC_TRANSPORT is not None else _resolve_env_proxy(url)
-    if _TEST_SYNC_TRANSPORT is None and not proxy_url:
-        _verify_public_egress(url)
-    if call_deadline - time.monotonic() <= 0.15:
-        raise RuntimeError("OpenAI call deadline already exceeded")
-
     use_test_client = _TEST_SYNC_TRANSPORT is not None
     transport_key = _transport_token(_TEST_SYNC_TRANSPORT) if use_test_client else 0
-    client = (
-        httpx.Client(timeout=timeout, follow_redirects=False, trust_env=False, transport=_TEST_SYNC_TRANSPORT)
-        if use_test_client
-        else _get_sync_client(proxy_url)
-    )
-    reservation_id = None
-    headers = _build_headers(cfg)
-    effective_schema, effective_json_object, effective_effort, cap_prefix = _resolve_effective_capabilities(
-        cfg,
-        transport_key=transport_key,
-        url=url,
-        model=chosen_model,
-        json_schema=json_schema,
-        schema_name=schema_name,
-        json_object=json_object,
-        reasoning_effort=reasoning_effort,
-    )
-    payload = _build_wire_payload(
-        cfg,
-        model=chosen_model,
-        messages=messages,
-        max_tokens=max_tokens,
-        temperature=temperature,
-        json_schema=effective_schema,
-        schema_name=schema_name,
-        json_object=effective_json_object,
-        tools=tools,
-        reasoning_effort=effective_effort or None,
-    )
-    if effective_schema is None and json_schema is not None:
-        _inject_json_schema_hint(cfg, payload, json_schema)
 
-    last_error: Exception | None = None
-    billable_failure = False
-    got_200 = False
-    settled = False
     if not _OPENAI_SYNC_SEM.acquire(timeout=max(0.1, min(3.0, call_deadline - time.monotonic()))):
-        if use_test_client:
-            client.close()
         raise AgentBusyError("AI 请求繁忙，请稍后再试。")
+    last_error: Exception | None = None
     try:
-        downgrades_left = 3
-        transient_retries_left = transient_retries
-        while True:
-            remaining = call_deadline - time.monotonic()
-            if remaining <= 0.15:
+        request_started_at = time.monotonic()
+        has_image_input = _messages_contain_image(messages)
+        targets, outage_key, started_in_cooldown = _build_endpoint_targets(
+            cfg, chosen_model=chosen_model, transport_key=transport_key, task=task, has_image=has_image_input,
+        )
+        primary_outage_pending = False
+        for target_idx, (endpoint_role, active_cfg, active_model) in enumerate(targets):
+            can_failover_next = target_idx + 1 < len(targets)
+            endpoint_deadline = _primary_attempt_deadline(call_deadline, can_failover_next=can_failover_next)
+            url = _chat_url(active_cfg)
+            origin_tag = f"{url}|{active_model}"
+            proxy_url = None if use_test_client else _resolve_env_proxy(url)
+            if not use_test_client and not proxy_url:
+                try:
+                    _verify_public_egress(url)
+                except OpenAIConfigError as exc:
+                    if can_failover_next and (call_deadline - time.monotonic()) > 1.5:
+                        primary_outage_pending = True
+                        _LOG.warning("Primary OpenAI egress check failed, failing over to backup relay")
+                        last_error = exc
+                        continue
+                    if endpoint_role == "fallback" and started_in_cooldown:
+                        _clear_primary_outage(outage_key)
+                    raise
+            if endpoint_deadline - time.monotonic() <= 0.15:
+                if endpoint_role == "fallback" and started_in_cooldown:
+                    _clear_primary_outage(outage_key)
                 last_error = httpx.TimeoutException("OpenAI call deadline exceeded")
                 break
-            if reservation_id is None:
-                reservation_id = reserve_quota(
-                    db_path, openid, task=task, model=chosen_model, max_tokens=max_tokens,
-                    messages=messages, tools=tools, config=cfg, json_schema=json_schema,
-                )
-                # Ledger contention can consume the retry budget. The finally
-                # block releases this unsent reservation without billing it.
-                remaining = call_deadline - time.monotonic()
-                if remaining <= 0.15:
-                    last_error = httpx.TimeoutException("OpenAI call deadline exceeded")
-                    break
-            rejected = False
+
+            client = (
+                httpx.Client(timeout=timeout, follow_redirects=False, trust_env=False, transport=_TEST_SYNC_TRANSPORT)
+                if use_test_client
+                else _get_sync_client(proxy_url)
+            )
+            reservation_id = None
+            headers = _build_headers(active_cfg)
+            effective_schema, effective_json_object, effective_effort, cap_prefix = _resolve_effective_capabilities(
+                active_cfg,
+                transport_key=transport_key,
+                url=url,
+                model=active_model,
+                json_schema=json_schema,
+                schema_name=schema_name,
+                json_object=json_object,
+                reasoning_effort=reasoning_effort,
+            )
+            include_stream_options = not _ttl_cache_has(_UNSUPPORTED_STREAM_OPTIONS, _CAPABILITY_CACHE_LOCK, cap_prefix)
+            payload = _build_wire_payload(
+                active_cfg,
+                model=active_model,
+                messages=messages,
+                max_tokens=max_tokens,
+                temperature=temperature,
+                json_schema=effective_schema,
+                schema_name=schema_name,
+                json_object=effective_json_object,
+                tools=tools,
+                reasoning_effort=effective_effort or None,
+                include_stream_options=include_stream_options,
+                current_origin_tag=origin_tag,
+            )
+            if effective_schema is None and json_schema is not None:
+                _inject_json_schema_hint(active_cfg, payload, json_schema)
+
+            endpoint_error: Exception | None = None
+            observed_status: int | None = None
+            billable_failure = False
+            got_200 = False
+            settled = False
             try:
-                with client.stream("POST", url, headers=headers, json=payload, timeout=_request_timeout(remaining)) as resp:
-                    # A 4xx is definitive even if reading or closing its body fails.
-                    rejected = 400 <= resp.status_code < 500
-                    if (
-                        resp.status_code == 400
-                        and downgrades_left > 0
-                        and (_payload_has_json_schema(cfg, payload) or bool(_payload_reasoning_effort(cfg, payload)))
-                    ):
-                        err_bytes = _read_stream_sync(resp, call_deadline)
-                        if _try_downgrade_400_payload(cfg, payload, err_bytes, cap_prefix, schema_name):
-                            downgrades_left -= 1
-                            continue
-                        resp.raise_for_status()
-                    is_server_error = resp.status_code >= 500
-                    if is_server_error:
-                        billable_failure = True
-                    if resp.status_code in (429, 500, 502, 503, 504) and transient_retries_left > 0:
-                        retry_delay = _retry_delay_seconds(resp, call_deadline - time.monotonic())
-                        if retry_delay is not None:
-                            transient_retries_left -= 1
+                downgrades_left = 4
+                transient_retries_left = transient_retries
+                while True:
+                    remaining = endpoint_deadline - time.monotonic()
+                    if remaining <= 0.15:
+                        endpoint_error = httpx.TimeoutException("OpenAI call deadline exceeded")
+                        break
+                    if reservation_id is None:
+                        reservation_id = reserve_quota(
+                            db_path, openid, task=task, model=active_model, max_tokens=max_tokens,
+                            messages=messages, tools=tools, config=active_cfg, json_schema=json_schema,
+                        )
+                        # Ledger contention can consume the retry budget. The finally
+                        # block releases this unsent reservation without billing it.
+                        remaining = endpoint_deadline - time.monotonic()
+                        if remaining <= 0.15:
+                            endpoint_error = httpx.TimeoutException("OpenAI call deadline exceeded")
+                            break
+                    rejected = False
+                    observed_status = None
+                    try:
+                        with client.stream(
+                            "POST", url, headers=headers, json=payload,
+                            timeout=_request_timeout(remaining, fast_connect=can_failover_next),
+                        ) as resp:
+                            observed_status = resp.status_code
+                            is_unreachable_status = resp.status_code in _UNREACHABLE_HTTP_STATUSES
+                            # A 4xx or explicit unreachable status (e.g. CF 530) never executed upstream,
+                            # even if draining or closing the response raises ReadError.
+                            rejected = (400 <= resp.status_code < 500) or is_unreachable_status
+                            if (
+                                resp.status_code == 400
+                                and downgrades_left > 0
+                                and (
+                                    _payload_has_json_schema(active_cfg, payload)
+                                    or bool(_payload_reasoning_effort(active_cfg, payload))
+                                    or "stream_options" in payload
+                                )
+                            ):
+                                err_bytes = _read_stream_sync(resp, endpoint_deadline)
+                                if _try_downgrade_400_payload(active_cfg, payload, err_bytes, cap_prefix, schema_name):
+                                    downgrades_left -= 1
+                                    continue
+                                resp.raise_for_status()
+                            is_server_error = resp.status_code >= 500 and not is_unreachable_status
                             if is_server_error:
-                                # Upstream 5xx may have executed; settle first attempt as billable timeout before backoff.
-                                release_quota(db_path, reservation_id, billable_timeout=True, latency_ms=(time.perf_counter() - t0) * 1000.0)
-                                reservation_id = None
-                                billable_failure = False
-                            time.sleep(retry_delay)
-                            continue
-                    resp.raise_for_status()
-                    got_200 = True
-                    raw = _read_stream_sync(resp, call_deadline)
-                data = _parse_limited_json(raw, wire_api=cfg.wire_api, max_tokens=max_tokens)
-                latency_ms = (time.perf_counter() - t0) * 1000.0
-                prompt_t, comp_t, cached_t = _usage_or_estimate(data, messages, raw, tools=tools, json_schema=json_schema)
-                cost = settle_quota(
-                    db_path,
-                    reservation_id,
-                    openid=openid,
-                    task=task,
-                    model=chosen_model,
-                    prompt_tokens=prompt_t,
-                    completion_tokens=comp_t,
-                    cached_tokens=cached_t,
-                    latency_ms=latency_ms,
-                )
-                settled = True
-                meta = {
-                    "model": chosen_model,
-                    "reasoning_effort": _payload_reasoning_effort(cfg, payload),
-                    "latency_ms": round(latency_ms, 1),
-                    "prompt_tokens": prompt_t,
-                    "completion_tokens": comp_t,
-                    "cached_tokens": cached_t,
-                    "estimated_usd": cost,
-                }
-                reasoning_t = _extract_reasoning_tokens(data)
-                if reasoning_t:
-                    meta["reasoning_tokens"] = reasoning_t
-                return data, meta
-            except _IncompleteOrFailedResponseError as exc:
-                last_error = exc
-                if got_200 and (exc.usage[0] > 0 or exc.usage[1] > 0):
-                    settle_quota(
-                        db_path,
-                        reservation_id,
-                        openid=openid,
-                        task=task,
-                        model=chosen_model,
-                        prompt_tokens=exc.usage[0] or _estimate_messages_tokens(messages, tools, json_schema),
-                        completion_tokens=exc.usage[1] or 64,
-                        cached_tokens=exc.usage[2],
-                        latency_ms=(time.perf_counter() - t0) * 1000.0,
+                                billable_failure = True
+                            should_skip_retry = can_failover_next and (
+                                is_unreachable_status or resp.status_code in _OUTAGE_COOLDOWN_HTTP_STATUSES
+                            )
+                            if not should_skip_retry and resp.status_code in _RETRYABLE_HTTP_STATUSES and transient_retries_left > 0:
+                                retry_delay = _retry_delay_seconds(resp, endpoint_deadline - time.monotonic())
+                                if retry_delay is not None:
+                                    transient_retries_left -= 1
+                                    if is_server_error:
+                                        # Upstream 5xx may have executed; settle first attempt as billable timeout before backoff.
+                                        release_quota(db_path, reservation_id, billable_timeout=True, latency_ms=(time.perf_counter() - t0) * 1000.0)
+                                        reservation_id = None
+                                        billable_failure = False
+                                    time.sleep(retry_delay)
+                                    continue
+                            resp.raise_for_status()
+                            got_200 = True
+                            resp_ct = resp.headers.get("content-type", "")
+                            raw = _read_stream_sync(resp, endpoint_deadline)
+                        data = _parse_response_bytes(
+                            raw,
+                            content_type=resp_ct,
+                            wire_api=active_cfg.wire_api,
+                            stream=bool(payload.get("stream")),
+                            max_tokens=max_tokens,
+                        )
+                        first_choice = (data.get("choices") or [{}])[0]
+                        if isinstance(first_choice, dict) and isinstance(first_choice.get("message"), dict):
+                            if first_choice["message"].get("_responses_reasoning_items"):
+                                first_choice["message"]["_responses_reasoning_origin"] = origin_tag
+                        latency_ms = (time.perf_counter() - t0) * 1000.0
+                        prompt_t, comp_t, cached_t = _usage_or_estimate(data, messages, raw, tools=tools, json_schema=json_schema)
+                        cost = settle_quota(
+                            db_path,
+                            reservation_id,
+                            openid=openid,
+                            task=task,
+                            model=active_model,
+                            prompt_tokens=prompt_t,
+                            completion_tokens=comp_t,
+                            cached_tokens=cached_t,
+                            latency_ms=latency_ms,
+                        )
+                        settled = True
+                        if endpoint_role == "primary":
+                            _clear_primary_outage(outage_key, if_older_than=request_started_at)
+                        elif primary_outage_pending:
+                            _mark_primary_outage(outage_key)
+                        meta = {
+                            "model": active_model,
+                            "endpoint": endpoint_role,
+                            "reasoning_effort": _payload_reasoning_effort(active_cfg, payload),
+                            "latency_ms": round(latency_ms, 1),
+                            "prompt_tokens": prompt_t,
+                            "completion_tokens": comp_t,
+                            "cached_tokens": cached_t,
+                            "estimated_usd": cost,
+                        }
+                        reasoning_t = _extract_reasoning_tokens(data)
+                        if reasoning_t:
+                            meta["reasoning_tokens"] = reasoning_t
+                        return data, meta
+                    except _IncompleteOrFailedResponseError as exc:
+                        endpoint_error = exc
+                        if got_200 and (exc.usage[0] > 0 or exc.usage[1] > 0):
+                            settle_quota(
+                                db_path,
+                                reservation_id,
+                                openid=openid,
+                                task=task,
+                                model=active_model,
+                                prompt_tokens=exc.usage[0] or _estimate_messages_tokens(messages, tools, json_schema),
+                                completion_tokens=exc.usage[1] or 64,
+                                cached_tokens=exc.usage[2],
+                                latency_ms=(time.perf_counter() - t0) * 1000.0,
+                            )
+                            settled = True
+                        break
+                    except (httpx.HTTPError, OSError, ValueError, InvalidAgentResponse) as exc:
+                        endpoint_error = exc
+                        if got_200 or rejected:
+                            break
+                        if isinstance(exc, (httpx.ConnectError, httpx.ConnectTimeout, httpx.ProxyError)):
+                            if not can_failover_next and transient_retries_left > 0 and (endpoint_deadline - time.monotonic()) > 1.0:
+                                transient_retries_left -= 1
+                                continue
+                            break
+                        if isinstance(exc, (httpx.ReadTimeout, httpx.WriteTimeout, httpx.ReadError, httpx.WriteError, httpx.RemoteProtocolError, OSError)):
+                            # Request may already have been billed upstream; do not retry blindly.
+                            billable_failure = True
+                            break
+                        if isinstance(exc, httpx.TimeoutException) and not isinstance(exc, httpx.PoolTimeout):
+                            billable_failure = True
+                        break
+            finally:
+                if use_test_client:
+                    client.close()
+                if not settled and endpoint_role == "fallback" and started_in_cooldown and (reservation_id is not None or not db_path):
+                    _clear_primary_outage(outage_key)
+                if not settled and reservation_id is not None:
+                    release_quota(
+                        db_path, reservation_id, billable_timeout=billable_failure or got_200, latency_ms=(time.perf_counter() - t0) * 1000.0,
                     )
-                    settled = True
-                break
-            except (httpx.HTTPError, ValueError) as exc:
-                last_error = exc
-                if got_200 or rejected:
-                    break
-                if isinstance(exc, (httpx.ReadTimeout, httpx.WriteTimeout, httpx.ReadError, httpx.WriteError, httpx.RemoteProtocolError)):
-                    # Request may already have been billed upstream; do not retry blindly.
-                    billable_failure = True
-                    break
-                if isinstance(exc, (httpx.ConnectError, httpx.ConnectTimeout)):
-                    if transient_retries_left > 0 and (call_deadline - time.monotonic()) > 1.0:
-                        transient_retries_left -= 1
-                        continue
-                    break
-                if isinstance(exc, httpx.TimeoutException) and not isinstance(exc, httpx.PoolTimeout):
-                    billable_failure = True
-                break
+
+            last_error = endpoint_error
+            should_failover, mark_outage = _should_failover_error(endpoint_error, observed_status=observed_status)
+            if endpoint_role == "primary" and mark_outage and len(targets) > 1:
+                primary_outage_pending = True
+            if endpoint_role == "fallback" and started_in_cooldown:
+                _clear_primary_outage(outage_key)
+            if can_failover_next and should_failover and (call_deadline - time.monotonic()) > 1.5:
+                _LOG.warning(
+                    "Primary OpenAI endpoint failed (%s), failing over to backup relay",
+                    type(endpoint_error).__name__ if endpoint_error else "unknown",
+                )
+                continue
+            break
     finally:
         _OPENAI_SYNC_SEM.release()
-        if use_test_client:
-            client.close()
-        if not settled and reservation_id is not None:
-            release_quota(
-                db_path, reservation_id, billable_timeout=billable_failure or got_200, latency_ms=(time.perf_counter() - t0) * 1000.0,
-            )
+    if isinstance(last_error, InvalidAgentResponse):
+        raise last_error
     err = RuntimeError(f"OpenAI request failed ({type(last_error).__name__ if last_error else 'unknown'})")
     if isinstance(last_error, httpx.HTTPStatusError):
         setattr(err, "http_status", last_error.response.status_code)
@@ -2162,7 +2891,7 @@ async def call_chat_async(
     base_url_override: str | None = None,
     api_key_override: str | None = None,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
-    """Asynchronous OpenAI Chat Completions call (non-blocking SQLite, keep-alive pooling, bounded concurrency)."""
+    """Asynchronous OpenAI Chat Completions call (non-blocking SQLite, keep-alive pooling, SSE, relay failover)."""
     cfg = _apply_cfg_overrides(
         load_config(), base_url_override=base_url_override, api_key_override=api_key_override,
     )
@@ -2173,84 +2902,10 @@ async def call_chat_async(
     if call_deadline - time.monotonic() <= 0.15:
         raise RuntimeError("OpenAI async deadline already exceeded")
 
-    url = _chat_url(cfg)
-    proxy_url = None if _TEST_ASYNC_TRANSPORT is not None else _resolve_env_proxy(url)
-    if _TEST_ASYNC_TRANSPORT is None and not proxy_url:
-        await asyncio.to_thread(_verify_public_egress, url)
-    if call_deadline - time.monotonic() <= 0.15:
-        raise RuntimeError("OpenAI async deadline already exceeded")
-
-    reserve_lock = threading.Lock()
-    reserve_cancelled = False
-    reserved_holder: list[int | None] = [None]
-
-    @_track_reservation()
-    def _reserve_guarded() -> int | None:
-        with reserve_lock:
-            if reserve_cancelled:
-                return None
-        res_id = reserve_quota(
-            db_path,
-            openid,
-            task=task,
-            model=chosen_model,
-            max_tokens=max_tokens,
-            messages=messages,
-            tools=tools,
-            config=cfg,
-            json_schema=json_schema,
-        )
-        with reserve_lock:
-            if reserve_cancelled:
-                need_release = res_id
-            else:
-                reserved_holder[0] = res_id
-                need_release = None
-        if need_release:
-            release_quota(db_path, need_release, billable_timeout=False, latency_ms=(time.perf_counter() - t0) * 1000.0)
-            return None
-        return res_id
-
     use_test_client = _TEST_ASYNC_TRANSPORT is not None
     transport_key = _transport_token(_TEST_ASYNC_TRANSPORT) if use_test_client else 0
-    client = (
-        httpx.AsyncClient(timeout=timeout, follow_redirects=False, trust_env=False, transport=_TEST_ASYNC_TRANSPORT)
-        if use_test_client
-        else _get_async_client(proxy_url)
-    )
-    reservation_id = None
-    headers = _build_headers(cfg)
-    effective_schema, effective_json_object, effective_effort, cap_prefix = _resolve_effective_capabilities(
-        cfg,
-        transport_key=transport_key,
-        url=url,
-        model=chosen_model,
-        json_schema=json_schema,
-        schema_name=schema_name,
-        json_object=json_object,
-        reasoning_effort=reasoning_effort,
-    )
-    payload = _build_wire_payload(
-        cfg,
-        model=chosen_model,
-        messages=messages,
-        max_tokens=max_tokens,
-        temperature=temperature,
-        json_schema=effective_schema,
-        schema_name=schema_name,
-        json_object=effective_json_object,
-        tools=tools,
-        reasoning_effort=effective_effort or None,
-    )
-    if effective_schema is None and json_schema is not None:
-        _inject_json_schema_hint(cfg, payload, json_schema)
 
     last_error: Exception | None = None
-    billable_failure = False
-    got_200 = False
-    may_have_run = False
-    settled = False
-    was_cancelled = False
     sem = _get_async_semaphore()
     acquired = False
     try:
@@ -2259,152 +2914,310 @@ async def call_chat_async(
             acquired = True
         except TimeoutError as exc:
             raise AgentBusyError("AI 请求繁忙，请稍后再试。") from exc
-        downgrades_left = 3
-        transient_retries_left = transient_retries
-        while True:
-            remaining = call_deadline - time.monotonic()
-            if remaining <= 0.15:
+
+        request_started_at = time.monotonic()
+        has_image_input = _messages_contain_image(messages)
+        targets, outage_key, started_in_cooldown = _build_endpoint_targets(
+            cfg, chosen_model=chosen_model, transport_key=transport_key, task=task, has_image=has_image_input,
+        )
+        primary_outage_pending = False
+        for target_idx, (endpoint_role, active_cfg, active_model) in enumerate(targets):
+            can_failover_next = target_idx + 1 < len(targets)
+            endpoint_deadline = _primary_attempt_deadline(call_deadline, can_failover_next=can_failover_next)
+            url = _chat_url(active_cfg)
+            origin_tag = f"{url}|{active_model}"
+            proxy_url = None if use_test_client else _resolve_env_proxy(url)
+            if not use_test_client and not proxy_url:
+                try:
+                    await asyncio.to_thread(_verify_public_egress, url)
+                except OpenAIConfigError as exc:
+                    if can_failover_next and (call_deadline - time.monotonic()) > 1.5:
+                        primary_outage_pending = True
+                        _LOG.warning("Primary OpenAI async egress check failed, failing over to backup relay")
+                        last_error = exc
+                        continue
+                    if endpoint_role == "fallback" and started_in_cooldown:
+                        _clear_primary_outage(outage_key)
+                    raise
+            if endpoint_deadline - time.monotonic() <= 0.15:
+                if endpoint_role == "fallback" and started_in_cooldown:
+                    _clear_primary_outage(outage_key)
                 last_error = httpx.TimeoutException("OpenAI async deadline exceeded")
                 break
-            if reservation_id is None:
-                with reserve_lock:
-                    reserved_holder[0] = None
-                reservation_id = await asyncio.to_thread(_reserve_guarded)
-                if reservation_id is None and db_path:
-                    raise asyncio.CancelledError()
-                remaining = call_deadline - time.monotonic()
-                if remaining <= 0.15:
-                    last_error = httpx.TimeoutException("OpenAI async deadline exceeded")
-                    break
-            may_have_run = True
-            try:
-                async with client.stream("POST", url, headers=headers, json=payload, timeout=_request_timeout(remaining)) as resp:
-                    # Also protect cancellation while draining a rejected response.
-                    may_have_run = not (400 <= resp.status_code < 500)
-                    if (
-                        resp.status_code == 400
-                        and downgrades_left > 0
-                        and (_payload_has_json_schema(cfg, payload) or bool(_payload_reasoning_effort(cfg, payload)))
-                    ):
-                        err_bytes = await _read_stream_async(resp, call_deadline)
-                        if _try_downgrade_400_payload(cfg, payload, err_bytes, cap_prefix, schema_name):
-                            downgrades_left -= 1
-                            continue
-                        resp.raise_for_status()
-                    is_server_error = resp.status_code >= 500
-                    if is_server_error:
-                        billable_failure = True
-                    if resp.status_code in (429, 500, 502, 503, 504) and transient_retries_left > 0:
-                        retry_delay = _retry_delay_seconds(resp, call_deadline - time.monotonic())
-                        if retry_delay is not None:
-                            transient_retries_left -= 1
-                            if is_server_error:
-                                cur_res = reservation_id
-                                await asyncio.to_thread(
-                                    release_quota, db_path, cur_res,
-                                    billable_timeout=True, latency_ms=(time.perf_counter() - t0) * 1000.0,
-                                )
-                                reservation_id = None
-                                with reserve_lock:
-                                    reserved_holder[0] = None
-                                billable_failure = False
-                                may_have_run = False
-                            await asyncio.sleep(retry_delay)
-                            continue
-                    resp.raise_for_status()
-                    got_200 = True
-                    raw = await _read_stream_async(resp, call_deadline)
-                data = _parse_limited_json(raw, wire_api=cfg.wire_api, max_tokens=max_tokens)
-                latency_ms = (time.perf_counter() - t0) * 1000.0
-                prompt_t, comp_t, cached_t = _usage_or_estimate(data, messages, raw, tools=tools, json_schema=json_schema)
-                cost = await asyncio.to_thread(
-                    settle_quota,
+
+            reserve_lock = threading.Lock()
+            reserve_cancelled = False
+            reserved_holder: list[int | None] = [None]
+
+            @_track_reservation()
+            def _reserve_guarded(
+                _lock: threading.Lock = reserve_lock,
+                _holder: list[int | None] = reserved_holder,
+                _cfg: OpenAIAgentConfig = active_cfg,
+                _model: str = active_model,
+            ) -> int | None:
+                with _lock:
+                    if reserve_cancelled:
+                        return None
+                res_id = reserve_quota(
                     db_path,
-                    reservation_id,
-                    openid=openid,
+                    openid,
                     task=task,
-                    model=chosen_model,
-                    prompt_tokens=prompt_t,
-                    completion_tokens=comp_t,
-                    cached_tokens=cached_t,
-                    latency_ms=latency_ms,
+                    model=_model,
+                    max_tokens=max_tokens,
+                    messages=messages,
+                    tools=tools,
+                    config=_cfg,
+                    json_schema=json_schema,
                 )
-                settled = True
-                meta = {
-                    "model": chosen_model,
-                    "reasoning_effort": _payload_reasoning_effort(cfg, payload),
-                    "latency_ms": round(latency_ms, 1),
-                    "prompt_tokens": prompt_t,
-                    "completion_tokens": comp_t,
-                    "cached_tokens": cached_t,
-                    "estimated_usd": cost,
-                }
-                reasoning_t = _extract_reasoning_tokens(data)
-                if reasoning_t:
-                    meta["reasoning_tokens"] = reasoning_t
-                return data, meta
-            except _IncompleteOrFailedResponseError as exc:
-                last_error = exc
-                if got_200 and (exc.usage[0] > 0 or exc.usage[1] > 0):
-                    await asyncio.to_thread(
-                        settle_quota,
-                        db_path,
-                        reservation_id,
-                        openid=openid,
-                        task=task,
-                        model=chosen_model,
-                        prompt_tokens=exc.usage[0] or _estimate_messages_tokens(messages, tools, json_schema),
-                        completion_tokens=exc.usage[1] or 64,
-                        cached_tokens=exc.usage[2],
-                        latency_ms=(time.perf_counter() - t0) * 1000.0,
+                with _lock:
+                    if reserve_cancelled:
+                        need_release = res_id
+                    else:
+                        _holder[0] = res_id
+                        need_release = None
+                if need_release:
+                    release_quota(db_path, need_release, billable_timeout=False, latency_ms=(time.perf_counter() - t0) * 1000.0)
+                    return None
+                return res_id
+
+            client = (
+                httpx.AsyncClient(timeout=timeout, follow_redirects=False, trust_env=False, transport=_TEST_ASYNC_TRANSPORT)
+                if use_test_client
+                else _get_async_client(proxy_url)
+            )
+            reservation_id = None
+            headers = _build_headers(active_cfg)
+            effective_schema, effective_json_object, effective_effort, cap_prefix = _resolve_effective_capabilities(
+                active_cfg,
+                transport_key=transport_key,
+                url=url,
+                model=active_model,
+                json_schema=json_schema,
+                schema_name=schema_name,
+                json_object=json_object,
+                reasoning_effort=reasoning_effort,
+            )
+            include_stream_options = not _ttl_cache_has(_UNSUPPORTED_STREAM_OPTIONS, _CAPABILITY_CACHE_LOCK, cap_prefix)
+            payload = _build_wire_payload(
+                active_cfg,
+                model=active_model,
+                messages=messages,
+                max_tokens=max_tokens,
+                temperature=temperature,
+                json_schema=effective_schema,
+                schema_name=schema_name,
+                json_object=effective_json_object,
+                tools=tools,
+                reasoning_effort=effective_effort or None,
+                include_stream_options=include_stream_options,
+                current_origin_tag=origin_tag,
+            )
+            if effective_schema is None and json_schema is not None:
+                _inject_json_schema_hint(active_cfg, payload, json_schema)
+
+            endpoint_error: Exception | None = None
+            observed_status: int | None = None
+            billable_failure = False
+            got_200 = False
+            may_have_run = False
+            settled = False
+            was_cancelled = False
+            try:
+                downgrades_left = 4
+                transient_retries_left = transient_retries
+                while True:
+                    remaining = endpoint_deadline - time.monotonic()
+                    if remaining <= 0.15:
+                        endpoint_error = httpx.TimeoutException("OpenAI async deadline exceeded")
+                        break
+                    if reservation_id is None:
+                        with reserve_lock:
+                            reserved_holder[0] = None
+                        reservation_id = await asyncio.to_thread(_reserve_guarded)
+                        if reservation_id is None and db_path:
+                            raise asyncio.CancelledError()
+                        remaining = endpoint_deadline - time.monotonic()
+                        if remaining <= 0.15:
+                            endpoint_error = httpx.TimeoutException("OpenAI async deadline exceeded")
+                            break
+                    may_have_run = True
+                    observed_status = None
+                    try:
+                        async with asyncio.timeout_at(asyncio.get_running_loop().time() + max(0.15, remaining)):
+                            async with client.stream(
+                                "POST", url, headers=headers, json=payload,
+                                timeout=_request_timeout(remaining, fast_connect=can_failover_next),
+                            ) as resp:
+                                observed_status = resp.status_code
+                                is_unreachable_status = resp.status_code in _UNREACHABLE_HTTP_STATUSES
+                                # Also protect cancellation/close errors while draining a rejected or unreachable response.
+                                may_have_run = not ((400 <= resp.status_code < 500) or is_unreachable_status)
+                                if (
+                                    resp.status_code == 400
+                                    and downgrades_left > 0
+                                    and (
+                                        _payload_has_json_schema(active_cfg, payload)
+                                        or bool(_payload_reasoning_effort(active_cfg, payload))
+                                        or "stream_options" in payload
+                                    )
+                                ):
+                                    err_bytes = await _read_stream_async(resp, endpoint_deadline)
+                                    if _try_downgrade_400_payload(active_cfg, payload, err_bytes, cap_prefix, schema_name):
+                                        downgrades_left -= 1
+                                        continue
+                                    resp.raise_for_status()
+                                is_server_error = resp.status_code >= 500 and not is_unreachable_status
+                                if is_server_error:
+                                    billable_failure = True
+                                should_skip_retry = can_failover_next and (
+                                    is_unreachable_status or resp.status_code in _OUTAGE_COOLDOWN_HTTP_STATUSES
+                                )
+                                if not should_skip_retry and resp.status_code in _RETRYABLE_HTTP_STATUSES and transient_retries_left > 0:
+                                    retry_delay = _retry_delay_seconds(resp, endpoint_deadline - time.monotonic())
+                                    if retry_delay is not None:
+                                        transient_retries_left -= 1
+                                        if is_server_error:
+                                            cur_res = reservation_id
+                                            reservation_id = None
+                                            with reserve_lock:
+                                                reserved_holder[0] = None
+                                            billable_failure = False
+                                            may_have_run = False
+                                            retry_rel = _schedule_bg_release(
+                                                db_path, cur_res, billable_timeout=True, latency_ms=(time.perf_counter() - t0) * 1000.0,
+                                            )
+                                            if retry_rel is not None:
+                                                await asyncio.wait([asyncio.shield(asyncio.wrap_future(retry_rel))], timeout=2.0)
+                                        await asyncio.sleep(retry_delay)
+                                        continue
+                                resp.raise_for_status()
+                                got_200 = True
+                                resp_ct = resp.headers.get("content-type", "")
+                                raw = await _read_stream_async(resp, endpoint_deadline)
+                        data = _parse_response_bytes(
+                            raw,
+                            content_type=resp_ct,
+                            wire_api=active_cfg.wire_api,
+                            stream=bool(payload.get("stream")),
+                            max_tokens=max_tokens,
+                        )
+                        first_choice = (data.get("choices") or [{}])[0]
+                        if isinstance(first_choice, dict) and isinstance(first_choice.get("message"), dict):
+                            if first_choice["message"].get("_responses_reasoning_items"):
+                                first_choice["message"]["_responses_reasoning_origin"] = origin_tag
+                        latency_ms = (time.perf_counter() - t0) * 1000.0
+                        prompt_t, comp_t, cached_t = _usage_or_estimate(data, messages, raw, tools=tools, json_schema=json_schema)
+                        cost = await asyncio.to_thread(
+                            settle_quota,
+                            db_path,
+                            reservation_id,
+                            openid=openid,
+                            task=task,
+                            model=active_model,
+                            prompt_tokens=prompt_t,
+                            completion_tokens=comp_t,
+                            cached_tokens=cached_t,
+                            latency_ms=latency_ms,
+                        )
+                        settled = True
+                        if endpoint_role == "primary":
+                            _clear_primary_outage(outage_key, if_older_than=request_started_at)
+                        elif primary_outage_pending:
+                            _mark_primary_outage(outage_key)
+                        meta = {
+                            "model": active_model,
+                            "endpoint": endpoint_role,
+                            "reasoning_effort": _payload_reasoning_effort(active_cfg, payload),
+                            "latency_ms": round(latency_ms, 1),
+                            "prompt_tokens": prompt_t,
+                            "completion_tokens": comp_t,
+                            "cached_tokens": cached_t,
+                            "estimated_usd": cost,
+                        }
+                        reasoning_t = _extract_reasoning_tokens(data)
+                        if reasoning_t:
+                            meta["reasoning_tokens"] = reasoning_t
+                        return data, meta
+                    except _IncompleteOrFailedResponseError as exc:
+                        endpoint_error = exc
+                        if got_200 and (exc.usage[0] > 0 or exc.usage[1] > 0):
+                            await asyncio.to_thread(
+                                settle_quota,
+                                db_path,
+                                reservation_id,
+                                openid=openid,
+                                task=task,
+                                model=active_model,
+                                prompt_tokens=exc.usage[0] or _estimate_messages_tokens(messages, tools, json_schema),
+                                completion_tokens=exc.usage[1] or 64,
+                                cached_tokens=exc.usage[2],
+                                latency_ms=(time.perf_counter() - t0) * 1000.0,
+                            )
+                            settled = True
+                        break
+                    except (httpx.HTTPError, TimeoutError, OSError, ValueError, InvalidAgentResponse) as exc:
+                        endpoint_error = httpx.ReadTimeout("OpenAI async endpoint deadline exceeded") if isinstance(exc, TimeoutError) else exc
+                        if got_200 or not may_have_run:
+                            break
+                        if isinstance(exc, (httpx.ConnectError, httpx.ConnectTimeout, httpx.ProxyError)):
+                            if not can_failover_next and transient_retries_left > 0 and (endpoint_deadline - time.monotonic()) > 1.0:
+                                transient_retries_left -= 1
+                                may_have_run = False
+                                continue
+                            break
+                        if isinstance(exc, (httpx.ReadTimeout, httpx.WriteTimeout, httpx.ReadError, httpx.WriteError, httpx.RemoteProtocolError, TimeoutError, OSError)):
+                            billable_failure = True
+                            break
+                        if isinstance(exc, httpx.TimeoutException) and not isinstance(exc, httpx.PoolTimeout):
+                            billable_failure = True
+                        break
+            except asyncio.CancelledError:
+                was_cancelled = True
+                with reserve_lock:
+                    reserve_cancelled = True
+                    orphan_id = reserved_holder[0]
+                    reserved_holder[0] = None
+                if reservation_id is None and orphan_id is not None:
+                    reservation_id = orphan_id
+                billable_failure = billable_failure or may_have_run
+                raise
+            finally:
+                if use_test_client:
+                    await client.aclose()
+                if not settled and not was_cancelled and endpoint_role == "fallback" and started_in_cooldown and (reservation_id is not None or not db_path):
+                    _clear_primary_outage(outage_key)
+                if not settled and reservation_id is not None:
+                    elapsed_ms = (time.perf_counter() - t0) * 1000.0
+                    # Always dispatch via the dedicated non-cancellable release executor so cancellation
+                    # during normal failure release or default-threadpool saturation can never orphan a pending row.
+                    release = _schedule_bg_release(
+                        db_path, reservation_id, billable_timeout=billable_failure or got_200, latency_ms=elapsed_ms,
                     )
-                    settled = True
-                break
-            except (httpx.HTTPError, ValueError) as exc:
-                last_error = exc
-                if got_200 or not may_have_run:
-                    break
-                if isinstance(exc, (httpx.ReadTimeout, httpx.WriteTimeout, httpx.ReadError, httpx.WriteError, httpx.RemoteProtocolError)):
-                    billable_failure = True
-                    break
-                if isinstance(exc, (httpx.ConnectError, httpx.ConnectTimeout)):
-                    if transient_retries_left > 0 and (call_deadline - time.monotonic()) > 1.0:
-                        transient_retries_left -= 1
-                        may_have_run = False
-                        continue
-                    break
-                if isinstance(exc, httpx.TimeoutException) and not isinstance(exc, httpx.PoolTimeout):
-                    billable_failure = True
-                break
-    except asyncio.CancelledError:
-        was_cancelled = True
-        with reserve_lock:
-            reserve_cancelled = True
-            orphan_id = reserved_holder[0]
-            reserved_holder[0] = None
-        if reservation_id is None and orphan_id is not None:
-            reservation_id = orphan_id
-        billable_failure = billable_failure or may_have_run
-        raise
+                    if release is not None:
+                        await asyncio.wait(
+                            [asyncio.shield(asyncio.wrap_future(release))],
+                            timeout=0.1 if was_cancelled else 2.0,
+                        )
+
+            last_error = endpoint_error
+            should_failover, mark_outage = _should_failover_error(endpoint_error, observed_status=observed_status)
+            if endpoint_role == "primary" and mark_outage and len(targets) > 1:
+                primary_outage_pending = True
+            if endpoint_role == "fallback" and started_in_cooldown:
+                _clear_primary_outage(outage_key)
+            if can_failover_next and should_failover and (call_deadline - time.monotonic()) > 1.5:
+                _LOG.warning(
+                    "Primary OpenAI async endpoint failed (%s), failing over to backup relay",
+                    type(endpoint_error).__name__ if endpoint_error else "unknown",
+                )
+                continue
+            break
     finally:
         if acquired:
             sem.release()
-        if use_test_client:
-            await client.aclose()
-        if not settled and reservation_id is not None:
-            elapsed_ms = (time.perf_counter() - t0) * 1000.0
-            if was_cancelled:
-                release = _schedule_bg_release(
-                    db_path, reservation_id, billable_timeout=billable_failure or got_200, latency_ms=elapsed_ms,
-                )
-                if release is not None:
-                    # Usually finish before the caller observes cancellation. A
-                    # locked database must not keep the request alive indefinitely.
-                    await asyncio.wait([asyncio.wrap_future(release)], timeout=0.1)
-            else:
-                await asyncio.to_thread(
-                    release_quota, db_path, reservation_id, billable_timeout=billable_failure or got_200, latency_ms=elapsed_ms,
-                )
+    if isinstance(last_error, InvalidAgentResponse):
+        raise last_error
     err = RuntimeError(f"OpenAI async request failed ({type(last_error).__name__ if last_error else 'unknown'})")
     if isinstance(last_error, httpx.HTTPStatusError):
         setattr(err, "http_status", last_error.response.status_code)
@@ -2561,18 +3374,39 @@ def _structured_items(data: dict[str, Any], field: str) -> list[dict[str, Any]]:
 
 
 def _task_cache_key(
-    cfg: OpenAIAgentConfig, task: str, policy: TaskPolicy, *parts: Any, effective_effort: str | None = None,
+    cfg: OpenAIAgentConfig,
+    task: str,
+    policy: TaskPolicy,
+    *parts: Any,
+    effective_effort: str | None = None,
+    endpoint: str | None = None,
+    actual_model: str | None = None,
+    has_image: bool = False,
 ) -> str:
-    url = _chat_url(cfg)
+    transport = _TEST_SYNC_TRANSPORT if task.startswith("vision_") else _TEST_ASYNC_TRANSPORT
+    transport_key = _transport_token(transport) if transport is not None else 0
+    active_cfg = cfg
+    active_model = actual_model or policy.model
+    fb_cfg = _fallback_agent_config(cfg)
+    if fb_cfg is not None:
+        use_fallback = (
+            endpoint == "fallback"
+            or (endpoint is None and _primary_outage_active((transport_key, cfg.base_url)))
+        )
+        if use_fallback:
+            active_cfg = fb_cfg
+            active_model = actual_model or _map_model_for_fallback(
+                cfg, fb_cfg, policy.model, task=task, has_image=has_image,
+            )
+    url = _chat_url(active_cfg)
     if effective_effort is None:
-        transport = _TEST_SYNC_TRANSPORT if task.startswith("vision_") else _TEST_ASYNC_TRANSPORT
         _, _, effective_effort, _ = _resolve_effective_capabilities(
-            cfg, transport_key=_transport_token(transport) if transport is not None else 0, url=url, model=policy.model,
+            active_cfg, transport_key=transport_key, url=url, model=active_model,
             json_schema=None, schema_name="", json_object=False, reasoning_effort=policy.effort,
         )
-    endpoint = httpx.URL(url)
+    ep = httpx.URL(url)
     key = [
-        task, cfg.wire_api, str(endpoint.copy_with(host=endpoint.host.rstrip("."))), policy.model, effective_effort,
+        task, active_cfg.wire_api, str(ep.copy_with(host=ep.host.rstrip("."))), active_model, effective_effort,
         policy.prompt_version, policy.max_tokens, policy.vision_detail, policy.max_side, policy.jpeg_quality, *parts,
     ]
     return hashlib.sha256(json.dumps(key, ensure_ascii=True, separators=(",", ":")).encode()).hexdigest()
@@ -2879,7 +3713,12 @@ def _analyze_photo_once(
         )
     finally:
         _OPENAI_VISION_SEM.release()
-    cache_key = _task_cache_key(*cache_args, effective_effort=meta.get("reasoning_effort"))
+    cache_key = _task_cache_key(
+        *cache_args,
+        effective_effort=meta.get("reasoning_effort"),
+        endpoint=meta.get("endpoint"),
+        actual_model=meta.get("model"),
+    )
     parsed = _structured_response(data)
     subject_box = _clean_subject_box(parsed.get("subject_box"))
     tip = str(parsed.get("tip") or "").strip()[:60]
@@ -3092,7 +3931,12 @@ async def scan_fridge_batch_async(
             "meta": meta,
         }
         if cached_items:
-            write_key = _task_cache_key(*cache_args, effective_effort=meta.get("reasoning_effort"))
+            write_key = _task_cache_key(
+                *cache_args,
+                effective_effort=meta.get("reasoning_effort"),
+                endpoint=meta.get("endpoint"),
+                actual_model=meta.get("model"),
+            )
             await asyncio.to_thread(
                 _cache_set, db_path, write_key, "scan_fridge_batch", {**result, "items": cached_items},
                 openid=openid, ttl_seconds=policy.cache_ttl_s,
@@ -3209,7 +4053,12 @@ async def parse_fridge_natural_text_async(
             "meta": meta,
         }
         if items and len(items) <= 25:
-            write_key = _task_cache_key(*cache_args, effective_effort=meta.get("reasoning_effort"))
+            write_key = _task_cache_key(
+                *cache_args,
+                effective_effort=meta.get("reasoning_effort"),
+                endpoint=meta.get("endpoint"),
+                actual_model=meta.get("model"),
+            )
             await asyncio.to_thread(
                 _cache_set, db_path, write_key, "parse_fridge_text", result,
                 openid=openid, ttl_seconds=policy.cache_ttl_s,
@@ -3284,7 +4133,7 @@ async def import_recipe_async(
     user_hash = _hash_openid(openid)
     policy = resolve_task_policy(cfg, "import_recipe", {"text": clean_text, "has_image": bool(image_bytes), "long_screenshot": long_image})
     cache_args = (cfg, "import_recipe", policy, user_hash, servings, img_hash, clean_text)
-    cache_key = _task_cache_key(*cache_args)
+    cache_key = _task_cache_key(*cache_args, has_image=bool(image_bytes))
 
     async def run() -> dict[str, Any]:
         cached = await asyncio.to_thread(_cache_get, db_path, cache_key)
@@ -3330,7 +4179,13 @@ async def import_recipe_async(
         if not isinstance(parsed.get("title"), str) or not parsed["title"].strip() or not dish["ingredients"] or not dish["steps"]:
             raise InvalidAgentResponse("没有识别出完整菜谱，请补充食材和步骤。")
         result = {"engine": "openai_agent", "dish": dish, "meta": meta}
-        write_key = _task_cache_key(*cache_args, effective_effort=meta.get("reasoning_effort"))
+        write_key = _task_cache_key(
+            *cache_args,
+            effective_effort=meta.get("reasoning_effort"),
+            endpoint=meta.get("endpoint"),
+            actual_model=meta.get("model"),
+            has_image=bool(image_bytes),
+        )
         await asyncio.to_thread(
             _cache_set, db_path, write_key, "import_recipe", result,
             openid=openid, ttl_seconds=policy.cache_ttl_s,
