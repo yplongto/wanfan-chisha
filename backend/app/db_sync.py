@@ -30,6 +30,7 @@ _IO_TIMEOUT = 10.0
 # One shutdown budget shared by HTTP cleanup, pending usage writes and the final backup.
 SHUTDOWN_TIMEOUT = 8.0
 _RECOVERY_SECONDS = 60.0
+_STALE_CACHE_WINDOW_SECONDS = 180.0
 _RETRY_DELAYS = (2.0, 15.0, 15.0)
 _SQLITE_HEADER = b"SQLite format 3\x00"
 
@@ -159,7 +160,12 @@ def _download(config: _Config) -> bytes | BinaryIO | _RemoteDigest | None:
             return None
         if not isinstance(url, str):
             raise _SyncError("batchdownloadfile response is incomplete")
-        request = httpx.Request("GET", url, extensions={"timeout": httpx.Timeout(_IO_TIMEOUT).as_dict()})
+        request = httpx.Request(
+            "GET",
+            url,
+            headers={"Cache-Control": "no-cache, no-store", "Pragma": "no-cache"},
+            extensions={"timeout": httpx.Timeout(_IO_TIMEOUT).as_dict()},
+        )
         with closing(transport.handle_request(request)) as response:
             if response.status_code == 404:
                 return None
@@ -377,7 +383,8 @@ class _DatabaseSync:
         self._startup_sqlite_sha256: bytes | None = None
         self._last_local_sha256: bytes | None = None
         self._loaded_baseline = False
-        self._last_attempted_upload_hash: bytes | None = None
+        self._unconfirmed_upload_hashes: set[bytes] = set()
+        self._prior_remote_hashes: dict[bytes, float] = {}
         self._copy_verified = False
         self._pending_path: Path | None = None
         self._first_pending_at: float | None = None
@@ -397,6 +404,12 @@ class _DatabaseSync:
         with self._condition:
             self._last_error = message
         _LOG.warning("SQLite snapshot %s failed (%s)", operation, message)
+
+    def _prune_prior_remote_hashes(self, now: float) -> None:
+        cutoff = now - _STALE_CACHE_WINDOW_SECONDS
+        expired = [key for key, ts in self._prior_remote_hashes.items() if ts < cutoff]
+        for key in expired:
+            del self._prior_remote_hashes[key]
 
     def restore(self, db_path: str | Path) -> bool:
         if not self.config.enabled:
@@ -523,12 +536,13 @@ class _DatabaseSync:
                 self._pending_path = None
                 self._first_pending_at = None
                 expected_hash = self._last_remote_sha256
-                previous_attempt = self._last_attempted_upload_hash
+                unconfirmed_hashes = set(self._unconfirmed_upload_hashes)
                 restore_state = self._restore_state
                 startup_local_sha256 = self._startup_local_sha256
                 startup_sqlite_sha256 = self._startup_sqlite_sha256
                 last_local_sha256 = self._last_local_sha256
                 loaded_baseline = self._loaded_baseline
+                prior_hashes = dict(self._prior_remote_hashes)
                 self._recovering = False
 
             try:
@@ -537,24 +551,40 @@ class _DatabaseSync:
                     blob_hash = _digest(blob)
                     remote = _download(replace(self.config, digest_only=True))
                     remote_hash = _digest(remote) if remote is not None else None
-                    # A timed-out PUT may have committed. Only our exact bytes or the
-                    # last confirmed generation can authorize overwriting an object.
-                    unchanged = remote_hash == blob_hash or (
-                        remote_hash is not None and remote_hash == expected_hash and blob_hash == last_local_sha256
-                    )
+                    # A timed-out PUT may have committed. Only our last confirmed generation,
+                    # an unconfirmed upload attempt from this process, or a recently superseded
+                    # generation served by a stale CDN edge can authorize overwriting an object.
+                    stale_prior = False
                     if remote_hash is not None:
+                        is_expected = expected_hash is not None and remote_hash == expected_hash
+                        is_unconfirmed = remote_hash in unconfirmed_hashes
+                        prior_ts = prior_hashes.get(remote_hash)
+                        stale_prior = (
+                            expected_hash is not None
+                            and not is_expected
+                            and not is_unconfirmed
+                            and prior_ts is not None
+                            and (time.monotonic() - prior_ts) <= _STALE_CACHE_WINDOW_SECONDS
+                        )
                         same_local = restore_state == "local_data" and remote_hash in (blob_hash, startup_local_sha256)
-                        conflict = remote_hash not in (expected_hash, previous_attempt) and not same_local
+                        if unconfirmed_hashes or stale_prior:
+                            # Never skip uploading while an earlier attempt is unconfirmed or while
+                            # remote returned a superseded generation (stale CDN edge or late commit).
+                            unchanged = False
+                        else:
+                            unchanged = remote_hash == blob_hash or (is_expected and blob_hash == last_local_sha256)
+                        conflict = not (is_expected or is_unconfirmed or stale_prior or same_local)
                         if conflict and expected_hash is None and startup_sqlite_sha256 is not None:
                             # Older gzip headers include mtime. Compare SQLite bytes,
                             # including the pre-migration snapshot if a write raced startup.
                             raw_hash = _legacy_sqlite_digest(self.config, remote, remote_hash)
                             if raw_hash is not None:
-                                unchanged = raw_hash == _sqlite_digest(blob)
+                                unchanged = (not unconfirmed_hashes) and raw_hash == _sqlite_digest(blob)
                                 conflict = not unchanged and raw_hash != startup_sqlite_sha256
                                 if not conflict and not unchanged:
                                     _write_baseline(self.config, db_path, remote_hash)
                     else:
+                        unchanged = False
                         conflict = expected_hash is not None and (
                             self._upgrade or restore_state == "restored" or loaded_baseline
                         )
@@ -568,12 +598,15 @@ class _DatabaseSync:
                             self._condition.notify_all()
                         _LOG.warning("SQLite snapshot upload aborted: remote generation changed")
                         return
+                    if stale_prior:
+                        _LOG.warning("SQLite snapshot check observed stale cached generation; proceeding with upload")
                     if unchanged:
                         confirmed_hash = remote_hash
                     else:
                         with self._condition:
-                            self._last_remote_sha256 = remote_hash
-                            self._last_attempted_upload_hash = blob_hash
+                            if expected_hash is None and remote_hash is not None and not is_unconfirmed:
+                                self._last_remote_sha256 = remote_hash
+                            self._unconfirmed_upload_hashes.add(blob_hash)
                         upload, blob = blob, None
                         _upload(self.config, upload)
                         del upload
@@ -597,12 +630,23 @@ class _DatabaseSync:
                     self._condition.notify_all()
             else:
                 with self._condition:
+                    now = time.monotonic()
+                    self._prune_prior_remote_hashes(now)
+                    if confirmed_hash is not None:
+                        self._prior_remote_hashes.pop(confirmed_hash, None)
+                        for attempt_hash in self._unconfirmed_upload_hashes:
+                            if attempt_hash != confirmed_hash:
+                                self._prior_remote_hashes[attempt_hash] = now
+                        if (not stale_prior or unconfirmed_hashes) and remote_hash is not None and remote_hash != confirmed_hash:
+                            self._prior_remote_hashes[remote_hash] = now
+                        if expected_hash is not None and confirmed_hash != expected_hash:
+                            self._prior_remote_hashes[expected_hash] = now
+                    self._unconfirmed_upload_hashes.clear()
                     self._sync_count += 1
                     self._last_remote_sha256 = confirmed_hash
                     self._last_local_sha256 = blob_hash
                     self._startup_local_sha256 = None
                     self._startup_sqlite_sha256 = None
-                    self._last_attempted_upload_hash = None
                     if self._pending_path is None:
                         self._pending_since = None
                     self._last_sync_at = datetime.now(timezone.utc).isoformat()

@@ -661,3 +661,446 @@ def test_upgrade_blocks_stale_write_and_retry_after_timeout(upgrade, tmp_path, m
         assert client.get("/health").status_code == 503
         assert not db_sync.get_sync_status()["pending"]
     assert upgrade[PATH] == b"updated by the previous version"
+
+
+def test_download_sends_no_cache_headers(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, enabled: None) -> None:
+    cloud = Cloud(monkeypatch, snapshot_with_row(tmp_path / "source.db"))
+    db_path = tmp_path / "db.sqlite"
+
+    assert db_sync.restore_if_needed(db_path) is True
+    download_reqs = [req for req in cloud.requests if str(req.url) == DOWNLOAD_URL]
+    assert len(download_reqs) == 1
+    assert download_reqs[0].headers.get("cache-control") == "no-cache, no-store"
+    assert download_reqs[0].headers.get("pragma") == "no-cache"
+
+
+def test_stale_cdn_read_of_own_prior_generation_does_not_brick_service(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Reproduces the prod 503 incident: two writes within CloudBase's 2-min CDN cache window."""
+    monkeypatch.setenv("CLOUDRUN_SNAPSHOT_GUARD", "cdn-stale-test")
+    monkeypatch.setattr(db_sync, "_DEBOUNCE_SECONDS", 0.0)
+    monkeypatch.setattr(db_sync, "_RETRY_DELAYS", (60.0,))
+    caplog.set_level(logging.WARNING)
+    seed_db = tmp_path / "seed.db"
+    with closing(sqlite3.connect(seed_db)) as db, db:
+        db.execute("CREATE TABLE collab_rooms (value TEXT)")
+        db.execute("INSERT INTO collab_rooms VALUES ('remote')")
+    # Produce seed with db_sync._snapshot so gzip header/level matches worker output byte-for-byte.
+    h0 = db_sync._snapshot(seed_db)
+    db_path = tmp_path / "working.db"
+    cfg = db_sync._Config(ENV, True, PATH, OPENAPI)
+    sync = db_sync._DatabaseSync(cfg)
+
+    cos_origin: dict[str, bytes] = {PATH: h0}
+    cdn_cache: dict[str, bytes] = {}
+    uploads: list[bytes] = []
+    fail_next = [False]
+
+    def mock_download(c: db_sync._Config):
+        # Simulate CDN caching the first fetch of PATH across subsequent overwrites.
+        if c.cloud_path == PATH and PATH in cdn_cache:
+            raw = cdn_cache[PATH]
+        else:
+            raw = cos_origin.get(c.cloud_path)
+            if c.cloud_path == PATH and raw is not None:
+                cdn_cache[PATH] = raw
+        if raw is None:
+            return None
+        return db_sync._RemoteDigest(db_sync._digest(raw)) if c.digest_only else raw
+
+    def mock_upload(c: db_sync._Config, data):
+        if c.cloud_path == PATH and fail_next[0]:
+            fail_next[0] = False
+            raise db_sync._SyncError("transient 503")
+        raw = data if isinstance(data, bytes) else data.read()
+        cos_origin[c.cloud_path] = raw
+        if c.cloud_path == PATH:
+            uploads.append(raw)
+
+    monkeypatch.setattr(db_sync, "_download", mock_download)
+    monkeypatch.setattr(db_sync, "_upload", mock_upload)
+
+    assert sync.restore(db_path) is True
+    assert sync.check_handover() is True
+
+    # Write #1: uploads H1 while CDN edge stays pinned on H0.
+    with closing(sqlite3.connect(db_path)) as db, db:
+        db.execute("INSERT INTO collab_rooms VALUES ('write-1')")
+    sync.schedule(db_path)
+    assert sync.flush(timeout=3.0) is True
+    assert len(uploads) == 1 and sync.status()["restore_state"] == "restored"
+
+    # Write #2 seconds later: CDN still returns H0, but sync recognizes stale own generation and uploads H2.
+    with closing(sqlite3.connect(db_path)) as db, db:
+        db.execute("INSERT INTO collab_rooms VALUES ('write-2')")
+    sync.schedule(db_path)
+    assert sync.flush(timeout=3.0) is True
+    assert len(uploads) == 2
+    h2 = cos_origin[PATH]
+    assert sync.status()["restore_state"] == "restored"
+    assert sync.status()["sync_count"] == 2
+    assert sync.status()["last_error"] is None
+    assert "stale cached generation" in caplog.text
+
+    # Re-scheduling unchanged local state while CDN/origin returns superseded H0 MUST upload H2
+    # rather than skipping (guards against late-arriving timed-out upload overwriting origin with H0).
+    cos_origin[PATH] = h0
+    sync.schedule(db_path)
+    assert sync.flush(timeout=3.0) is True
+    assert len(uploads) == 3
+    assert db_sync._digest(cos_origin[PATH]) == db_sync._digest(h2)
+    assert sync._last_remote_sha256 == db_sync._digest(h2)
+
+    # Revert to exact H0 bytes + failed upload + retry reading stale H0 (Codex P1-2):
+    # retry MUST actually upload H0 to COS rather than falsely treating cached H0 as unchanged!
+    db_path.write_bytes(gzip.decompress(h0))
+    assert db_sync._digest(db_sync._snapshot(db_path)) == db_sync._digest(h0)
+    cdn_cache[PATH] = h0
+    fail_next[0] = True
+    sync.schedule(db_path)
+    with sync._condition:
+        assert sync._condition.wait_for(lambda: sync._last_error == "transient 503", timeout=3.0)
+    assert cos_origin[PATH] == h2
+    sync.schedule(db_path)
+    assert sync.flush(timeout=3.0) is True
+    assert len(uploads) == 4
+    assert db_sync._digest(cos_origin[PATH]) == db_sync._digest(h0)
+    assert sync.status()["restore_state"] == "restored"
+
+    # Genuine concurrent writer (unknown H_other) MUST STILL block and protect remote data!
+    rogue = b"unknown concurrent writer snapshot"
+    cos_origin[PATH] = rogue
+    cdn_cache[PATH] = rogue
+    with closing(sqlite3.connect(db_path)) as db, db:
+        db.execute("INSERT INTO collab_rooms VALUES ('write-4')")
+    sync.schedule(db_path)
+    assert sync.flush(timeout=3.0) is False
+    assert sync.status()["restore_state"] == "blocked"
+    assert sync.status()["last_error"] == "cloud snapshot changed before upload"
+    assert cos_origin[PATH] == rogue
+
+
+def test_stale_prior_hash_retry_window_expiry_and_resupersede(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(db_sync, "_DEBOUNCE_SECONDS", 0.0)
+    monkeypatch.setattr(db_sync, "_RETRY_DELAYS", (60.0,))
+
+    seed_db = tmp_path / "seed.db"
+    with closing(sqlite3.connect(seed_db)) as db, db:
+        db.execute("CREATE TABLE collab_rooms (value TEXT)")
+        db.execute("INSERT INTO collab_rooms VALUES ('remote')")
+    h0 = db_sync._snapshot(seed_db)
+    db_path = tmp_path / "working.db"
+    cfg = db_sync._Config(ENV, True, PATH, OPENAPI)
+    sync = db_sync._DatabaseSync(cfg)
+
+    remote_view = [h0]
+    cos_origin = [h0]
+    fail_next = [False]
+
+    def mock_download(c: db_sync._Config):
+        raw = remote_view[0]
+        return db_sync._RemoteDigest(db_sync._digest(raw)) if c.digest_only else raw
+
+    def mock_upload(c: db_sync._Config, data):
+        raw = data if isinstance(data, bytes) else data.read()
+        if fail_next[0]:
+            fail_next[0] = False
+            raise db_sync._SyncError("transient 503")
+        cos_origin[0] = raw
+
+    monkeypatch.setattr(db_sync, "_download", mock_download)
+    monkeypatch.setattr(db_sync, "_upload", mock_upload)
+
+    assert sync.restore(db_path) is True
+
+    # 1. Upload #1 succeeds: H0 -> H1 (COS has H1, CDN view stays pinned on H0).
+    with closing(sqlite3.connect(db_path)) as db, db:
+        db.execute("INSERT INTO collab_rooms VALUES ('v1')")
+    sync.schedule(db_path)
+    assert sync.flush(timeout=3.0) is True
+    h1 = cos_origin[0]
+
+    # 2. Upload #2 sees stale H0, fails transiently with 503; must NOT downgrade _last_remote_sha256 to H0.
+    fail_next[0] = True
+    with closing(sqlite3.connect(db_path)) as db, db:
+        db.execute("INSERT INTO collab_rooms VALUES ('v2')")
+    sync.schedule(db_path)
+    with sync._condition:
+        assert sync._condition.wait_for(lambda: sync._last_error == "transient 503", timeout=3.0)
+    assert sync._last_remote_sha256 == db_sync._digest(h1)
+    remote_view[0] = h1
+    sync.schedule(db_path)
+    assert sync.flush(timeout=3.0) is True
+    assert sync.status()["restore_state"] == "restored"
+    assert sync.status()["sync_count"] == 2
+
+    # 3. Re-superseding an earlier hash refreshes its timestamp (Codex P1-3):
+    # age H0 close to expiry, revert upload H0 (times out after committing to COS),
+    # then write C -> supersedes H0 again -> H0 must remain fresh within window.
+    h0_digest = db_sync._digest(h0)
+    with sync._condition:
+        sync._prior_remote_hashes[h0_digest] = db_sync.time.monotonic() - (db_sync._STALE_CACHE_WINDOW_SECONDS - 5.0)
+    db_path.write_bytes(gzip.decompress(h0))
+    fail_next[0] = True
+    sync.schedule(db_path)
+    with sync._condition:
+        assert sync._condition.wait_for(lambda: sync._last_error == "transient 503", timeout=3.0)
+    # Simulate timed-out upload having actually committed H0 to COS, then new write C supersedes H0.
+    cos_origin[0] = h0
+    remote_view[0] = h0
+    with closing(sqlite3.connect(db_path)) as db, db:
+        db.execute("INSERT INTO collab_rooms VALUES ('v3')")
+    sync.schedule(db_path)
+    assert sync.flush(timeout=3.0) is True
+    with sync._condition:
+        assert db_sync.time.monotonic() - sync._prior_remote_hashes[h0_digest] < 5.0
+
+    # 4. Expired prior hash MUST block!
+    with sync._condition:
+        sync._prior_remote_hashes[h0_digest] = db_sync.time.monotonic() - (db_sync._STALE_CACHE_WINDOW_SECONDS + 10.0)
+    remote_view[0] = h0
+    with closing(sqlite3.connect(db_path)) as db, db:
+        db.execute("INSERT INTO collab_rooms VALUES ('v4')")
+    sync.schedule(db_path)
+    assert sync.flush(timeout=3.0) is False
+    assert sync.status()["restore_state"] == "blocked"
+
+
+def test_empty_confirmed_stale_404_then_retry_preserves_confirmed_baseline(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Codex P2-1: empty_confirmed seeing stale 404 + upload failure must not wipe _last_remote_sha256."""
+    monkeypatch.setattr(db_sync, "_DEBOUNCE_SECONDS", 0.0)
+    monkeypatch.setattr(db_sync, "_RETRY_DELAYS", (60.0,))
+    db_path = tmp_path / "working.db"
+    cfg = db_sync._Config(ENV, True, PATH, OPENAPI)
+    sync = db_sync._DatabaseSync(cfg)
+
+    remote_view: list[bytes | None] = [None]
+    cos_origin: list[bytes | None] = [None]
+    fail_next = [False]
+
+    def mock_download(c: db_sync._Config):
+        raw = remote_view[0]
+        if raw is None:
+            return None
+        return db_sync._RemoteDigest(db_sync._digest(raw)) if c.digest_only else raw
+
+    def mock_upload(c: db_sync._Config, data):
+        if fail_next[0]:
+            fail_next[0] = False
+            raise db_sync._SyncError("transient 503")
+        cos_origin[0] = data if isinstance(data, bytes) else data.read()
+
+    monkeypatch.setattr(db_sync, "_download", mock_download)
+    monkeypatch.setattr(db_sync, "_upload", mock_upload)
+
+    assert sync.restore(db_path) is False
+    assert sync.status()["restore_state"] == "empty_confirmed"
+
+    # First upload succeeds: None -> A.
+    with closing(sqlite3.connect(db_path)) as db, db:
+        db.execute("CREATE TABLE collab_rooms (value TEXT)")
+        db.execute("INSERT INTO collab_rooms VALUES ('a')")
+    sync.schedule(db_path)
+    assert sync.flush(timeout=3.0) is True
+    h_a = cos_origin[0]
+    assert h_a is not None
+
+    # Second upload sees stale 404 (remote_view still None) and fails transiently.
+    fail_next[0] = True
+    with closing(sqlite3.connect(db_path)) as db, db:
+        db.execute("INSERT INTO collab_rooms VALUES ('b')")
+    sync.schedule(db_path)
+    with sync._condition:
+        assert sync._condition.wait_for(lambda: sync._last_error == "transient 503", timeout=3.0)
+    assert sync._last_remote_sha256 == db_sync._digest(h_a)
+
+    # Retry sees real COS A (404 cache expired): must succeed instead of blocking.
+    remote_view[0] = h_a
+    sync.schedule(db_path)
+    assert sync.flush(timeout=3.0) is True
+    assert sync.status()["restore_state"] == "empty_confirmed"
+    assert sync.status()["sync_count"] == 2
+
+
+def test_unconfirmed_attempt_survives_prolonged_outage_and_blocks_false_revert_skip(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Codex Round-2 P1-1 & P1-2: unconfirmed attempts neither expire during retries nor allow false unchanged skips."""
+    monkeypatch.setenv("CLOUDRUN_SNAPSHOT_GUARD", "round2-test")
+    monkeypatch.setattr(db_sync, "_DEBOUNCE_SECONDS", 0.0)
+    monkeypatch.setattr(db_sync, "_RETRY_DELAYS", (60.0,))
+
+    seed_db = tmp_path / "seed.db"
+    with closing(sqlite3.connect(seed_db)) as db, db:
+        db.execute("CREATE TABLE collab_rooms (value TEXT)")
+        db.execute("INSERT INTO collab_rooms VALUES ('a')")
+    h_a = db_sync._snapshot(seed_db)
+
+    # --- P1-1: A -> B confirmed, revert A commits then times out, C fails past 180s window, then recovers ---
+    db1 = tmp_path / "p1_1.db"
+    cfg = db_sync._Config(ENV, True, PATH, OPENAPI)
+    sync1 = db_sync._DatabaseSync(cfg)
+    origin1: dict[str, bytes] = {PATH: h_a}
+    fail_mode1 = [None]  # None | "timeout_after_commit" | "fail_503"
+
+    def dl1(c: db_sync._Config):
+        raw = origin1.get(c.cloud_path)
+        if raw is None:
+            return None
+        return db_sync._RemoteDigest(db_sync._digest(raw)) if c.digest_only else raw
+
+    def ul1(c: db_sync._Config, data):
+        raw = data if isinstance(data, bytes) else data.read()
+        if c.cloud_path == PATH and fail_mode1[0] == "timeout_after_commit":
+            origin1[PATH] = raw
+            fail_mode1[0] = None
+            raise db_sync._SyncError("timeout_after_commit")
+        if c.cloud_path == PATH and fail_mode1[0] == "fail_503":
+            raise db_sync._SyncError("outage_503")
+        origin1[c.cloud_path] = raw
+
+    monkeypatch.setattr(db_sync, "_download", dl1)
+    monkeypatch.setattr(db_sync, "_upload", ul1)
+
+    assert sync1.restore(db1) is True
+    assert sync1.check_handover() is True
+    with closing(sqlite3.connect(db1)) as db, db:
+        db.execute("INSERT INTO collab_rooms VALUES ('b')")
+    sync1.schedule(db1)
+    assert sync1.flush(timeout=3.0) is True
+    h_b_p1 = origin1[PATH]
+
+    # Revert to exact A bytes; upload commits to COS origin but client times out.
+    db1.write_bytes(gzip.decompress(h_a))
+    fail_mode1[0] = "timeout_after_commit"
+    sync1.schedule(db1)
+    with sync1._condition:
+        assert sync1._condition.wait_for(lambda: sync1._last_error == "timeout_after_commit", timeout=3.0)
+    assert db_sync._digest(origin1[PATH]) == db_sync._digest(h_a)
+
+    # New write C fails repeatedly while COS remains A, and prior_hashes[A] ages past _STALE_CACHE_WINDOW_SECONDS,
+    # even after >512 distinct unconfirmed failed uploads (including a committed timed-out X).
+    h_x = gzip.compress(b"synthetic-committed-x", compresslevel=1, mtime=0)
+    with closing(sqlite3.connect(db1)) as db, db:
+        db.execute("INSERT INTO collab_rooms VALUES ('c')")
+    fail_mode1[0] = "fail_503"
+    sync1.schedule(db1)
+    with sync1._condition:
+        assert sync1._condition.wait_for(lambda: sync1._last_error == "outage_503", timeout=3.0)
+        sync1._unconfirmed_upload_hashes.add(db_sync._digest(h_x))
+        for idx in range(600):
+            sync1._unconfirmed_upload_hashes.add(f"synthetic-failed-{idx}".encode())
+        # Age A in _prior_remote_hashes far past the 180s stale-CDN window.
+        sync1._prior_remote_hashes[db_sync._digest(h_a)] = db_sync.time.monotonic() - (
+            db_sync._STALE_CACHE_WINDOW_SECONDS + 100.0
+        )
+
+    # Storage recovers: retry sees real COS A -> MUST succeed (not block 503!) and persist C.
+    fail_mode1[0] = None
+    sync1.schedule(db1)
+    assert sync1.flush(timeout=3.0) is True
+    assert sync1.status()["restore_state"] == "restored"
+    assert sync1.check_handover() is True
+    assert not sync1._unconfirmed_upload_hashes
+    restored_c = tmp_path / "verify_c.db"
+    restored_c.write_bytes(gzip.decompress(origin1[PATH]))
+    assert query(restored_c, "SELECT value FROM collab_rooms ORDER BY value") == [("a",), ("c",)]
+
+    # Post-recovery (Codex Round-4 & Round-5 P1): superseded baseline B, observed remote A, AND
+    # previously unconfirmed X MUST ALL survive within the 180s window (no capacity eviction).
+    for stale_blob, label in ((h_b_p1, "d"), (h_a, "e"), (h_x, "f")):
+        origin1[PATH] = stale_blob
+        with closing(sqlite3.connect(db1)) as db, db:
+            db.execute("INSERT INTO collab_rooms VALUES (?)", (label,))
+        sync1.schedule(db1)
+        assert sync1.flush(timeout=3.0) is True
+        assert sync1.status()["restore_state"] == "restored"
+
+    # Codex Round-6 P1: when an earlier prior hash X is observed while recovering from an unconfirmed failure,
+    # its TTL refreshes on successful recovery (without stretching normal stale reads).
+    hx_digest = db_sync._digest(h_x)
+    with sync1._condition:
+        sync1._prior_remote_hashes[hx_digest] = db_sync.time.monotonic() - (db_sync._STALE_CACHE_WINDOW_SECONDS - 5.0)
+    origin1[PATH] = h_x
+    fail_mode1[0] = "fail_503"
+    with closing(sqlite3.connect(db1)) as db, db:
+        db.execute("INSERT INTO collab_rooms VALUES ('g')")
+    sync1.schedule(db1)
+    with sync1._condition:
+        assert sync1._condition.wait_for(lambda: sync1._last_error == "outage_503", timeout=3.0)
+    fail_mode1[0] = None
+    sync1.schedule(db1)
+    assert sync1.flush(timeout=3.0) is True
+    with sync1._condition:
+        assert db_sync.time.monotonic() - sync1._prior_remote_hashes[hx_digest] < 5.0
+        # Codex Round-6 P2: expired prior hashes are physically pruned even on an unchanged no-op sync.
+        for key in list(sync1._prior_remote_hashes):
+            sync1._prior_remote_hashes[key] = db_sync.time.monotonic() - (db_sync._STALE_CACHE_WINDOW_SECONDS + 10.0)
+    sync1.schedule(db1)
+    assert sync1.flush(timeout=3.0) is True
+    with sync1._condition:
+        assert not sync1._prior_remote_hashes
+
+    # --- P1-2: A confirmed, B commits & times out, revert A fails 503 reading cached A, retry MUST upload A ---
+    db2 = tmp_path / "p1_2.db"
+    sync2 = db_sync._DatabaseSync(cfg)
+    origin2: dict[str, bytes] = {PATH: h_a}
+    cdn2: dict[str, bytes] = {PATH: h_a}
+    fail_mode2 = [None]
+    upload_count2 = [0]
+
+    def dl2(c: db_sync._Config):
+        raw = cdn2.get(c.cloud_path) if c.cloud_path == PATH else origin2.get(c.cloud_path)
+        if raw is None:
+            return None
+        return db_sync._RemoteDigest(db_sync._digest(raw)) if c.digest_only else raw
+
+    def ul2(c: db_sync._Config, data):
+        raw = data if isinstance(data, bytes) else data.read()
+        if c.cloud_path == PATH:
+            upload_count2[0] += 1
+            if fail_mode2[0] == "timeout_after_commit":
+                origin2[PATH] = raw
+                fail_mode2[0] = None
+                raise db_sync._SyncError("timeout_after_commit")
+            if fail_mode2[0] == "fail_503":
+                fail_mode2[0] = None
+                raise db_sync._SyncError("fail_503")
+        origin2[c.cloud_path] = raw
+
+    monkeypatch.setattr(db_sync, "_download", dl2)
+    monkeypatch.setattr(db_sync, "_upload", ul2)
+
+    assert sync2.restore(db2) is True
+    assert sync2.check_handover() is True
+
+    # Upload B commits to COS origin but times out (CDN stays pinned on A).
+    with closing(sqlite3.connect(db2)) as db, db:
+        db.execute("INSERT INTO collab_rooms VALUES ('b')")
+    fail_mode2[0] = "timeout_after_commit"
+    sync2.schedule(db2)
+    with sync2._condition:
+        assert sync2._condition.wait_for(lambda: sync2._last_error == "timeout_after_commit", timeout=3.0)
+    h_b = origin2[PATH]
+    assert db_sync._digest(h_b) != db_sync._digest(h_a)
+
+    # Revert locally to exact A; upload fails with 503 while CDN returns A.
+    db2.write_bytes(gzip.decompress(h_a))
+    fail_mode2[0] = "fail_503"
+    sync2.schedule(db2)
+    with sync2._condition:
+        assert sync2._condition.wait_for(lambda: sync2._last_error == "fail_503", timeout=3.0)
+    assert db_sync._digest(origin2[PATH]) == db_sync._digest(h_b)
+
+    # Retry while CDN STILL returns cached A: MUST actually upload A to COS (NOT falsely skip!).
+    uploads_before_retry = upload_count2[0]
+    sync2.schedule(db2)
+    assert sync2.flush(timeout=3.0) is True
+    assert upload_count2[0] == uploads_before_retry + 1
+    assert db_sync._digest(origin2[PATH]) == db_sync._digest(h_a)
+    assert sync2.status()["restore_state"] == "restored"
