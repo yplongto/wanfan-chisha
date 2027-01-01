@@ -8,14 +8,18 @@ const {
   getSessionEpoch,
   buildAgentContext,
   chatDiet, withDiet, cardFitsDiet,
+  filterQuickReplies,
   compactDishes,
   fitAgentChatPayload,
   utf8ByteLength,
   normalizeLocalAction,
+  checkedFridgeItem,
+  fridgeExpiry,
   allowedFridgeAddition,
   summarizeActionCard,
   normalizeAgentFridgeItem,
   filterAgentFridgeItems,
+  expiringFridgeNames,
   mergeFridgeSafety,
   mergeLocalDishes,
   mergeLocalFridgeItems
@@ -59,6 +63,24 @@ function notifyHomeAgentDelta(ctx, actionId) {
     return true
   }
   try { return home.applyPendingAgentDelta(actionId) } catch (_) { home.pendingAgentDelta = true; return true }
+}
+
+// Older receipts may omit the date or use the tool's snake_case field.
+// Never re-inject a source expiry onto a backend mixed-batch/review item that intentionally dropped it.
+function receiptItem(item, source, cardIsScan = false) {
+  const { expiry_date, production_date, expiry_source, ...row } = item
+  if (production_date && !row.productionDate) row.productionDate = production_date
+  if (expiry_source && !row.expirySource) row.expirySource = expiry_source
+  const scan = cardIsScan || item?.fromScan === true || source?.fromScan === true
+  const ownExpiry = fridgeExpiry(item, !scan && item?.expiryDate === null)
+  const diffBatch = Boolean(
+    source && row.productionDate && (source.productionDate || source.production_date) &&
+    row.productionDate !== (source.productionDate || source.production_date)
+  )
+  const allowFallback = Boolean(source) && row.status !== 'review' && !diffBatch
+  const expiryDate = ownExpiry ?? (allowFallback ? fridgeExpiry(source, !scan && source?.expiryDate === null) : undefined)
+  if (expiryDate !== undefined) row.expiryDate = expiryDate
+  return row
 }
 
 function syncHomeCloudSnapshot(ctx, res) {
@@ -279,11 +301,13 @@ Page({
       selfId: rawCtx.selfId ?? (sameRoom ? home?.data?.room?.selfId : ''),
       canEdit: rawCtx.canEdit ?? (sameRoom ? home?.data?.room?.canEdit : undefined),
       roomOffline: rawCtx.roomOffline ?? (sameRoom && home?.data?.roomOffline),
-      fridgeRevision: rawCtx.fridgeRevision === undefined && sameRoom && home?.data?.fridgeStatus === 'ready'
+      fridgeRevision: rawCtx.fridgeRevision == null && sameRoom && home?.data?.fridgeStatus === 'ready'
+        && (!rawCtx.selfId || home.data.room?.selfId === rawCtx.selfId)
         ? home.fridgeRevision : rawCtx.fridgeRevision
     })
     if (this._chatDiet) this.ctx.planOptions = withDiet(this.ctx.planOptions, this._chatDiet)
-    if (previous && dietKey(previous) !== dietKey(this.ctx.planOptions)) this.recheckCards()
+    const dietChanged = Boolean(previous && dietKey(previous) !== dietKey(this.ctx.planOptions))
+    if (dietChanged) this.recheckCards()
     // Legacy contexts with no explicit scope require server-side routing.
     this._explicitLocal = rawCtx.fridgeScope === 'local'
     const readOnly = this.ctx.canEdit === false
@@ -293,22 +317,40 @@ Page({
     const meta = `${this.ctx.menuName} · 菜单 ${dishCount} 道 · 冰箱 ${fridgeCount} 项`
     if (!this.data.messages.length) {
       const id = nextMsgId()
+      const todayIso = currentLocalDateKey()
+      const expNames = expiringFridgeNames(rawCtx.fridgeItems || this.ctx.fridgeItems, todayIso, 3, this.ctx.planOptions)
+      const quickReplies = filterQuickReplies(this.data.quickReplies, rawCtx.fridgeItems || this.ctx.fridgeItems, todayIso, this.ctx.planOptions)
+      const expLine = expNames.length ? `\n提醒：${expNames.join('、')}临近到期，建议优先消耗。` : ''
       this.setData({
-        contextMeta: meta, readOnly, roomOffline, scrollTarget: 'msg-' + id,
+        contextMeta: meta, readOnly, roomOffline, quickReplies, scrollTarget: 'msg-' + id,
         messages: [{
           id,
           role: 'assistant',
-          content: `你好！我已同步「${this.ctx.menuName}」（当前 ${dishCount} 道菜）和冰箱 ${fridgeCount} 项库存。\n你可以直接说想吃什么、拍一张整个冰箱批量入库，或粘贴菜谱文案让我整理。`,
+          content: `你好！我已同步「${this.ctx.menuName}」（当前 ${dishCount} 道菜）和冰箱 ${fridgeCount} 项库存。${expLine}\n你可以直接说想吃什么、拍菜识谱存拿手菜、拍整箱入库，或粘贴菜谱文案让我整理。`,
           actions: []
         }]
       })
-    } else if (this.data.contextMeta !== meta || this.data.readOnly !== readOnly || this.data.roomOffline !== roomOffline) {
-      this.setData({ contextMeta: meta, readOnly, roomOffline })
+    } else {
+      const patch = {}
+      if (this.data.contextMeta !== meta) patch.contextMeta = meta
+      if (this.data.readOnly !== readOnly) patch.readOnly = readOnly
+      if (this.data.roomOffline !== roomOffline) patch.roomOffline = roomOffline
+      if (dietChanged) patch.quickReplies = filterQuickReplies(this.data.quickReplies, rawCtx.fridgeItems || this.ctx.fridgeItems, currentLocalDateKey(), this.ctx.planOptions)
+      if (Object.keys(patch).length) this.setData(patch)
     }
   },
 
   retryStatus() {
     if (!this.data.statusReady && !this._statusLoading) void this.loadStatus({ retry: true })
+  },
+
+  refreshFridgeRevision() {
+    const ctx = this.ctx
+    if (ctx.fridgeRevision != null || ctx.fridgeScope !== 'room' || !ctx.roomCode) return
+    const home = currentHome(ctx)
+    if (home?.data?.fridgeStatus === 'ready' && home.data.room?.code === ctx.roomCode &&
+        (!ctx.selfId || home.data.room.selfId === ctx.selfId) && ctx.sessionEpoch === getSessionEpoch() &&
+        validRevision(home.fridgeRevision)) ctx.fridgeRevision = home.fridgeRevision
   },
 
   async loadStatus({ retry = false } = {}) {
@@ -319,6 +361,7 @@ Page({
       return
     }
     this._statusLoading = true
+    this._pendingCost = 0
     const dailyToken = this._dailyToken
     if (retry) this.setData({ statusText: '正在重新连接 AI 厨师…' })
     try {
@@ -328,18 +371,23 @@ Page({
       if (status?.user_daily_limit > 0 && status.user_daily_calls >= status.user_daily_limit) {
         this.setData(this.quotaPatch(status, { error_code: 'daily_limit_reached' }))
       } else if (status?.ready) {
-        if (status.user_daily_calls < status.user_daily_limit || this._limitDate !== currentLocalDateKey()) this.dailyLimitReached = false
-        this._mainModel = status.models?.main || 'Agent'
-        if (this._remainingUsd == null) this._remainingUsd = Math.max(0, Number(status.remaining_usd || 0) - (this._pendingCost || 0))
-        this.setData(this.quotaPatch({ remaining_usd: this._remainingUsd }))
-      } else if (this._remainingUsd == null) {
+        if (status.user_daily_limit === 0 || status.user_daily_calls < status.user_daily_limit || this._limitDate !== currentLocalDateKey()) this.dailyLimitReached = false
+        this._mainModel = status.models?.main || status.model || 'Agent'
+        this._budgetUnlimited = status.budget_unlimited === true
+        this._remainingUsd = Number.isFinite(status.remaining_usd) ? Math.max(0, status.remaining_usd - this._pendingCost) : null
+        this.setData(this.quotaPatch({ model: this._mainModel, budget_unlimited: this._budgetUnlimited, remaining_usd: this._remainingUsd }))
+      } else {
+        this._budgetUnlimited = false
         this.setData({ statusReady: false, statusText: status?.configured
           ? '本月预算或今日配额已达上限（本地兜底）' : '后端未配置 OpenAI Key（本地兜底）' })
       }
     } catch (_) {
       if (this._unloaded || dailyToken !== this._dailyToken) return
       this._statusFailed = true
-      if (this._remainingUsd != null) return
+      if (this._budgetUnlimited || (Number.isFinite(this._remainingUsd) && this._remainingUsd > 0)) {
+        if (retry) this.setData(this.quotaPatch({ remaining_usd: this._remainingUsd, budget_unlimited: this._budgetUnlimited }))
+        return
+      }
       this.setData({ statusReady: false, statusText: '后端暂不可达 · 点此重试' })
     } finally {
       this._statusLoading = false
@@ -354,16 +402,25 @@ Page({
       if (Number.isFinite(meta?.remaining_usd)) this._remainingUsd = Math.max(0, meta.remaining_usd)
     }
     if (res?.error_code === 'budget_exhausted') {
+      this._budgetUnlimited = false
       this._remainingUsd = 0
       return { statusReady: false, statusText: '本月预算已达上限（本地兜底）' }
     }
     if (this.dailyLimitReached) return { statusReady: false, statusText: '今日 AI 配额已达上限（本地兜底）' }
+    const unlimited = meta?.budget_unlimited ?? res?.budget_unlimited
+    if (unlimited === true || (this._budgetUnlimited && unlimited == null && !Number.isFinite(meta?.remaining_usd))) {
+      this._budgetUnlimited = true
+      this._remainingUsd = null
+      this._mainModel ||= meta?.models?.main || meta?.model || res?.models?.main
+      return { statusReady: true, statusText: `OpenAI ${this._mainModel || 'Agent'} · 不限额度` }
+    }
+    if (unlimited === false || Number.isFinite(meta?.remaining_usd)) this._budgetUnlimited = false
     if (res?.engine === 'fallback' && !meta?.model && this._remainingUsd == null) return {}
     if (Number.isFinite(meta?.remaining_usd)) {
       this._remainingUsd = Math.max(0, meta.remaining_usd)
     } else if (meta?.cache_hit !== true && Number.isFinite(meta?.estimated_usd) && meta.estimated_usd > 0) {
+      if (this._statusLoading) this._pendingCost += meta.estimated_usd
       if (this._remainingUsd == null) {
-        this._pendingCost = (this._pendingCost || 0) + meta.estimated_usd
         if (this._statusFailed && !this._statusLoading) void this.loadStatus()
         return {
           statusReady: true,
@@ -433,6 +490,7 @@ Page({
       if (payload) (this._cardPayloads ||= new Map()).set(id + ':' + index, payload)
       viewCard.dietVersion = this._dietVersion || 0
       if (card.type === 'update_fridge') {
+        this.refreshFridgeRevision()
         const revision = card.expectedRevision ?? payload?.expectedRevision ?? this.ctx.fridgeRevision
         if (validRevision(revision)) viewCard.expectedRevision = revision
       }
@@ -471,10 +529,26 @@ Page({
   tapQuickPrompt(e) {
     const item = QUICK_PROMPTS.find(p => p.id === e.currentTarget.dataset.id)
     if (!item || this.isLocked()) return
+    if (item.action === 'scan_dish_photo') return this.runDishPhotoImport()
     if (item.action === 'scan_fridge') return this.runBatchFridgeScan()
     if (item.action === 'import_recipe') return this.setData({ pasteSheet: true })
     if (item.action === 'parse_fridge') return this.setData({ fridgeSheet: true })
     if (item.text) return this.sendTextMessage(item.text)
+  },
+
+  async runDishPhotoImport() {
+    if (this.isLocked()) return
+    this._pickingImage = true
+    let path = ''
+    try {
+      path = await chooseSingleImage()
+    } catch (_) {
+      return
+    } finally {
+      this._pickingImage = false
+    }
+    if (this._unloaded || !path) return
+    return this.sendTextMessage('请识别这张实拍菜图里的所有菜品，估算家常食材和简洁做法，并生成存入拿手菜卡片。', path, false)
   },
 
   sendQuickReply(e) {
@@ -514,21 +588,37 @@ Page({
     if (this.isLocked()) return
     const text = String(rawText || '').trim()
     if (!text && !imagePath) return
-    const diet = chatDiet(text)
+    const diet = chatDiet(text, Boolean(this._lastTurnAllergy))
+    this._lastTurnAllergy = Boolean(diet)
+    let quickPatch = {}
     if (diet) {
       const before = this.ctx.planOptions
       this._chatDiet = withDiet(this._chatDiet || {}, diet)
       this.ctx.planOptions = withDiet(before, diet)
-      if (diet.uncertain || dietKey(before) !== dietKey(this.ctx.planOptions)) this.recheckCards(diet.uncertain)
+      if (diet.uncertain || dietKey(before) !== dietKey(this.ctx.planOptions)) {
+        this.recheckCards(diet.uncertain)
+        quickPatch = {
+          quickReplies: filterQuickReplies(
+            this.data.quickReplies,
+            this.ctx.rawFridgeItems || this.ctx.fridgeItems,
+            currentLocalDateKey(),
+            this.ctx.planOptions
+          )
+        }
+      }
     }
     const history = this.chatHistory()
     this.appendMessage({ role: 'user', content: text || '请帮我看看这张照片', image: imagePath }, {
       ...(fromComposer ? { draft: '', pendingImage: '' } : {}),
+      ...quickPatch,
       busy: true, busyText: imagePath ? '正在识图并生成方案…' : 'AI 主厨正在查看冰箱并思考…'
     })
     try {
       const ctx = this.ctx
-      ctx.fridgeItems = filterAgentFridgeItems(ctx.rawFridgeItems, currentLocalDateKey())
+      const nowDay = currentLocalDateKey()
+      const baseDay = ctx.todayKey && ctx.todayKey > nowDay ? ctx.todayKey : nowDay
+      const checkDay = ctx.menuDate && ctx.menuDate > baseDay ? ctx.menuDate : baseDay
+      ctx.fridgeItems = filterAgentFridgeItems(ctx.rawFridgeItems, checkDay)
       const payload = fitAgentChatPayload({
         message: text, history,
         room_code: ctx.menuRoomCode || undefined,
@@ -550,13 +640,25 @@ Page({
         Object.assign(payload, imgPayload)
       }
       const body = imagePath ? fitAgentChatPayload(payload) : payload
-      const res = await api.photoRequest(api.agentChat(body), 27000)
+      const res = await api.photoRequest(api.agentChat(body), 45000)
       if (this._unloaded) return
       const actions = (Array.isArray(res?.actions) ? res.actions : []).map(summarizeActionCard).filter(Boolean)
-      const metaLabel = res?.meta?.model
-        ? `${res.meta.model} · ${(Number(res.meta.latency_ms || 0) / 1000).toFixed(1)}s` : ''
-      const quickReplies = Array.isArray(res?.quick_replies)
+      const fallback = res?.engine === 'fallback'
+      if (fallback && (res.error_code || res.retryable || (res.meta?.rounds === 0 && !actions.length))) {
+        this.appendMessage({
+          role: 'assistant', isError: true, content: res.reply || 'AI 厨师暂时无法回复，请重试。',
+          retryPayload: { kind: 'chat', text: rawText, imagePath }
+        }, { busy: false, ...this.quotaPatch(res.meta, res) })
+        return
+      }
+      const ms = res?.meta?.latency_ms
+      const metaLabel = !fallback && res?.meta?.model
+        ? res.meta.model + (Number.isFinite(ms) && ms >= 50 ? ` · ${(ms / 1000).toFixed(1)}s` : '') : ''
+      const rawQuickReplies = Array.isArray(res?.quick_replies)
         ? res.quick_replies.filter(v => typeof v === 'string' && v.trim()).slice(0, 4) : []
+      const quickReplies = rawQuickReplies.length
+        ? filterQuickReplies(rawQuickReplies, this.ctx.rawFridgeItems || this.ctx.fridgeItems, currentLocalDateKey(), this.ctx.planOptions)
+        : []
       this.appendMessage({ role: 'assistant', content: res?.reply || '方案已生成。', actions, metaLabel }, {
         busy: false, ...this.quotaPatch(res?.meta, res), ...(quickReplies.length ? { quickReplies } : {})
       })
@@ -585,7 +687,7 @@ Page({
     try {
       const imgPayload = await prepareAgentImagePayload(imagePath, 896, { preferInline: true, maxInlineBase64: 84000 }, () => !this._unloaded)
       if (this._unloaded) return
-      const res = await api.photoRequest(api.agentScanFridgeBatch(imgPayload), 27000)
+      const res = await api.photoRequest(api.agentScanFridgeBatch(imgPayload), 35000)
       if (this._unloaded) return
       const action = summarizeActionCard(res?.action)
       this.appendMessage({
@@ -606,7 +708,7 @@ Page({
     this.appendMessage({ role: 'user', content: `📋 导入菜谱：\n${text.slice(0, 140)}${text.length > 140 ? '…' : ''}` },
       { pasteSheet: false, busy: true, busyText: '正在拆解菜谱食材与步骤…' })
     try {
-      const res = await api.photoRequest(api.agentImportRecipe({ text, servings: this.ctx.planOptions.servings || 2 }), 27000)
+      const res = await api.photoRequest(api.agentImportRecipe({ text, servings: this.ctx.planOptions.servings || 2 }), 35000)
       if (this._unloaded) return
       const action = summarizeActionCard(res?.action)
       if (action?.type !== 'save_recipes') throw new Error('没有解析出有效的菜谱，请检查文案后重试。')
@@ -672,7 +774,7 @@ Page({
 
     const baseKey = `messages[${msgIndex}].actions[${cardIdx}]`
     const payloadKey = msgId + ':' + cardIdx
-    const cardPayload = this._cardPayloads?.get(payloadKey) || card.payload || {}
+    let cardPayload = this._cardPayloads?.get(payloadKey) || card.payload || {}
     const isMenuAction = card.type === 'add_dishes' || card.type === 'replace_planned_dishes'
     if (!isMenuAction && card.type !== 'update_fridge' && card.type !== 'save_recipes') return
     const cardDate = String(cardPayload.date || this.ctx.menuDate || '').trim()
@@ -729,6 +831,11 @@ Page({
       if (local) {
         res = normalizeLocalAction(card, cardPayload, liveToday, ctx.menuDate)
       } else {
+        if (card.type === 'update_fridge' && Array.isArray(cardPayload.added)) {
+          const isScanPayload = cardPayload.fromScan === true || String(card.id || '').startsWith('act_scan_')
+          cardPayload = { ...cardPayload, added: cardPayload.added.map(it => checkedFridgeItem(it, isScanPayload || it?.fromScan === true)) }
+        }
+        if (card.type === 'update_fridge') this.refreshFridgeRevision()
         const revision = card.expectedRevision ?? cardPayload.expectedRevision ?? ctx.fridgeRevision
         if (card.type === 'update_fridge' && ctx.fridgeScope === 'room' &&
             (!targetRoomCode || !validRevision(ctx.fridgeRevision) || !validRevision(revision))) {
@@ -740,7 +847,9 @@ Page({
           type: card.type,
           payload: useRevision ? { ...cardPayload, expectedRevision: revision } : cardPayload,
           room_code: targetRoomCode,
-          fridge_scope: ctx.fridgeScope || 'auto'
+          ...(ctx.fridgeRoomCode ? { fridge_room_code: ctx.fridgeRoomCode } : {}),
+          fridge_scope: ctx.fridgeScope || 'auto',
+          ...(ctx.planOptions ? { plan_options: ctx.planOptions.allVeg ? { ...ctx.planOptions, meatRatio: 0 } : ctx.planOptions } : {})
         }), 17000)
         if (!res || res.ok === false || res.error) {
           const error = new Error(res?.message || res?.error || '应用失败，请重试。')
@@ -755,16 +864,34 @@ Page({
       if (isSuperseding && latestConfirmByTarget.get(targetKey) !== mySeq) {
         throw new Error('已有更新的操作，本次旧请求已忽略。')
       }
-      if (res.room || res.fridge) syncHomeCloudSnapshot(ctx, res)
+      const fridgeRevision = res.fridge_revision ?? res.fridge?.revision
+      if (validRevision(fridgeRevision) && (!targetRoomCode || targetRoomCode === ctx.roomCode) &&
+          (ctx.fridgeRevision == null || fridgeRevision > ctx.fridgeRevision)) ctx.fridgeRevision = fridgeRevision
       const payloadAddedByName = new Map(
         (Array.isArray(cardPayload.added) ? cardPayload.added : [])
           .filter(item => item?.name)
           .map(item => [String(item.name).trim(), item])
       )
+      const cardIsScan = card.type === 'update_fridge' && (cardPayload.fromScan === true || String(card.id || '').startsWith('act_scan_'))
       const addedItems = (Array.isArray(res?.added) ? res.added : []).map(item => {
         const fromPayload = payloadAddedByName.get(String(item?.name || '').trim())
-        return fromPayload ? { ...item, ...mergeFridgeSafety(fromPayload, item) } : item
+        const out = receiptItem(item, fromPayload, cardIsScan)
+        if (cardIsScan || item?.fromScan === true || fromPayload?.fromScan === true) out.fromScan = true
+        else if (cardPayload.freshBatch === true || item?.freshBatch === true || fromPayload?.freshBatch === true) out.freshBatch = true
+        const norm = normalizeAgentFridgeItem(out, ctx.today)
+        if (norm) {
+          if (norm.status === 'review') out.status = 'review'
+          if (norm.remark) out.remark = norm.remark
+          if (norm.kind === '生活用品') { out.kind = '生活用品'; out.category = '生活用品' }
+        }
+        return out
       })
+      if (Array.isArray(res.fridge?.items)) {
+        for (const item of addedItems) payloadAddedByName.set(item.name, item)
+        const items = res.fridge.items.map(item => receiptItem(item, payloadAddedByName.get(item.name), cardIsScan))
+        res = { ...res, fridge: { ...res.fridge, items } }
+      }
+      if (res.room || res.fridge) syncHomeCloudSnapshot(ctx, res)
       const baseRawFridge = Array.isArray(this.ctx.rawFridgeItems) && this.ctx.rawFridgeItems.length
         ? this.ctx.rawFridgeItems
         : Array.isArray(this.ctx.localFridgeNames) && this.ctx.localFridgeNames.length
@@ -773,6 +900,10 @@ Page({
       let nextRawFridge = null
       let nextLocalNames = null
       if (res?.applied_to === 'client_local') {
+        const home = currentHome(ctx)
+        if (home?.ownedRoomPending?.()) {
+          throw new Error('默认菜单暂未同步成功，请返回首页刷新后再试。')
+        }
         if (card.type !== 'update_fridge' && !cardFitsDiet(card.type, res, ctx.planOptions, recheck)) {
           throw new Error('菜品无效或与当前忌口冲突，请重新生成菜单。')
         }
@@ -817,6 +948,8 @@ Page({
           date: res.date || this.ctx.menuDate,
           dishes: res.dishes || [],
           recipes: res.recipes || [],
+          ...((isMenuAction || card.type === 'save_recipes') && ctx.planOptions ? { planOptions: ctx.planOptions } : {}),
+          ...(cardIsScan ? { fromScan: true } : {}),
           added: card.type === 'update_fridge' ? addedItems : (res.added || []),
           removed: res.removed || []
         })
@@ -832,12 +965,12 @@ Page({
         }
       } else if (card.type === 'update_fridge') {
         let updatedRaw
-        if (Number.isInteger(res.fridge?.revision)) ctx.fridgeRevision = res.fridge.revision
         if (Array.isArray(res?.fridge?.items)) {
           const prevByName = new Map(baseRawFridge.map(i => [i.name, i]))
           updatedRaw = res.fridge.items.slice(0, MAX_LOCAL_FRIDGE_ITEMS).map(item => {
-            const prev = prevByName.get(String(item?.name || '').trim())
-            return normalizeAgentFridgeItem(prev ? { ...item, ...mergeFridgeSafety(prev, item) } : item)
+            // A complete snapshot can omit a date that another editor cleared.
+            const { expiryDate, ...prev } = prevByName.get(String(item?.name || '').trim()) || {}
+            return normalizeAgentFridgeItem({ ...item, ...mergeFridgeSafety(prev, item) })
           }).filter(Boolean)
           this.ctx.localFridgeNames = updatedRaw.map(i => i.name)
         } else {
@@ -853,12 +986,17 @@ Page({
       } else if (card.type === 'save_recipes' && Array.isArray(res?.recipes) && res.recipes.length) {
         this.ctx.recipes = mergeLocalDishes(this.ctx.recipes, res.recipes.map(r => ({ title: r.title })), false)
       }
-      ctx.fridgeItems = filterAgentFridgeItems(ctx.rawFridgeItems, currentLocalDateKey())
+      const confirmToday = currentLocalDateKey()
+      ctx.fridgeItems = filterAgentFridgeItems(ctx.rawFridgeItems, confirmToday)
       if (!this._unloaded) {
         this._cardPayloads?.delete(payloadKey)
+        const quickRefresh = card.type === 'update_fridge'
+          ? { quickReplies: filterQuickReplies(this.data.quickReplies, this.ctx.rawFridgeItems || ctx.fridgeItems, confirmToday, ctx.planOptions) }
+          : {}
         this.setData({
           confirming: false, [`${baseKey}.applied`]: true, [`${baseKey}.applying`]: false,
           contextMeta: `${ctx.menuName} · 菜单 ${ctx.dishes.length} 道 · 冰箱 ${ctx.fridgeItems.length} 项`,
+          ...quickRefresh,
           ...this.quotaPatch(res.meta)
         })
         const toastTitle = res?.summary || '已应用'

@@ -84,7 +84,8 @@ const fullstackControls = {
     if (!ok) return
     const health = await api.checkHealth(force).catch(error => ({ ok: false, error: message(error) }))
     if (token !== this.backendHealthToken) return
-    const llmLabel = health.llmReady == null ? '未知' : health.llmReady ? '在线' : '本地解析'
+    const llmLabel = health.llmReady === true ? (health.llmModel ? '在线 · ' + health.llmModel : '在线')
+      : health.llmReady === false ? '本地解析' : '未知'
     this.setData({ backendHealth: { ...health, llmLabel }, backendChecking: false })
   },
 

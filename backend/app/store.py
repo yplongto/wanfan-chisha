@@ -1248,16 +1248,17 @@ class Store:
         scope, scope_id = self._fridge_scope(openid, menu)
         actor_name = (item_in.nickname or "").strip() or (menu["nickname"] if menu is not None else "")
         existing = self._conn.execute(
-            f"SELECT id, amount FROM fridge_items WHERE {scope} AND name = ? AND unit = ? AND stored_at = ? ORDER BY id LIMIT 1",
+            f"SELECT id, amount, shelf_life_days FROM fridge_items WHERE {scope} AND name = ? AND unit = ? AND stored_at = ? ORDER BY id LIMIT 1",
             (scope_id, clean_name, unit, stored_at),
         ).fetchone()
         amount = round((float(existing["amount"]) if existing else 0.0) + item_in.amount, 1)
         if not math.isfinite(amount):
             raise MenuValidationError("食材数量超出可存储范围")
         if existing:
+            next_life = min(int(existing["shelf_life_days"] or def_life), int(shelf_life))
             self._conn.execute(
-                "UPDATE fridge_items SET amount = ?, updated_at = ?, added_by_openid = ?, added_by_name = ?, version = version + 1 WHERE id = ?",
-                (amount, now, openid, actor_name, existing["id"]),
+                "UPDATE fridge_items SET amount = ?, shelf_life_days = ?, updated_at = ?, added_by_openid = ?, added_by_name = ?, version = version + 1 WHERE id = ?",
+                (amount, next_life, now, openid, actor_name, existing["id"]),
             )
             item_id = int(existing["id"])
         else:

@@ -7,6 +7,7 @@ const review = require('../miniprogram/utils/photo-review')
 const { zoomStepsFor } = require('../miniprogram/utils/camera-preview')
 const { region } = require('../miniprogram/utils/meal-scene')
 const media = require('../miniprogram/utils/media-sync')
+const cropTools = require('../miniprogram/dishmodel/crop-box')
 const viewfinder = require('../miniprogram/dishmodel/viewfinder')
 
 let definition
@@ -124,16 +125,8 @@ test('fridge subject selection (选主体) crops, exits tablePhoto, and re-uploa
     return 'collab-media://m_1122334455667788'
   })
   t.mock.method(media, 'resolveMediaRef', async () => 'wxfile://usr/zoomed.png')
-  let call = 0
-  t.mock.method(review, 'subject', async (_path, opts) => {
-    call++
-    if (call === 1 && opts.focus) {
-      assert.equal(opts.focus.tight, true)
-      opts.onFocus(cropJpeg)
-      return null
-    }
-    return { name: '猫', kind: '宠物', source: 'semantic' }
-  })
+  const render = t.mock.method(cropTools, 'renderCropJpeg', async () => cropJpeg)
+  const scan = t.mock.method(review, 'subject', async () => ({ name: '猫', kind: '宠物', source: 'semantic' }))
   const p = {
     ...definition, active: true, fridgeScope: {},
     data: { ...structuredClone(definition.data), editor: true, editorMode: 'camera', editorTarget: 'fridge', backendConfigured: true },
@@ -149,9 +142,17 @@ test('fridge subject selection (选主体) crops, exits tablePhoto, and re-uploa
   p.captureDraft = { path: '/tmp/distant.jpg', started: Date.now(), ready: Date.now() }
   p.chooseDishArea()
   assert.equal(p.data.tablePhoto, true)
-  p.toggleFocusTight()
-  assert.equal(p.data.focusTight, true)
-  p.focusDish({ changedTouches: [{ clientX: 120, clientY: 160 }] })
+  await p.onFocusLoaded(loaded(p, 400, 600))
+  await p.focusDish({ changedTouches: [{ clientX: 120, clientY: 160 }] })
+  await p.toggleFocusTight()
+  assert.equal(p.data.focusMode, 'tight')
+  assert.equal(p.data.focusBox.width, 36)
+  assert.equal(render.mock.callCount(), 0)
+  assert.equal(upload.mock.callCount(), 0)
+  await p.cutoutFocusedDish()
+  assert.deepEqual(render.mock.calls.map(c => c.arguments), [['/tmp/distant.jpg', [168, 212, 144, 216]]])
+  assert.deepEqual(scan.mock.calls.map(c => c.arguments[0]), [cropJpeg])
+  assert.equal(p.captureDraft.origPath, '/tmp/distant.jpg')
   await flush()
   assert.equal(p.data.tablePhoto, false)
   assert.equal(p.data.fridgePhoto, 'wxfile://usr/zoomed.png')
@@ -406,6 +407,23 @@ function camera(t, target = 'recipes', online = false) {
   return { p, watch, takePhoto, removed, queries }
 }
 
+function loaded(p, width = 640, height = 640) {
+  return { currentTarget: { dataset: { capture: p.data.captureTime } }, detail: { width, height } }
+}
+
+async function placeBox(p, queries) {
+  const initial = p.onFocusLoaded(loaded(p))
+  queries.shift()(rect)
+  await initial
+  const centered = p.data.focusBox
+  const moved = p.focusDish(point)
+  queries.shift()(rect)
+  await moved
+  assert.ok(p.data.focusBox.left < centered.left)
+  assert.equal(p.data.tablePhoto, true)
+  assert.equal(p.data.cropping, false)
+}
+
 for (const target of ['recipes', 'fridge']) {
   for (const late of ['success', 'failure', 'preview']) {
     test(target + ' crop isolates a late full-image ' + late + ' and drops its saved file', async t => {
@@ -419,10 +437,8 @@ for (const target of ['recipes', 'fridge']) {
         return ref
       })
       t.mock.method(media, 'resolveMediaRef', path => path === ref ? Promise.resolve('new.png') : preview.promise)
-      t.mock.method(review, 'subject', async (_, opts) => {
-        if (opts.focus) opts.onFocus(crop)
-        return null
-      })
+      t.mock.method(review, 'subject', async () => null)
+      const render = t.mock.method(cropTools, 'renderCropJpeg', async () => crop)
       const original = p.captureImage(({ success }) => success(jpeg))
       const first = p.captureDraft
       const options = upload.mock.calls[0].arguments[2]
@@ -433,10 +449,12 @@ for (const target of ['recipes', 'fridge']) {
       }
       Object.assign(first, { saved: 'wxfile://usr/old.jpg', failed: true, skipAnalysis: true, stickerShown: 42 })
       p.chooseDishArea()
-      p.focusDish(point)
-      queries.shift()(rect)
-      await flush()
-      if (target === 'recipes') await p.cutoutFocusedDish()
+      await placeBox(p, queries)
+      assert.equal(p.captureDraft, first)
+      assert.equal(render.mock.callCount(), 0)
+      await p.cutoutFocusedDish()
+      assert.deepEqual(render.mock.calls.map(c => c.arguments[0]), [jpeg])
+      assert.equal(p.captureDraft.origPath, jpeg)
       await flush()
       assert.notEqual(p.captureDraft, first)
       assert.equal(options.current(), false)
@@ -585,19 +603,19 @@ test('Round-2: edited fridge candidate survives chooseDishArea -> commitCrop wit
     return ref
   })
   t.mock.method(media, 'resolveMediaRef', async () => 'cutout.png')
-  t.mock.method(review, 'subject', async (_, opts) => {
-    if (opts.focus) opts.onFocus(crop)
-    return null
-  })
+  const scan = t.mock.method(review, 'subject', async () => null)
+  t.mock.method(cropTools, 'renderCropJpeg', async () => crop)
   await p.captureImage(({ success }) => success(jpeg))
   p.editFridgeCandidate({ currentTarget: { dataset: { index: 0, field: 'name' } }, detail: { value: '青苹果' } })
   p.editFridgeCandidate({ currentTarget: { dataset: { index: 0, field: 'amount' } }, detail: { value: '3' } })
   p.chooseDishArea()
   assert.equal(p.data.fridgeCandidates.length, 1)
   assert.equal(p.data.fridgeCandidates[0].name, '青苹果')
-  p.focusDish(point)
-  queries.shift()(rect)
-  await flush()
+  await placeBox(p, queries)
+  assert.equal(upload.mock.callCount(), 1)
+  await p.cutoutFocusedDish()
+  assert.deepEqual(scan.mock.calls.map(c => c.arguments[0]), [jpeg])
+  assert.equal(p.captureDraft.path, crop)
   assert.equal(p.data.fridgeCandidates.length, 1)
   assert.equal(p.data.fridgeCandidates[0].name, '青苹果')
   assert.equal(p.data.fridgeCandidates[0].amount, '3')
@@ -703,114 +721,189 @@ test('allergy clauses are filtered individually in local menus and cloud request
   }
 })
 
-function startFridgeCrop(t) {
-  const { p, queries } = camera(t, 'fridge')
+function fridgeSelection(t) {
+  const fixture = camera(t, 'fridge')
+  const { p } = fixture
+  p.releaseCapture()
   p.captureDraft = { path: jpeg, manual: true }
-  p.data.fridgeText = '苹果'
+  Object.assign(p.data, { fridgePhoto: jpeg, fridgeText: '苹果' })
   p.chooseDishArea()
-  p.focusDish(point)
-  const session = p.captureDraft
-  const result = session.cropPromise
-  const save = p.saveFridgeCapture()
-  return { p, queries, session, result, save }
+  return fixture
 }
 
-test('saving during a fridge crop commits just the resulting draft once', async t => {
-  t.mock.method(review, 'subject', async (_, opts) => { opts.onFocus(crop) })
+async function startFridgeCrop(t) {
+  const { p, queries } = fridgeSelection(t)
+  const session = p.captureDraft
+  const pending = gate()
+  const render = t.mock.method(cropTools, 'renderCropJpeg', () => pending.promise)
+  await placeBox(p, queries)
+  const result = p.cutoutFocusedDish()
+  assert.equal(p.data.cropping, true)
+  assert.deepEqual(render.mock.calls.map(c => c.arguments), [[jpeg, session.box]])
+  const save = p.saveFridgeCapture()
+  assert.equal(p.fridgeCommit, null)
+  assert.equal(p.changeFridge.mock.callCount(), 0)
+  return { p, queries, session, pending, render, result, save }
+}
+
+test('save is blocked during cropping, then only the confirmed draft can be saved once', async t => {
   const saved = t.mock.method(media, 'savePhoto', async () => 'wxfile://usr/cropped.jpg')
-  const { p, queries, session, result, save } = startFridgeCrop(t)
-  const second = p.saveFridgeCapture()
-  const commit = p.fridgeCommit
-  queries.shift()(rect)
-  const outcome = await result
-  await Promise.all([save, second])
-  assert.ok(commit)
-  assert.equal(outcome.status, 'ok')
-  assert.equal(outcome.seq, session.focusSeq)
-  assert.equal(outcome.draft.saved, 'wxfile://usr/cropped.jpg')
+  const { p, session, pending, result, save, render } = await startFridgeCrop(t)
+  await Promise.all([save, p.saveFridgeCapture(), p.cutoutFocusedDish()])
+  assert.equal(render.mock.callCount(), 1)
+  assert.equal(saved.mock.callCount(), 0)
+  pending.resolve(crop)
+  await result
+  assert.notEqual(p.captureDraft, session)
+  assert.equal(p.captureDraft.path, crop)
+  assert.equal(p.captureDraft.origPath, jpeg)
+  assert.equal(p.changeFridge.mock.callCount(), 0)
+  const saving = p.saveFridgeCapture()
+  assert.ok(p.fridgeCommit)
+  await Promise.all([saving, p.saveFridgeCapture()])
   assert.deepEqual(saved.mock.calls.map(c => c.arguments[0]), [crop])
   assert.equal(p.changeFridge.mock.callCount(), 1)
+  assert.equal(p.changeFridge.mock.calls[0].arguments[0].added[0].photo, 'wxfile://usr/cropped.jpg')
   assert.equal(p.fridgeCommit, null)
 })
 
-for (const reason of ['failed', 'outside', 'retake', 'close', 'scope', 'new tap', 'tight', 'hide']) {
+for (const reason of ['failed', 'outside', 'retake', 'close', 'scope', 'cancel', 'hide', 'text']) {
   test('pending crop save aborts on ' + reason, async t => {
-    t.mock.method(review, 'subject', async (_, opts) => {
-      if (reason === 'failed') return { cropFailed: true }
-      if (reason === 'outside') return { outside: true }
-      opts.onFocus?.(crop)
-    })
     const saved = t.mock.method(media, 'savePhoto', async () => 'wxfile://usr/unexpected.jpg')
-    const { p, queries, session, result, save } = startFridgeCrop(t)
+    const { p, session, pending, result, save } = await startFridgeCrop(t)
+    const commit = t.mock.method(p, 'commitCrop')
     if (reason === 'close') {
       p.closeEditor()
       Object.assign(p.data, { editor: true, fridgeText: '下一次' })
     }
-    if (reason === 'retake') p.captureImage(({ success }) => success('new.jpg'))
+    if (reason === 'retake') p.retakePhoto()
     if (reason === 'scope') p.fridgeScope = {}
-    if (reason === 'new tap') p.focusDish(point)
-    if (reason === 'tight') p.toggleFocusTight()
+    if (reason === 'cancel') p.cancelChooseArea()
     if (reason === 'hide') { p.onHide(); p.active = true }
-    queries.shift()(rect)
-    await save
+    if (reason === 'text') p.switchEditorMode({ currentTarget: { dataset: { mode: 'text' } } })
+    if (reason === 'failed') pending.reject(Error('encoder failed'))
+    else pending.resolve(reason === 'outside' ? '' : crop)
+    await Promise.all([result, save])
+    assert.equal(commit.mock.callCount(), 0)
     assert.equal(saved.mock.callCount(), 0)
     assert.equal(p.changeFridge.mock.callCount(), 0)
     assert.equal(p.fridgeCommit, null)
-    assert.deepEqual(await result, {
-      status: ['failed', 'outside'].includes(reason) ? 'failed' : 'canceled', draft: null, seq: 1
-    })
-    if (reason === 'new tap') {
-      queries.shift()(rect)
-      assert.equal((await session.cropPromise).status, 'ok')
+    assert.equal(p.data.cropping, false)
+    if (reason === 'failed' || reason === 'outside') {
+      assert.equal(p.captureDraft, session)
+      assert.equal(session.path, jpeg)
+      assert.match(p.data.photoTiming, /生成失败/)
+      await p.saveFridgeCapture()
       assert.equal(p.changeFridge.mock.callCount(), 0)
     }
   })
 }
 
-test('a successful crop cannot authorize a later draft or scope before the save resumes', async t => {
-  const { p, queries, result, save } = startFridgeCrop(t)
-  t.mock.method(review, 'subject', async (_, opts) => {
-    opts.onFocus(crop)
-    p.fridgeScope = {}
-  })
-  const persist = t.mock.method(p, 'persistFridgeCapture', async () => {})
-  queries.shift()(rect)
-  await save
-  assert.equal((await result).status, 'ok')
-  assert.equal(persist.mock.callCount(), 0)
+test('cancel and reselect on the same draft isolates a late crop from the new confirmation', async t => {
+  const { p, queries, session, pending, render, result, save } = await startFridgeCrop(t)
+  const next = gate()
+  render.mock.mockImplementationOnce(() => next.promise)
+  p.cancelChooseArea()
+  p.chooseDishArea()
+  await placeBox(p, queries)
+  const confirmed = p.cutoutFocusedDish()
+  const token = session.cropping
+  assert.ok(token)
+  pending.resolve(crop)
+  await Promise.all([result, save])
+  assert.equal(p.captureDraft, session)
+  assert.equal(session.cropping, token)
+  assert.equal(p.data.cropping, true)
+  assert.equal(p.data.tablePhoto, true)
+  assert.equal(p.data.fridgePhoto, jpeg)
+  const replacement = 'data:image/jpeg;base64,/9j/CCCC'
+  next.resolve(replacement)
+  await confirmed
+  assert.equal(p.captureDraft.path, replacement)
+  assert.equal(p.captureDraft.origPath, jpeg)
+  assert.equal(p.data.cropping, false)
+  assert.equal(p.changeFridge.mock.callCount(), 0)
 })
 
-test('a missing crop rectangle expires the save lock and ignores the late selector', async t => {
+for (const reason of ['new tap', 'tight']) {
+  test('a late selector cannot replace a newer box or authorize a save: ' + reason, async t => {
+    const { p, queries } = fridgeSelection(t)
+    await placeBox(p, queries)
+    const render = t.mock.method(cropTools, 'renderCropJpeg', async () => crop)
+    const saved = t.mock.method(media, 'savePhoto')
+    const stale = p.focusDish({ detail: { x: 150, y: 150 } })
+    const save = p.saveFridgeCapture()
+    const latest = reason === 'new tap' ? p.focusDish({ detail: { x: 12, y: 10 } }) : p.toggleFocusTight()
+    await p.cutoutFocusedDish()
+    assert.equal(render.mock.callCount(), 0)
+    queries.pop()(rect)
+    await latest
+    const box = structuredClone(p.data.focusBox)
+    const source = [...p.captureDraft.box]
+    if (reason === 'new tap') assert.equal(box.left, 0)
+    else assert.ok(Math.abs(box.width - 36) < 1e-9)
+    queries.shift()(rect)
+    await Promise.all([stale, save])
+    assert.deepEqual(p.data.focusBox, box)
+    assert.deepEqual(p.captureDraft.box, source)
+    assert.equal(saved.mock.callCount(), 0)
+    assert.equal(p.fridgeCommit, null)
+    await p.cutoutFocusedDish()
+    assert.deepEqual(render.mock.calls.map(c => c.arguments), [[jpeg, source]])
+    assert.equal(p.captureDraft.path, crop)
+    assert.equal(p.changeFridge.mock.callCount(), 0)
+  })
+}
+
+for (const change of ['scope', 'draft']) test('a successful crop cannot authorize a later ' + change + ' before save resumes', async t => {
+  const { p, pending, result, save } = await startFridgeCrop(t)
+  pending.resolve(crop)
+  await Promise.all([result, save])
+  assert.equal(p.captureDraft.path, crop)
+  const reconnect = gate()
+  p.data.roomOffline = 'ROOM_UNAVAILABLE'
+  p.reconnectForSave = () => reconnect.promise
+  const persist = t.mock.method(p, 'persistFridgeCapture', async () => {})
+  const saving = p.saveFridgeCapture()
+  assert.ok(p.fridgeCommit)
+  if (change === 'scope') p.fridgeScope = {}
+  else p.captureDraft = { path: 'new.jpg' }
+  reconnect.resolve(true)
+  await saving
+  assert.equal(persist.mock.callCount(), 0)
+  assert.equal(p.changeFridge.mock.callCount(), 0)
+  assert.equal(p.fridgeCommit, null)
+})
+
+test('a missing crop rectangle expires and the late selector cannot authorize a save', async t => {
   t.mock.timers.enable({ apis: ['setTimeout'] })
-  const { p, queries, save, result } = startFridgeCrop(t)
+  const { p, queries } = fridgeSelection(t)
   const read = t.mock.method(review, 'subject', async () => null)
-  t.mock.timers.tick(5001)
-  await save
-  assert.equal((await result).status, 'failed')
+  const render = t.mock.method(cropTools, 'renderCropJpeg', async () => crop)
+  const measurement = p.onFocusLoaded(loaded(p))
+  await p.saveFridgeCapture()
+  t.mock.timers.tick(4000)
+  await measurement
+  assert.match(p.data.photoTiming, /无法定位/)
   assert.equal(p.fridgeCommit, null)
   queries.shift()(rect)
+  await flush()
+  assert.equal(p.data.focusBox, null)
+  await p.cutoutFocusedDish()
   await p.saveFridgeCapture()
+  assert.equal(render.mock.callCount(), 0)
   assert.equal(read.mock.callCount(), 0)
   assert.equal(p.changeFridge.mock.callCount(), 0)
 })
 
 test('retaking during an active crop invalidates the old callback before the next save', async t => {
-  const { p, queries, save, result } = startFridgeCrop(t)
-  const pending = gate()
-  let lateFocus
-  t.mock.method(review, 'subject', async (_, opts) => {
-    if (!opts.focus) return null
-    lateFocus = opts.onFocus
-    return pending.promise
-  })
+  const { p, pending, save, result } = await startFridgeCrop(t)
+  t.mock.method(review, 'subject', async () => null)
   const saved = t.mock.method(media, 'savePhoto', async () => 'wxfile://usr/new.jpg')
-  queries.shift()(rect)
   p.retakePhoto()
   await p.captureImage(({ success }) => success('new.jpg'))
-  lateFocus(crop)
-  pending.resolve(null)
-  await save
-  assert.equal((await result).status, 'canceled')
+  pending.resolve(crop)
+  await Promise.all([save, result])
   assert.equal(p.changeFridge.mock.callCount(), 0)
   assert.equal(p.captureDraft.path, 'new.jpg')
   p.data.fridgeText = '新物品'
@@ -1359,16 +1452,20 @@ for (const target of ['recipes', 'fridge']) test(target + ' can explicitly keep 
 })
 
 test('switching to text releases the fridge crop lock and invalidates the late selector', async t => {
-  const { p, queries, session, result, save } = startFridgeCrop(t)
+  const { p, queries } = fridgeSelection(t)
+  const session = p.captureDraft
   const scan = t.mock.method(review, 'subject', assert.fail)
   t.mock.method(media, 'savePhoto', async () => 'wxfile://usr/full.jpg')
+  const measurement = p.onFocusLoaded(loaded(p))
+  const save = p.saveFridgeCapture()
   p.switchEditorMode({ currentTarget: { dataset: { mode: 'text' } } })
-  assert.equal((await result).status, 'canceled')
-  assert.equal(session.cropPromise, null)
+  assert.equal(session.measure, null)
   assert.equal(p.data.tablePhoto, false)
   assert.equal(session.table, false)
   queries.shift()(rect)
-  await save
+  await Promise.all([save, measurement])
+  assert.equal(p.data.focusBox, null)
+  assert.equal(session.box, null)
   assert.equal(scan.mock.callCount(), 0)
   assert.equal(p.changeFridge.mock.callCount(), 0)
   await p.saveFridgeCapture()
@@ -2197,15 +2294,14 @@ test('a cloud review flag is not lost when a weak result matches a local tentati
 
 for (const action of ['cancel', 'replace token', 'hide', 'change crop', 'complete']) {
   test('a queued cloud preview is bound to its original focus: ' + action, async t => {
-    const { p, queries } = camera(t, 'recipes', true)
-    const pending = gate()
-    p.captureDraft = { table: true, path: jpeg }
-    p.data.tablePhoto = true
-    t.mock.method(review, 'subject', (_, options) => { options.onFocus(crop); return pending.promise })
+    const { p } = camera(t, 'recipes', true)
+    // Exercise the legacy preview queue directly. Visual selection now uses combined upload.
+    const focus = { seq: 1 }
+    p.captureDraft = { table: true, path: jpeg, focus, tap: focus, focusSeq: 1, focusPath: crop }
+    Object.assign(p.data, { tablePhoto: true, processingPhoto: true })
     const preview = t.mock.method(media, 'previewRecipe', async () => ({ subject: food }))
-    p.focusDish(point)
-    queries.shift()(rect)
     await p.previewCloudDish()
+    assert.equal(preview.mock.callCount(), 0)
     assert.ok(p.captureDraft.pendingCloudPreview)
     if (action === 'cancel') {
       p.stopDishAnalysis()
@@ -2218,8 +2314,8 @@ for (const action of ['cancel', 'replace token', 'hide', 'change crop', 'complet
     } else if (action === 'change crop') {
       p.captureDraft.focusPath = jpeg
     }
-    pending.resolve(null)
-    await flush()
+    p.data.processingPhoto = false
+    if (p.captureDraft.pendingCloudPreview) await p.previewCloudDish()
     assert.equal(preview.mock.callCount(), action === 'complete' ? 1 : 0)
     assert.equal(p.data.supplementing, false)
     assert.equal(p.captureDraft.pendingCloudPreview, null)
@@ -2245,7 +2341,20 @@ test('an unverified table prediction leaves both static and cloud dish review en
   assert.equal(local.mock.callCount(), 1)
   assert.equal(upload.mock.callCount(), 1)
   assert.equal(p.data.subject.name, food.name)
+  // Online verified table prediction runs whole-table cloud multi-dish review first,
+  // falling back to manual area selection when cloud returns no dish or offline.
+  await p.captureFrame({ match: { table: true }, verified: true, jpeg }, Date.now())
+  await flush()
+  assert.equal(p.data.tablePhoto, false)
+  assert.equal(upload.mock.callCount(), 2)
+  assert.equal(p.data.subject.name, food.name)
+  upload.mock.mockImplementationOnce(async () => ref)
+  await p.captureFrame({ match: { table: true }, verified: true, jpeg }, Date.now())
+  await flush()
+  assert.equal(p.data.tablePhoto, true)
+  assert.equal(upload.mock.callCount(), 3)
+  p.data.backendConfigured = false
   await p.captureFrame({ match: { table: true }, verified: true, jpeg }, Date.now())
   assert.equal(p.data.tablePhoto, true)
-  assert.equal(upload.mock.callCount(), 1)
+  assert.equal(upload.mock.callCount(), 3)
 })

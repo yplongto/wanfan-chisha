@@ -115,21 +115,93 @@ def _sqlite_digest(snapshot: bytes | BinaryIO) -> bytes:
         source.seek(0)
 
 
-def _legacy_sqlite_digest(config: _Config, remote: bytes | _RemoteDigest, expected: bytes) -> bytes | None:
+def _scrub_and_compact_db(temp_path: Path, compact_path: Path, deadline: float) -> Path:
+    snapshot_path = temp_path
+    with closing(sqlite3.connect(temp_path)) as dest:
+        dest.execute("PRAGMA synchronous = OFF")
+        dest.execute("PRAGMA journal_mode = MEMORY")
+        # Ephemeral Agent vision photos/chunks must never be baked into COS snapshots.
+        dest.execute("PRAGMA secure_delete = ON")
+        tables = {row[0] for row in dest.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
+        if "collab_media_temp" in tables:
+            dest.execute("DELETE FROM collab_media_temp")
+        if "collab_media_chunks" in tables:
+            cols = {row[1] for row in dest.execute("PRAGMA table_info(collab_media_chunks)")}
+            if "ephemeral" in cols and "remove_bg" in cols:
+                # Never bake pending cutout or unset-remove_bg (-1) original chunks into COS snapshots.
+                dest.execute("DELETE FROM collab_media_chunks WHERE ephemeral = 1 OR remove_bg != 0")
+            elif "ephemeral" in cols:
+                dest.execute("DELETE FROM collab_media_chunks WHERE ephemeral = 1")
+            elif "remove_bg" in cols:
+                dest.execute("DELETE FROM collab_media_chunks WHERE remove_bg != 0")
+        if "collab_media_uploads" in tables:
+            cols = {row[1] for row in dest.execute("PRAGMA table_info(collab_media_uploads)")}
+            if "ephemeral" in cols:
+                dest.execute("DELETE FROM collab_media_uploads WHERE ephemeral = 1")
+        dest.commit()
+        if tables.intersection({"collab_media_temp", "collab_media_chunks", "collab_media_uploads"}):
+            # secure_delete cannot scrub chunks removed before backup, even
+            # inside still-used pages. Rebuild only the disposable copy.
+            dest.set_progress_handler(lambda: time.monotonic() >= deadline, 10_000)
+            dest.execute("VACUUM INTO ?", (str(compact_path),))
+            snapshot_path = compact_path
+    return snapshot_path
+
+
+def _legacy_sqlite_digests(config: _Config, remote: bytes | _RemoteDigest, expected: bytes) -> set[bytes]:
     # Fetch a file-backed copy only for an unknown compressed generation. Check
     # its identity again so a concurrent remote change cannot grant write access.
     source = _download(replace(config, stream_snapshot=True)) if isinstance(remote, _RemoteDigest) else remote
     if source is None or isinstance(source, _RemoteDigest):
-        return None
+        return set()
     try:
         if _digest(source) != expected:
-            return None
-        return _sqlite_digest(source)
+            return set()
+        raw_digest = _sqlite_digest(source)
+        digests = {raw_digest}
+        # Older releases uploaded uncompacted snapshots (with freelist pages).
+        # Compare a scrubbed + compacted copy against the new compacted baseline
+        # without ever mutating the local database.
+        try:
+            with tempfile.TemporaryDirectory() as folder:
+                raw_path = Path(folder) / "remote.sqlite"
+                stream_src = io.BytesIO(source) if isinstance(source, bytes) else source
+                stream_src.seek(0)
+                valid_header = False
+                with gzip.GzipFile(fileobj=stream_src) as gz, raw_path.open("wb") as out:
+                    header = gz.read(len(_SQLITE_HEADER))
+                    if header == _SQLITE_HEADER:
+                        valid_header = True
+                        out.write(header)
+                        shutil.copyfileobj(gz, out, length=65536)
+                stream_src.seek(0)
+                if valid_header:
+                    # Only compare compacted copies for genuine, non-trailing-garbage SQLite snapshots
+                    # that actually contain the tables scrubbed/compacted by _scrub_and_compact_db.
+                    compactable = False
+                    with closing(_read_only(raw_path, immutable=True)) as check_db:
+                        page_size = int(check_db.execute("PRAGMA page_size").fetchone()[0] or 0)
+                        page_count = int(check_db.execute("PRAGMA page_count").fetchone()[0] or 0)
+                        exact_size = page_size > 0 and page_count > 0 and raw_path.stat().st_size == page_size * page_count
+                        if exact_size and check_db.execute("PRAGMA quick_check").fetchone() == ("ok",):
+                            tables = {row[0] for row in check_db.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
+                            compactable = bool(tables.intersection({"collab_media_temp", "collab_media_chunks", "collab_media_uploads"}))
+                    if compactable:
+                        with closing(_snapshot(raw_path, stream=True)) as compacted:
+                            digests.add(_sqlite_digest(compacted))
+        except (OSError, sqlite3.Error, _SyncError):
+            pass
+        return digests
     except (gzip.BadGzipFile, EOFError, zlib.error):
-        return None
+        return set()
     finally:
         if not isinstance(source, bytes):
             source.close()
+
+
+def _legacy_sqlite_digest(config: _Config, remote: bytes | _RemoteDigest, expected: bytes) -> bytes | None:
+    digests = _legacy_sqlite_digests(config, remote, expected)
+    return next(iter(digests)) if digests else None
 
 
 def _download(config: _Config) -> bytes | BinaryIO | _RemoteDigest | None:
@@ -280,29 +352,16 @@ def _snapshot(db_path: Path, *, stream: bool = False) -> bytes | BinaryIO:
         if status != sqlite3.SQLITE_DONE and time.monotonic() >= deadline:
             raise _SyncError("SQLite backup timed out")
 
-    with _temporary_db(db_path) as temp_path:
+    with _temporary_db(db_path) as temp_path, _temporary_db(db_path) as compact_path:
         with closing(_read_only(db_path)) as source, closing(sqlite3.connect(temp_path)) as dest:
             # Throwaway backup copy: disable temp-file fsyncs without affecting the live database.
             dest.execute("PRAGMA synchronous = OFF")
             dest.execute("PRAGMA journal_mode = MEMORY")
             source.backup(dest, pages=256, progress=check_deadline, sleep=0.05)
-            # Ephemeral Agent vision photos/chunks must never be baked into COS snapshots.
-            dest.execute("PRAGMA secure_delete = ON")
-            tables = {row[0] for row in dest.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
-            if "collab_media_temp" in tables:
-                dest.execute("DELETE FROM collab_media_temp")
-            if "collab_media_chunks" in tables:
-                cols = {row[1] for row in dest.execute("PRAGMA table_info(collab_media_chunks)")}
-                if "ephemeral" in cols:
-                    dest.execute("DELETE FROM collab_media_chunks WHERE ephemeral = 1")
-            if "collab_media_uploads" in tables:
-                cols = {row[1] for row in dest.execute("PRAGMA table_info(collab_media_uploads)")}
-                if "ephemeral" in cols:
-                    dest.execute("DELETE FROM collab_media_uploads WHERE ephemeral = 1")
-            dest.commit()
+        snapshot_path = _scrub_and_compact_db(temp_path, compact_path, deadline)
         compressed = tempfile.TemporaryFile(suffix=".db.gz", dir=db_path.parent)
         try:
-            with temp_path.open("rb") as src_file, gzip.GzipFile(fileobj=compressed, mode="wb", compresslevel=1, mtime=0) as gz:
+            with snapshot_path.open("rb") as src_file, gzip.GzipFile(fileobj=compressed, mode="wb", compresslevel=1, mtime=0) as gz:
                 shutil.copyfileobj(src_file, gz, length=65536)
             compressed.seek(0)
             return compressed if stream else compressed.read()
@@ -314,26 +373,41 @@ def _snapshot(db_path: Path, *, stream: bool = False) -> bytes | BinaryIO:
                 compressed.close()
 
 
-def _preserve_before_upgrade(config: _Config, release: str, snapshot: bytes) -> None:
+@contextmanager
+def _download_snapshot(config: _Config) -> Iterator[bytes | BinaryIO | None]:
+    """Keep startup and recovery snapshots on disk, including when both are needed."""
+    snapshot = _download(replace(config, stream_snapshot=True, digest_only=False))
+    if isinstance(snapshot, _RemoteDigest):
+        raise _SyncError("snapshot content unavailable")
+    try:
+        yield snapshot
+    finally:
+        if snapshot is not None and not isinstance(snapshot, bytes) and not snapshot.closed:
+            snapshot.close()
+
+
+def _preserve_before_upgrade(config: _Config, release: str, snapshot: bytes | BinaryIO) -> bytes:
     # A new object in the same private storage area. Never write to the
     # working snapshot during startup or replace an earlier recovery copy.
     key = hashlib.sha256(f"{config.cloud_path}:{release}".encode()).hexdigest()
     copy = replace(config, cloud_path=f"collab-state/backups/{key}.db.gz")
     if copy.cloud_path == config.cloud_path:
         raise _SyncError("invalid recovery path")
-    previous = _download(copy)
-    if previous is None:
-        _upload(copy, snapshot)
-        verified = _download(replace(copy, digest_only=True))
-        if verified is None or _digest(verified) != _digest(snapshot):
-            raise _SyncError("snapshot copy verification failed")
-    elif previous != snapshot:
-        # The service can restart after legitimate writes. Validate the
-        # original recovery copy separately and continue with the latest.
-        with tempfile.TemporaryDirectory() as folder:
-            db_path = Path(folder) / "verify.db"
-            if not _restore_snapshot(db_path, previous) or not _has_local_data(db_path):
-                raise _SyncError("existing recovery copy is empty")
+    # _digest rewinds the file. _upload takes ownership and closes it.
+    expected = _digest(snapshot)
+    with _download_snapshot(copy) as previous:
+        if previous is None:
+            _upload(copy, snapshot)
+            verified = _download(replace(copy, digest_only=True, stream_snapshot=False))
+            if verified is None or _digest(verified) != expected:
+                raise _SyncError("snapshot copy verification failed")
+        elif _digest(previous) != expected:
+            # A restart may follow legitimate writes. Validate the original copy separately.
+            with tempfile.TemporaryDirectory() as folder:
+                db_path = Path(folder) / "verify.db"
+                if not _restore_snapshot(db_path, previous) or not _has_local_data(db_path):
+                    raise _SyncError("existing recovery copy is empty")
+    return expected
 
 
 def _baseline_scope(config: _Config, path: Path) -> bytes:
@@ -430,12 +504,11 @@ class _DatabaseSync:
                 # service with ephemeral disk. Never initialize an empty DB.
                 if _has_local_data(path):
                     raise _SyncError("unexpected database on upgrade disk")
-                compressed = _download(self.config)
-                if not compressed or not _restore_snapshot(path, compressed) or not _has_local_data(path):
-                    raise _SyncError("required nonempty snapshot missing")
-                _preserve_before_upgrade(self.config, self._upgrade, compressed)
+                with _download_snapshot(self.config) as compressed:
+                    if not compressed or not _restore_snapshot(path, compressed) or not _has_local_data(path):
+                        raise _SyncError("required nonempty snapshot missing")
+                    self._restored_hash = _preserve_before_upgrade(self.config, self._upgrade, compressed)
                 self._copy_verified = True
-                self._restored_hash = _digest(compressed)
                 self._last_remote_sha256 = self._restored_hash
                 state = "restored"
             elif _has_local_data(path):
@@ -449,13 +522,13 @@ class _DatabaseSync:
                         self._startup_local_sha256 = _digest(initial)
                         self._startup_sqlite_sha256 = _sqlite_digest(initial)
             else:
-                compressed = _download(self.config)
-                if compressed is None:
-                    state = "empty_confirmed"
-                else:
-                    state = "restored" if _restore_snapshot(path, compressed) else "local_data"
-                    if state == "restored":
-                        self._last_remote_sha256 = _digest(compressed)
+                with _download_snapshot(self.config) as compressed:
+                    if compressed is None:
+                        state = "empty_confirmed"
+                    else:
+                        state = "restored" if _restore_snapshot(path, compressed) else "local_data"
+                        if state == "restored":
+                            self._last_remote_sha256 = _digest(compressed)
         except Exception as error:
             with self._condition:
                 self._restore_state = "blocked"
@@ -575,12 +648,12 @@ class _DatabaseSync:
                             unchanged = remote_hash == blob_hash or (is_expected and blob_hash == last_local_sha256)
                         conflict = not (is_expected or is_unconfirmed or stale_prior or same_local)
                         if conflict and expected_hash is None and startup_sqlite_sha256 is not None:
-                            # Older gzip headers include mtime. Compare SQLite bytes,
-                            # including the pre-migration snapshot if a write raced startup.
-                            raw_hash = _legacy_sqlite_digest(self.config, remote, remote_hash)
-                            if raw_hash is not None:
-                                unchanged = (not unconfirmed_hashes) and raw_hash == _sqlite_digest(blob)
-                                conflict = not unchanged and raw_hash != startup_sqlite_sha256
+                            # Older gzip headers include mtime, and older snapshots may retain freelist pages.
+                            # Compare both raw and scrubbed-compacted SQLite bytes against startup/current copies.
+                            legacy_hashes = _legacy_sqlite_digests(self.config, remote, remote_hash)
+                            if legacy_hashes:
+                                unchanged = (not unconfirmed_hashes) and _sqlite_digest(blob) in legacy_hashes
+                                conflict = not unchanged and startup_sqlite_sha256 not in legacy_hashes
                                 if not conflict and not unchanged:
                                     _write_baseline(self.config, db_path, remote_hash)
                     else:

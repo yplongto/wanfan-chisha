@@ -1,5 +1,5 @@
 const review = require('../utils/photo-review')
-const { isEdibleFridgeItem } = require('../utils/fridge')
+const { isEdibleFridgeItem, isValidIsoDate, daysUntil } = require('../utils/fridge')
 const { parseTasteAvoidText, splitAvoid } = require('../utils/onboarding')
 const { currentWeek } = require('../utils/menu-calendar')
 const { isDishAllowedByOptions } = require('../utils/meal-planner')
@@ -10,38 +10,69 @@ const {
   bumpSessionEpoch,
   deltaTargetKey,
   mergeLocalDishes,
+  fridgeExpiry,
   mergeFridgeSafety,
+  pickStrongCat,
   strictFridgeKey,
   mergeLocalFridgeItems,
-  applyAgentDeltaQueue
+  applyAgentDeltaQueue,
+  scrubRem,
+  isHydratedStale,
+  SPOILED_RE,
+  HOUSEHOLD_CHEM_RE
 } = require('../utils/agent-delta')
+
+function cleanAgentRemark(remark, item, today) {
+  const raw = clean(remark, 200)
+  if (!raw) return ''
+  const refDay = isValidIsoDate(today) ? today : currentWeek().todayKey
+  const exp = fridgeExpiry(item)
+  const hydratedStale = isHydratedStale(item?.name, raw, item?.storedDate, refDay)
+  const spoiled = item?.status === 'review' || (Boolean(exp) && exp < refDay) || SPOILED_RE.test(raw, refDay) || SPOILED_RE.test(item?.name, refDay) || hydratedStale
+  return scrubRem(raw, spoiled, refDay)
+}
 
 function isHouseholdFridgeItem(item) {
   if (!item || typeof item !== 'object') return false
   const name = String(item.name || '').trim()
-  return item.kind === '生活用品' || item.category === '生活用品' || (Boolean(name) && review.category(name) === '生活用品')
+  return item.kind === '生活用品' || item.category === '生活用品' || (Boolean(name) && (review.category(name) === '生活用品' || HOUSEHOLD_CHEM_RE.test(name)))
 }
 
 function isEligibleAgentFridgeItem(item, today = currentWeek().todayKey) {
   if (!item || typeof item !== 'object' || !String(item.name || '').trim()) return false
-  return isEdibleFridgeItem(item, today)
+  return isEdibleFridgeItem(item.expiry_date === undefined ? item : { ...item, expiryDate: fridgeExpiry(item) }, today)
 }
 
-function normalizeAgentFridgeItem(item) {
+function normalizeAgentFridgeItem(item, today) {
   if (!item || typeof item !== 'object') return null
   const name = String(item.name || '').trim()
   if (!name) return null
+  const refDay = isValidIsoDate(today) ? today : currentWeek().todayKey
   const safety = mergeFridgeSafety({}, item)
   if (isHouseholdFridgeItem(item)) {
     safety.kind = '生活用品'
     safety.category = '生活用品'
   }
+  const exp = safety.expiryDate || fridgeExpiry(item)
+  if (
+    (Boolean(exp) && exp < refDay) ||
+    SPOILED_RE.test(item.remark, refDay) ||
+    SPOILED_RE.test(name, refDay) ||
+    isHydratedStale(name, item.remark, item.storedDate, refDay)
+  ) {
+    safety.status = 'review'
+  }
+  const rc = typeof item.rawCategory === 'string' ? item.rawCategory.trim() : ''
+  const category = safety.category || (rc && !/^(?:其他|其他食材|待分类|食材)$/.test(rc) ? pickStrongCat('', rc) : '') || pickStrongCat('', item.category)
   return {
     name,
     amount: item.amount ?? null,
     unit: String(item.unit || ''),
     storedDate: String(item.storedDate || ''),
-    remark: String(item.remark || ''),
+    remark: cleanAgentRemark(item.remark, { ...item, ...safety }, refDay),
+    ...(category ? { category } : {}),
+    ...(item.fromScan === true ? { fromScan: true } : {}),
+    ...(item.freshBatch === true ? { freshBatch: true } : {}),
     ...(item.freshness === 'review' || item.status === 'review' && item.rawStatus != null ? { freshness: 'review' } : {}),
     ...safety
   }
@@ -50,7 +81,7 @@ function normalizeAgentFridgeItem(item) {
 function filterAgentFridgeItems(items, today) {
   return (Array.isArray(items) ? items : [])
     .slice(0, MAX_LOCAL_FRIDGE_ITEMS)
-    .map(normalizeAgentFridgeItem)
+    .map(item => normalizeAgentFridgeItem(item, today))
     .filter(item => isEligibleAgentFridgeItem(item, today))
 }
 
@@ -59,11 +90,32 @@ const AGENT_DELTA_KEY = 'wanfan_agent_delta'
 
 const QUICK_PROMPTS = [
   { id: 'fridge', label: '🙏 清冰箱排菜', text: '优先消耗冰箱里放得比较久的食材，帮我安排今晚菜单并生成确认卡片。' },
+  { id: 'dish_photo', label: '🍽️ 拍菜识谱', action: 'scan_dish_photo' },
   { id: 'scan', label: '📷 拍整箱入库', action: 'scan_fridge' },
   { id: 'text', label: '📝 文字入库', action: 'parse_fridge' },
   { id: 'recipe', label: '📋 粘贴菜谱', action: 'import_recipe' },
   { id: 'bento', label: '🍱 今晚+便当', text: '帮我安排今晚 2-3 道家常菜，顺便留一道适合明天带午饭便当的，控制在 35 元左右。' }
 ]
+
+function expiringFridgeNames(items, today = currentWeek().todayKey, limit = 3, planOptions = null) {
+  const scored = []
+  const seen = new Set()
+  for (const raw of Array.isArray(items) ? items : []) {
+    const item = normalizeAgentFridgeItem(raw, today)
+    if (!item || !isEligibleAgentFridgeItem(item, today) || seen.has(item.name)) continue
+    if (planOptions && !isDishAllowedByOptions({ title: item.name, ingredients: [{ name: item.name }] }, planOptions)) continue
+    const exp = fridgeExpiry(item)
+    const days = isValidIsoDate(exp) ? daysUntil(exp, today) : null
+    if (days !== null && days >= 0 && days <= 2) {
+      seen.add(item.name)
+      scored.push({ name: item.name, rank: days })
+    } else if (raw?.freshness === 'priority' || raw?.status === 'priority') {
+      seen.add(item.name)
+      scored.push({ name: item.name, rank: 3 })
+    }
+  }
+  return scored.sort((a, b) => a.rank - b.rank).slice(0, limit).map(x => x.name)
+}
 
 const list = value => Array.isArray(value) ? value : []
 const clean = (value, max) => typeof value === 'string' ? value.trim().slice(0, max) : ''
@@ -145,11 +197,12 @@ function buildAgentContext(raw = {}) {
   }
   const rawFridgeItems = [...rawByName.values()]
   const today = raw.todayKey || raw.menuDate || undefined
+  const planDay = raw.menuDate && (!today || raw.menuDate > today) ? raw.menuDate : today
   if (Array.isArray(raw.rawFridgeItems) && Array.isArray(raw.fridgeItems)) {
-    const eligible = new Set(filterAgentFridgeItems(raw.fridgeItems, today).map(item => item.name))
+    const eligible = new Set(filterAgentFridgeItems(raw.fridgeItems, planDay).map(item => item.name))
     for (const item of rawFridgeItems) if (!eligible.has(item.name)) item.freshness = 'review'
   }
-  const fridgeItems = filterAgentFridgeItems(rawFridgeItems, today)
+  const fridgeItems = filterAgentFridgeItems(rawFridgeItems, planDay)
   const localFridgeNames = rawFridgeItems.map(item => item.name)
   return {
     storageKey: typeof raw.storageKey === 'string' ? raw.storageKey.trim() : '',
@@ -186,23 +239,66 @@ function buildAgentContext(raw = {}) {
 }
 
 // Only explicit restrictions belong to the conversation's diet, never ordinary menu requests.
-function chatDiet(text) {
-  const clauses = text.replace(/[（(][^）)]*[）)]/g, group => group.replace(/[,，]/g, '、'))
-    .replace(/([^，,。；;！？\n]{1,10})[,，](?=[^，,。；;！？\n]{1,10}过敏)/g,
-      (match, head) => /^(?:我对|对)?[\u4e00-\u9fff]{1,4}$/.test(head) && !/过敏|想吃|喜欢|请|帮|提醒|另外/.test(head) ? head + '、' : match)
+function chatDiet(text, prevHadAllergy = false) {
+  if (typeof text !== 'string' || !text.trim()) return null
+  const normalized = text.replace(/[（(][^）)]*[）)]/g, group => group.replace(/[,，]/g, '、'))
     .replace(/(不过敏|过敏(?!原)(?:反应|史|症状)?)([了的啊哦呢呀哈吧嘛啦哇哟耶]*)(?:[、\s/／]+|(?=[^\s、，,。；;！？\n:：了的啊哦呢呀哈吧嘛啦哇哟耶反应史原症状体质]))/g, '$1$2，')
-    .replace(/(不能吃|不能碰|不行|忌口|过敏原)([了的啊哦呢呀哈吧嘛啦哇哟耶]*)(?:[、\s/／]+|(?=而|但是|不过(?!敏)|却|只是|对))/g, '$1$2，')
-    .replace(/[、\s/／]+(?=[^、，,。；;！？\n]{0,12}(?:不过敏|(?:没有|无|不)(?:其他|别的|任何)?忌口|(?:无|没有)(?:其他|别的|任何)?过敏原))/g, '，')
-    .split(/(?:并且|而且|同时|但是|不过(?!敏)|只是|却|且|但|而|[,，。；;!！?？\n]+)/).filter(Boolean)
+    .replace(/(不能吃|不能碰|不行|忌口|过敏原(?:之一|的一种)?)([了的啊哦呢呀哈吧嘛啦哇哟耶]*)(?:[、\s/／]+|(?=而|但是|不过(?!敏)|却|只是|对))/g, '$1$2，')
+    .replace(/[、\s/／]+(?=[^、，,。；;！？\n]{0,12}(?:不过敏|(?:没有|无|不)(?:其他|别的|任何)?忌口|(?:无|没有)(?:其他|别的|任何)?过敏原|(?:不是|并非)[^，,。；;！？!\n]{0,12}过敏原))/g, '，')
   const restrictions = []
-  for (let clause of clauses) {
-    if (!/过敏|忌口|不能吃|不能碰|不吃|不放|不加|避开|不要放|不要加|别放|别加/.test(clause)) continue
-    if (/不过敏|(?:没有|无|不)(?:其他|别的|任何)?忌口|(?:无|没有)(?:其他|别的|任何)?过敏原/.test(clause)) continue
-    clause = clause.replace(/^.*?对(?=.+过敏)/, '对')
-      .replace(/^[^过敏]*?(?=(?:忌口|不能吃|不能碰|不吃|不放|不加|避开|不要放|不要加|别放|别加)[^\s、，,。；;！？\n了的啊哦呢呀哈吧嘛啦哇哟耶~！!])/, '')
-      .replace(/^(?:再提醒一下|提醒一下|忘了说|补充一下|另外|还有|其实|注意|今天|今晚)+/, '')
-      .replace(/过敏(?!原)(?:反应|史|了)?(?:哦|哟|呢|请|麻烦|帮|所以|别|要|重新|换|给).*$/, '过敏')
-    restrictions.push(clause)
+  const subjDuiRe = /^(?:(?:我们?(?:家|的)?|家里(?:有人|的人|人)?|家中(?:有人|的人|人)?|家人|全家(?:人)?|有人|大家|宝宝|孩子|小孩|小朋友|儿子|女儿|老公|老婆|对象|伴侣|爱人|配偶|丈夫|妻子|先生|太太|男朋友|女朋友|爸妈|父母|爸爸|妈妈|爷爷|奶奶|外公|外婆|老人|长辈|孕妇|室友|朋友|同事|客人|他|她)对|对(?!虾))/
+  const prefixRestrictRe = /(?:过敏原(?:(?:全都|全部|都|均|全|也|主要|常见|分别|基本|大多)?(?:就是|都是|也是|才是|是|为|有|包括|包含|含))?[:：]?|忌口[:：]?|不能吃|不能碰|不吃|不放|不加|避开|不要放|不要加|别放|别加)[^，,。；;！？!\n]+$/
+  const shortPendingRe = /^(?:(?:我们?(?:家|的)?|家里人?|家中人?|家人|全家人?|孩子|小孩|宝宝|儿子|女儿|老公|老婆|对象|伴侣)?对)?[\u4e00-\u9fffA-Za-z0-9·、和与及跟或\s]{1,10}$/
+  const nonPendingRe = /想吃|爱吃|喜欢|偏好|偏爱|可以|但是|不过|清淡|微辣|重辣|少油|少盐|请|帮|提醒|另外|今晚|今天|明天|做|排|菜单|推荐|预算|元/
+  let hadAllergy = Boolean(prevHadAllergy)
+  for (const sentence of normalized.split(/[。；;!！?？\n]+/).filter(Boolean)) {
+    let pending = [], inPrefixList = false
+    for (let rawClause of sentence.split(/(?:并且|而且|同时|但是|不过(?!敏)|只是|却|且|但|而|[,，]+)/).filter(Boolean)) {
+      let clause = rawClause.trim()
+      if (!clause) continue
+      if (/不过敏|(?:没有|无|不)(?:其他|别的|任何)?忌口|(?:无|没有)(?:其他|别的|任何)?过敏原|(?:不是|并非)[^，,。；;！？!\n]{0,16}过敏原/.test(clause)) {
+        pending = []; inPrefixList = false
+        continue
+      }
+      const hasRestrict = /过敏|忌口|不能吃|不能碰|不吃|不放|不加|避开|不要放|不要加|别放|别加/.test(clause)
+      if (!hasRestrict) {
+        if (hadAllergy && (/^(?:还有|另外还有?|以及|外加|加上|再加|顺便还有?)\s*([^，,。；;！？!\n]{1,16})$/.test(clause) || /(?:也是|也一样|一样|也算|同样|同理|也不行|也不能吃|也不能碰|也不吃|也忌口)[了的啊哦呢呀吧嘛]*$/.test(clause)) && !/不过敏|没过敏|没有|无|非|想吃|爱吃|喜欢|偏好|菜单|冰箱|计划|安排|预算|晚饭|午饭|早饭|今天|明天|天气|价格|时间/.test(clause)) {
+          const ellip = clause
+            .replace(/^(?:还有|另外还有?|以及|外加|加上|再加|顺便还有?)\s*/, '')
+            .replace(/(?:也是|也一样|一样|也算|同样|同理|也不行|也不能吃|也不能碰|也不吃|也忌口)[了的啊哦呢呀吧嘛]*$/, '')
+            .replace(/^对(?!虾$)/, '')
+            .trim()
+          if (ellip && ellip.length <= 16) { restrictions.push(ellip + '过敏'); continue }
+        }
+        if (inPrefixList && shortPendingRe.test(clause) && !nonPendingRe.test(clause) && !subjDuiRe.test(clause) && restrictions.length) {
+          restrictions[restrictions.length - 1] += '、' + clause
+          continue
+        }
+        inPrefixList = false
+        if (subjDuiRe.test(clause)) {
+          pending = shortPendingRe.test(clause) && !nonPendingRe.test(clause) ? [clause] : []
+        } else if (shortPendingRe.test(clause) && !nonPendingRe.test(clause)) {
+          pending.push(clause)
+        } else {
+          pending = []
+        }
+        continue
+      }
+      if (pending.length && /过敏|不能吃|不能碰|忌口|不行/.test(clause) && !subjDuiRe.test(clause) && !/^(?:过敏原|忌口|不能吃|不能碰|不吃|不放|不加|避开|不要放|不要加|别放|别加)/.test(clause)) {
+        clause = [...pending, clause].join('、')
+      }
+      pending = []
+      inPrefixList = prefixRestrictRe.test(clause) && !/过敏(?!原)/.test(clause)
+      hadAllergy = true
+      clause = clause.replace(/^([^对]*?)对(.+过敏.*)$/, (m, pre, rest) =>
+        !pre || /[不没非]$/.test(pre) || /(?:来说|而言|来讲)/.test(rest) || (rest.startsWith('虾') && !/^(?:我|我们|家里(?:有人|的人|人)?|家人|全家(?:人)?|有人|大家|宝宝|孩子|小孩|小朋友|儿子|女儿|老公|老婆|对象|伴侣|男朋友|女朋友|爸妈|父母|爸爸|妈妈|老人|长辈|孕妇|朋友|同事|客人|他|她|[、\s和与及跟的])+$/.test(pre) && (/[、\s和与及跟或/]|以及|还有|或者|或是/.test(pre) || /(?:白|南美白|南美|日本|中国|东方|明|斑节|黑虎|草|青|红|大|小|海|河|基围|野生|鲜|活|冻|冰鲜)$/.test(pre)))
+          ? m : '对' + rest
+      )
+        .replace(/^[^过敏]*?(?=(?:忌口|不能吃|不能碰|不吃|不放|不加|避开|不要放|不要加|别放|别加)[^\s、，,。；;！？\n了的啊哦呢呀哈吧嘛啦哇哟耶~！!])/, '')
+        .replace(/^(?:再提醒一下|提醒一下|忘了说|补充一下|另外|还有|其实|注意|今天|今晚)+/, '')
+        .replace(/过敏(?!原)(?:反应|史|了)?(?:哦|哟|呢|请|麻烦|帮|所以|别|要|重新|换|给).*$/, '过敏')
+      restrictions.push(clause)
+    }
   }
   const allVeg = /全素|纯素|严格素食/.test(text)
   if (!restrictions.length && !allVeg) return null
@@ -240,11 +336,45 @@ function cardFitsDiet(type, payload, options, recheck = false) {
 
 function checkedDay(value) {
   const day = clean(value, 11)
-  const time = Date.parse(day + 'T00:00:00Z')
-  if (!/^\d{4}-\d{2}-\d{2}$/.test(day) || !Number.isFinite(time) || new Date(time).toISOString().slice(0, 10) !== day) {
-    throw new Error('日期无效，请重新生成卡片。')
-  }
+  if (!isValidIsoDate(day)) throw new Error('日期无效，请重新生成卡片。')
   return day
+}
+
+function checkedFridgeItem(item, isScan = false) {
+  const { expiry_date, production_date, expiry_source, ...row } = item
+  const out = { ...row }
+  const scanMode = isScan || item?.fromScan === true
+  if (production_date !== undefined || out.productionDate !== undefined) {
+    const prod = out.productionDate === undefined ? production_date : out.productionDate
+    if (prod === null) {
+      if (!scanMode && out.productionDate === null) out.productionDate = ''
+      else delete out.productionDate
+    } else if (prod === '' || isValidIsoDate(prod)) out.productionDate = prod
+    else throw new Error('到期日期无效，请重新生成卡片。')
+  }
+  const src = out.expirySource === undefined ? expiry_source : out.expirySource
+  if (['printed', 'calculated', 'manual'].includes(src)) out.expirySource = src
+  else delete out.expirySource
+  if (expiry_date === undefined && out.expiryDate === undefined) return out
+  const primary = out.expiryDate === undefined ? expiry_date : out.expiryDate
+  if (primary === null) {
+    if (expiry_date != null && expiry_date !== '') {
+      throw new Error('到期日期无效，请重新生成卡片。')
+    }
+    delete out.expirySource
+    if (!scanMode && out.expiryDate === null) {
+      out.expiryDate = ''
+      return out
+    }
+    delete out.expiryDate
+    return out
+  }
+  const expiryDate = fridgeExpiry(item)
+  if (expiryDate === undefined || (expiry_date != null && expiry_date !== '' && expiry_date !== expiryDate)) {
+    throw new Error('到期日期无效，请重新生成卡片。')
+  }
+  if (!expiryDate) delete out.expirySource
+  return { ...out, expiryDate }
 }
 
 function normalizeLocalDish(raw, id, planned) {
@@ -284,6 +414,8 @@ function normalizeLocalAction(card, payload, today, menuDate) {
       throw new Error('没有有效的冰箱变更，请重新生成卡片。')
     }
     if (added.length > 25 || removed.length > 25) throw new Error('一次最多放入或移除 25 项食材。')
+    const cardFromScan = payload.fromScan === true || String(card.id || '').startsWith('act_scan_')
+    const cardFreshBatch = !cardFromScan && payload.freshBatch === true
     result.added = added.map(raw => {
       const name = clean(raw?.name, 36)
       if (!name) throw new Error('缺少食材名称，请重新生成卡片。')
@@ -291,10 +423,15 @@ function normalizeLocalAction(card, payload, today, menuDate) {
       if (amount !== null && (!Number.isFinite(amount) || amount <= 0 || amount > 1000000)) {
         throw new Error('食材数量无效，请重新生成卡片。')
       }
+      const isScan = cardFromScan || raw.fromScan === true
+      const checked = checkedFridgeItem(raw, isScan)
       const item = normalizeAgentFridgeItem({
-        ...raw, name, amount, unit: clean(raw.unit, 10), remark: clean(raw.remark, 200),
-        storedDate: checkedDay(raw.storedDate || today)
-      })
+        ...checked, name, amount, unit: clean(raw.unit, 10), remark: clean(raw.remark, 200),
+        storedDate: checkedDay(raw.storedDate || today),
+        ...(isScan ? { fromScan: true } : (cardFreshBatch || raw.freshBatch === true ? { freshBatch: true } : {}))
+      }, today)
+      if (checked.expiryDate === '') item.expiryDate = ''
+      if (checked.productionDate === '') item.productionDate = ''
       if (['ok', 'verified', ''].includes(raw.status)) item.status = raw.status
       return item
     })
@@ -355,7 +492,12 @@ function summarizeActionCard(card) {
       if (!name) return null
       const qty = Number.isFinite(item.amount) ? ` ${item.amount}${clean(item.unit, 10)}` : ''
       const date = clean(item.storedDate, 10)
-      previewRows.push({ head: '＋ ' + name + qty, sub: clean(item.remark, 200) || (date ? '放入 ' + date : '') })
+      const isScanItem = payload.fromScan === true || String(card.id || '').startsWith('act_scan_') || item?.fromScan === true
+      const expiry = fridgeExpiry(item, !isScanItem && item?.expiryDate === null)
+      const label = expiry ? expiry + ' 到期' : expiry === '' ? '清除到期日' : ''
+      const refToday = isValidIsoDate(date) && date > currentWeek().todayKey ? date : currentWeek().todayKey
+      const note = cleanAgentRemark(item.remark, item, refToday) || (date ? '放入 ' + date : '')
+      previewRows.push({ head: '＋ ' + name + qty, sub: [label, note].filter(Boolean).join(' · ') })
     }
     for (const name of removed) {
       if (!clean(name, 36)) return null
@@ -391,6 +533,21 @@ function summarizeActionCard(card) {
   }
 }
 
+function filterQuickReplies(current, fridgeItems, today, planOptions) {
+  const safeText = q => typeof q === 'string' && q.trim() && (!planOptions || isDishAllowedByOptions({ title: q }, planOptions))
+  const expNames = expiringFridgeNames(fridgeItems, today, 3, planOptions)
+  const expReply = expNames.length ? `清临期：优先用${expNames.join('、')}做晚饭` : ''
+  const base = (Array.isArray(current) ? current : [])
+    .filter(q => safeText(q) && !/^清临期：优先用/.test(String(q)))
+  const out = expReply ? [expReply, ...base.filter(q => q !== expReply && q !== '清一下快过期的菜')] : [...base]
+  for (const fallback of QUICK_PROMPTS) {
+    if (out.length >= 3) break
+    if (expReply && fallback === '清一下快过期的菜') continue
+    if (!out.includes(fallback) && safeText(fallback)) out.push(fallback)
+  }
+  return out.slice(0, 4)
+}
+
 module.exports = {
   AGENT_CTX_KEY,
   AGENT_DELTA_KEY,
@@ -402,16 +559,21 @@ module.exports = {
   deltaTargetKey,
   buildAgentContext,
   chatDiet, withDiet, cardFitsDiet,
+  filterQuickReplies,
   compactDishes,
   fitAgentChatPayload,
   utf8ByteLength,
   normalizeLocalAction,
+  checkedFridgeItem,
+  fridgeExpiry,
   allowedFridgeAddition,
   summarizeActionCard,
+  cleanAgentRemark,
   isHouseholdFridgeItem,
   isEligibleAgentFridgeItem,
   normalizeAgentFridgeItem,
   filterAgentFridgeItems,
+  expiringFridgeNames,
   mergeFridgeSafety,
   mergeLocalDishes,
   mergeLocalFridgeItems,

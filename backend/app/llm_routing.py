@@ -16,6 +16,7 @@ TASKS = (
     "vision_fridge", "vision_recipe", "scan_fridge_batch", "parse_fridge_text", "import_recipe",
     "plan_fridge", "plan_normal", "agent_chat", "legacy_ask_chef", "legacy_inspire",
 )
+_CHAT_ROUTES = {"agent_chat_vision", "agent_chat_fast", "agent_chat_complex"}
 _DATE = re.compile(
     r"今[天早晚]|昨[天日]|大?前天|前[一二两三四五六七八九十\d]+天|"
     r"(?:上周|上星期|上礼拜|星期|礼拜)[一二三四五六日天]?|"
@@ -39,6 +40,7 @@ class TaskPolicy:
     transient_retries: int = 1
     cache_ttl_s: int = 86400
     prompt_version: str = "v1"
+    model_role: str = "main"
 
 
 def routing_profile() -> str:
@@ -57,7 +59,7 @@ def _routes(raw: str) -> dict[str, Any]:
         routes = json.loads(raw)
         if not isinstance(routes, dict):
             raise ValueError
-        if routes.keys() - set(TASKS):
+        if routes.keys() - set(TASKS) - _CHAT_ROUTES:
             _LOG.warning("Ignoring unknown tasks in OPENAI_TASK_ROUTES_JSON")
         return routes
     except (ValueError, RecursionError):
@@ -78,14 +80,17 @@ def _overrides(cfg: Any, task: str) -> dict[str, Any]:
                 raise ValueError
             if model.lower().startswith(("sk-", "https:", "http:")):
                 raise ValueError
-            route["model"] = {"main": cfg.model_main, "fast": cfg.model_fast, "vision": cfg.model_vision}.get(model, model)
+            aliases = {"main": cfg.model_main, "fast": cfg.model_fast, "vision": cfg.model_vision}
+            if model in aliases:
+                route["model_role"] = model
+                route["model"] = aliases[model]
         if "effort" in route and route["effort"] not in ("none", "minimal", "low", "medium", "high", "off"):
             raise ValueError
         if "detail" in route:
             if route["detail"] not in ("low", "auto", "high"):
                 raise ValueError
             route["vision_detail"] = route.pop("detail")
-        for field, lower, upper in (("max_tokens", 64, 8192), ("max_side", 128, 2048), ("timeout_s", 0.5, 60)):
+        for field, lower, upper in (("max_tokens", 64, 8192), ("max_side", 128, 2048), ("timeout_s", 0.5, 90)):
             if field in route:
                 value = route[field]
                 types = (int, float) if field == "timeout_s" else (int,)
@@ -133,50 +138,72 @@ def resolve_task_policy(cfg: Any, task: str, features: Mapping[str, Any] | None 
     main, vision, fast = cfg.model_main, cfg.model_vision, cfg.model_fast
     timeout = cfg.timeout_seconds
     image = bool(f.get("has_image"))
+    chat_route = ""
     if task in ("vision_fridge", "vision_recipe"):
         recipe = task == "vision_recipe"
-        detail = "low" if recipe and cfg.vision_detail != "high" else cfg.vision_detail
-        side = 512 if recipe and detail == "low" else 768
-        policy = TaskPolicy(vision, "none", 620, timeout if legacy else (6.5 if recipe else 7.0), detail, side, 80,
-                            prompt_version="vision_v4" if recipe else "vision_v7")
+        unlimited = bool(getattr(cfg, "budget_unlimited", False))
+        detail = "low" if recipe and cfg.vision_detail != "high" and not (unlimited and not legacy) else cfg.vision_detail
+        if recipe:
+            if not legacy and unlimited:
+                side = 768
+                policy = TaskPolicy(vision, "none", 1000, 22.0, detail, side, 82,
+                                    prompt_version="vision_v5_unlimited", model_role="vision")
+            else:
+                side = (512 if legacy else 640) if detail == "low" else 768
+                policy = TaskPolicy(vision, "none", 620 if legacy else 800, timeout if legacy else 15.0, detail, side, 80,
+                                    prompt_version="vision_v5" if not legacy else "vision_v4", model_role="vision")
+        else:
+            policy = TaskPolicy(vision, "none", 620 if legacy else 900, timeout if legacy else 16.0, detail,
+                                768 if legacy else 896, 80, prompt_version="vision_v7" if legacy else "vision_v8",
+                                model_role="vision")
     elif task == "scan_fridge_batch":
-        policy = TaskPolicy(vision, "low", 1100 if legacy else 1500, timeout if legacy else 11.5, "high", 1024, 84,
-                            prompt_version="batch_v1")
+        policy = TaskPolicy(vision, "low", 1100 if legacy else 2000, timeout if legacy else 22.0, "high", 1024, 84,
+                            prompt_version="batch_v3_legacy" if legacy else "batch_v3", model_role="vision")
     elif task == "parse_fridge_text":
         complex_text = len(text) > 180 or len(set(_DATE.findall(text))) > 1 or f.get("multiple_dates")
-        policy = TaskPolicy(fast, "low" if complex_text else "none", 700 if legacy else 800, timeout if legacy else 7.5,
-                            prompt_version="parse_v2")
+        policy = TaskPolicy(fast, "low" if complex_text else "none", 700 if legacy else 800, timeout if legacy else 12.0,
+                            prompt_version="parse_v3", model_role="fast")
     elif task == "import_recipe":
         if legacy:
-            policy = TaskPolicy(vision if image else main, cfg.reasoning_effort, 1100, timeout)
+            policy = TaskPolicy(vision if image else main, cfg.reasoning_effort, 1100, timeout, model_role="vision" if image else "main")
         elif image:
             screenshot = f.get("long_screenshot") or _SCREENSHOT_HINT.search(text)
-            policy = TaskPolicy(vision, "low", 1400, 11.5, "high" if screenshot else "auto", 1024 if screenshot else 768)
+            policy = TaskPolicy(vision, "low", 1400, 18.0, "high" if screenshot else "auto", 1024 if screenshot else 768,
+                                model_role="vision")
         elif f.get("complete_note", _complete_note(text)):
-            policy = TaskPolicy(fast, "none", 1100, 9.0)
+            policy = TaskPolicy(fast, "none", 1100, 9.0, model_role="fast")
         else:
-            policy = TaskPolicy(main, "low", 1400, 11.5)
+            policy = TaskPolicy(main, "low", 1400, 18.0)
         policy = replace(policy, prompt_version="import_v2")
     elif task in ("plan_fridge", "plan_normal"):
         dishes = f.get("dish_count", 3)
         tokens = min(1400, max(800, dishes * 320 + 220)) if legacy else min(2000, max(1100, dishes * 360 + 200))
-        policy = TaskPolicy(main, "medium" if _complex(f) else "low", tokens, 14.0 if legacy else 12.5)
+        policy = TaskPolicy(main, "medium" if _complex(f) else "low", tokens, 14.0 if legacy else 18.0)
     elif task == "agent_chat":
         first_image = image and not f.get("round_idx", 0)
         no_tools = not legacy and not first_image and (f.get("summary_only") or f.get("has_tools") is False)
         model = vision if first_image else fast if no_tools else main
         effort = "none" if no_tools else "medium" if not first_image and _complex(f) else "low"
+        if first_image:
+            chat_route = "agent_chat_vision"
+        elif no_tools:
+            chat_route = "agent_chat_fast"
+        elif effort == "medium":
+            chat_route = "agent_chat_complex"
         high_detail_img = first_image and not legacy and bool(f.get("long_screenshot") or _CHAT_HIGH_DETAIL_HINT.search(text))
+        unlimited_img = first_image and not legacy and bool(getattr(cfg, "budget_unlimited", False))
         policy = TaskPolicy(
-            model, effort, 420 if no_tools else 1400, timeout,
+            model, effort, 420 if no_tools else (1800 if unlimited_img else 1400), timeout,
             "high" if high_detail_img else "auto",
-            1024 if high_detail_img else 640,
-            84 if high_detail_img else 80,
+            1024 if high_detail_img else (896 if unlimited_img else 640),
+            84 if high_detail_img else 82 if unlimited_img else 80,
             max_rounds=4,
+            model_role="vision" if first_image else "fast" if no_tools else "main",
         )
     elif task in ("legacy_ask_chef", "legacy_inspire"):
         chef = task == "legacy_ask_chef"
-        policy = TaskPolicy(fast, "low" if chef else "none", 1100 if legacy else (650 if chef else 500), timeout if legacy else 9.0)
+        policy = TaskPolicy(fast, "low" if chef else "none", 1100 if legacy else (650 if chef else 500),
+                            timeout if legacy else 14.0, model_role="fast")
     else:
         raise ValueError("Unknown OpenAI task")
 
@@ -185,6 +212,8 @@ def resolve_task_policy(cfg: Any, task: str, features: Mapping[str, Any] | None 
         effort = "none" if extraction and not os.getenv("OPENAI_REASONING_EFFORT", "").strip() else cfg.reasoning_effort
         return replace(policy, effort=effort if cfg.reasoning_effort and cfg.reasoning_effort != "off" else "")
     overrides = _overrides(cfg, task)
+    if chat_route:
+        overrides.update(_overrides(cfg, chat_route))
     policy = replace(policy, **overrides)
     if task == "vision_fridge" and "effort" not in overrides and (text or f.get("small_text") or policy.vision_detail == "high"):
         policy = replace(policy, effort="low")

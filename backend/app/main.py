@@ -13,16 +13,16 @@ import sqlite3
 import threading
 import time
 from collections import Counter, defaultdict
-from collections.abc import AsyncIterator, Callable
-from contextlib import asynccontextmanager
+from collections.abc import AsyncIterator, Callable, Iterator
+from contextlib import asynccontextmanager, contextmanager
 from datetime import datetime, timedelta, timezone
 from functools import wraps
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, TypeVar
 from unicodedata import category
 
-from anyio import CapacityLimiter, WouldBlock, fail_after
+from anyio import CapacityLimiter, WouldBlock, fail_after, from_thread
 from anyio.lowlevel import RunVar
 from fastapi import APIRouter, Body, Depends, FastAPI, HTTPException, Query, Request, Response
 from fastapi.exceptions import RequestValidationError
@@ -32,8 +32,11 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, ValidationError
 from starlette.concurrency import run_in_threadpool
 
-from app import dining_agent, openai_agent
-from app.collab_rooms import decode_collab_image, get_collab_media, handle_collab_action, upload_collab_media
+from app import dining_agent, openai_agent, photo_vision
+from app.collab_rooms import (
+    OriginalUnavailableError, RoomError, analyze_collab_media, chunk_upload_completes, decode_collab_image,
+    get_collab_media, handle_collab_action, read_account_delete_gen, upload_collab_media,
+)
 from app.collector import CHINA_CITIES, resolve_location_context, search_location_pois, search_nearby_markets, sync_live_market_prices, sync_open_recipe_sources
 from app.db_sync import SHUTDOWN_TIMEOUT, check_handover, flush_sync, get_sync_status, guarded_upgrade, needs_handover, restore_if_needed
 from app.engine import (
@@ -212,7 +215,7 @@ async def _lifespan(application: FastAPI) -> AsyncIterator[None]:
 
 app = FastAPI(
     title="晚饭吃啥 (wanfan-chisha) 智能家庭餐饮决策与大模型调度 API",
-    version="1.1.0",
+    version="3.3.0",
     description="兼容微信小程序与极简 Web 端的智能排菜、我的冰箱库存、多菜并行统筹、买菜比价与多号池 LLM 调度服务",
     lifespan=_lifespan,
 )
@@ -382,8 +385,8 @@ if DISH_ASSETS_DIR.is_dir() and DISH_ASSETS_DIR.resolve() == DISH_ASSETS_DIR:
 def serve_root():
     index_file = STATIC_DIR / "index.html"
     if index_file.is_file():
-        return FileResponse(index_file)
-    return JSONResponse({"service": "晚饭吃啥 (wanfan-chisha)", "version": "1.1.0", "health": "/health"})
+        return FileResponse(index_file, headers={"X-App-Version": app.version})
+    return JSONResponse({"service": "晚饭吃啥 (wanfan-chisha)", "version": app.version, "health": "/health"})
 
 
 @app.get("/health", tags=["System"])
@@ -392,13 +395,25 @@ def health_check(request: Request) -> dict[str, Any]:
     if guarded_upgrade() and not (status["restored"] and status["backup_verified"]):
         raise HTTPException(status_code=503, detail="云端存储校验未通过。")
     try:
-        _get_store(request).check_readable()
+        store = _get_store(request)
+        store.check_readable()
     except (OSError, sqlite3.Error) as exc:
         raise HTTPException(status_code=503, detail="SQLite 存储暂不可用") from exc
+    try:
+        recipes_count = len(_recipe_catalog(store))
+    except Exception:
+        recipes_count = len(_seed_catalog()[1])
+    llm_ready = openai_agent.is_configured()
+    cfg = openai_agent.load_config() if llm_ready else None
     return {
         "status": "ok",
         "service": "wanfan-chisha-backend",
-        "version": "1.1.0",
+        "version": app.version,
+        "recipes_count": recipes_count,
+        "city_count": len(CHINA_CITIES),
+        "llm_ready": llm_ready,
+        "llm_model": openai_agent.public_model_name(cfg, cfg.model_main) if cfg else "",
+        "llm_unlimited": cfg.budget_unlimited if cfg else False,
         "openid": getattr(request.state, "openid", "dev_local_openid"),
         "storage_sync": status,
     }
@@ -1289,46 +1304,83 @@ _MAX_COLLAB_MEDIA_REQUEST_BYTES = 768 * 1024
 _VISION_WAIT_SECONDS = 15.0
 _VISION_SLOTS: RunVar[CapacityLimiter] = RunVar("local_vision_slots")
 _VISION_ADMISSION: RunVar[CapacityLimiter] = RunVar("vision_admission")
+_ANALYSIS_ADMISSION: RunVar[CapacityLimiter] = RunVar("photo_analysis_admission")
 _AGENT_ADMISSION: RunVar[CapacityLimiter] = RunVar("agent_admission")
 _AGENT_MEDIA_ADMISSION: RunVar[CapacityLimiter] = RunVar("agent_media_admission")
 
 
+@contextmanager
+def _admit_vision(scope: RunVar[CapacityLimiter], capacity: int) -> Iterator[None]:
+    limit = scope.get(None)
+    if limit is None:
+        limit = CapacityLimiter(capacity)
+        scope.set(limit)
+    try:
+        limit.acquire_nowait()
+    except WouldBlock as exc:
+        raise HTTPException(status_code=429, detail="识图请求繁忙，请稍后重试") from exc
+    try:
+        yield
+    except openai_agent.AgentBusyError as exc:
+        raise HTTPException(status_code=429, detail="识图请求繁忙，请稍后重试") from exc
+    finally:
+        limit.release()
+
+
 def _vision_entry(handler: Callable) -> Callable:
-    """Bound local collab vision/media requests before buffering/decoding, including queued work."""
+    """Bound collab vision/media requests before buffering, including queued work."""
     @wraps(handler)
     async def admitted(request: Request) -> dict:
-        limit = _VISION_ADMISSION.get(None)
-        if limit is None:
-            limit = CapacityLimiter(10)  # Four local workers plus at most six waiting requests.
-            _VISION_ADMISSION.set(limit)
-        try:
-            limit.acquire_nowait()
-        except WouldBlock as exc:
-            raise HTTPException(status_code=429, detail="识图请求繁忙，请稍后重试") from exc
-        try:
+        with _admit_vision(_VISION_ADMISSION, 10):
             return await handler(request)
-        except openai_agent.AgentBusyError as exc:
-            raise HTTPException(status_code=429, detail="识图请求繁忙，请稍后重试") from exc
-        finally:
-            limit.release()
     return admitted
 
 
-async def _run_local_vision(func: Callable[..., dict], *args: Any, **kwargs: Any) -> dict:
-    # Share admission across routes on this event loop, before borrowing a Starlette worker.
+_VisionResult = TypeVar("_VisionResult")
+
+
+async def _run_photo_analysis(func: Callable[..., _VisionResult], *args: Any, **kwargs: Any) -> _VisionResult:
+    # Leave four of the ten admissions available for uploads during a network stall.
+    with _admit_vision(_ANALYSIS_ADMISSION, 6):
+        return await run_in_threadpool(func, *args, **kwargs)
+
+
+async def _claim_vision_slot(borrower: object) -> CapacityLimiter:
     slots = _VISION_SLOTS.get(None)
     if slots is None:
         slots = CapacityLimiter(4)
         _VISION_SLOTS.set(slots)
     try:
         with fail_after(_VISION_WAIT_SECONDS):
-            await slots.acquire()
+            await slots.acquire_on_behalf_of(borrower)
     except TimeoutError as error:
         raise HTTPException(status_code=429, detail="识图请求繁忙，请稍后重试") from error
+    return slots
+
+
+async def _run_local_vision(func: Callable[..., _VisionResult], *args: Any, **kwargs: Any) -> _VisionResult:
+    borrower = object()
+    slots = await _claim_vision_slot(borrower)
     try:
         return await run_in_threadpool(func, *args, **kwargs)
     finally:
-        slots.release()
+        slots.release_on_behalf_of(borrower)
+
+
+@contextmanager
+def _vision_slot_from_thread() -> Iterator[None]:
+    borrower = object()
+    slots = from_thread.run(_claim_vision_slot, borrower)
+    try:
+        yield
+    finally:
+        from_thread.run_sync(slots.release_on_behalf_of, borrower)
+
+
+def _refine_after_analysis(data: bytes, box: list[int], *, mode: str) -> tuple[bytes, bool]:
+    # Render on the current AnyIO worker without waiting for a second thread.
+    with _vision_slot_from_thread():
+        return photo_vision.refine_cutout_with_box(data, box, mode=mode)
 
 
 async def _read_collab_photo_payload(request: Request) -> Any:
@@ -1357,16 +1409,31 @@ async def collab_media_upload(request: Request) -> dict:
 
     识别成功时，媒体响应同时包含 engine 和 ingredients。显式 remove_bg=false 时保留原图。
     """
-    payload = await _read_collab_photo_payload(request)
-    uses_vision = isinstance(payload, dict) and (
-        bool(payload.get("analyze_mode")) or payload.get("remove_bg") is True
-    )
-    runner = _run_local_vision if uses_vision else run_in_threadpool
     store = await _aget_store(request)
+    initial_delete_gen = await run_in_threadpool(read_account_delete_gen, store.db_path, request.state.openid)
+    payload = await _read_collab_photo_payload(request)
+    if await run_in_threadpool(read_account_delete_gen, store.db_path, request.state.openid) != initial_delete_gen:
+        return JSONResponse(status_code=409, content={"detail": "账号资料已清理，本次上传已取消。", "code": "ACCOUNT_DELETED"})
+    is_chunk = isinstance(payload, dict) and "upload_id" in payload
+    if is_chunk:
+        uses_vision = await run_in_threadpool(
+            chunk_upload_completes, store.db_path, request.state.openid, payload,
+        )
+    else:
+        uses_vision = isinstance(payload, dict) and (
+            bool(payload.get("analyze_mode")) or payload.get("remove_bg") is True or payload.get("photo_flow") == 2
+        )
+    runner = _run_local_vision if uses_vision else run_in_threadpool
     try:
         return await runner(
-            upload_collab_media, store.db_path, request.state.openid, payload, validate_original=True,
+            upload_collab_media, store.db_path, request.state.openid, payload,
+            validate_original=True, prepare_guard=_vision_slot_from_thread if (is_chunk and not uses_vision) else None,
+            initial_delete_gen=initial_delete_gen,
         )
+    except openai_agent.AccountDeletedError as error:
+        return JSONResponse(status_code=409, content={"detail": str(error), "code": "ACCOUNT_DELETED"})
+    except RoomError as error:
+        return JSONResponse(status_code=409, content={"detail": str(error), "code": error.code})
     except ValueError as error:
         raise HTTPException(status_code=422, detail=str(error)) from error
 
@@ -1398,26 +1465,53 @@ async def collab_recipe_preview(request: Request) -> dict:
 @app.post("/api/v1/collab/analyze-photo", tags=["Collaborative Menus"])
 @_vision_entry
 async def collab_analyze_photo(request: Request) -> dict:
+    store = await _aget_store(request)
+    initial_delete_gen = await run_in_threadpool(read_account_delete_gen, store.db_path, request.state.openid)
     payload = await _read_collab_photo_payload(request)
+    if await run_in_threadpool(read_account_delete_gen, store.db_path, request.state.openid) != initial_delete_gen:
+        return JSONResponse(status_code=409, content={"detail": "账号资料已清理，本次请求已取消。", "code": "ACCOUNT_DELETED"})
     if not isinstance(payload, dict):
         raise HTTPException(status_code=422, detail="请提供图片识别数据。")
     mode, note = payload.get("mode", "fridge"), payload.get("text", "")
-    if mode not in ("fridge", "recipe"):
-        raise HTTPException(status_code=422, detail="识图模式必须为 fridge 或 recipe。")
+    if mode not in ("fridge", "recipe", "cutout"):
+        raise HTTPException(status_code=422, detail="识图模式必须为 fridge、recipe 或 cutout。")
+    cutout_mode = payload.get("cutout_mode")
+    if "cutout_mode" in payload and cutout_mode not in ("fridge", "recipe"):
+        raise HTTPException(status_code=422, detail="抠图模式必须为 fridge 或 recipe。")
+    source_token = payload.get("source_token")
+    if "source_token" in payload and not isinstance(source_token, str):
+        raise HTTPException(status_code=422, detail="原图凭证必须为文字。")
+    if "refine_cutout" in payload and type(payload["refine_cutout"]) is not bool:
+        raise HTTPException(status_code=422, detail="精抠设置必须为布尔值。")
     if not isinstance(note, str):
         raise HTTPException(status_code=422, detail="补充说明必须为文字。")
-    store = await _aget_store(request)
-    source = payload
-    if "media_id" in payload:
-        source = await run_in_threadpool(get_collab_media, store.db_path, payload["media_id"], openid=request.state.openid)
-        if source is None:
-            raise HTTPException(status_code=404, detail="找不到这张图片。")
+    local_only = mode == "cutout" or "subject_box" in payload
     try:
-        data = await run_in_threadpool(decode_collab_image, source.get("mime"), source.get("data_base64"))
+        box = openai_agent.validate_strict_subject_box(payload.get("subject_box")) if local_only else None
+        if local_only and payload.get("refine_cutout") is False:
+            raise ValueError("指定选区时不能关闭精抠。")
+        if (local_only or source_token is not None) and "media_id" not in payload:
+            raise ValueError("请提供原图对应的媒体编号。")
+        if "media_id" in payload:
+            # The outer admission and OpenAI's semaphore bound network work.
+            # Reserve local slots only for a user-selected or detected box.
+            runner = _run_local_vision if local_only else _run_photo_analysis
+            result = await runner(
+                analyze_collab_media, store.db_path, request.state.openid, payload["media_id"],
+                mode=mode, text=note, refine_cutout=payload.get("refine_cutout") is True,
+                source_token=source_token, subject_box=box, cutout_mode=cutout_mode,
+                refine_fn=None if local_only else _refine_after_analysis,
+                initial_delete_gen=initial_delete_gen,
+            )
+            if result is None:
+                raise HTTPException(status_code=404, detail="找不到这张图片。")
+            return result
+        data = await run_in_threadpool(decode_collab_image, payload.get("mime"), payload.get("data_base64"))
         # Legacy general-purpose external providers stay disabled on collab routes;
         # only the authorized sueyp_agent OpenAI vision integration may run here.
         with openai_agent.image_decode_errors():
-            return await _run_local_vision(
+            runner = _run_photo_analysis if openai_agent.is_vision_enabled() else _run_local_vision
+            return await runner(
                 analyze_food_photo,
                 data,
                 mode=mode,
@@ -1426,7 +1520,12 @@ async def collab_analyze_photo(request: Request) -> dict:
                 allow_openai=True,
                 db_path=store.db_path,
                 openid=request.state.openid,
+                expected_delete_gen=initial_delete_gen,
             )
+    except openai_agent.AccountDeletedError as error:
+        return JSONResponse(status_code=409, content={"detail": str(error), "code": "ACCOUNT_DELETED"})
+    except OriginalUnavailableError as error:
+        return JSONResponse(status_code=409, content={"detail": str(error), "code": "ORIGINAL_UNAVAILABLE"})
     except ValueError as error:
         raise HTTPException(status_code=422, detail=str(error)) from error
 
@@ -1739,7 +1838,12 @@ def _agent_entry(seconds: float, *, media_bounded: bool = False) -> Callable:
             try:
                 async with asyncio.timeout_at(deadline):
                     result = await handler(request)
+                    if not isinstance(result, dict):
+                        return result
                     # Budget is optional telemetry. Do not lose a finished result to a locked ledger.
+                    if openai_agent.load_config().budget_unlimited:
+                        result["meta"] = {**(result.get("meta") or {}), "budget_unlimited": True, "remaining_usd": None}
+                        return result
                     try:
                         async with asyncio.timeout_at(min(deadline - 0.02, loop.time() + 0.2)):
                             store = await _aget_store(request)
@@ -1755,7 +1859,10 @@ def _agent_entry(seconds: float, *, media_bounded: bool = False) -> Callable:
                     return result
             except TimeoutError as exc:
                 if request.url.path.endswith("/plan"):
-                    return {"engine": "fallback", "reason": "timeout", "message": "排菜超时，请稍后重试。", "dishes": []}
+                    result = {"engine": "fallback", "reason": "timeout", "message": "排菜超时，请稍后重试。", "dishes": []}
+                    if openai_agent.load_config().budget_unlimited:
+                        result["meta"] = {"budget_unlimited": True, "remaining_usd": None}
+                    return result
                 raise HTTPException(status_code=504, detail="处理超时，请稍后重试。") from exc
             except openai_agent.AgentBusyError as exc:
                 raise HTTPException(status_code=429, detail="AI 请求繁忙，请稍后重试。") from exc
@@ -1796,7 +1903,9 @@ class _AgentApplyActionInput(BaseModel):
     type: str = Field(..., pattern=r"^(add_dishes|replace_planned_dishes|update_fridge|save_recipes)$")
     payload: dict[str, Any]
     room_code: str | None = Field(default=None, max_length=16)
+    fridge_room_code: str | None = Field(default=None, max_length=16)
     fridge_scope: str = Field(default="auto", pattern=r"^(auto|local|personal_cloud|room)$")
+    plan_options: dict[str, Any] | None = None
 
 
 async def _read_bounded_json(request: Request, *, max_bytes: int = _MAX_AGENT_JSON_BYTES) -> Any:
@@ -1843,10 +1952,15 @@ def api_agent_status(request: Request) -> dict[str, Any]:
 
 
 @app.post("/api/v1/agent/plan", tags=["Dining Agent"])
-@_agent_entry(14.0)
+@_agent_entry(22.0)
 async def api_agent_plan(request: Request) -> dict[str, Any]:
     plan_deadline = request.state.agent_deadline
+    store = await _aget_store(request)
+    openid = request.state.openid
+    initial_delete_gen = await run_in_threadpool(read_account_delete_gen, store.db_path, openid)
     raw_payload = await _read_bounded_json(request, max_bytes=_MAX_AGENT_JSON_BYTES)
+    if await run_in_threadpool(read_account_delete_gen, store.db_path, openid) != initial_delete_gen:
+        return JSONResponse(status_code=409, content={"detail": "账号资料已清理，本次请求已取消。", "code": "ACCOUNT_DELETED"})
     if not isinstance(raw_payload, dict):
         raise HTTPException(status_code=422, detail="请提供有效的排菜参数。")
     try:
@@ -1855,8 +1969,6 @@ async def api_agent_plan(request: Request) -> dict[str, Any]:
             raise ValueError("请选择有效的菜单日期。")
     except ValueError as exc:
         raise HTTPException(status_code=422, detail="排菜参数格式无效，请检查日期、人数、荤素比例或模式。") from exc
-    store = await _aget_store(request)
-    openid = request.state.openid
     if not openai_agent.is_configured():
         return {"engine": "fallback", "reason": "not_configured", "dishes": []}
     context = await run_in_threadpool(
@@ -1881,7 +1993,35 @@ async def api_agent_plan(request: Request) -> dict[str, Any]:
     # Authoritative scope-resolved and household/review-filtered fridge items from load_agent_context.
     fridge_items = context["fridge"]
     try:
-        return await openai_agent.generate_smart_plan_async(
+        plan_avoids = openai_agent.expand_avoid_terms(avoid_keywords, taste_avoid, req.prompt)
+        plan_allergies = openai_agent.expand_avoid_terms(avoid_keywords, taste_avoid, req.prompt, allergies_only=True)
+        plan_all_veg = (meat_ratio == 0) or openai_agent.requests_all_veg(taste_avoid, req.prompt, *avoid_keywords)
+        dining_agent._record_active_constraints(
+            store.db_path, openid, context.get("room_code") or "", plan_avoids, False,
+            global_terms=plan_allergies, expected_delete_gen=initial_delete_gen, raise_on_error=True,
+        )
+        plan_today_dt = datetime.strptime(context["today"], "%Y-%m-%d").date()
+        if req.prompt and context.get("fridge") and (
+            openai_agent.has_calendar_expiry_phrase(req.prompt)
+            or openai_agent.is_spoiled_text(req.prompt, today=plan_today_dt, explicit_only=True)
+        ):
+            openai_agent._apply_spoiled_context_to_items(
+                context["fridge"], req.prompt, today=plan_today_dt, allow_single_fallback=False,
+            )
+            for f_entry in context["fridge"]:
+                if f_entry.get("expiryDate") and not f_entry.get("expiry_date"):
+                    f_entry["expiry_date"] = f_entry["expiryDate"]
+                    if f_entry.get("expirySource") and not f_entry.get("expiry_source"):
+                        f_entry["expiry_source"] = f_entry["expirySource"]
+                    try:
+                        dl = (datetime.strptime(str(f_entry["expiry_date"])[:10], "%Y-%m-%d").date() - plan_today_dt).days
+                        f_entry["days_left"] = dl
+                        f_entry["expiring_soon"] = dl <= 2
+                    except ValueError:
+                        pass
+                if f_entry.get("status") == "review" or openai_agent.is_spoiled_text(str(f_entry.get("remark") or ""), today=plan_today_dt):
+                    f_entry["expiring_soon"] = False
+        result = await openai_agent.generate_smart_plan_async(
             mode=req.mode,  # type: ignore[arg-type]
             servings=servings,
             meat_ratio=meat_ratio,
@@ -1897,7 +2037,24 @@ async def api_agent_plan(request: Request) -> dict[str, Any]:
             db_path=store.db_path,
             openid=openid,
             deadline=plan_deadline,
+            expected_delete_gen=initial_delete_gen,
+            dish_sanitizer=lambda d, av, veg: dining_agent._strip_expired_dish_matches(
+                [d], context, context["target_date"], avoid_terms=av, all_veg=veg,
+                spoiled_context_text=req.prompt,
+            ),
         )
+        dining_agent.sanitize_plan_result_for_expired_stock(
+            result, context, context["target_date"],
+            avoid_terms=plan_avoids, all_veg=plan_all_veg,
+            user_prompt=req.prompt,
+        )
+        if not result.get("dishes"):
+            return {"engine": "fallback", "reason": "no_compliant_dishes", "dishes": []}
+        return result
+    except dining_agent.ConstraintStorageBusyError as exc:
+        return JSONResponse(status_code=503, content={"detail": str(exc), "code": "STORAGE_BUSY", "retryable": True})
+    except openai_agent.AccountDeletedError as exc:
+        return JSONResponse(status_code=409, content={"detail": str(exc), "code": "ACCOUNT_DELETED"})
     except openai_agent.AgentBusyError:
         raise
     except openai_agent.OpenAIQuotaError as exc:
@@ -1908,9 +2065,13 @@ async def api_agent_plan(request: Request) -> dict[str, Any]:
 
 
 @app.post("/api/v1/agent/parse-fridge", tags=["Dining Agent"])
-@_agent_entry(12.0)
+@_agent_entry(16.0)
 async def api_agent_parse_fridge(request: Request) -> dict[str, Any]:
+    store = await _aget_store(request)
+    initial_delete_gen = await run_in_threadpool(read_account_delete_gen, store.db_path, request.state.openid)
     raw_payload = await _read_bounded_json(request, max_bytes=_MAX_AGENT_JSON_BYTES)
+    if await run_in_threadpool(read_account_delete_gen, store.db_path, request.state.openid) != initial_delete_gen:
+        return JSONResponse(status_code=409, content={"detail": "账号资料已清理，本次请求已取消。", "code": "ACCOUNT_DELETED"})
     if not isinstance(raw_payload, dict):
         raise HTTPException(status_code=422, detail="请先输入要放入冰箱的食材描述。")
     try:
@@ -1920,29 +2081,95 @@ async def api_agent_parse_fridge(request: Request) -> dict[str, Any]:
     text = req.text.strip()[:1200]
     if not text:
         raise HTTPException(status_code=422, detail="请先输入要放入冰箱的食材描述。")
-    store = await _aget_store(request)
-    parsed = LLMOrchestrator.parse_fridge_text(text, strict=True)
+    text_has_spoiled = openai_agent.is_spoiled_text(text)
+    parsed = None if text_has_spoiled else LLMOrchestrator.parse_fridge_text(text, strict=True)
     result = None
     if not parsed and openai_agent.is_configured():
         try:
             result = await openai_agent.parse_fridge_natural_text_async(
                 text, db_path=store.db_path, openid=request.state.openid, deadline=request.state.agent_deadline,
+                expected_delete_gen=initial_delete_gen,
             )
+        except openai_agent.AccountDeletedError as exc:
+            return JSONResponse(status_code=409, content={"detail": str(exc), "code": "ACCOUNT_DELETED"})
         except openai_agent.AgentBusyError:
             raise
         except Exception as exc:
             logging.getLogger(__name__).warning("Agent fridge parse fallback (%s)", type(exc).__name__)
     if result is None:
         try:
-            parsed = parsed or LLMOrchestrator.parse_fridge_text(text)
+            parsed = parsed or LLMOrchestrator.parse_fridge_text(text, preserve_clauses=True)
         except (ValueError, OverflowError) as exc:
             raise HTTPException(status_code=422, detail="食材描述格式无效，请精简后再试。") from exc
-        items = [
-            {"name": p.name, "amount": p.amount, "unit": p.unit, "storedDate": p.stored_at or ""}
-            for p in parsed
-        ]
+        items: list[dict[str, Any]] = []
+        for p in parsed:
+            pname = str(p.name or "").strip()
+            if not pname:
+                continue
+            # Do not convert standalone advice or expiry-date metadata ("保质期至2026-12-30", "可以煮沸再喝")
+            # or standalone spoilage phrases ("保质期已过", "两样都已经过期了") into fake edible food items;
+            # attach expiry metadata onto the preceding item and drop pure advice clauses cleanly.
+            if openai_agent._is_pure_calendar_ref_clause(pname):
+                if (
+                    items
+                    and not openai_agent._ORDINAL_SPOILED_REF_RE.search(pname)
+                    and not openai_agent._PLURAL_SPOILED_REF_RE.search(pname)
+                    and not openai_agent._FORMER_SPOILED_REF_RE.search(pname)
+                ):
+                    m_cal_only = openai_agent._CALENDAR_ANY_RE.search(pname)
+                    cal_iso = openai_agent._resolve_cal_match_iso(m_cal_only, openai_agent._now_china().date()) if m_cal_only else None
+                    if cal_iso:
+                        prev_it = items[-1]
+                        prev_it["expiryDate"] = cal_iso
+                        prev_it["expirySource"] = "manual"
+                        prev_rem = str(prev_it.get("remark") or "").strip()
+                        prev_it["remark"] = f"{pname}；{prev_rem}".rstrip("；")[:100]
+                        if openai_agent.is_spoiled_text(pname):
+                            prev_it["status"] = "review"
+                continue
+            if (
+                (openai_agent.has_unsafe_consume_advice(pname) and not openai_agent.is_spoiled_text(pname))
+                or openai_agent.re.fullmatch(
+                    r"(?:闻起来|看起来|尝起来|看上去|闻上去|尝上去|闻着|看着|尝着|感觉|觉得)?(?:应该|一般|其实|基本)?(?:都|也|还)?(?:没问题|没事|没(?:有)?异味|没(?:有)?变味|没(?:有)?坏|没(?:有)?结块|正常|还行|挺好的?|好的?)",
+                    pname,
+                )
+            ):
+                continue
+            pname_spoiled = openai_agent.is_spoiled_text(pname)
+            cleaned_no_ref = openai_agent._strip_pure_spoiled_clause(pname) if pname_spoiled else pname
+            if pname_spoiled and not cleaned_no_ref:
+                if (
+                    items
+                    and not openai_agent._ORDINAL_SPOILED_REF_RE.search(pname)
+                    and not openai_agent._PLURAL_SPOILED_REF_RE.search(pname)
+                    and not openai_agent._FORMER_SPOILED_REF_RE.search(pname)
+                    and not openai_agent._LATTER_SPOILED_REF_RE.search(pname)
+                ):
+                    prev_it = items[-1]
+                    prev_it["status"] = "review"
+                    prev_rem = str(prev_it.get("remark") or "").strip()
+                    prev_it["remark"] = f"{pname}；{prev_rem}".rstrip("；")[:100]
+                continue
+            item_row: dict[str, Any] = {
+                "name": pname, "amount": p.amount, "unit": p.unit, "storedDate": p.stored_at or "",
+            }
+            if pname_spoiled:
+                item_row["name"] = cleaned_no_ref[:36] or pname
+                item_row["status"] = "review"
+                item_row["remark"] = openai_agent.sanitize_spoiled_remark(pname[:100], is_spoiled=True)
+            if openai_agent.is_household_name(item_row["name"]):
+                item_row["kind"] = "生活用品"
+                item_row["category"] = "生活用品"
+            items.append(item_row)
+        openai_agent._apply_spoiled_context_to_items(items, text)
         result = {"engine": "rule_parser", "summary": f"已用本地规则识别 {len(items)} 项食材", "items": items}
     items = result["items"]
+    for it in items:
+        if isinstance(it, dict) and openai_agent.is_household_name(it.get("name")):
+            it["kind"] = "生活用品"
+            it["category"] = "生活用品"
+    if isinstance(result.get("summary"), str):
+        result["summary"] = openai_agent.sanitize_fridge_summary(result["summary"], items, text)
     result["action"] = None
     if len(items) > 25:
         result["summary"] = "一次最多放入 25 项食材，请分批录入。"
@@ -1960,31 +2187,39 @@ async def api_agent_parse_fridge(request: Request) -> dict[str, Any]:
 
 
 @app.post("/api/v1/agent/import-recipe", tags=["Dining Agent"])
-@_agent_entry(13.0, media_bounded=True)
+@_agent_entry(22.0, media_bounded=True)
 async def api_agent_import_recipe(request: Request) -> dict[str, Any]:
+    store = await _aget_store(request)
+    openid = request.state.openid
+    initial_delete_gen = await run_in_threadpool(read_account_delete_gen, store.db_path, openid)
     payload = await _read_collab_photo_payload(request)
+    if await run_in_threadpool(read_account_delete_gen, store.db_path, openid) != initial_delete_gen:
+        return JSONResponse(status_code=409, content={"detail": "账号资料已清理，本次请求已取消。", "code": "ACCOUNT_DELETED"})
     if not isinstance(payload, dict):
         raise HTTPException(status_code=422, detail="请提供菜谱文字或照片。")
     text = str(payload.get("text") or "").strip()[:4000]
-    store = await _aget_store(request)
-    openid = request.state.openid
     try:
         image_bytes = await run_in_threadpool(_extract_optional_agent_image, store.db_path, openid, payload)
     except ValueError as error:
         raise HTTPException(status_code=422, detail=str(error)) from error
     if not text and image_bytes is None:
         raise HTTPException(status_code=422, detail="请粘贴菜谱文案或上传一张菜品照片。")
+    if text and openai_agent.text_leaks_toxic_chem(text):
+        raise HTTPException(status_code=422, detail="菜谱包含不可食用的生活用品或化学品，已拦截。")
     try:
         servings = max(1, min(8, int(payload.get("servings") or 2)))
     except (TypeError, ValueError):
         servings = 2
     if openai_agent.is_configured():
         try:
+            allow_cache = not str(payload.get("media_id") or "").startswith("mt_")
             result = await openai_agent.import_recipe_async(
                 text=text, image_bytes=image_bytes, servings=servings, db_path=store.db_path, openid=openid,
-                deadline=request.state.agent_deadline,
+                deadline=request.state.agent_deadline, allow_cache=allow_cache, expected_delete_gen=initial_delete_gen,
             )
             dish = result["dish"]
+            if openai_agent._dish_has_household_chem(dish):
+                raise HTTPException(status_code=422, detail="菜谱包含不可食用的生活用品或化学品，已拦截。")
             result["action"] = {
                 "id": "act_recipe_" + secrets.token_hex(6),
                 "type": "save_recipes",
@@ -1993,8 +2228,16 @@ async def api_agent_import_recipe(request: Request) -> dict[str, Any]:
                 "payload": {"recipes": [dish]},
             }
             return result
+        except HTTPException:
+            raise
+        except openai_agent.AccountDeletedError as exc:
+            return JSONResponse(status_code=409, content={"detail": str(exc), "code": "ACCOUNT_DELETED"})
         except openai_agent.OpenAIQuotaError as exc:
             raise HTTPException(status_code=429, detail=str(exc)) from exc
+        except openai_agent.InvalidAgentResponse as exc:
+            if "不可食用" in str(exc):
+                raise HTTPException(status_code=422, detail=str(exc)) from exc
+            logging.getLogger(__name__).warning("Agent import recipe fallback (%s)", type(exc).__name__)
         except (openai_agent.AgentBusyError, openai_agent.ImageInputError):
             raise
         except Exception as exc:
@@ -2022,6 +2265,12 @@ async def api_agent_import_recipe(request: Request) -> dict[str, Any]:
         "ingredients": [{"name": ing.name, "amount": ing.amount, "unit": ing.unit} for ing in rec.ingredients],
         "steps": [{"phase": s.phase.value, "text": s.instruction, "minutes": int(round(s.duration_minutes or 3))} for s in rec.steps],
     }
+    if openai_agent._dish_has_household_chem(dish):
+        raise HTTPException(status_code=422, detail="菜谱包含不可食用的生活用品或化学品，已拦截。")
+    if openai_agent._dish_has_spoiled_advice(dish) or (
+        text and openai_agent.recipe_text_has_spoiled_use(text)
+    ):
+        raise HTTPException(status_code=422, detail="菜谱包含过期食材食用建议，已拦截。")
     return {
         "engine": "rule_parser",
         "dish": dish,
@@ -2036,13 +2285,16 @@ async def api_agent_import_recipe(request: Request) -> dict[str, Any]:
 
 
 @app.post("/api/v1/agent/scan-fridge-batch", tags=["Dining Agent"])
-@_agent_entry(13.0, media_bounded=True)
+@_agent_entry(24.0, media_bounded=True)
 async def api_agent_scan_fridge_batch(request: Request) -> dict[str, Any]:
-    payload = await _read_collab_photo_payload(request)
-    if not isinstance(payload, dict):
-        raise HTTPException(status_code=422, detail="请上传冰箱或菜篮照片。")
     store = await _aget_store(request)
     openid = request.state.openid
+    initial_delete_gen = await run_in_threadpool(read_account_delete_gen, store.db_path, openid)
+    payload = await _read_collab_photo_payload(request)
+    if await run_in_threadpool(read_account_delete_gen, store.db_path, openid) != initial_delete_gen:
+        return JSONResponse(status_code=409, content={"detail": "账号资料已清理，本次请求已取消。", "code": "ACCOUNT_DELETED"})
+    if not isinstance(payload, dict):
+        raise HTTPException(status_code=422, detail="请上传冰箱或菜篮照片。")
     try:
         image_bytes = await run_in_threadpool(_extract_optional_agent_image, store.db_path, openid, payload)
     except ValueError as error:
@@ -2060,9 +2312,11 @@ async def api_agent_scan_fridge_batch(request: Request) -> dict[str, Any]:
             {
                 "name": item["name"], "amount": item.get("amount"), "unit": item.get("unit") or "",
                 "storedDate": today, **dining_agent._fridge_flags(item),
+                **{key: item[key] for key in ("expiry_date", "production_date", "expiry_source", "box") if key in item},
             }
             for item in (local.get("ingredients") or [])
         ]
+        openai_agent._apply_spoiled_context_to_items(items, note)
         return {
             "engine": local.get("engine", "fallback"),
             "summary": f"当前未启用 OpenAI，已通过本地引擎识别 {len(items)} 项",
@@ -2072,13 +2326,17 @@ async def api_agent_scan_fridge_batch(request: Request) -> dict[str, Any]:
                 "type": "update_fridge",
                 "title": f"放入冰箱（{len(items)} 项）",
                 "summary": "本地识图结果，确认后写入冰箱",
-                "payload": {"added": items, "removed_names": []},
+                "payload": {"added": items, "removed_names": [], "fromScan": True},
             } if items else None,
         }
     try:
+        allow_cache = not str(payload.get("media_id") or "").startswith("mt_")
         result = await openai_agent.scan_fridge_batch_async(
             image_bytes, note=note, db_path=store.db_path, openid=openid, deadline=request.state.agent_deadline,
+            allow_cache=allow_cache, expected_delete_gen=initial_delete_gen,
         )
+    except openai_agent.AccountDeletedError as exc:
+        return JSONResponse(status_code=409, content={"detail": str(exc), "code": "ACCOUNT_DELETED"})
     except openai_agent.OpenAIQuotaError as exc:
         raise HTTPException(status_code=429, detail=str(exc)) from exc
     except (openai_agent.AgentBusyError, openai_agent.ImageInputError):
@@ -2087,12 +2345,14 @@ async def api_agent_scan_fridge_batch(request: Request) -> dict[str, Any]:
         logging.getLogger(__name__).warning("Batch fridge scan failed (%s)", type(exc).__name__)
         raise HTTPException(status_code=502, detail="批量盘点暂时不可用，请稍后重试或使用单件拍照。") from exc
     items = result["items"]
+    if isinstance(result.get("summary"), str):
+        result["summary"] = openai_agent.sanitize_fridge_summary(result["summary"], items, note)
     result["action"] = {
         "id": "act_scan_" + secrets.token_hex(6),
         "type": "update_fridge",
         "title": f"批量放入冰箱（{len(items)} 项）",
         "summary": result["summary"],
-        "payload": {"added": items, "removed_names": []},
+        "payload": {"added": items, "removed_names": [], "fromScan": True},
     } if items else None
     return result
 
@@ -2100,7 +2360,12 @@ async def api_agent_scan_fridge_batch(request: Request) -> dict[str, Any]:
 @app.post("/api/v1/agent/chat", tags=["Dining Agent"])
 @_agent_entry(dining_agent._AGENT_CHAT_DEADLINE_SECONDS, media_bounded=True)
 async def api_agent_chat(request: Request) -> dict[str, Any]:
+    store = await _aget_store(request)
+    openid = request.state.openid
+    initial_delete_gen = await run_in_threadpool(read_account_delete_gen, store.db_path, openid)
     payload = await _read_collab_photo_payload(request)
+    if await run_in_threadpool(read_account_delete_gen, store.db_path, openid) != initial_delete_gen:
+        return JSONResponse(status_code=409, content={"detail": "账号资料已清理，本次请求已取消。", "code": "ACCOUNT_DELETED"})
     if not isinstance(payload, dict):
         raise HTTPException(status_code=422, detail="请提供有效的对话请求。")
     raw_room_code = payload.get("room_code")
@@ -2116,8 +2381,6 @@ async def api_agent_chat(request: Request) -> dict[str, Any]:
     if raw_fridge_scope not in ("auto", "local", "personal_cloud", "room"):
         raise HTTPException(status_code=422, detail="冰箱作用域格式无效。")
     message = str(payload.get("message") or "").strip()
-    store = await _aget_store(request)
-    openid = request.state.openid
     try:
         image_bytes = await run_in_threadpool(_extract_optional_agent_image, store.db_path, openid, payload)
     except ValueError as error:
@@ -2125,6 +2388,8 @@ async def api_agent_chat(request: Request) -> dict[str, Any]:
     if not message and image_bytes is None:
         raise HTTPException(status_code=422, detail="请输入你想吃什么或附上一张照片。")
     history = payload.get("history") if isinstance(payload.get("history"), list) else []
+    raw_session_id = payload.get("session_id") or payload.get("conversation_id")
+    session_id = raw_session_id.strip()[:64] if isinstance(raw_session_id, str) else ""
     try:
         return await dining_agent.run_agent_chat_async(
             db_path=store.db_path,
@@ -2138,7 +2403,13 @@ async def api_agent_chat(request: Request) -> dict[str, Any]:
             client_context=payload.get("context") if isinstance(payload.get("context"), dict) else None,
             image_bytes=image_bytes,
             fridge_scope=raw_fridge_scope,  # type: ignore[arg-type]
+            expected_delete_gen=initial_delete_gen,
+            session_id=session_id,
         )
+    except dining_agent.ConstraintStorageBusyError as exc:
+        return JSONResponse(status_code=503, content={"detail": str(exc), "code": "STORAGE_BUSY", "retryable": True})
+    except openai_agent.AccountDeletedError as exc:
+        return JSONResponse(status_code=409, content={"detail": str(exc), "code": "ACCOUNT_DELETED"})
     except openai_agent.ImageInputError:
         raise
     except ValueError as exc:
@@ -2147,25 +2418,36 @@ async def api_agent_chat(request: Request) -> dict[str, Any]:
 
 @app.post("/api/v1/agent/apply-action", tags=["Dining Agent"])
 async def api_agent_apply_action(request: Request) -> dict[str, Any]:
+    store = await _aget_store(request)
+    openid = request.state.openid
+    initial_delete_gen = await run_in_threadpool(read_account_delete_gen, store.db_path, openid)
     raw_payload = await _read_bounded_json(request, max_bytes=_MAX_AGENT_JSON_BYTES)
+    if await run_in_threadpool(read_account_delete_gen, store.db_path, openid) != initial_delete_gen:
+        return JSONResponse(status_code=409, content={"detail": "账号资料已清理，请刷新后重试。", "code": "ACCOUNT_DELETED"})
     if not isinstance(raw_payload, dict):
         raise HTTPException(status_code=422, detail="请提供有效的操作确认数据。")
     try:
         req = _AgentApplyActionInput.model_validate(raw_payload)
     except ValidationError as exc:
         raise HTTPException(status_code=422, detail="缺少操作类型或有效负载。") from exc
-    store = await _aget_store(request)
     try:
         return await run_in_threadpool(
             dining_agent.apply_agent_action,
             db_path=store.db_path,
-            openid=request.state.openid,
+            openid=openid,
             action_type=req.type,
             payload=req.payload,
             room_code=req.room_code,
+            fridge_room_code=req.fridge_room_code,
             action_id=req.action_id,
             fridge_scope=req.fridge_scope,  # type: ignore[arg-type]
+            expected_delete_gen=initial_delete_gen,
+            plan_options=req.plan_options,
         )
+    except dining_agent.ConstraintStorageBusyError as exc:
+        return JSONResponse(status_code=503, content={"detail": str(exc), "code": "STORAGE_BUSY", "retryable": True})
+    except openai_agent.AccountDeletedError as exc:
+        return JSONResponse(status_code=409, content={"detail": str(exc), "code": "ACCOUNT_DELETED"})
     except dining_agent.ActionValidationError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     except dining_agent.ActionConflictError as exc:

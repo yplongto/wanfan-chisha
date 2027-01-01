@@ -10,6 +10,7 @@ import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
+from datetime import datetime, timedelta, timezone
 from io import BytesIO
 from pathlib import Path
 from typing import Any
@@ -374,6 +375,7 @@ def test_budget_circuit_breaker_triggers_clean_fallback(agent_client, monkeypatc
 
 def test_smart_meal_plan_filters_avoid_violations(agent_client, monkeypatch: pytest.MonkeyPatch) -> None:
     client, _ = agent_client
+    monkeypatch.setattr(openai_agent, "_now_china", lambda: datetime(2026, 12, 23, 18, 0, tzinfo=timezone(timedelta(hours=8))))
 
     async def handler(request: httpx.Request) -> httpx.Response:
         body = _chat_completion_response(json.dumps({
@@ -485,6 +487,7 @@ def test_parse_fridge_and_scan_fridge_batch_and_import_recipe(agent_client, monk
 
 def test_dining_agent_tool_calling_and_confirmed_room_execution(agent_client, monkeypatch: pytest.MonkeyPatch) -> None:
     client, _ = agent_client
+    monkeypatch.setattr(openai_agent, "_now_china", lambda: datetime(2026, 12, 24, 18, 0, tzinfo=timezone(timedelta(hours=8))))
     headers = {"X-Wx-Openid": USER_A}
 
     # Create a real collab room & seed fridge stock first.
@@ -3634,7 +3637,7 @@ def test_vision_detail_optimization_recipe_vs_fridge_and_batch(
     assert rec_img["detail"] == "low"
     assert fri_img["detail"] == "auto"
     decoded_rec = Image.open(BytesIO(base64.b64decode(rec_img["url"].split(",", 1)[1])))
-    assert max(decoded_rec.size) <= 512
+    assert max(decoded_rec.size) <= 640
 
     # Explicit OPENAI_VISION_DETAIL=high with the EXACT SAME image & note must miss low/auto cache!
     monkeypatch.setenv("OPENAI_VISION_DETAIL", "high")
@@ -4210,11 +4213,11 @@ def test_codex_audit_hardening_failover_sse_slots_cache_and_security(monkeypatch
     assert any(it.get("type") == "reasoning" for it in resp_payload_same["input"])
     assert not any(it.get("type") == "reasoning" for it in resp_payload_other["input"])
 
-    # 11. Primary budget reservation reserves ~40% of remaining budget for fallback.
+    # 11. Primary budget reservation reserves ~25% of remaining budget for fallback.
     now_m = time.monotonic()
     p_dl = openai_agent._primary_attempt_deadline(now_m + 6.5, can_failover_next=True)
-    assert 3.5 <= (p_dl - now_m) <= 4.1
-    assert (now_m + 6.5 - p_dl) >= 2.4
+    assert 4.85 <= (p_dl - now_m) <= 4.90
+    assert 1.60 <= (now_m + 6.5 - p_dl) <= 1.65
 
     # 12. Re-audit P1-1: 530 whose close() raises ConnectionResetError still fails over non-billably.
     openai_agent._reset_runtime_caches()
@@ -4306,15 +4309,18 @@ def test_codex_audit_hardening_failover_sse_slots_cache_and_security(monkeypatch
     assert openai_agent._map_model_for_fallback(cfg, fb_cfg, "gpt-6.2-sol", task="agent_chat", has_image=True) == "gpt-4.1"
     assert openai_agent._map_model_for_fallback(cfg, fb_cfg, "gpt-6.2-sol", task="import_recipe", has_image=False) == "gpt-4.1-mini"
 
-    # 16. Re-audit P1-4: Async slow SSE heartbeats hit hard primary deadline and still fail over to backup within budget.
+    # 16. After 200, heartbeats cannot extend the total deadline. An earlier
+    # transport read timeout still allows failover while there is time left.
     openai_agent._reset_runtime_caches()
     monkeypatch.setenv("OPENAI_STREAM", "true")
 
     class _SlowHeartbeatAsyncStream(httpx.AsyncByteStream):
         async def __aiter__(self):
-            for _ in range(4):
-                await asyncio.sleep(1.5)
+            for _ in range(30):
+                await asyncio.sleep(0.05)
                 yield b": keepalive\n\n"
+                if early_timeout:
+                    raise httpx.ReadTimeout("upstream stalled")
 
     slow_hosts: list[str] = []
 
@@ -4326,6 +4332,16 @@ def test_codex_audit_hardening_failover_sse_slots_cache_and_security(monkeypatch
         return httpx.Response(200, headers={"content-type": "text/event-stream"}, content=sse.encode("utf-8"))
 
     monkeypatch.setattr(openai_agent, "_TEST_ASYNC_TRANSPORT", httpx.MockTransport(slow_hb_handler))
+    early_timeout = False
+    with pytest.raises(RuntimeError) as stalled:
+        asyncio.run(openai_agent.call_chat_async(
+            messages=[{"role": "user", "content": "stalled"}], task="vision_recipe",
+            timeout_s=0.5, db_path=db_path, openid=USER_A,
+        ))
+    assert isinstance(stalled.value.__cause__, httpx.ReadTimeout)
+    assert slow_hosts == ["api.sueyp.com"]
+    slow_hosts.clear()
+    early_timeout = True
     d_slow, m_slow = asyncio.run(openai_agent.call_chat_async(
         messages=[{"role": "user", "content": "slow"}], task="vision_recipe", timeout_s=4.5, db_path=db_path, openid=USER_A,
     ))
@@ -4455,7 +4471,7 @@ def test_codex_audit_hardening_failover_sse_slots_cache_and_security(monkeypatch
     monkeypatch.setattr(openai_agent, "_TEST_SYNC_TRANSPORT", None)
     orig_verify = openai_agent._verify_public_egress
 
-    def slow_verify(u: str) -> None:
+    def slow_verify(u: str, **_kwargs) -> None:
         time.sleep(0.22)
 
     monkeypatch.setattr(openai_agent, "_verify_public_egress", slow_verify)

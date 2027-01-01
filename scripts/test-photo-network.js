@@ -35,9 +35,9 @@ test('photo fits a single cutout upload, cleans compressed file and retains sour
   assert.deepEqual(removed, ['wxfile://tmp_800'])
 })
 
-test('fridge upload returns the preview and candidates in one request, with a per-upload legacy fallback', async t => {
+test('fridge v2 upload accepts legacy inline results and falls back per upload for a bare media ID', async t => {
   const { captureModeControls } = require('../miniprogram/utils/capture-mode')
-  const { requests } = camera(t, { 'wxfile://tmp_800': 42000 })
+  const { requests } = camera(t, { 'wxfile://tmp_896': 42000 })
   wx.env = { USER_DATA_PATH: 'wxfile://usr' }
   const files = new Map()
   wx.getFileSystemManager().writeFileSync = (path, data) => files.set(path, data)
@@ -62,8 +62,10 @@ test('fridge upload returns the preview and candidates in one request, with a pe
   await capture()
   assert.equal(requests.length, 1)
   assert.equal(requests[0].path, '/api/v1/collab/media')
-  assert.equal(requests[0].data.analyze_mode, 'fridge')
-  assert.equal(requests[0].data.analyze_text, '鸡腿肉')
+  assert.deepEqual(requests[0].data, {
+    mime: 'image/jpeg', remove_bg: true, photo_flow: 2, data_base64: jpeg(42000)
+  })
+  assert.equal(p.captureDraft.safetyText, '鸡腿肉')
   assert.equal(p.data.fridgePhotoRef, preview.ref)
   assert.equal(files.get(p.data.fridgePhoto), preview.data_base64)
   assert.equal(p.captureDraft.cutout, true)
@@ -125,7 +127,7 @@ test('cancelled photo sync cannot send a request, recognition uses only a media 
   const payload = { media_id: ref.slice(15), mode: 'fridge', text: '' }
   await api.analyzeCollabPhoto(payload)
   assert.equal(requests[0].path, '/api/v1/collab/analyze-photo')
-  assert.equal(requests[0].timeout, 20000)
+  assert.equal(requests[0].timeout, 22000)
   assert.deepEqual(requests[0].data, payload)
 })
 
@@ -213,7 +215,8 @@ test('the capture UI reports an upload without promising a cutout when the servi
     assert.match(p.data.photoTiming, /手动填写/)
     assert.equal(requests.length, 1, 'an explicit empty response is final')
     const { data } = requests.pop()
-    assert.equal(data.analyze_mode, 'recipe')
+    assert.equal(data.photo_flow, 2)
+    assert.ok(!('analyze_mode' in data) && !('analyze_text' in data))
     assert.equal(data.remove_bg, true)
     assert.equal(data.data_base64, jpeg(42000))
   }

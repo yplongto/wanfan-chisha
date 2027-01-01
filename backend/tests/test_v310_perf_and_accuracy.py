@@ -346,20 +346,20 @@ def _reply(data):
 
 
 @pytest.mark.parametrize(("task", "features", "model", "effort", "tokens", "seconds"), [
-    ("vision_fridge", {}, "vision", "none", 620, 7),
-    ("vision_fridge", {"note": "请读小字"}, "vision", "low", 620, 7),
-    ("vision_recipe", {}, "vision", "none", 620, 6.5),
-    ("scan_fridge_batch", {}, "vision", "low", 1500, 11.5),
-    ("parse_fridge_text", {"text": "菜" * 180}, "fast", "none", 800, 7.5),
-    ("parse_fridge_text", {"text": "菜" * 181}, "fast", "low", 800, 7.5),
-    ("parse_fridge_text", {"text": "今天买菜昨天买肉"}, "fast", "low", 800, 7.5),
-    ("import_recipe", {"has_image": True}, "vision", "low", 1400, 11.5),
+    ("vision_fridge", {}, "vision", "none", 900, 16.0),
+    ("vision_fridge", {"note": "请读小字"}, "vision", "low", 900, 16.0),
+    ("vision_recipe", {}, "vision", "none", 800, 15.0),
+    ("scan_fridge_batch", {}, "vision", "low", 2000, 22.0),
+    ("parse_fridge_text", {"text": "菜" * 180}, "fast", "none", 800, 12.0),
+    ("parse_fridge_text", {"text": "菜" * 181}, "fast", "low", 800, 12.0),
+    ("parse_fridge_text", {"text": "今天买菜昨天买肉"}, "fast", "low", 800, 12.0),
+    ("import_recipe", {"has_image": True}, "vision", "low", 1400, 18.0),
     ("import_recipe", {"text": "食材：土豆。做法：切片，翻炒，出锅。"}, "fast", "none", 1100, 9),
-    ("import_recipe", {"text": "求反推土豆丝"}, "main", "low", 1400, 11.5),
-    ("plan_normal", {"dish_count": 1}, "main", "low", 1100, 12.5),
-    ("plan_normal", {"servings": 5, "dish_count": 5}, "main", "medium", 2000, 12.5),
-    ("plan_fridge", {"avoid_count": 3}, "main", "medium", 1280, 12.5),
-    ("plan_fridge", {"budget": 30, "all_veg": True}, "main", "medium", 1280, 12.5),
+    ("import_recipe", {"text": "求反推土豆丝"}, "main", "low", 1400, 18.0),
+    ("plan_normal", {"dish_count": 1}, "main", "low", 1100, 18.0),
+    ("plan_normal", {"servings": 5, "dish_count": 5}, "main", "medium", 2000, 18.0),
+    ("plan_fridge", {"avoid_count": 3}, "main", "medium", 1280, 18.0),
+    ("plan_fridge", {"budget": 30, "all_veg": True}, "main", "medium", 1280, 18.0),
     ("agent_chat", {"has_image": True}, "vision", "low", 1400, 18),
     ("agent_chat", {"round_idx": 1, "has_image": True, "servings": 6}, "main", "medium", 1400, 18),
     ("agent_chat", {"has_tools": False}, "fast", "none", 420, 18),
@@ -431,12 +431,12 @@ def test_effort_and_schema_cascade_and_actual_effort_cache(tmp_path, monkeypatch
     assert first["meta"]["reasoning_effort"] == "" and second["meta"]["estimated_usd"] == 0
 
 
-@pytest.mark.parametrize(("route", "task", "model", "tokens", "detail"), [
-    ("parse-fridge", "parse_fridge_text", "gpt-5-fast", 800, None),
-    ("scan-fridge-batch", "scan_fridge_batch", "gpt-6-vision", 1500, "high"),
-    ("import-recipe", "import_recipe", "gpt-6-vision", 1400, "high"),
+@pytest.mark.parametrize(("route", "task", "model", "tokens", "detail", "seconds"), [
+    ("parse-fridge", "parse_fridge_text", "gpt-5-fast", 800, None, 16.0),
+    ("scan-fridge-batch", "scan_fridge_batch", "gpt-6-vision", 2000, "high", 24.0),
+    ("import-recipe", "import_recipe", "gpt-6-vision", 1400, "high", 22.0),
 ])
-def test_agent_deadlines_cache_accounting_and_encoding(monkeypatch, route, task, model, tokens, detail):
+def test_agent_deadlines_cache_accounting_and_encoding(monkeypatch, route, task, model, tokens, detail, seconds):
     seen = []
     raw = _jpeg((480, 1440))
     payload = {"data_base64": base64.b64encode(raw).decode()} if detail else {"text": "昨天邻居拿来的几颗土豆，记得到时候赶紧吃"}
@@ -444,13 +444,16 @@ def test_agent_deadlines_cache_accounting_and_encoding(monkeypatch, route, task,
 
     async def gateway(**kwargs):
         seen.append(kwargs)
-        assert time.monotonic() < kwargs["deadline"] <= time.monotonic() + 13
+        now = time.monotonic()
+        assert now < kwargs["deadline"]
+        assert request_started + seconds <= kwargs["deadline"] <= now + seconds
         data = {"items": [{"name": "土豆"}], "title": "土豆片", "ingredients": [{"name": "土豆"}], "steps": [{"text": "切片炒熟"}]}
         return _reply(data), {"latency_ms": 60000, "estimated_usd": 0.01, "model": kwargs["model"]}
 
     monkeypatch.setattr(openai_agent, "call_chat_async", gateway)
     with TestClient(main.app, headers={"X-Wx-Openid": USER_A}) as client:
         url = "/api/v1/agent/" + route
+        request_started = time.monotonic()
         first, hit = [client.post(url, json=payload).json() for _ in range(2)]
         assert len(seen) == 1 and first["meta"]["estimated_usd"] == 0.01
         assert hit["meta"]["cache_hit"] and hit["meta"]["estimated_usd"] == 0.0
@@ -462,6 +465,7 @@ def test_agent_deadlines_cache_accounting_and_encoding(monkeypatch, route, task,
             with Image.open(io.BytesIO(base64.b64decode(img["url"].split(",")[1]))) as encoded:
                 assert max(encoded.size) == 1024
         monkeypatch.setenv("OPENAI_TASK_ROUTES_JSON", json.dumps({task: {"max_side": 384, "effort": "high"}}))
+        request_started = time.monotonic()
         assert client.post(url, json=payload).status_code == 200 and len(seen) == 2
     cfg = openai_agent.load_config()
     policy = llm_routing.resolve_task_policy(cfg, task)
@@ -529,7 +533,7 @@ def test_plan_preferences_verified_stock_shortfall_and_budget(tmp_path, monkeypa
     assert all(f in opts["taste_avoid_text"] for f in opts["flavors"]) and len(opts["flavors"]) == 2
 
     async def gateway(**kwargs):
-        assert kwargs["reasoning_effort"] == "medium" and kwargs["timeout_s"] == 12.5
+        assert kwargs["reasoning_effort"] == "medium" and kwargs["timeout_s"] == 18.0
         return _reply({"dishes": [{
             "title": "番茄豆腐", "ingredients": [{"name": n} for n in ("番茄", "豆腐", "鸡蛋")],
             "matched_fridge_items": ["番茄", "豆腐", "牛肉", "不存在"], "estimated_cost_yuan": 45,

@@ -12,13 +12,13 @@ import sqlite3
 import threading
 import time
 from collections.abc import Callable, Iterable, Iterator
-from contextlib import closing, contextmanager
+from contextlib import AbstractContextManager, closing, contextmanager
 from datetime import date, datetime, timedelta, timezone
 from typing import Any
 
 from fastapi import HTTPException
 
-from app import openai_agent
+from app import openai_agent, photo_vision
 from app.db_sync import schedule_sync
 from app.store import strict_fridge_key
 from app.ingredient_icons import load_ingredient_icon_b64, match_ingredient_media_ref
@@ -37,6 +37,312 @@ _REMOVE_BG_UNSET = -1  # The legacy chunk column is NOT NULL. A final analysis r
 _MEDIA_PREFIX = "collab-media://"
 _MEDIA_ID_PATTERN = re.compile(r"(?:ing_[a-z0-9_]{1,32}|m_[a-f0-9]{16,32}|mt_[a-f0-9]{16,32})")
 _TEMP_MEDIA_TTL_SECONDS = 30 * 60
+# Keep credentials out of the SQLite receipts and their COS snapshots.
+_SOURCE_RECEIPTS: dict[tuple[str, str], tuple[str, str, str]] = {}
+_SOURCE_RECEIPT_LOCK = threading.Lock()
+_SPOILED_REMARK_RE = openai_agent._SPOILED_REMARK_RE
+_PERISHABLE_CAT_RE = re.compile(r"^(?:肉禽|肉类|水产|蛋奶|豆制品|乳品|蔬菜|新鲜蔬菜|蔬果|菌菇|水果|熟食)")
+_WEAK_CAT_RE = re.compile(r"^(?:其他|其他食材|待分类|食材)?$")
+_PERISHABLE_MEAT_RE = re.compile(
+    r"猪|五花|培根|火腿|香肠|腊肠|烤肠|热狗|贡丸|鱼丸|和牛|牛腩|牛肋条|牛里脊|牛柳|牛腱|牛排|肥牛|牛肚|牛百叶|牛筋|牛尾|"
+    r"牛仔骨|牛舌|牛胸|牛蛙|牛骨|牛蹄|牛杂|牛板筋|牛肝|牛心|牛肺|牛腰|牛脑|羊|鸡(?!蛋|精|粉|毛菜)|鸭(?!蛋)|鹅(?!蛋)|"
+    r"琵琶腿|凤爪|排骨|小排|仔排|肋排|大骨|筒骨|棒骨|"
+    r"肉|里脊|毛肚|肥肠|大肠|腰花|鱼(?!露)|虾|蟹|蛤|蚬|扇贝|鲜贝|青口|海虹|贻贝|带子|象拔蚌|生蚝|牡蛎|花甲|白贝|花贝|海鲜(?!菇)|"
+    r"鱿|乌贼|花枝|笔管|鳝|鳗|泥鳅|田鸡|蛙腿|鲍鱼|海参|海胆|墨鱼|章鱼|八爪鱼|花螺|海螺|田螺|香螺|钉螺|东风螺|螺肉|蛏"
+)
+_PERISHABLE_FRESH_RE = re.compile(
+    r"牛奶|鲜奶|纯奶|酸奶|奶油|黄油|牛油(?!果)|芝士|奶酪|干酪|奶皮|奶豆腐|牛乳|巴氏|"
+    r"(?:脱脂|低脂|全脂|高钙|常温|灭菌|有机|儿童|早餐|舒化|水牛|牦牛|羊|马|骆驼|驼|鲜|纯|生|酸|风味|调制|发酵|复原)(?:牛)?[奶乳]|"
+    r"豆腐|冻豆腐|豆干|香干|豆皮|豆花|千张|百叶|腐竹|豆芽|豆浆|素[鸡鸭鹅牛猪羊鱼虾蟹]肉?|素(?:火腿|香肠|腊肠|培根|排骨|肉)|"
+    r"菜|菇|蘑|菌|笋|瓜|椒|茄|番茄|西红柿|土豆|马铃薯|洋芋|红薯|地瓜|紫薯|番薯|甘薯|山药|萝卜|葱|姜|蒜|芹|韭|藕|芋|"
+    r"西兰花|西蓝花|花椰菜|甘蓝|芥蓝|茭白|秋葵|茼蒿|苦菊|香椿|花椒芽|花生芽|扁豆|四季豆|荷兰豆|甜豆|毛豆|豌豆|豆角|豆苗|木耳|银耳|百合|海带|玉米|魔芋|荸荠|马蹄|牛蒡|羊栖菜|羊角豆|芦笋|鱼腥草|"
+    r"莓|果|梨|桃|杏|李|蕉|橙|橘|桔|柚|葡|提|芒|西瓜|猕猴桃|车厘子|樱桃|石榴|菠萝|凤梨|榴莲|荔枝|龙眼|杨梅|枇杷|柿子|冬枣|青枣|鲜枣|柠檬|青柠|金桔|山楂|山竹|芭乐|椰青|椰肉|羊角蜜|果肉|"
+    r"熟食|卤|凉拌|沙拉|剩菜|剩饭|干锅|干煸|干炒|奶茶|果汁|西瓜汁|橙汁|柠檬茶|西米露|"
+    r"饺|馄饨|包子|馒头|面包|吐司|蛋糕|牛角包|可颂|贝果|法棍|三明治|锅盔|肉桂卷|蛋挞|泡芙|布丁|蛋|鲜面|手擀面|碱水面|湿面|鲜米粉|湿米粉|米线|河粉|年糕"
+)
+_NON_MEAT_NAME_RE = re.compile(
+    r"素[鸡鸭鹅牛猪羊鱼虾蟹]肉?|素(?:火腿|香肠|腊肠|培根|排骨|肉)|鸡枞菌|果肉|椰肉|肉桂|肉蔻|多肉|肉苁蓉|"
+    r"(?:龙眼|桂圆|荔枝|红枣|枣|桃|杏|瓜|蒜|核桃|栗子|板栗|莲子|椰子|榴莲|芒果|柚子|橘子|橙子|山楂|仙人掌)肉|"
+    r"羊栖菜|羊角蜜|羊角椒|羊角豆|牛角包|牛角椒|牛蒡|牛肝菌|牛心包菜|茶树菇|鸭梨|鸭屎香|蒸鱼豉油"
+)
+_HYDRATED_OR_COOKED_RE = re.compile(
+    r"泡(?!(?:椒|菜|蒜|姜|萝卜|笋|豇豆|面|打粉))|"
+    r"(?:已|已经|(?:用|以|拿)?(?:清|凉|冷|温|热|开)?水\s*)?浸(?:入|在|于)?(?:(?:清|凉|冷|温|热|开)?水(?:里[头边面]?|中|内)?)?\s*(?:泡|发|过|了|软|着|在|水|一整夜|整夜|一夜|一周|通宵|过夜|隔夜|[\d一二两三四五六七八九十半几整]+\s*(?:个)?(?:周|星期|礼拜|夜|宿|晚|天|日|小时|分钟|分|会儿))|"
+    r"(?:清|凉|冷|温|热|开)水\s*浸|(?:在|放(?:在|入|进)?|养在|存(?:在|放于)?|置于)(?:清|凉|冷|温|热|开)?水(?:里[头边面]?|中|内)|(?:^|[，,、；;。！？!（(\s])(?:清|凉|冷|温|热|开)?水(?:里[头边面]?|中|内)(?=$|[，,、；;。！？!）)\s])|(?:清|凉|冷|温|热|开)?水(?:里[头边面]?|中|内)\s*(?:已经?|一直|持续|连续|整整|足足)?\s*(?:放|泡|浸|养|存|搁|留|待|呆|静置|[\d一二两三四五六七八九十半几]+\s*(?:天|日|周|星期|礼拜|小时|夜|晚)|一周)|(?:加|兑|添|倒)(?:清|凉|冷|温|热|开)?水后?\s*(?:放|泡|浸|养|存|发|静置)|泡水|过水|焯水|飞水|"
+    r"冲(?:泡|好|调|开|过|了|的|饮|完)|调好|"
+    r"发(?:好|过|了|透|软|完)|水发|"
+    r"水煮|焯|汆|涮|凉拌(?!酱油|汁|料|醋|酱)|沙拉(?!酱)|白灼(?!汁)|红烧(?!酱油|汁|料|酱)|清蒸(?!酱油|豉油|汁)|清炒|爆炒|小炒|干煸|干锅|手撕|卤味|卤菜|烹饪|烹制|烹调|做熟|弄熟|熟透|"
+    r"(?:已|已经|刚|现)(?:煮|焯|汆|涮|烧|炖|煲|蒸|炒|煎|烤|炸|焖|烩|焗|卤|拌|烫|泡|发|浸|熟|做|弄)|"
+    r"(?:煮|烧|炖|煲|蒸|炒|煎|烤|炸|焖|烩|焗|卤|拌|烫)(?:熟|好|开|软|透|过|了|的|完|至)|"
+    r"(?:^|[（(已半全做弄烧煮炖蒸炒煎烤炸烫焖卤\s]|已经)熟(?!油|芝麻|花生|核桃|杏仁|瓜子|腰果|坚果|地黄|普|茶)|熟食|熟的|喝剩|吃剩|剩菜|剩饭|隔夜|自制|现做"
+)
+_ALWAYS_CONDIMENT_RE = re.compile(
+    r"(?:酱油|蚝油|豉油|香油|麻油|辣油|辣椒油|花椒油|藤椒油|葱油|蒜油|红油|食用油|花生油|菜籽油|大豆油|玉米油|橄榄油|调和油|色拉油|核桃油|亚麻籽油|芝麻油|料酒|米酒|醋|味精|鸡精|鱼露|鲜露|调味露|松露油|酱|膏|糖|罐头|淀粉|奶粉|奶精|炼乳|豆浆粉|奶茶粉|酸奶粉|咖啡粉|可可粉|布丁粉)$|"
+    r"(?:胡椒|辣椒|孜然|花椒|五香|十三香|海椒|烤肉|蘸料|烧烤|拌料|调味)(?:面|粉|粒)$"
+)
+_FRESH_OVERRIDE_RE = re.compile(
+    r"新鲜|鲜湿|水发|泡发|泡好|已泡|泡过|浸发|浸泡|泡软|泡了.{0,4}|冲泡|泡开|冲好|冲调|"
+    r"煮熟|煮好|焯好|焯水|炖好|蒸熟|炒熟|烤熟|煎熟|炸熟|隔夜|"
+    r"自制|现做|现榨|鲜榨|现磨|现煮|现炖|现拌|喝剩|吃剩|剩菜|剩饭|熟食|"
+    r"湿(?=(?:米粉|河粉|米线|面|粉))|鲜(?!(?:酱油|味|精|粉|露|汁|酱|香))|"
+    r"炒(?!(?:花生|瓜子|芝麻|葵花|南瓜子|核桃|栗子|板栗|松子|腰果|杏仁|坚果|蚕豆|黄豆|黑豆|绿豆|红豆|米$|茶|菜油))|"
+    r"炖|煲|焖|烩|焗|蒸(?!(?:鱼豉油))|卤(?!(?:料|包|汁))|拌(?!(?:料|酱))|"
+    r"凉拌|干锅|干煸|干炒|清炒|爆炒|小炒|红烧|清蒸|白灼|手撕|沙拉|色拉|卤味|卤菜|"
+    r"米饭|白饭|杂粮饭|糙米饭|糯米饭|饭团|寿司|凉皮|米皮|凉粉|"
+    r"盖饭|炒饭|拌饭|焖饭|炒面|拌面|汤面|炒粉|拌粉|汤粉|(?:汤|粥|羹)$|"
+    r"牛奶|鲜奶|纯奶|酸奶|优酪乳|优格|奶酪|芝士|干酪|奶油|黄油|牛油(?!果)|牛乳|巴氏|酸乳|调制乳|发酵乳|"
+    r"豆浆|奶茶|果汁|西瓜汁|橙汁|柠檬茶|西米露|杨枝甘露|银耳露|双皮奶|布丁|蛋糕|面包|吐司|三明治|饺子|水饺|馄饨|包子|馒头|馅|鸡蛋|鸭蛋|鹅蛋|鹌鹑蛋|蛋液|蛋黄|蛋白|鲜肉|肉末|肉馅|豆腐|豆干|豆皮|鲜虾|虾仁"
+)
+_DRIED_OR_CONDIMENT_RE = re.compile(
+    r"^(?:干(?!(?:锅|煸|炒|烧|炸|煎|拌|蒸|捞|酪))|冻干|风干|晒干|脱水|腌|腊|酱|盐渍|糖渍|油浸)|"
+    r"(?:菜|萝卜|笋|果|莓|桃|杏|梨|枣|梅|芒|葡|蕉|瓜|姜|蒜|葱)干$|"
+    r"(?:面|米|薯|豆|藕|奶|椒|蒜|姜|葱|果|蛋|菜|菇|菌|芋|麦|淀|生)粉$|"
+    r"(?:酱|醋|精|鱼露|鲜露|调味露|膏|糖|脯|脆|仁|籽|罐头)$|"
+    r"(?:照烧|捞|黑椒|烧烤|卤|鲍|鸡|酸汤|蘸|调味|姜|蒜|葱|蚝)汁$|"
+    r"(?:绿茶|红茶|乌龙茶|普洱茶|花茶|茉莉花茶|铁观音|龙井茶?|白茶|黑茶|黄茶|茶叶|茶包)$|"
+    r"花椒(?!芽|叶|苗)|胡椒|麻椒|藤椒|八角|桂皮|香叶|小茴香|草果|罗汉果|白果|坚果|腰果|开心果|碧根果|夏威夷果|花生(?!芽|苗)|核桃(?!肉)|陈皮|"
+    r"红枣|枸杞|银耳|木耳|腐竹|黄花菜|梅干菜|发菜|紫菜|海带|裙带菜|榨菜|咸菜|酸菜|泡菜|冬菜|雪菜|橄榄菜|(?:宜宾|碎米|腌|咸|酱)芽菜|^芽菜$|豆豉|腐乳|炼乳|奶粉|奶精"
+)
+_FRESH_RESTOCK_REMARK_RE = re.compile(
+    r"(?:(?:今天|今日|刚刚|刚|现|已|已经|重新)?(?:新买|新购|刚买|刚购|重买|重新买|换新|今天买|今天购|刚到货|新添)|"
+    r"(?:今天|今日|刚刚|刚|已|已经)补货|"
+    r"旧.{0,6}(?:已扔|扔了|丢了|倒了|用完|吃完|喝完))"
+)
+_NEG_OR_FUTURE_RESTOCK_RE = re.compile(
+    r"不|没|未|非|别|勿|无|否|败|缺|忘|取消|"
+    r"明天|明日|明晚|后天|后日|下周|下星期|下个星期|下礼拜|下个礼拜|下月|下个月|周末|改天|回头|过[一二两三四五六七八九十\d]+(?:天|周|星期|礼拜|个月|月)|"
+    r"打算|计划|准备|提醒|想要|需要|记得|待|即将|快要|将要|拟|暂|再补|再买|是否"
+)
+_FAILED_RESTOCK_RE = re.compile(
+    r"(?:没|未|没有|未能|没能|买不|补不|抢不)(?:来得及(?:买|购|补|去)?|买到?|购|补|拿|送[到来]?|到货|抢到|成功|成|去|找|见|货|库存|现货|着|到)|"
+    r"来不及(?:买|购|补|去)|漏买|还在路上|在路上|(?:让|被)(?:别人|人家|他人)?(?:买|抢)(?:走|光|完|空)|(?:老板|店员|店家|商家|超市|店里)说[^，,。；;！？!\n]{0,6}没(?:有|货|了)?|"
+    r"(?:没有|无|缺|断)(?:货|存货|库存|现货|供应)|(?:店里|超市|市场|菜场|商家|柜台|货架|家里)(?:都|也)?(?:没|没有|无)|"
+    r"一[盒瓶袋包斤个份颗只罐桶条块]?[^，,。；;！？!\n]{0,6}(?:都|也)?(?:没|没有|无)(?!过期|变质|坏|异味|问题|事)|"
+    r"(?:缺货|断货|没货|没有货|无货|(?:售|卖|抢)[完光空尽罄]|(?:卖|售|抢)没了?|抢购一空|一扫而空|空空如也|买光|买完|买空|脱销|沽清|估清|断供|下架|失败|未成功|不成功|取消|退货|退款|忘了|忘记|买不到|没抢到|没买着|买不着|扑空|空手(?:而归)?|两手空空|关门|没开|白跑)"
+)
+_ADVERSATIVE_FAIL_RE = re.compile(
+    r"(?:但是|但|可是|不过(?!敏)|然而|却|结果|可惜|无奈|只是)[^，,。；;！？!\n]{0,16}"
+    r"(?:没有|没(?!过期|变质|坏|异味|问题|事|毛病)|未|无(?!异味|变质|问题)|缺|买不|补不|抢不|来不及|漏买|在路上|空手|两手空空|(?:售|卖|抢)[完光空尽罄]|(?:卖|售|抢)没了?|抢购一空|脱销|沽清|估清|取消|失败|忘|扑空|关门|白跑)"
+)
+_STALE_AGE_REMARK_RE = re.compile(
+    r"已放|放了|囤了|存了|(?:上周|上星期|上个星期|上礼拜|上个礼拜)[一二三四五六日天]?|上个月|上月|去年|前年|"
+    r"昨天|昨日|昨晚|昨夜|前天|前日|前晚|前夜|前些天|前些日子|前一阵子?|前阵子|前段时间|早些天|早些时候|好?几(?:多|来)?(?:个)?(?:天|日|周|星期|礼拜|月|年)(?:多|来|余|半)?(?:以|之)?前|半个?多?月(?:以|之)?前|"
+    r"前\s*[一二两三四五六七八九十百半几数多\d]+\s*(?:多|来|余)?\s*(?:个(?:半|多)?)?\s*(?:天|日|周|星期|礼拜|月)|"
+    r"[一二两三四五六七八九十百半几数多\d]+\s*(?:多|来|余)?\s*(?:个(?:半|多)?)?\s*(?:天|日|周|星期|礼拜|月|年)\s*(?:多|来|余|半)?\s*(?:以|之)?前|旧的|老的|剩下的"
+)
+_MONTH_PART_RE = re.compile(r"(?<!\d)(这个|本|这|当|上|去|1[0-2]|0?[1-9]|十[一二]?|[一二三四五六七八九])?\s*月(?:初|上旬|中旬|下旬|底|末)")
+_CN_MONTH_DAY_RE = re.compile(r"(十[一二]?|[一二三四五六七八九])\s*月\s*(三十一|三十|二十[一二三四五六七八九]?|十[一二三四五六七八九]?|[一二三四五六七八九])\s*[日号]")
+_CN_MONTH_MAP = {"一": 1, "二": 2, "三": 3, "四": 4, "五": 5, "六": 6, "七": 7, "八": 8, "九": 9, "十": 10, "十一": 11, "十二": 12}
+_ANY_CAL_DATE_RE = re.compile(r"(\d{4})\s*[-/.年]\s*(\d{1,2})\s*[-/.月]\s*(\d{1,2})\s*[日号]?")
+_MONTH_DAY_DATE_RE = re.compile(r"(?<!\d)(\d{1,2})\s*月\s*(\d{1,2})(?:\s*[日号]|(?!\d))|(?<![\d/.-])(\d{1,2})[/.-](\d{1,2})(?![\d/.-克斤两升毫盒瓶袋包份个枚只条根把棵颗片块罐碗杯听支gGkKmMlL%元])")
+
+
+def _strip_calendar_expiry_phrases(raw: str) -> str:
+    s = openai_agent._CALENDAR_UNTIL_RE.sub("", raw)
+    s = openai_agent._CALENDAR_EXPIRY_RE.sub("", s)
+    s = openai_agent._MONTH_DAY_UNTIL_RE.sub("", s)
+    return openai_agent._MONTH_DAY_EXPIRY_RE.sub("", s)
+
+
+def _has_past_non_expiry_date(raw: str, today_dt: date) -> bool:
+    if not raw:
+        return False
+    rem = _strip_calendar_expiry_phrases(raw)
+    if not rem:
+        return False
+    for m in _ANY_CAL_DATE_RE.finditer(rem):
+        try:
+            if date(int(m.group(1)), int(m.group(2)), int(m.group(3))) < today_dt:
+                return True
+        except ValueError:
+            pass
+    for m in _MONTH_DAY_DATE_RE.finditer(rem):
+        try:
+            mo = int(m.group(1) or m.group(3))
+            da = int(m.group(2) or m.group(4))
+            d = date(today_dt.year, mo, da)
+            diff = (today_dt - d).days
+            if diff < -180:
+                diff = (today_dt - date(today_dt.year - 1, mo, da)).days
+            if 1 <= diff <= 180:
+                return True
+        except ValueError:
+            pass
+    for m in _CN_MONTH_DAY_RE.finditer(rem):
+        mo = _CN_MONTH_MAP.get(m.group(1), 0)
+        dstr = m.group(2)
+        if dstr in _CN_MONTH_MAP:
+            da = _CN_MONTH_MAP[dstr]
+        elif dstr == "三十":
+            da = 30
+        elif dstr == "三十一":
+            da = 31
+        elif dstr == "二十":
+            da = 20
+        elif dstr.startswith("二十") and len(dstr) == 3:
+            da = 20 + _CN_MONTH_MAP.get(dstr[2], 0)
+        elif dstr.startswith("十") and len(dstr) == 2:
+            da = 10 + _CN_MONTH_MAP.get(dstr[1], 0)
+        else:
+            da = 0
+        if 1 <= mo <= 12 and 1 <= da <= 31:
+            try:
+                d = date(today_dt.year, mo, da)
+                diff = (today_dt - d).days
+                if diff < -180:
+                    diff = (today_dt - date(today_dt.year - 1, mo, da)).days
+                if 1 <= diff <= 180:
+                    return True
+            except ValueError:
+                pass
+    for m in _MONTH_PART_RE.finditer(rem):
+        tok = m.group(1) or "本"
+        if tok in ("这个", "本", "这", "当"):
+            mo = today_dt.month
+        elif tok in ("上", "去"):
+            mo = 12 if today_dt.month == 1 else today_dt.month - 1
+        elif tok.isdigit():
+            mo = int(tok)
+        else:
+            mo = _CN_MONTH_MAP.get(tok, 0)
+        if 1 <= mo <= 12:
+            if "初" in m.group(0) or "上旬" in m.group(0):
+                approx_day = 1
+            elif "中旬" in m.group(0):
+                approx_day = 11
+            else:
+                approx_day = 21
+            try:
+                d = date(today_dt.year, mo, approx_day)
+                diff = (today_dt - d).days
+                if diff < -180:
+                    diff = (today_dt - date(today_dt.year - 1, mo, approx_day)).days
+                if 1 <= diff <= 180:
+                    return True
+            except ValueError:
+                pass
+    return False
+
+
+def _has_stale_or_failed_remark(remark: str, *, today: date | None = None) -> bool:
+    raw = str(remark or "").strip()
+    if not raw:
+        return False
+    today_dt = today or openai_agent._now_china().date()
+    return bool(
+        _FAILED_RESTOCK_RE.search(raw)
+        or _ADVERSATIVE_FAIL_RE.search(raw)
+        or _STALE_AGE_REMARK_RE.search(raw)
+        or _has_past_non_expiry_date(raw, today_dt)
+    )
+
+
+def _is_explicit_ack(raw: Json) -> bool:
+    if raw.get("fromScan") is True:
+        return False
+    return raw.get("status") in ("ok", "verified", "")
+
+
+def _is_explicit_fresh_restock(remark: str, *, today: date | None = None) -> bool:
+    raw = str(remark or "").strip()
+    if (
+        not raw
+        or re.search(r"[?？吗么]", raw)
+        or openai_agent.is_spoiled_text(raw, today=today)
+        or _STALE_AGE_REMARK_RE.search(raw)
+        or _FAILED_RESTOCK_RE.search(raw)
+        or _ADVERSATIVE_FAIL_RE.search(raw)
+    ):
+        return False
+    today_dt = today or openai_agent._now_china().date()
+    rem = _strip_calendar_expiry_phrases(raw)
+    for m in _ANY_CAL_DATE_RE.finditer(rem):
+        try:
+            d = date(int(m.group(1)), int(m.group(2)), int(m.group(3)))
+            if d != today_dt:
+                return False
+        except ValueError:
+            pass
+    for m in _MONTH_DAY_DATE_RE.finditer(rem):
+        try:
+            mo = int(m.group(1) or m.group(3))
+            da = int(m.group(2) or m.group(4))
+            date(today_dt.year, mo, da)
+            if (mo, da) != (today_dt.month, today_dt.day):
+                return False
+        except ValueError:
+            pass
+    if _MONTH_PART_RE.search(rem) or _CN_MONTH_DAY_RE.search(rem):
+        return False
+    return any(
+        _FRESH_RESTOCK_REMARK_RE.search(c) and not _NEG_OR_FUTURE_RESTOCK_RE.search(c)
+        for c in re.split(r"[，,。；;！？!\n]+", raw) if c.strip()
+    )
+_DRY_STAPLE_RE = re.compile(
+    r"^(?:米|盐|糖|油|面|大米|小米|糯米|糙米|黑米|紫米|红米|薏米|燕麦|藜麦|玉米碴|挂面|意面|意大利面|通心粉|方便面|泡面|粉丝|粉条|干面|"
+    r"赤小豆|红豆|绿豆|黄豆|黑豆|芸豆|鹰嘴豆|食盐|食用盐|海盐|粗盐|精盐|白砂糖|绵白糖|红糖|冰糖|小苏打|酵母|泡打粉)$"
+)
+
+
+def _is_dry_pantry_name(name: Any) -> bool:
+    raw = str(name or "").strip()
+    if not raw:
+        return False
+    if _HYDRATED_OR_COOKED_RE.search(raw):
+        return False
+    if _ALWAYS_CONDIMENT_RE.search(raw):
+        return True
+    if _FRESH_OVERRIDE_RE.search(raw):
+        return False
+    return bool(_DRIED_OR_CONDIMENT_RE.search(raw) or _DRY_STAPLE_RE.search(raw))
+
+
+def _is_fresh_perishable_name(name: Any) -> bool:
+    raw = str(name or "").strip()
+    if not raw:
+        return False
+    if _HYDRATED_OR_COOKED_RE.search(raw):
+        return True
+    if _ALWAYS_CONDIMENT_RE.search(raw):
+        return False
+    if _FRESH_OVERRIDE_RE.search(raw):
+        return True
+    if not _PERISHABLE_FRESH_RE.search(raw):
+        return False
+    return not _DRIED_OR_CONDIMENT_RE.search(raw)
+
+
+def _is_perishable_fridge_item(name: Any, category: Any, old_category: Any = "", remark: Any = "") -> bool:
+    cat = str(category or "").strip()
+    old_cat = str(old_category or "").strip()
+    if cat == "生活用品" or old_cat == "生活用品":
+        return False
+    if remark and _HYDRATED_OR_COOKED_RE.search(str(remark)):
+        return True
+    raw_name = str(name or "").strip()
+    clean_meat = openai_agent._PLANT_FALSE_POSITIVE_RE.sub("", _NON_MEAT_NAME_RE.sub("", raw_name))
+    # Meat/seafood names override mistaken pantry classifications (e.g. 鸡胸肉 misclassified as 粮油).
+    if clean_meat and _PERISHABLE_MEAT_RE.search(clean_meat):
+        return True
+    if _PERISHABLE_CAT_RE.search(cat) or _PERISHABLE_CAT_RE.search(old_cat):
+        return True
+    # Obviously fresh produce/mushrooms/dairy (excluding dried/condiments) keep protection even if misclassified as 粮油.
+    if _is_fresh_perishable_name(raw_name):
+        return True
+    if not (_WEAK_CAT_RE.fullmatch(cat) and _WEAK_CAT_RE.fullmatch(old_cat)):
+        return False
+    return bool(raw_name and not _is_dry_pantry_name(raw_name))
+
+
+def purge_user_source_caches(openid: str) -> None:
+    """Revoke in-memory original-photo caches, source tokens, and upload receipts for a user."""
+    if not openid:
+        return
+    photo_vision.discard_user_originals(openid)
+    with _SOURCE_RECEIPT_LOCK:
+        for key in list(_SOURCE_RECEIPTS):
+            if key[0] == openid:
+                del _SOURCE_RECEIPTS[key]
 _MEDIA_TYPES = ("image/jpeg", "image/png", "image/webp")
 _PHASES = ("prep", "active_fry", "parallel_cook", "wait", "marinate")
 _JS_WHITESPACE = "\x09\x0a\x0b\x0c\x0d\x20\xa0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a\u2028\u2029\u202f\u205f\u3000\ufeff"
@@ -63,6 +369,13 @@ class RoomError(Exception):
     def __init__(self, code: str, message: str):
         super().__init__(message)
         self.code = code
+
+
+class OriginalUnavailableError(RuntimeError):
+    pass
+
+
+_ORIGINAL_EXPIRED = "原图缓存已过期，请重新拍照后再精抠。"
 
 
 def _invalid(message: str) -> RoomError:
@@ -151,7 +464,7 @@ def _clean_ingredient(value: Any) -> Json:
 
 
 def _clean_step(value: Any) -> Json:
-    step = value if isinstance(value, dict) else {}
+    step = {"text": value} if isinstance(value, str) else (value if isinstance(value, dict) else {})
     text = _clean_text(step.get("text"), 300, "做法")
     if not text:
         raise _invalid("做法步骤需要填写内容。")
@@ -249,10 +562,38 @@ def _check_day(value: Any) -> str:
 
 
 PANTRY_CATEGORIES = frozenset({"粮油", "粮油干货", "粮油调料", "调味品", "厨房常备调料", "干货", "米面粮油"})
-_FRIDGE_CATEGORIES = PANTRY_CATEGORIES | {
-    "蔬果生鲜", "肉禽海鲜", "蛋奶豆品", "熟食冷冻", "肉禽", "肉禽水产", "水产", "水产海鲜",
-    "肉禽蛋", "新鲜蔬菜", "豆制品与菌菇", "蔬菜", "水果", "蛋奶", "豆制品", "菌菇", "其他", "生活用品",
-}
+_FRIDGE_CATEGORIES = PANTRY_CATEGORIES | set(openai_agent._PERISHABLE_CAT_RANK) | {"其他", "饮品零食"}
+_FRIDGE_DATES = ("expiryDate", "productionDate")
+_EXPIRY_SOURCES = frozenset({"printed", "calculated", "manual"})
+
+
+def _account_identity(openid: str) -> str:
+    return hashlib.sha256(f"dinner-member:{openid}".encode()).hexdigest()
+
+
+def _account_delete_gen(db: sqlite3.Connection, openid: str) -> int:
+    if not openid:
+        return 0
+    row = db.execute(
+        "SELECT gen FROM collab_account_deletions WHERE identity = ?",
+        (_account_identity(openid),),
+    ).fetchone()
+    return int(row[0]) if row else 0
+
+
+def read_account_delete_gen(db_path: str, openid: str) -> int:
+    if not openid:
+        return 0
+    with _collab_transaction(db_path, sync=False) as db:
+        return _account_delete_gen(db, openid)
+
+
+def _bump_account_delete_gen(db: sqlite3.Connection, identity: str) -> None:
+    db.execute(
+        """INSERT INTO collab_account_deletions (identity, gen) VALUES (?, 1)
+           ON CONFLICT(identity) DO UPDATE SET gen = gen + 1""",
+        (identity,),
+    )
 
 
 def _clean_fridge_items(value: Any, *, require_date: bool) -> list[Json]:
@@ -273,11 +614,22 @@ def _clean_fridge_items(value: Any, *, require_date: bool) -> list[Json]:
         stored_date = item.get("storedDate")
         if require_date or (stored_date is not None and stored_date != ""):
             ingredient["storedDate"] = _check_day(stored_date)
+        for field in _FRIDGE_DATES:
+            if field not in item or item[field] in (None, ""):
+                continue  # Only an explicit field on an existing record can clear a date.
+            value_iso = openai_agent.validate_iso_date(item[field])
+            if not value_iso:
+                raise _invalid("保质期日期无效，请使用 YYYY-MM-DD 格式。")
+            ingredient[field] = value_iso
+        raw_source = item.get("expirySource")
+        if ingredient.get("expiryDate") and isinstance(raw_source, str) and raw_source.strip() in _EXPIRY_SOURCES:
+            ingredient["expirySource"] = raw_source.strip()
         category = item.get("category")
         if isinstance(category, str) and category.strip() in _FRIDGE_CATEGORIES:
             ingredient["category"] = category.strip()
-        if item.get("kind") == "生活用品":
+        if item.get("kind") == "生活用品" or openai_agent.is_household_name(ingredient["name"]):
             ingredient["kind"] = "生活用品"
+            ingredient["category"] = "生活用品"
         if item.get("status") == "review":
             ingredient["status"] = "review"
         items.append(ingredient)
@@ -288,24 +640,225 @@ def _with_fridge_photo(item: Json) -> Json:
     return {**item, "photo": _clean_photo(item.get("photo")) or match_ingredient_media_ref(item["name"])}
 
 
+def _merge_fridge_dates(merged: Json, known: Json, item: Json, raw: Json) -> None:
+    # Quantity selection must never determine which batch's expiry survives.
+    is_scan = raw.get("fromScan") is True
+    old_prod = known.get("productionDate")
+    has_prod = ("productionDate" in raw) and (not is_scan or raw.get("productionDate") not in (None, ""))
+    new_prod = item.get("productionDate") if has_prod else old_prod
+    old_exp = known.get("expiryDate")
+    has_exp = ("expiryDate" in raw) and (not is_scan or raw.get("expiryDate") not in (None, ""))
+    new_exp = item.get("expiryDate") if has_exp else old_exp
+    old_src = known.get("expirySource")
+    has_src = ("expirySource" in raw) and (not is_scan or raw.get("expirySource") not in (None, ""))
+    new_src = (
+        item.get("expirySource")
+        if (has_src or has_exp)
+        else old_src
+    )
+    diff_prod = bool(old_prod and new_prod and old_prod != new_prod)
+    if diff_prod:
+        merged["productionDate"] = min(old_prod, new_prod)
+        merged["status"] = "review"
+        old_exp_present = bool(old_exp)
+        new_exp_explicit = has_exp
+        new_exp_present = bool(item.get("expiryDate")) if new_exp_explicit else False
+        if old_exp_present and new_exp_present:
+            if old_exp < new_exp:
+                merged["expiryDate"] = old_exp
+                chosen_src = old_src
+            elif new_exp < old_exp:
+                merged["expiryDate"] = new_exp
+                chosen_src = new_src
+            else:
+                merged["expiryDate"] = old_exp
+                chosen_src = old_src if old_src in ("printed", "manual") else (new_src or old_src)
+        elif old_exp_present:
+            # Keep old batch's expiry ONLY if old batch is the older production batch and wasn't explicitly cleared.
+            if old_prod < new_prod and not (new_exp_explicit and not item.get("expiryDate")):
+                merged["expiryDate"] = old_exp
+                chosen_src = old_src
+            else:
+                merged.pop("expiryDate", None)
+                chosen_src = None
+        elif new_exp_present:
+            # Keep new batch's expiry ONLY if new batch is the older production batch.
+            if new_prod < old_prod:
+                merged["expiryDate"] = new_exp
+                chosen_src = new_src
+            else:
+                merged.pop("expiryDate", None)
+                chosen_src = None
+        else:
+            merged.pop("expiryDate", None)
+            chosen_src = None
+    else:
+        if new_prod:
+            merged["productionDate"] = new_prod
+        else:
+            merged.pop("productionDate", None)
+        if not new_exp:
+            merged.pop("expiryDate", None)
+            chosen_src = None
+        elif old_exp and old_exp != new_exp:
+            merged["status"] = "review"
+            if old_exp < new_exp:
+                merged["expiryDate"] = old_exp
+                chosen_src = old_src
+            else:
+                merged["expiryDate"] = new_exp
+                chosen_src = new_src
+        else:
+            merged["expiryDate"] = new_exp
+            chosen_src = old_src if (old_exp == new_exp and old_src in ("printed", "manual")) else (new_src or old_src)
+    if merged.get("expiryDate") and chosen_src in _EXPIRY_SOURCES:
+        merged["expirySource"] = chosen_src
+    else:
+        merged.pop("expirySource", None)
+
+
+_HYDRATED_LONG_REMARK_RE = re.compile(
+    r"(?:泡|浸|放|存|养|搁|留|待|呆|静置|水(?:里[头边面]?|中|内))[^，,。；;！？!\n]{0,6}"
+    r"(?:一整夜|整夜|一夜|过夜|隔夜|通宵|一周|一个?(?:星期|礼拜)|好几天|几天|"
+    r"[二两三四五六七八九十2-9]\s*(?:个?[天日周晚夜宿]|个?(?:星期|礼拜))|"
+    r"[1-9]\d+\s*[天日周]|(?:2[4-9]|[3-9]\d|二十[四五六七八九]|[三四五六七八九]十)\s*小时)"
+)
+
+
+def is_hydrated_stale(name: str, remark: str, stored_date: str | None, today_dt: date | None = None) -> bool:
+    nm = str(name or "").strip()
+    rem = str(remark or "").strip()
+    if not ((rem and _HYDRATED_OR_COOKED_RE.search(rem)) or (nm and _HYDRATED_OR_COOKED_RE.search(nm))):
+        return False
+    if rem and (_HYDRATED_LONG_REMARK_RE.search(rem) or _has_stale_or_failed_remark(rem)):
+        return True
+    stored_str = str(stored_date or "").strip()[:10]
+    if not stored_str:
+        return False
+    try:
+        ref_dt = today_dt or openai_agent._now_china().date()
+        age_days = (ref_dt - date.fromisoformat(stored_str)).days
+        clean_nm = _NON_MEAT_NAME_RE.sub("", nm)
+        remind = 1 if _PERISHABLE_MEAT_RE.search(clean_nm) else 3
+        return age_days >= remind + 2
+    except ValueError:
+        return False
+
+
+def _apply_persisted_spoilage_guard(entry: Json) -> None:
+    """Persist review/household safety flags & scrub unsafe advice whenever stored expiryDate is past, remark declares spoilage, or name is a household chemical."""
+    name = str(entry.get("name") or "").strip()
+    if name and openai_agent.is_household_name(name):
+        entry["kind"] = "生活用品"
+        entry["category"] = "生活用品"
+    today_dt = openai_agent._now_china().date()
+    today_iso = today_dt.isoformat()
+    exp = entry.get("expiryDate")
+    exp_past = bool(isinstance(exp, str) and exp[:10] < today_iso)
+    rem = str(entry.get("remark") or "").strip()
+    rem_spoiled = openai_agent.is_spoiled_text(rem, today=today_dt)
+    name_spoiled = bool(name and openai_agent.is_spoiled_text(name, today=today_dt))
+    hydrated_stale = is_hydrated_stale(name, rem, entry.get("storedDate"), today_dt)
+    if exp_past or rem_spoiled or name_spoiled or hydrated_stale:
+        entry["status"] = "review"
+    if rem and (exp_past or rem_spoiled or name_spoiled or hydrated_stale or entry.get("status") == "review"):
+        cleaned = openai_agent.sanitize_spoiled_remark(rem, is_spoiled=True, today=today_dt)
+        if cleaned != rem:
+            entry["remark"] = cleaned
+
+
+def _has_sticky_safety_remark(remark: str) -> bool:
+    return bool(
+        remark and (
+            openai_agent.is_spoiled_text(remark)
+            or openai_agent.has_calendar_expiry_phrase(remark)
+            or _HYDRATED_OR_COOKED_RE.search(remark)
+        )
+    )
+
+
 def _merge_fridge_item(known: Json, item: Json, raw: Json) -> Json:
     stored = known if item["amount"] is None and known.get("amount") else item
-    remark = item.get("remark") or known.get("remark")
+    known_remark = known.get("remark") or ""
+    item_remark = item.get("remark") or ""
+    ack = _is_explicit_ack(raw)
+    known_spoiled = bool(known_remark and openai_agent.is_spoiled_text(known_remark))
+    known_sticky = bool(known_remark and _has_sticky_safety_remark(known_remark))
+    is_explicit_restock_rem = raw.get("fromScan") is not True and (raw.get("freshBatch") is True or _is_explicit_fresh_restock(item_remark))
+    if (
+        known_sticky
+        and (known_spoiled or not is_explicit_restock_rem)
+        and not ack
+        and known_remark not in item_remark
+    ):
+        if known_spoiled and openai_agent.is_spoiled_text(item_remark):
+            remark = item_remark
+        elif item_remark and not known_spoiled and (openai_agent.is_spoiled_text(item_remark) or is_hydrated_stale(item["name"], item_remark, item.get("storedDate"))):
+            remark = f"{item_remark}；{known_remark}"[:200]
+        else:
+            remark = known_remark if not item_remark else f"{known_remark}；{item_remark}"[:200]
+    else:
+        remark = item_remark or known_remark
     merged = {
-        **stored, "storedDate": item["storedDate"], "photo": item.get("photo", known.get("photo")),
+        **stored, "photo": item.get("photo", known.get("photo")),
         **({"remark": remark} if remark else {}),
     }
-    if category := item.get("category") or known.get("category"):
-        merged["category"] = category
+    new_stored = item.get("storedDate")
+    old_stored = known.get("storedDate")
+    if new_stored:
+        merged["storedDate"] = new_stored
+    elif old_stored:
+        merged["storedDate"] = old_stored
+    else:
+        merged.pop("storedDate", None)
+    chosen_cat, cat_conflict = openai_agent.pick_perishable_category(known.get("category"), item.get("category"))
+    if chosen_cat:
+        merged["category"] = chosen_cat
     for field in ("kind", "category"):
         if item.get(field) == "生活用品" or known.get(field) == "生活用品":
             merged[field] = "生活用品"
-    # The sanitizer only stores review. An explicit acknowledgement can clear
+    # The sanitizer only stores review. An explicit non-scan acknowledgement can clear
     # it even when an omitted amount makes us reuse the previous record.
-    if raw.get("status") in ("ok", "verified", ""):
+    if ack:
         merged.pop("status", None)
-    elif item.get("status") == "review" or known.get("status") == "review":
+    elif item.get("status") == "review" or known.get("status") == "review" or cat_conflict:
         merged["status"] = "review"
+    _merge_fridge_dates(merged, known, item, raw)
+    # Preserve earlier storedDate when keeping a calculated shelf-life estimate,
+    # keeping a review-flagged record, or re-scanning an existing perishable item
+    # with omitted/decreased/same amount or stale/failed remark without explicit restock.
+    if old_stored and merged.get("storedDate") and old_stored < merged["storedDate"]:
+        omitted_or_same_or_scan = (
+            item["amount"] is None
+            or (known.get("amount") is not None and item["amount"] <= known.get("amount"))
+            or raw.get("fromScan") is True
+            or _has_stale_or_failed_remark(item_remark)
+        )
+        is_explicit_restock = (
+            raw.get("fromScan") is not True
+            and not openai_agent.is_spoiled_text(item_remark)
+            and (raw.get("freshBatch") is True or _is_explicit_fresh_restock(item_remark))
+        )
+        keep_for_calc = merged.get("expirySource") == "calculated"
+        hyd_any = bool(
+            _HYDRATED_OR_COOKED_RE.search(str(merged.get("name") or ""))
+            or _HYDRATED_OR_COOKED_RE.search(str(merged.get("remark") or ""))
+        )
+        keep_for_perishable = (
+            not ack
+            and (
+                (not is_explicit_restock and hyd_any)
+                or (not merged.get("expiryDate") and known.get("status") == "review")
+                or (
+                    not is_explicit_restock
+                    and omitted_or_same_or_scan
+                    and _is_perishable_fridge_item(merged.get("name"), merged.get("category"), known.get("category"), merged.get("remark"))
+                )
+            )
+        )
+        if keep_for_calc or keep_for_perishable:
+            merged["storedDate"] = old_stored
+    _apply_persisted_spoilage_guard(merged)
     return _with_fridge_photo(merged)
 
 
@@ -671,6 +1224,46 @@ class _Rooms:
             self._check_owner(room, self._member(room))
             self._retire(code)
 
+    def _purge_owned_media(self) -> None:
+        purge_user_source_caches(self.openid)
+        self.db.execute("DELETE FROM collab_media_temp WHERE owner_id = ?", (self.openid,))
+        self.db.execute("DELETE FROM collab_media_chunks WHERE openid = ?", (self.openid,))
+        self.db.execute("DELETE FROM collab_media_uploads WHERE openid = ?", (self.openid,))
+        self.db.execute("DELETE FROM collab_media_owners WHERE openid = ?", (self.openid,))
+        # Identical uploads share a content ID. Preserve any other uploader's independent copy.
+        owned = dict(self.db.execute(
+            """SELECT m.media_id, (SELECT o.openid FROM collab_media_owners o
+                                   WHERE o.media_id = m.media_id LIMIT 1)
+               FROM collab_media m WHERE m.owner_id = ?""", (self.openid,),
+        ))
+        unused = {media_id for media_id, other in owned.items() if other is None}
+        if unused:
+            # Older writers can omit or leave stale collab_media_refs. Only exact photo
+            # fields in live rooms and their shared fridges keep an otherwise private image.
+            shared_fridges = set()
+            for code, payload in self.db.execute("SELECT code, payload FROM collab_rooms"):
+                room = json.loads(payload)
+                if room.get("retired"):
+                    continue
+                unused.difference_update(_room_photo_ids(room))
+                if not unused:
+                    break
+                shared_fridges.add(_fridge_key("menu", code))
+            if unused and shared_fridges:
+                for key, payload in self.db.execute("SELECT fridge_key, payload FROM collab_fridges"):
+                    if key in shared_fridges:
+                        unused.difference_update(_photo_ids(json.loads(payload).get("items", [])))
+                        if not unused:
+                            break
+        for media_id in owned:
+            photo_vision.discard_original_media(media_id)
+        self.db.executemany("DELETE FROM collab_media WHERE media_id = ?", ((mid,) for mid in unused))
+        # A retained shared photo is readable through current membership only.
+        self.db.executemany(
+            "UPDATE collab_media SET owner_id = ? WHERE media_id = ?",
+            ((other or "", mid) for mid, other in owned.items() if mid not in unused),
+        )
+
     def _delete_account(self) -> None:
         for _ in range(8):
             entries = self.db.execute(
@@ -696,22 +1289,13 @@ class _Rooms:
                 self._save_room(code, room)
             if len(entries) < 5:
                 self.db.execute("DELETE FROM collab_fridges WHERE fridge_key = ?", (_fridge_key("personal", self.openid),))
-                tables = {row[0] for row in self.db.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
-                user_hash = hashlib.sha256(f"openai-user:{(self.openid or 'anonymous').strip()}".encode("utf-8")).hexdigest()[:16]
-                if "collab_media_temp" in tables:
-                    self.db.execute("DELETE FROM collab_media_temp WHERE owner_id = ?", (self.openid,))
-                if "collab_media_chunks" in tables:
-                    self.db.execute("DELETE FROM collab_media_chunks WHERE openid = ?", (self.openid,))
-                if "collab_media_uploads" in tables:
-                    self.db.execute("DELETE FROM collab_media_uploads WHERE openid = ?", (self.openid,))
-                if "agent_applied_actions" in tables:
-                    self.db.execute("DELETE FROM agent_applied_actions WHERE openid_hash = ?", (user_hash,))
-                if "openai_response_cache" in tables:
-                    cols = {row[1] for row in self.db.execute("PRAGMA table_info(openai_response_cache)")}
-                    if "openid_hash" in cols:
-                        self.db.execute("DELETE FROM openai_response_cache WHERE openid_hash = ?", (user_hash,))
+                openai_agent.purge_user_data_on_conn(self.db, self.openid)
+                self._purge_owned_media()
+                _bump_account_delete_gen(self.db, self.identity)
                 return
         # The caller commits the completed batches before asking the user to retry.
+        photo_vision.discard_user_originals(self.openid)
+        _bump_account_delete_gen(self.db, self.identity)
         raise RoomError("DELETE_PENDING", "还有共享资料需要清除，请再试一次。")
 
     def _membership(self, code: str) -> tuple | None:
@@ -723,6 +1307,7 @@ class _Rooms:
 
     def _resolve_fridge(self, raw_code: Any, *, require_edit: bool = False) -> str:
         if raw_code in (None, ""):
+            self.fridge_code = ""
             return _fridge_key("personal", self.openid)
         code = _check_code(raw_code)
         # Legacy writers may change membership without updating the lookup index.
@@ -739,7 +1324,12 @@ class _Rooms:
         snapshot = json.loads(row[0]) if row else {"items": [], "revision": 0}
         if type(known_revision) is int and known_revision == snapshot["revision"]:
             return {"unchanged": True, "revision": snapshot["revision"]}
-        snapshot["items"] = [_with_fridge_photo(item) for item in snapshot["items"]]
+        out_items = []
+        for entry in snapshot["items"]:
+            item_copy = _with_fridge_photo(entry)
+            _apply_persisted_spoilage_guard(item_copy)
+            out_items.append(item_copy)
+        snapshot["items"] = out_items
         return snapshot
 
     def _save_fridge(self, key: str, items: list[Json], revision: int) -> Json:
@@ -761,21 +1351,38 @@ class _Rooms:
     def _get_fridge(self, event: Json) -> Json:
         key = self._resolve_fridge(event.get("code"), require_edit=False)
         revision = event.get("sinceRevision", event.get("knownRevision"))
-        if type(revision) is int and not _has_personal_seed(event):
-            # A legacy writer may have updated the fridge without touching its room.
-            row = self.db.execute(
-                "SELECT json_extract(payload, '$.revision') FROM collab_fridges WHERE fridge_key = ?", (key,),
-            ).fetchone()
-            current_revision = row[0] if row else 0
-            if revision == current_revision:
+        row = self.db.execute("SELECT payload FROM collab_fridges WHERE fridge_key = ?", (key,)).fetchone()
+        if row is not None:
+            raw_snap = json.loads(row[0])
+            raw_items = raw_snap.get("items") or []
+            upgraded: list[Json] = []
+            transitioned = False
+            for entry in raw_items:
+                before = dict(entry)
+                after = dict(entry)
+                _apply_persisted_spoilage_guard(after)
+                if after != before:
+                    transitioned = True
+                upgraded.append(after)
+            if transitioned:
+                new_snap = self._save_fridge(key, upgraded, raw_snap.get("revision", 0) + 1)
+                return {**new_snap, "items": [_with_fridge_photo(item) for item in new_snap["items"]]}
+            if type(revision) is int and revision == raw_snap.get("revision", 0) and (raw_snap.get("revision", 0) > 0 or not _has_personal_seed(event)):
                 return {"unchanged": True, "revision": revision}
-        snapshot = self._fridge(key, known_revision=revision)
-        if snapshot["revision"] or not _has_personal_seed(event):
+            return {**raw_snap, "items": [_with_fridge_photo(item) for item in raw_items]}
+        if type(revision) is int and not _has_personal_seed(event) and revision == 0:
+            return {"unchanged": True, "revision": 0}
+        snapshot = {"items": [], "revision": 0}
+        if not _has_personal_seed(event):
             return snapshot
         cleaned_seed = _clean_fridge_items(event["seed"], require_date=False)
         self._authorize_media_refs(cleaned_seed)
-        items = [_with_fridge_photo(item) for item in cleaned_seed]
-        return self._save_fridge(key, list({item["name"]: item for item in items}.values()), 1)
+        seed_scan = event.get("fromScan") is True
+        by_name = {}
+        for item, raw in zip(cleaned_seed, event["seed"], strict=True):
+            raw_eff = {**raw, "fromScan": True} if seed_scan and isinstance(raw, dict) else raw
+            by_name[item["name"]] = _merge_fridge_item(by_name.get(item["name"], {}), item, raw_eff)
+        return self._save_fridge(key, list(by_name.values()), 1)
 
     def _batch_fridge(self, event: Json) -> Json:
         """Atomically apply combined added + removed names to a fridge inside one transaction."""
@@ -801,8 +1408,10 @@ class _Rooms:
             removed, before, allow_synonyms=self.allow_synonym_removal or "expectedRevision" in event,
         )
         by_name = before.copy()
+        event_scan = event.get("fromScan") is True
         for item, raw in zip(added, raw_added, strict=True):
-            by_name[item["name"]] = _merge_fridge_item(by_name.get(item["name"], {}), item, raw)
+            raw_eff = {**raw, "fromScan": True} if event_scan and isinstance(raw, dict) else raw
+            by_name[item["name"]] = _merge_fridge_item(by_name.get(item["name"], {}), item, raw_eff)
         for name in self.removed_names:
             del by_name[name]
         self.changed_items = [item for name, item in by_name.items() if before.get(name) != item]
@@ -841,16 +1450,84 @@ class _Rooms:
                 raise RoomError("FRIDGE_ITEM_MISSING", "这项食材已被移除。")
             if item["name"] != original_name and any(existing["name"] == item["name"] for existing in items):
                 raise RoomError("FRIDGE_ITEM_EXISTS", "冰箱里已有同名食材，请更换名称。")
-            if items[index].get("status") == "review" and raw_item.get("status") not in ("ok", "verified", ""):
+            is_scan_u = bool(
+                (isinstance(raw_item, dict) and raw_item.get("fromScan") is True)
+                or updated.get("fromScan") is True
+                or event.get("fromScan") is True
+            )
+            raw_eff_u = {**raw_item, "fromScan": True} if is_scan_u and isinstance(raw_item, dict) else raw_item
+            ack_u = _is_explicit_ack(raw_eff_u)
+            if items[index].get("status") == "review" and not ack_u:
                 item["status"] = "review"
-            if (items[index].get("kind") == "生活用品" or items[index].get("category") == "生活用品") and not raw_item.get("kind") and not raw_item.get("category"):
-                item["kind"] = "生活用品"
-                item["category"] = "生活用品"
-            if "category" not in item and item["name"] == original_name and items[index].get("category"):
+            old_remark = items[index].get("remark") or ""
+            new_remark = item.get("remark") or ""
+            old_spoiled = bool(old_remark and openai_agent.is_spoiled_text(old_remark))
+            old_sticky = bool(old_remark and _has_sticky_safety_remark(old_remark))
+            is_restock_u = not is_scan_u and (raw_eff_u.get("freshBatch") is True or _is_explicit_fresh_restock(new_remark))
+            if old_sticky and not ack_u and (old_spoiled or not is_restock_u) and old_remark not in new_remark:
+                if old_spoiled and openai_agent.is_spoiled_text(new_remark):
+                    item["status"] = "review"
+                else:
+                    new_risk_u = bool(new_remark and not old_spoiled and (openai_agent.is_spoiled_text(new_remark) or is_hydrated_stale(item["name"], new_remark, item.get("storedDate"))))
+                    item["remark"] = old_remark if not new_remark else (f"{new_remark}；{old_remark}" if new_risk_u else f"{old_remark}；{new_remark}")[:200]
+                    if old_spoiled or new_risk_u:
+                        item["status"] = "review"
+            if items[index].get("kind") == "生活用品" or items[index].get("category") == "生活用品":
+                if "kind" not in raw_eff_u or raw_eff_u.get("kind") == "生活用品":
+                    item["kind"] = "生活用品"
+                    item["category"] = "生活用品"
+            if "category" not in item and "category" not in raw_eff_u and items[index].get("category"):
                 item["category"] = items[index]["category"]
+            if is_scan_u:
+                _merge_fridge_dates(item, items[index], item, raw_eff_u)
+            else:
+                for field in _FRIDGE_DATES:
+                    if field not in raw_eff_u and field in items[index]:
+                        item[field] = items[index][field]
+                if item.get("expiryDate"):
+                    raw_src = raw_eff_u.get("expirySource")
+                    same_exp = item["expiryDate"] == items[index].get("expiryDate")
+                    if isinstance(raw_src, str) and raw_src.strip() in _EXPIRY_SOURCES:
+                        item["expirySource"] = raw_src.strip()
+                    elif ("expirySource" not in raw_eff_u or raw_src is None) and ("expiryDate" not in raw_eff_u or same_exp) and items[index].get("expirySource") in _EXPIRY_SOURCES:
+                        item["expirySource"] = items[index]["expirySource"]
+                else:
+                    item.pop("expirySource", None)
+            old_stored_u = items[index].get("storedDate")
+            new_stored_u = item.get("storedDate")
+            rem_u = str(item.get("remark") or "").strip()
+            known_amt_u = items[index].get("amount")
+            amt_decreased_or_scan = (
+                is_scan_u
+                or (known_amt_u is not None and item["amount"] is not None and item["amount"] < known_amt_u)
+                or _has_stale_or_failed_remark(new_remark)
+            )
+            hyd_u = bool(
+                _HYDRATED_OR_COOKED_RE.search(str(items[index].get("name") or ""))
+                or _HYDRATED_OR_COOKED_RE.search(str(item.get("name") or ""))
+                or _HYDRATED_OR_COOKED_RE.search(rem_u or old_remark)
+            )
+            if (
+                old_stored_u
+                and new_stored_u
+                and old_stored_u < new_stored_u
+                and not ack_u
+                and (is_scan_u or raw_eff_u.get("freshBatch") is not True)
+                and (
+                    item.get("expirySource") == "calculated"
+                    or (not is_restock_u and hyd_u)
+                    or (
+                        not is_restock_u
+                        and (bool(rem_u) or amt_decreased_or_scan)
+                        and _is_perishable_fridge_item(item.get("name"), item.get("category"), items[index].get("category"), rem_u or old_remark)
+                    )
+                )
+            ):
+                item["storedDate"] = old_stored_u
             existing_photo = items[index]["photo"]
             if "photo" not in raw_item and existing_photo != match_ingredient_media_ref(original_name):
                 item["photo"] = existing_photo
+            _apply_persisted_spoilage_guard(item)
             items[index] = _with_fridge_photo(item)
         else:
             adding = "added" in event
@@ -860,8 +1537,10 @@ class _Rooms:
             if not added and not removed:
                 raise _invalid("请填写要放入或移除的食材。")
             by_name = {item["name"]: item for item in current["items"]}
+            event_scan = event.get("fromScan") is True
             for item, raw in zip(added, event.get("added", []), strict=True):
-                by_name[item["name"]] = _merge_fridge_item(by_name.get(item["name"], {}), item, raw)
+                raw_eff = {**raw, "fromScan": True} if event_scan and isinstance(raw, dict) else raw
+                by_name[item["name"]] = _merge_fridge_item(by_name.get(item["name"], {}), item, raw_eff)
             if removed:
                 by_name.pop(removed, None)
             if len(by_name) > _MAX_FRIDGE_ITEMS:
@@ -1090,8 +1769,28 @@ _SCHEMA_CACHE: dict[tuple[str, int, int], int] = {}
 def _init_collab_schema(db: sqlite3.Connection) -> None:
     db.execute("CREATE TABLE IF NOT EXISTS collab_rooms (code TEXT PRIMARY KEY, payload TEXT NOT NULL, updated_at TEXT NOT NULL)")
     db.execute("CREATE TABLE IF NOT EXISTS collab_fridges (fridge_key TEXT PRIMARY KEY, payload TEXT NOT NULL, updated_at TEXT NOT NULL)")
+    db.execute("CREATE TABLE IF NOT EXISTS collab_account_deletions (identity TEXT PRIMARY KEY, gen INTEGER NOT NULL DEFAULT 0)")
     _ensure_media_table(db)
     _ensure_agent_idempotency_table(db)
+    db.execute(
+        """CREATE TABLE IF NOT EXISTS agent_user_constraints (
+            openid_hash TEXT NOT NULL,
+            room_code TEXT NOT NULL,
+            avoid_json TEXT NOT NULL,
+            all_veg INTEGER NOT NULL DEFAULT 0,
+            updated_at REAL NOT NULL,
+            PRIMARY KEY (openid_hash, room_code)
+        )"""
+    )
+    db.execute(
+        """CREATE TABLE IF NOT EXISTS agent_conversation_windows (
+            window_key TEXT PRIMARY KEY,
+            openid_hash TEXT NOT NULL,
+            avoid_json TEXT NOT NULL,
+            all_veg INTEGER NOT NULL DEFAULT 0,
+            updated_at REAL NOT NULL
+        )"""
+    )
     db.execute("""CREATE TABLE IF NOT EXISTS collab_room_members (
         identity TEXT, code TEXT, is_owner INTEGER, can_edit INTEGER, updated_at TEXT, member_id TEXT,
         PRIMARY KEY (identity, code))""")
@@ -1106,7 +1805,8 @@ def _init_collab_schema(db: sqlite3.Connection) -> None:
     db.execute("CREATE INDEX IF NOT EXISTS idx_collab_media_uploads_created ON collab_media_uploads(created_at)")
     for table, additions in (
         ("collab_room_meta", (("fridge_updated_at", "TEXT"),)),
-        ("collab_media_chunks", (("remove_bg", "INTEGER NOT NULL DEFAULT 0"), ("ephemeral", "INTEGER NOT NULL DEFAULT 0"))),
+        ("collab_media_chunks", (("remove_bg", "INTEGER NOT NULL DEFAULT 0"), ("ephemeral", "INTEGER NOT NULL DEFAULT 0"),
+                                 ("target_ephemeral", "INTEGER"), ("photo_flow", "INTEGER NOT NULL DEFAULT 0"))),
         ("collab_media_uploads", (("cutout", "INTEGER"), ("analysis", "TEXT"), ("ephemeral", "INTEGER NOT NULL DEFAULT 0"))),
     ):
         columns = {row[1] for row in db.execute(f"PRAGMA table_info({table})")}
@@ -1141,6 +1841,36 @@ def _init_collab_schema(db: sqlite3.Connection) -> None:
         _index_photos(db, code, _photo_ids(json.loads(payload)["items"]) if payload else set(), fridge=True)
 
 
+_REQUIRED_COLLAB_TABLES = frozenset({
+    "collab_rooms", "collab_fridges", "collab_account_deletions",
+    "collab_room_members", "collab_room_meta", "collab_media_refs",
+    "collab_media", "collab_media_temp", "collab_media_owners",
+    "collab_media_chunks", "collab_media_uploads", "agent_applied_actions",
+    "agent_user_constraints", "agent_conversation_windows",
+})
+
+
+def _collab_schema_ready(db: sqlite3.Connection) -> bool:
+    tables = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
+    if not _REQUIRED_COLLAB_TABLES.issubset(tables):
+        return False
+    for table, required_cols in (
+        ("collab_room_meta", ("fridge_updated_at",)),
+        ("collab_media_chunks", ("remove_bg", "ephemeral", "target_ephemeral", "photo_flow")),
+        ("collab_media_uploads", ("cutout", "analysis", "ephemeral")),
+    ):
+        cols = {row[1] for row in db.execute(f"PRAGMA table_info({table})")}
+        if not set(required_cols).issubset(cols):
+            return False
+    # If any room row is out-of-sync with collab_room_meta (legacy writer), still run full sync init.
+    stale_meta = db.execute(
+        """SELECT 1 FROM collab_rooms r
+           LEFT JOIN collab_room_meta m ON r.code = m.code
+           WHERE m.updated_at IS NOT r.updated_at LIMIT 1"""
+    ).fetchone()
+    return stale_meta is None
+
+
 @contextmanager
 def _collab_transaction(db_path: str, *, sync: bool = True) -> Iterator[sqlite3.Connection]:
     with closing(sqlite3.connect(db_path, timeout=5.0)) as db:
@@ -1152,15 +1882,19 @@ def _collab_transaction(db_path: str, *, sync: bool = True) -> Iterator[sqlite3.
         version = db.execute("PRAGMA schema_version").fetchone()[0]
         if _SCHEMA_CACHE.get(key) != version:
             with _SCHEMA_LOCK:
-                if _SCHEMA_CACHE.get(key) != db.execute("PRAGMA schema_version").fetchone()[0]:
-                    db.execute("PRAGMA journal_mode = WAL").fetchone()
-                    with db:
-                        db.execute("BEGIN IMMEDIATE")
-                        _init_collab_schema(db)
-                        version = db.execute("PRAGMA schema_version").fetchone()[0]
-                    if len(_SCHEMA_CACHE) >= 32:
-                        _SCHEMA_CACHE.pop(next(iter(_SCHEMA_CACHE)))
-                    _SCHEMA_CACHE[key] = version
+                cur_ver = db.execute("PRAGMA schema_version").fetchone()[0]
+                if _SCHEMA_CACHE.get(key) != cur_ver:
+                    if _collab_schema_ready(db):
+                        _SCHEMA_CACHE[key] = cur_ver
+                    else:
+                        db.execute("PRAGMA journal_mode = WAL").fetchone()
+                        with db:
+                            db.execute("BEGIN IMMEDIATE")
+                            _init_collab_schema(db)
+                            cur_ver = db.execute("PRAGMA schema_version").fetchone()[0]
+                        if len(_SCHEMA_CACHE) >= 32:
+                            _SCHEMA_CACHE.pop(next(iter(_SCHEMA_CACHE)))
+                        _SCHEMA_CACHE[key] = cur_ver
         before = db.total_changes
         with db:
             yield db
@@ -1206,6 +1940,8 @@ def handle_collab_action(
     *,
     idempotency: tuple[str, str, str] | None = None,
     response_builder: Callable[[dict], dict] | None = None,
+    expected_delete_gen: int | None = None,
+    pre_commit_check: Callable[[sqlite3.Connection], None] | None = None,
 ) -> dict:
     try:
         if not openid:
@@ -1217,6 +1953,8 @@ def handle_collab_action(
         with _collab_transaction(db_path) as db:
             db.execute("BEGIN IMMEDIATE" if writing else "BEGIN")
             try:
+                if expected_delete_gen is not None and _account_delete_gen(db, openid) != expected_delete_gen:
+                    raise RoomError("ACCOUNT_DELETED", "账号资料已清理，请刷新后重试。")
                 if idempotency is not None:
                     user_hash, action_id, scope_key = idempotency
                     row = db.execute(
@@ -1232,6 +1970,8 @@ def handle_collab_action(
                             if action in ("getFridge", "updateFridge", "batchFridge", "changeFridge"):
                                 _Rooms(db, openid)._resolve_fridge(payload.get("code"), require_edit=action != "getFridge")
                             return {"__idempotent_replay__": {**parsed, "idempotent_replay": True}}
+                if pre_commit_check is not None:
+                    pre_commit_check(db)
                 rooms = _Rooms(db, openid, allow_synonym_removal=idempotency is not None)
                 room_result = rooms.handle(payload)
                 out: dict[str, Any] = {"room": room_result}
@@ -1312,6 +2052,8 @@ def _ensure_media_table(db: sqlite3.Connection) -> None:
                created_at TEXT NOT NULL,
                remove_bg INTEGER NOT NULL DEFAULT 0,
                ephemeral INTEGER NOT NULL DEFAULT 0,
+               target_ephemeral INTEGER,
+               photo_flow INTEGER NOT NULL DEFAULT 0,
                PRIMARY KEY (openid, upload_id, chunk_index)
            )"""
     )
@@ -1359,7 +2101,7 @@ def decode_collab_image(mime: Any, encoded: Any) -> bytes:
 
 def _prepare_media(
     mime: str,
-    encoded: Any,
+    data: bytes,
     remove_bg: bool | None,
     mode: str | None,
     text: str,
@@ -1367,11 +2109,15 @@ def _prepare_media(
     db_path: str | None = None,
     openid: str = "",
     validate_original: bool = True,
+    ephemeral: bool = False,
+    expected_delete_gen: int | None = None,
 ) -> tuple[str, bytes, bool | None, Json]:
-    data = decode_collab_image(mime, encoded)
     with openai_agent.image_decode_errors():
         if mode:
-            png, cutout, analysis = cutout_and_analyze_photo(data, mode=mode, text=text, db_path=db_path, openid=openid)
+            png, cutout, analysis = cutout_and_analyze_photo(
+                data, mode=mode, text=text, db_path=db_path, openid=openid,
+                allow_cache=not ephemeral, expected_delete_gen=expected_delete_gen,
+            )
             if remove_bg is False:
                 return mime, data, None, analysis
             return "image/png", png, cutout, analysis
@@ -1392,16 +2138,29 @@ def _media_upload_result(media_id: str, mime: str, size: int, cutout: int | None
     return result
 
 
-def _save_media(db: sqlite3.Connection, openid: str, mime: str, data: bytes, cutout: bool | None, *, ephemeral: bool = False) -> Json:
+def _owns_original(db: sqlite3.Connection, openid: str, media_id: str) -> bool:
+    # Sharing or re-uploading the sticker does not grant access to the original background.
+    return bool(openid and db.execute(
+        "SELECT 1 FROM collab_media WHERE media_id = ? AND owner_id = ?", (media_id, openid),
+    ).fetchone())
+
+
+def _save_media(
+    db: sqlite3.Connection, openid: str, mime: str, data: bytes, cutout: bool | None, *,
+    ephemeral: bool = False, expires_by: float | None = None,
+) -> Json:
     size = len(data)
     encoded = base64.b64encode(data).decode("ascii")
     if ephemeral:
         now_ts = time.time()
+        expires_at = now_ts + _TEMP_MEDIA_TTL_SECONDS
+        if expires_by is not None:
+            expires_at = min(expires_at, expires_by)
         media_id = f"mt_{hashlib.sha256(f'{openid}:{now_ts}:{secrets.token_hex(6)}'.encode() + data[:256]).hexdigest()[:20]}"
         db.execute(
             """INSERT INTO collab_media_temp (media_id, mime, data_base64, size_bytes, owner_id, expires_at, created_at)
                VALUES (?, ?, ?, ?, ?, ?, ?)""",
-            (media_id, mime, encoded, size, openid, now_ts + _TEMP_MEDIA_TTL_SECONDS, datetime.now(timezone.utc).isoformat()),
+            (media_id, mime, encoded, size, openid, expires_at, datetime.now(timezone.utc).isoformat()),
         )
         db.execute(
             "DELETE FROM collab_media_temp WHERE media_id IN (SELECT media_id FROM collab_media_temp WHERE expires_at < ? LIMIT 50)",
@@ -1419,28 +2178,117 @@ def _save_media(db: sqlite3.Connection, openid: str, mime: str, data: bytes, cut
     return _media_upload_result(media_id, mime, size, cutout, encoded)
 
 
+def _attach_original_source(
+    db: sqlite3.Connection, openid: str, saved: Json, original: bytes, *, upload_id: str = "", legacy: bool = False,
+    deadline_mono: float | None = None,
+) -> None:
+    """Bind only the bytes supplied by this uploader, while account deletion is serialized."""
+    if not openid or "cutout" not in saved:
+        return
+    media_id = saved["media_id"]
+    if deadline_mono is not None and deadline_mono <= photo_vision.time.monotonic():
+        return
+    # A legacy retry can switch from a single request to chunks. The sticker
+    # hash alone is insufficient: verify the actual owner-bound source bytes.
+    single_key = (openid, ":" + media_id)
+    receipt = None
+    if legacy and upload_id:
+        with _SOURCE_RECEIPT_LOCK:
+            receipt = _SOURCE_RECEIPTS.get(single_key)
+    if media_id.startswith("mt_"):
+        row = db.execute(
+            "SELECT expires_at FROM collab_media_temp WHERE media_id = ? AND owner_id = ?", (media_id, openid),
+        ).fetchone()
+        remaining = row[0] - time.time() if row else 0
+        if remaining <= 0:
+            return
+        token, expires = photo_vision.store_original_source(
+            media_id, original, openid=openid, ttl_seconds=min(600.0, remaining), deadline_mono=deadline_mono,
+        )
+    elif receipt and photo_vision.get_original_by_token(receipt[1], openid=openid, media_id=media_id) == original:
+        _, token, expires = receipt
+    else:
+        token, expires = photo_vision.store_original_source(
+            media_id, original, openid=openid, ttl_seconds=600.0, deadline_mono=deadline_mono,
+        )
+    if token:
+        saved.update(source_token=token, source_expires_at=expires)
+        if upload_id or legacy:
+            key = (openid, upload_id) if upload_id else single_key
+            with _SOURCE_RECEIPT_LOCK:
+                if len(_SOURCE_RECEIPTS) >= 128:
+                    _SOURCE_RECEIPTS.pop(next(iter(_SOURCE_RECEIPTS)))
+                _SOURCE_RECEIPTS[key] = media_id, token, expires
+
+
 def _completed_media_upload(db: sqlite3.Connection, upload: tuple[str, str], mode: str | None) -> Json | None:
     row = db.execute(
         """SELECT u.media_id, u.mime, u.size_bytes, u.cutout,
-                  CASE WHEN u.cutout IS NOT NULL AND u.size_bytes <= ? THEN COALESCE(m.data_base64, t.data_base64) END, u.analysis
+                  CASE WHEN u.cutout IS NOT NULL AND u.size_bytes <= ? THEN COALESCE(m.data_base64, t.data_base64) END, u.analysis,
+                  u.ephemeral, t.expires_at
            FROM collab_media_uploads u
            LEFT JOIN collab_media m ON m.media_id = u.media_id
-           LEFT JOIN collab_media_temp t ON t.media_id = u.media_id
+           LEFT JOIN collab_media_temp t ON t.media_id = u.media_id AND t.owner_id = u.openid
            WHERE u.openid = ? AND u.upload_id = ?""",
         (_MAX_INLINE_CUTOUT_BYTES, *upload),
     ).fetchone()
     if row is None:
         return None
+    if row[6] and (row[7] is None or row[7] <= time.time()):
+        db.execute("DELETE FROM collab_media_uploads WHERE openid = ? AND upload_id = ?", upload)
+        return None
     result = _media_upload_result(*row[:5])
+    with _SOURCE_RECEIPT_LOCK:
+        receipt = _SOURCE_RECEIPTS.get(upload)
+    if receipt and receipt[0] == row[0]:
+        _, token, expires = receipt
+        if photo_vision.get_original_by_token(token, openid=upload[0], media_id=row[0]) is not None:
+            result.update(source_token=token, source_expires_at=expires)
     if mode and row[5]:
         analysis = json.loads(row[5])
-        if analysis["mode"] == mode:
-            result.update(engine=analysis["engine"], ingredients=analysis["ingredients"])
-            if "subject" in analysis:
-                result["subject"] = analysis["subject"]
-            if "tip" in analysis:
-                result["tip"] = analysis["tip"]
+        if isinstance(analysis, dict) and analysis.get("mode") == mode:
+            for key, value in analysis.items():
+                if key != "mode":
+                    result[key] = value
     return result
+
+
+def chunk_upload_completes(db_path: str, openid: str, payload: Json) -> bool:
+    """Return True if this chunk upload will assemble and run vision, regardless of arrival order."""
+    upload_id = payload.get("upload_id")
+    total_chunks = payload.get("total_chunks")
+    chunk_index = payload.get("chunk_index")
+    if (
+        not isinstance(upload_id, str)
+        or not _UPLOAD_ID_RE.fullmatch(upload_id)
+        or type(total_chunks) is not int
+        or not 1 <= total_chunks <= 16
+        or type(chunk_index) is not int
+        or not 0 <= chunk_index < total_chunks
+    ):
+        return False
+    req_vision = bool(payload.get("analyze_mode")) or payload.get("remove_bg") is True or payload.get("photo_flow") == 2
+    if total_chunks == 1:
+        return req_vision
+    try:
+        with _collab_transaction(db_path, sync=False) as db:
+            row = db.execute(
+                """SELECT COUNT(*), MAX(remove_bg), MAX(COALESCE(photo_flow, 0))
+                   FROM collab_media_chunks WHERE openid = ? AND upload_id = ? AND chunk_index != ?""",
+                (openid, upload_id, chunk_index),
+            ).fetchone()
+        other = int(row[0] or 0)
+        prior_vision = row[1] == 1 or row[2] == 2
+        return (other + 1 >= total_chunks) and (req_vision or prior_vision)
+    except sqlite3.Error:
+        return True
+
+
+def _assembled_chunks(db: sqlite3.Connection, upload: tuple[str, str]) -> str:
+    chunks = db.execute(
+        "SELECT chunk_data FROM collab_media_chunks WHERE openid = ? AND upload_id = ? ORDER BY chunk_index", upload,
+    )
+    return "".join(chunk for (chunk,) in chunks)
 
 
 def _upload_media_chunk(
@@ -1454,6 +2302,9 @@ def _upload_media_chunk(
     *,
     ephemeral: bool = False,
     validate_original: bool = True,
+    photo_flow: int = 0,
+    prepare_guard: Callable[[], AbstractContextManager[None]] | None = None,
+    initial_delete_gen: int | None = None,
 ) -> Json:
     upload_id = payload.get("upload_id")
     if not isinstance(upload_id, str) or not _UPLOAD_ID_RE.fullmatch(upload_id):
@@ -1469,16 +2320,24 @@ def _upload_media_chunk(
         raise ValueError("图片分片必须是有效的 Base64，且长度不能超过 80000。")
 
     upload = (openid, upload_id)
-    # Ephemeral staging chunks stay local; permanent chunks stay durable on commit.
-    with _collab_transaction(db_path, sync=not ephemeral) as db:
+    # Keep cutout, photo_flow=2, ephemeral, and analyze_mode chunks local (no sync trigger).
+    # Unset remove_bg (-1) chunks are also scrubbed from COS snapshots by db_sync until completed.
+    local_chunks = ephemeral or remove_bg is True or photo_flow == 2 or bool(mode)
+    with _collab_transaction(db_path, sync=not local_chunks) as db:
         db.execute("BEGIN IMMEDIATE")
+        current_gen = _account_delete_gen(db, openid)
+        if initial_delete_gen is not None and current_gen != initial_delete_gen:
+            raise RoomError("ACCOUNT_DELETED", "账号资料已清理，本次上传已取消。")
+        delete_gen = initial_delete_gen if initial_delete_gen is not None else current_gen
         now = datetime.now(timezone.utc)
         cutoff = (now - timedelta(minutes=30)).isoformat()
         completed = _completed_media_upload(db, upload, mode)
         if completed is not None:
             return completed
         existing = db.execute(
-            "SELECT total_chunks, mime, MAX(remove_bg), MAX(ephemeral) FROM collab_media_chunks WHERE openid = ? AND upload_id = ? GROUP BY total_chunks, mime", upload,
+            """SELECT total_chunks, mime, MAX(remove_bg), MAX(COALESCE(target_ephemeral, ephemeral)),
+                      MAX(ephemeral), MAX(COALESCE(photo_flow, 0))
+               FROM collab_media_chunks WHERE openid = ? AND upload_id = ? GROUP BY total_chunks, mime""", upload,
         ).fetchone()
         if existing is not None:
             previous = None if existing[2] == _REMOVE_BG_UNSET else bool(existing[2])
@@ -1489,35 +2348,75 @@ def _upload_media_chunk(
                 or (remove_bg is not None and expected is not None and remove_bg != expected)
             ):
                 raise ValueError("同一次上传的图片分片总数、格式、抠图和临时标记必须一致。")
+            existing_flow = int(existing[5] or 0)
+            if existing_flow == 2 and mode is not None:
+                raise ValueError("两段式上传第一阶段不支持同时识图。")
+            if existing_flow == 2:
+                photo_flow = 2
             if remove_bg is None:
                 remove_bg = previous
+            local_chunks = local_chunks or bool(existing[4])
+        if photo_flow == 2:
+            remove_bg = True
+            mode = None
         db.execute("DELETE FROM collab_media_chunks WHERE created_at < ?", (cutoff,))
         db.execute("DELETE FROM collab_media_uploads WHERE created_at < ?", (cutoff,))
         setting = _REMOVE_BG_UNSET if remove_bg is None else int(remove_bg)
         db.execute(
-            """INSERT INTO collab_media_chunks (openid, upload_id, chunk_index, total_chunks, mime, chunk_data, created_at, remove_bg, ephemeral)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-               ON CONFLICT(openid, upload_id, chunk_index) DO UPDATE SET chunk_data = excluded.chunk_data, remove_bg = excluded.remove_bg, ephemeral = excluded.ephemeral""",
-            (*upload, chunk_index, total_chunks, mime, encoded, now.isoformat(), setting, int(ephemeral)),
+            """INSERT INTO collab_media_chunks (openid, upload_id, chunk_index, total_chunks, mime, chunk_data, created_at,
+                                                remove_bg, ephemeral, target_ephemeral, photo_flow)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+               ON CONFLICT(openid, upload_id, chunk_index) DO UPDATE SET chunk_data = excluded.chunk_data,
+               remove_bg = excluded.remove_bg, ephemeral = excluded.ephemeral,
+               target_ephemeral = excluded.target_ephemeral, photo_flow = MAX(collab_media_chunks.photo_flow, excluded.photo_flow)""",
+            (*upload, chunk_index, total_chunks, mime, encoded, now.isoformat(), setting, int(local_chunks), int(ephemeral), photo_flow),
         )
         received = db.execute("SELECT COUNT(*) FROM collab_media_chunks WHERE openid = ? AND upload_id = ?", upload).fetchone()[0]
         if received < total_chunks:
             return {"upload_id": upload_id, "received": received, "total_chunks": total_chunks, "complete": False}
 
-        chunks = db.execute(
-            "SELECT chunk_data FROM collab_media_chunks WHERE openid = ? AND upload_id = ? ORDER BY chunk_index", upload,
-        )
-        assembled = "".join(chunk for (chunk,) in chunks)
-        db.execute("DELETE FROM collab_media_chunks WHERE openid = ? AND upload_id = ?", upload)
+        assembled = _assembled_chunks(db, upload)
     # Run image decoding and background removal outside the SQLite write lock so concurrent menu/fridge edits stay fast.
-    mime, data, cutout, analysis = _prepare_media(
-        mime, assembled, remove_bg, mode, text, db_path=db_path, openid=openid, validate_original=validate_original,
-    )
+    def _discard_unchanged_chunks() -> None:
+        with _collab_transaction(db_path, sync=not local_chunks) as db:
+            db.execute("BEGIN IMMEDIATE")
+            if _assembled_chunks(db, upload) == assembled:
+                db.execute("DELETE FROM collab_media_chunks WHERE openid = ? AND upload_id = ?", upload)
+
+    try:
+        original = decode_collab_image(mime, assembled)
+    except ValueError:
+        # Bad Base64, size or header cannot be fixed by retrying vision. Never
+        # discard a replacement upload that arrived during validation.
+        _discard_unchanged_chunks()
+        raise
+    try:
+        if (mode or remove_bg) and prepare_guard is not None:
+            with prepare_guard():
+                with _collab_transaction(db_path, sync=False) as db:
+                    if _account_delete_gen(db, openid) != delete_gen:
+                        raise RoomError("ACCOUNT_DELETED", "账号资料已清理，本次上传已取消。")
+                mime, data, cutout, analysis = _prepare_media(
+                    mime, original, remove_bg, mode, text, db_path=db_path, openid=openid,
+                    validate_original=validate_original, ephemeral=ephemeral, expected_delete_gen=delete_gen,
+                )
+        else:
+            mime, data, cutout, analysis = _prepare_media(
+                mime, original, remove_bg, mode, text, db_path=db_path, openid=openid,
+                validate_original=validate_original, ephemeral=ephemeral, expected_delete_gen=delete_gen,
+            )
+    except openai_agent.ImageInputError:
+        _discard_unchanged_chunks()
+        raise
     with _collab_transaction(db_path, sync=not ephemeral) as db:
         db.execute("BEGIN IMMEDIATE")
+        if _account_delete_gen(db, openid) != delete_gen:
+            raise RoomError("ACCOUNT_DELETED", "账号资料已清理，本次上传已取消。")
         completed = _completed_media_upload(db, upload, mode)
         if completed is not None:
             return completed
+        if _assembled_chunks(db, upload) != assembled:
+            raise ValueError("图片分片已变更或过期，请重新上传。")
         saved = _save_media(db, openid, mime, data, cutout, ephemeral=ephemeral)
         # Keep the result only on the uploader's expiring receipt, never on the shared media.
         db.execute(
@@ -1525,12 +2424,16 @@ def _upload_media_chunk(
                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
             (*upload, saved["media_id"], mime, saved["size_bytes"], now.isoformat(), cutout, _json({"mode": mode, **analysis}) if analysis else None, int(ephemeral)),
         )
-        return {**saved, **analysis}
+        db.execute("DELETE FROM collab_media_chunks WHERE openid = ? AND upload_id = ?", upload)
+        _attach_original_source(db, openid, saved, original, upload_id=upload_id, legacy=photo_flow != 2)
+    return {**saved, **analysis}
 
 
 def upload_collab_media(
     db_path: str, openid: str, payload: dict, *, analyze_mode: str | None = None, analyze_text: str = "",
     validate_original: bool = False,
+    prepare_guard: Callable[[], AbstractContextManager[None]] | None = None,
+    initial_delete_gen: int | None = None,
 ) -> dict:
     """HTTP uploads validate raw originals too. Internal storage-only callers retain header validation."""
     if not isinstance(payload, dict):
@@ -1539,6 +2442,14 @@ def upload_collab_media(
     remove_bg = payload.get("remove_bg")
     if "remove_bg" in payload and not isinstance(remove_bg, bool):
         raise ValueError("抠图设置必须为布尔值。")
+    photo_flow = 0
+    if "photo_flow" in payload:
+        if type(payload["photo_flow"]) is not int or payload["photo_flow"] != 2:
+            raise ValueError("图片上传流程参数无效。")
+        if remove_bg is False:
+            raise ValueError("两段式上传需要开启抠图。")
+        remove_bg = True
+        photo_flow = 2
     ephemeral = bool(payload.get("ephemeral") is True)
     if "ephemeral" in payload and not isinstance(payload.get("ephemeral"), bool):
         raise ValueError("临时图片标记必须为布尔值。")
@@ -1548,20 +2459,34 @@ def upload_collab_media(
         raise ValueError("识图模式必须为 fridge 或 recipe。")
     if not isinstance(analyze_text, str):
         raise ValueError("补充说明必须为文字。")
+    if photo_flow == 2:
+        analyze_mode = None  # Step 1 only renders the sticker. Analysis is a separate request.
     if "upload_id" in payload:
         if mime not in _MEDIA_TYPES:
             raise ValueError("请选择 JPEG、PNG 或 WebP 图片。")
         return _upload_media_chunk(
             db_path, openid, mime, payload, remove_bg, analyze_mode, analyze_text,
             ephemeral=ephemeral, validate_original=validate_original,
+            photo_flow=photo_flow, prepare_guard=prepare_guard, initial_delete_gen=initial_delete_gen,
         )
+    original = decode_collab_image(mime, payload.get("data_base64"))
+    with _collab_transaction(db_path, sync=False) as db:
+        current_gen = _account_delete_gen(db, openid)
+        if initial_delete_gen is not None and current_gen != initial_delete_gen:
+            raise RoomError("ACCOUNT_DELETED", "账号资料已清理，本次上传已取消。")
+        delete_gen = initial_delete_gen if initial_delete_gen is not None else current_gen
     mime, data, cutout, analysis = _prepare_media(
-        mime, payload.get("data_base64"), remove_bg, analyze_mode, analyze_text,
+        mime, original, remove_bg, analyze_mode, analyze_text,
         db_path=db_path, openid=openid, validate_original=validate_original,
+        ephemeral=ephemeral, expected_delete_gen=delete_gen,
     )
     with _collab_transaction(db_path, sync=not ephemeral) as db:
         db.execute("BEGIN IMMEDIATE")
-        return {**_save_media(db, openid, mime, data, cutout, ephemeral=ephemeral), **analysis}
+        if _account_delete_gen(db, openid) != delete_gen:
+            raise RoomError("ACCOUNT_DELETED", "账号资料已清理，本次上传已取消。")
+        saved = _save_media(db, openid, mime, data, cutout, ephemeral=ephemeral)
+        _attach_original_source(db, openid, saved, original, legacy=photo_flow != 2)
+    return {**saved, **analysis}
 
 
 def _can_read_user_media(db: sqlite3.Connection, openid: str, owner_id: str, media_id: str) -> bool:
@@ -1603,38 +2528,161 @@ def _can_read_user_media(db: sqlite3.Connection, openid: str, owner_id: str, med
     return False
 
 
+def _authorized_media(
+    db: sqlite3.Connection, openid: str | None, media_id: str, *, include_data: bool = False,
+) -> Json | None:
+    """Check access in the caller's transaction. Rechecks need no image blob."""
+    if media_id.startswith("ing_"):
+        icon = load_ingredient_icon_b64(media_id.removeprefix("ing_"))
+        return {"mime": icon[0], "data_base64": icon[1]} if icon else None
+    fields = ", mime, data_base64" if include_data else ""
+    if media_id.startswith("mt_"):
+        row = db.execute(
+            f"SELECT owner_id, expires_at{fields} FROM collab_media_temp WHERE media_id = ?", (media_id,),
+        ).fetchone()
+        if row is None or row[1] <= time.time() or (openid and row[0] != openid):
+            return None
+    else:
+        row = db.execute(
+            f"SELECT owner_id, NULL{fields} FROM collab_media WHERE media_id = ?", (media_id,),
+        ).fetchone()
+        if row is None or (openid and not _can_read_user_media(db, openid, row[0], media_id)):
+            return None
+    media = {"expires_at": row[1]} if row[1] is not None else {}
+    if include_data:
+        media.update(mime=row[2], data_base64=row[3])
+    return media
+
+
 def get_collab_media(db_path: str, media_id: str, openid: str | None = None) -> dict | None:
     if not isinstance(media_id, str) or not _MEDIA_ID_PATTERN.fullmatch(media_id):
         return None
-    ref = f"{_MEDIA_PREFIX}{media_id}"
-    if media_id.startswith("ing_"):
-        media = load_ingredient_icon_b64(media_id.removeprefix("ing_"))
-    elif media_id.startswith("mt_"):
-        with _collab_transaction(db_path, sync=False) as db:
-            db.execute("BEGIN")
-            row = db.execute(
-                "SELECT mime, data_base64, owner_id, expires_at FROM collab_media_temp WHERE media_id = ?",
-                (media_id,),
-            ).fetchone()
-            if row is None:
-                return None
-            mime, data_base64, owner_id, expires_at = row
-            if float(expires_at) <= time.time():
-                return None
-            if openid is not None and openid and owner_id != openid:
-                return None
-            media = (mime, data_base64)
-    else:
-        with _collab_transaction(db_path, sync=False) as db:
-            db.execute("BEGIN")
-            row = db.execute("SELECT mime, data_base64, owner_id FROM collab_media WHERE media_id = ?", (media_id,)).fetchone()
-            if row is None:
-                return None
-            mime, data_base64, owner_id = row
-            if openid is not None and not _can_read_user_media(db, openid, owner_id, media_id):
-                return None
-            media = (mime, data_base64)
+    with _collab_transaction(db_path, sync=False) as db:
+        db.execute("BEGIN")
+        media = _authorized_media(db, openid, media_id, include_data=True)
     if media is None:
         return None
-    mime, data_base64 = media
-    return {"media_id": media_id, "ref": ref, "mime": mime, "data_base64": data_base64}
+    return {
+        "media_id": media_id, "ref": f"{_MEDIA_PREFIX}{media_id}",
+        "mime": media["mime"], "data_base64": media["data_base64"],
+    }
+
+
+def analyze_collab_media(
+    db_path: str, openid: str, media_id: str, *, mode: str = "fridge", text: str = "", refine_cutout: bool = False,
+    source_token: str | None = None, subject_box: list[int] | None = None, cutout_mode: str | None = None,
+    refine_fn: Callable[..., tuple[bytes, bool]] | None = None,
+    initial_delete_gen: int | None = None,
+) -> dict | None:
+    """Use fresh authorization snapshots before and after vision, and inside the sticker write."""
+    if not openid or not isinstance(media_id, str) or not _MEDIA_ID_PATTERN.fullmatch(media_id):
+        return None
+    local_only = subject_box is not None or mode == "cutout"
+    if local_only:
+        subject_box = openai_agent.validate_strict_subject_box(subject_box)
+    ephemeral = media_id.startswith("mt_")
+    with _collab_transaction(db_path, sync=False) as db:
+        db.execute("BEGIN")
+        current_gen = _account_delete_gen(db, openid)
+        if initial_delete_gen is not None and current_gen != initial_delete_gen:
+            raise openai_agent.AccountDeletedError("账号资料已清理，本次请求已取消。")
+        delete_gen = initial_delete_gen if initial_delete_gen is not None else current_gen
+        source = _authorized_media(db, openid, media_id, include_data=source_token is None and not local_only)
+        if source is None:
+            return None
+        source_expires_at = source.get("expires_at")
+        source_deadline_mono: float | None = None
+        if source_token is not None:
+            found = photo_vision.get_original_by_token_with_deadline(source_token, openid=openid, media_id=media_id)
+            data, source_deadline_mono = found if found is not None else (None, None)
+        elif not local_only and _owns_original(db, openid, media_id):
+            found = photo_vision.get_original_media_with_deadline(media_id, openid=openid)
+            data, source_deadline_mono = found if found is not None else (None, None)
+        else:
+            data = None
+    if data is None:
+        if local_only or source_token is not None:
+            raise OriginalUnavailableError(_ORIGINAL_EXPIRED)
+        data = decode_collab_image(source["mime"], source["data_base64"])
+
+    png, cutout = b"", False
+    with openai_agent.image_decode_errors():
+        if local_only:
+            result = {"engine": "local_cutout", "cutout": False}
+            box = subject_box
+        else:
+            result = photo_vision.analyze_food_photo(
+                data, mode=mode, text=text, allow_external=False, allow_openai=True,
+                db_path=db_path, openid=openid, include_subject_box=refine_cutout, allow_cache=not ephemeral,
+                expected_delete_gen=delete_gen,
+            )
+            detected = result.pop("subject_box", None)
+            box = openai_agent._clean_subject_box(detected) if refine_cutout else None
+        if box is not None:
+            render = refine_fn or photo_vision.refine_cutout_with_box
+            render_mode = cutout_mode or (mode if mode in ("fridge", "recipe") else "fridge")
+            try:
+                png, cutout = render(data, box, mode=render_mode)
+            except (RuntimeError, OSError, ValueError) as error:
+                if not local_only or isinstance(error, (TimeoutError, openai_agent.AgentBusyError)):
+                    raise
+                _LOG.warning("Local cutout failed (%s)", type(error).__name__)
+
+    with _collab_transaction(db_path, sync=False) as db:
+        db.execute("BEGIN")
+        if _account_delete_gen(db, openid) != delete_gen:
+            raise openai_agent.AccountDeletedError("账号资料已清理，本次请求已取消。")
+        if _authorized_media(db, openid, media_id) is None:
+            return None
+        if source_token is not None and photo_vision.get_original_by_token_with_deadline(
+            source_token, openid=openid, media_id=media_id,
+        ) is None:
+            raise OriginalUnavailableError(_ORIGINAL_EXPIRED)
+    if not cutout:
+        return result
+
+    with _collab_transaction(db_path, sync=not ephemeral) as db:
+        db.execute("BEGIN IMMEDIATE")
+        if _account_delete_gen(db, openid) != delete_gen:
+            raise openai_agent.AccountDeletedError("账号资料已清理，本次请求已取消。")
+        current = _authorized_media(db, openid, media_id)
+        if current is None:
+            return None
+        effective_deadline: float | None = None
+        if source_token is not None:
+            live = photo_vision.get_original_by_token_with_deadline(source_token, openid=openid, media_id=media_id)
+            if live is None or source_deadline_mono is None:
+                raise OriginalUnavailableError(_ORIGINAL_EXPIRED)
+            effective_deadline = min(source_deadline_mono, live[1])
+            if effective_deadline <= photo_vision.time.monotonic():
+                raise OriginalUnavailableError(_ORIGINAL_EXPIRED)
+        elif not local_only and not ephemeral and source_deadline_mono is not None:
+            live = photo_vision.get_original_media_with_deadline(media_id, openid=openid)
+            if live is None or live[0] != data:
+                raise OriginalUnavailableError(_ORIGINAL_EXPIRED)
+            effective_deadline = min(source_deadline_mono, live[1])
+            if effective_deadline <= photo_vision.time.monotonic():
+                raise OriginalUnavailableError(_ORIGINAL_EXPIRED)
+        if ephemeral:
+            source_expires_at = min(source_expires_at, current["expires_at"])
+        saved = _save_media(
+            db, openid, "image/png", png, True, ephemeral=ephemeral, expires_by=source_expires_at,
+        )
+        if effective_deadline is not None and effective_deadline <= photo_vision.time.monotonic():
+            # Roll back derived sticker if the original expired while saving (token OR legacy cache).
+            raise OriginalUnavailableError(_ORIGINAL_EXPIRED)
+        if not local_only and source_token is not None and effective_deadline is not None:
+            _attach_original_source(db, openid, saved, data, deadline_mono=effective_deadline)
+            if "source_token" in saved:
+                result.update(source_token=saved["source_token"], source_expires_at=saved["source_expires_at"])
+        elif (not local_only and not ephemeral and effective_deadline is not None
+              and _owns_original(db, openid, saved["media_id"])):
+            photo_vision.cache_original_media(
+                saved["media_id"], data, openid=openid, deadline_mono=effective_deadline,
+            )
+    result.update(
+        refined_ref=saved["ref"], refined_media_id=saved["media_id"], refined_mime=saved["mime"], cutout=True,
+    )
+    if "data_base64" in saved:
+        result["refined_data_base64"] = saved["data_base64"]
+    return result

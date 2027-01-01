@@ -144,7 +144,8 @@ test('fallback native shutter uses normal quality when no live frame is ready an
 })
 
 test('multi-plate photos wait for a selected region and support targeted cloud verification', async t => {
-  const { p, scan, send } = setup(t)
+  const prepare = media.preparePhotoForSync
+  const { p, scan, send, upload } = setup(t)
   scan.mock.mockImplementationOnce(async () => ({ table: true }))
   await p.captureImage(({ success }) => success('/tmp/meal.jpg'))
   assert.equal(send.mock.callCount(), 0)
@@ -155,22 +156,43 @@ test('multi-plate photos wait for a selected region and support targeted cloud v
     boundingClientRect(cb) { cb({ width: 180, height: 160, left: 10, top: 30 }); return this },
     exec() {}
   })
-  scan.mock.mockImplementationOnce(async (_path, options) => {
-    assert.deepEqual(options.focus, { x: 95, y: 41, w: 180, h: 160 })
-    options.onFocus(jpeg)
-    return null
-  })
-  p.focusDish({ changedTouches: [{ clientX: 105, clientY: 71 }] })
-  await tick()
-  assert.ok(p.data.focusReady)
+  const render = t.mock.method(require('../miniprogram/dishmodel/crop-box'), 'renderCropJpeg', async () => jpeg)
+  t.mock.method(api, 'isConfigured', () => true)
+  const transfer = t.mock.method(api, 'uploadCollabMedia', async () => ({
+    ref: 'collab-media://m_1234567890abcdef', cutout: true, source_token: 'crop-source'
+  }))
+  const analyze = t.mock.method(api, 'analyzeCollabPhoto', async () => ({
+    subject: match
+  }))
+  upload.mock.mockImplementationOnce(prepare)
+  await p.onFocusLoaded({ currentTarget: { dataset: { capture: p.data.captureTime } }, detail: { width: 900, height: 800 } })
+  const centered = p.data.focusBox
+  await p.focusDish({ changedTouches: [{ clientX: 105, clientY: 71 }] })
+  assert.ok(p.data.focusBox.left > centered.left)
+  assert.equal(p.data.focusBox.top, 0)
   assert.equal(p.data.subject, null)
   await p.previewCloudDish()
-  assert.equal(send.mock.callCount(), 1)
-  assert.equal(send.mock.calls[0].arguments[0].data_base64, '/9j/AAAA')
+  assert.equal(send.mock.callCount(), 0)
+  assert.equal(upload.mock.callCount(), 1)
+  assert.equal(render.mock.callCount(), 0)
+  await p.cutoutFocusedDish()
+  assert.deepEqual(render.mock.calls.map(c => c.arguments[0]), ['/tmp/meal.jpg'])
+  assert.deepEqual(render.mock.calls[0].arguments[1].map(Math.round), [223, 0, 504, 448])
+  assert.equal(p.captureDraft.origPath, '/tmp/meal.jpg')
+  assert.equal(p.captureDraft.path, jpeg)
+  assert.deepEqual(upload.mock.calls.map(c => c.arguments[0]), ['/tmp/meal.jpg', jpeg])
+  assert.equal(upload.mock.calls[1].arguments[2].photoFlow, 2)
+  assert.deepEqual(transfer.mock.calls.map(c => c.arguments[0]), [{
+    mime: 'image/jpeg', remove_bg: true, photo_flow: 2, data_base64: '/9j/AAAA'
+  }])
+  assert.deepEqual(analyze.mock.calls.map(c => c.arguments[0]), [{
+    media_id: 'm_1234567890abcdef', source_token: 'crop-source', mode: 'recipe', text: '', refine_cutout: true
+  }])
   assert.equal(p.data.subject.name, match.name)
-  assert.match(p.data.photoBreakdown, /选区快识/)
+  assert.match(p.data.photoTiming, /云端识别/)
   await p.analyzeDishPhoto()
-  assert.equal(scan.mock.callCount(), 2)
+  assert.equal(analyze.mock.callCount(), 1)
+  assert.deepEqual(scan.mock.calls.map(c => c.arguments[0]), ['/tmp/meal.jpg', jpeg])
 })
 
 test('letterbox, edge clamping and malformed touches respect the selected photo', () => {

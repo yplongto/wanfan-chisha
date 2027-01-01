@@ -27,6 +27,15 @@ function renderCallbacks(p) {
   p.setData = function(patch, done) { update.call(this, patch); done?.() }
 }
 
+function assertCaptureUpload(options, target, editing = false) {
+  assert.equal(options.photoFlow, editing ? undefined : 2)
+  assert.equal(options.dishCover, target !== 'fridge')
+  assert.equal(options.removeBg, true)
+  assert.ok(!('analyzeMode' in options) && !('analyzeText' in options), 'no draft text or analysis mode on the cover upload')
+  assert.equal(typeof options.onUploaded, 'function')
+}
+
+// A legacy server may still include recognition in the response to a v2 upload.
 function combinedUpload(prepare) {
   const upload = deferred()
   prepare.mock.mockImplementationOnce(async (_, remote, options) => {
@@ -160,7 +169,7 @@ test('the system camera fallback uses the same local path', async t => {
   assert.equal(subject.mock.callCount(), 1)
 })
 
-test('a stalled embedded camera falls back once after 5s even when the room is offline', async t => {
+test('a stalled embedded camera falls back once after 3200ms even when the room is offline', async t => {
   const { p, removed, subject } = setup(t)
   p.data.room = { code: 'ABCDEFGH', canEdit: true }
   p.data.roomOffline = 'ROOM_UNAVAILABLE'
@@ -171,7 +180,7 @@ test('a stalled embedded camera falls back once after 5s even when the room is o
   wx.chooseMedia = t.mock.fn()
   p.captureWithCamera()
   assert.ok(shot)
-  t.mock.timers.tick(4999)
+  t.mock.timers.tick(3199)
   assert.equal(wx.chooseMedia.mock.callCount(), 0)
   t.mock.timers.tick(1)
   assert.equal(wx.chooseMedia.mock.callCount(), 1)
@@ -266,7 +275,7 @@ for (const target of ['fridge', 'menu', 'recipes']) {
       }
       await capture()
       assert.equal(prepare.mock.callCount(), 1)
-      assert.equal(prepare.mock.calls[0].arguments[2].analyzeMode, editing ? undefined : target === 'fridge' ? 'fridge' : 'recipe')
+      assertCaptureUpload(prepare.mock.calls[0].arguments[2], target, editing)
       assert.equal(analyze.mock.callCount(), target === 'fridge' && !editing ? 1 : 0)
       assert.equal(p.data[target === 'fridge' ? 'fridgePhoto' : 'photo'], 'wxfile://usr/cutout.png')
       assert.equal(room.mock.callCount(), 0)
@@ -572,7 +581,7 @@ test('the local preview is editable while a 15s combined upload is pending and r
   assert.equal(options.fridge, true)
   assert.equal(options.scope, p.fridgeScope)
   assert.equal(options.cancelled(), false)
-  assert.equal(prepare.mock.calls[0].arguments[2].analyzeMode, 'fridge')
+  assertCaptureUpload(prepare.mock.calls[0].arguments[2], 'fridge')
   t.mock.timers.tick(230)
   local.resolve(apple)
   await tick()
@@ -915,8 +924,7 @@ for (const target of ['menu', 'recipes', 'planner']) {
     assert.equal(subject.mock.callCount(), 1)
     assert.equal(subject.mock.calls[0].arguments[1].dish, true)
     assert.equal(subject.mock.calls[0].arguments[1].quickOnly, false)
-    assert.equal(prepare.mock.calls[0].arguments[2].analyzeMode, 'recipe')
-    assert.equal(prepare.mock.calls[0].arguments[2].analyzeText, '', 'automatic cover upload excludes draft text')
+    assertCaptureUpload(prepare.mock.calls[0].arguments[2], target)
   })
 }
 
@@ -1604,19 +1612,24 @@ for (const edit of ['typed', 'erased', 'before-tap', 'offline']) {
       boundingClientRect(cb) { cb({ left: 0, top: 0, width: 200, height: 200 }); return this },
       exec() {}
     })
-    subject.mock.mockImplementationOnce(async (_, opts) => {
-      await focus.promise
-      await opts.onFocus(crop)
-      return apple
-    })
+    const render = t.mock.method(require('../miniprogram/dishmodel/crop-box'), 'renderCropJpeg', () => focus.promise)
     prepare.mock.mockImplementationOnce(async (_, remote, opts) => {
       opts.onCutout(true)
       return ref
     })
-    p.focusDish({ detail: { x: 75, y: 80 } })
+    await p.onFocusLoaded({ currentTarget: { dataset: { capture: p.data.captureTime } }, detail: { width: 800, height: 800 } })
+    const centered = p.data.focusBox
+    await p.focusDish({ detail: { x: 75, y: 80 } })
+    assert.ok(p.data.focusBox.left < centered.left)
+    assert.equal(render.mock.callCount(), 0)
+    const pending = p.cutoutFocusedDish()
+    assert.equal(p.data.cropping, true)
+    assert.deepEqual(render.mock.calls.map(c => c.arguments), [[image, p.captureDraft.box]])
     if (edit !== 'before-tap') p.editFridgeText(event({}, '牛奶'))
     if (edit === 'erased') p.editFridgeText(event({}, ''))
-    focus.resolve()
+    focus.resolve(crop)
+    await pending
+    assert.equal(p.captureDraft.origPath, image)
     await tick()
     assert.equal(p.captureDraft.path, crop)
     assert.equal(p.captureDraft.manual, true)
@@ -1625,12 +1638,17 @@ for (const edit of ['typed', 'erased', 'before-tap', 'offline']) {
     assert.equal(p.data.fridgeText, edit === 'erased' ? '' : '牛奶')
     assert.deepEqual(p.data.fridgeCandidates, [])
     assert.equal(p.data.subject, null)
-    assert.equal(subject.mock.callCount(), 1)
+    assert.equal(subject.mock.callCount(), 0)
     assert.equal(prepare.mock.callCount(), Number(online))
     assert.equal(analyze.mock.callCount(), 0)
     if (online) {
       assert.equal(prepare.mock.calls[0].arguments[0], crop)
-      assert.equal(prepare.mock.calls[0].arguments[2].analyzeMode, undefined)
+      const options = prepare.mock.calls[0].arguments[2]
+      assertCaptureUpload(options, 'fridge')
+      options.onAnalysis({ ingredients: [apple] })
+      assert.equal(p.captureDraft.safetyText, p.data.fridgeText)
+      assert.deepEqual(p.data.fridgeCandidates, [])
+      assert.equal(p.data.fridgeText, edit === 'erased' ? '' : '牛奶')
       assert.equal(p.data.cloudPhoto, true)
     }
     await p.saveFridgeCapture()

@@ -3,19 +3,23 @@ from __future__ import annotations
 import base64
 import ctypes
 import gc
+import hashlib
 import json
 import logging
 import math
 import os
 import re
+import secrets
 import sys
 import threading
 import time
 import zlib
+from collections import OrderedDict
 from collections.abc import Callable, Iterable
 from concurrent.futures import ThreadPoolExecutor
 from contextvars import ContextVar
 from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
 from functools import lru_cache
 from io import BytesIO
 from pathlib import Path
@@ -50,7 +54,12 @@ _MALLOC_TRIM = getattr(ctypes.CDLL(None), "malloc_trim", None) if sys.platform =
 _EMBEDDINGS_PATH = Path(__file__).resolve().parent / "data" / "ingredient_embeddings.npz"
 _MAX_IMAGE_PIXELS = 4_000_000
 _MAX_CUTOUT_PNG_BYTES = 220 * 1024
-_MAX_HD_STICKER_PNG_BYTES = 360 * 1024
+_MAX_HD_STICKER_PNG_BYTES = 240 * 1024
+_ORIGINAL_IMAGE_CACHE: OrderedDict[str, tuple[str, bytes]] = OrderedDict()
+_SOURCE_TOKEN_CACHE: OrderedDict[str, tuple[str, str, str, float, bytes]] = OrderedDict()
+_ORIGINAL_IMAGE_LOCK = threading.Lock()
+_MAX_ORIGINAL_IMAGES = 16
+_MAX_ORIGINAL_IMAGE_BYTES = 600 * 1024
 _LUT_6BIT = [round(round(z * 63 / 255) * 255 / 63) for z in range(256)] * 3 + list(range(256))
 _MODES = {"fridge": 6, "recipe": 5}
 _VISUAL_PRIOR_PENALTY = {
@@ -236,6 +245,12 @@ class PhotoIngredient(TypedDict):
     unit: str
     confidence: float
     kind: NotRequired[Literal["生活用品", "食材"]]
+    production_date: NotRequired[str | None]
+    expiry_date: NotRequired[str | None]
+    expiry_source: NotRequired[Literal["printed", "calculated"] | None]
+    shelf_life_days: NotRequired[int | None]
+    box: NotRequired[list[int] | None]
+    status: NotRequired[str]
 
 
 def _find_model(filename: str) -> Path | None:
@@ -377,6 +392,204 @@ def _run_model(path: Path, inputs: Iterable[np.ndarray], *,
 _REAL_RUN_MODEL = _run_model
 
 
+_LEGACY_ORIGINAL_TTL_SECONDS = 600.0
+
+
+def _cache_entry_parts(entry: Any) -> tuple[str | None, float | None, bytes]:
+    if isinstance(entry, tuple):
+        if len(entry) == 3:
+            return entry[0], entry[1], entry[2]
+        return entry[0], None, entry[1]
+    return None, None, entry
+
+
+def _drop_source_locked(token: str) -> None:
+    owner, media_id, _, _, data = _SOURCE_TOKEN_CACHE.pop(token)
+    # An older token must not remove a replacement or another live token's mirror.
+    entry = _ORIGINAL_IMAGE_CACHE.get(media_id)
+    if entry is not None:
+        entry_owner, _, entry_data = _cache_entry_parts(entry)
+        if entry_owner == owner and entry_data is data:
+            if not any(o == owner and mid == media_id and blob is data
+                       for o, mid, _, _, blob in _SOURCE_TOKEN_CACHE.values()):
+                del _ORIGINAL_IMAGE_CACHE[media_id]
+
+
+def _expire_sources_locked() -> None:
+    now = time.monotonic()
+    for token, (_, _, _, expires, _) in list(_SOURCE_TOKEN_CACHE.items()):
+        if expires <= now:
+            _drop_source_locked(token)
+    for media_id, entry in list(_ORIGINAL_IMAGE_CACHE.items()):
+        _, expires, _ = _cache_entry_parts(entry)
+        if expires is not None and expires <= now:
+            del _ORIGINAL_IMAGE_CACHE[media_id]
+
+
+def _evict_originals_locked() -> None:
+    mirrors = {(mid, owner, id(blob)) for owner, mid, _, _, blob in _SOURCE_TOKEN_CACHE.values()}
+    legacy = {
+        mid for mid, entry in _ORIGINAL_IMAGE_CACHE.items()
+        if (parts := _cache_entry_parts(entry))[0] is None or (mid, parts[0], id(parts[2])) not in mirrors
+    }
+    while len(legacy) + len(_SOURCE_TOKEN_CACHE) > _MAX_ORIGINAL_IMAGES:
+        if _ORIGINAL_IMAGE_CACHE and next(iter(_ORIGINAL_IMAGE_CACHE)) in legacy:
+            evicted = _ORIGINAL_IMAGE_CACHE.popitem(last=False)[0]
+            legacy.discard(evicted)
+        elif _SOURCE_TOKEN_CACHE:
+            _drop_source_locked(next(iter(_SOURCE_TOKEN_CACHE)))
+        else:
+            break
+
+
+def _remember_original_locked(media_id: str, openid: str, data: bytes, *, expires_mono: float) -> None:
+    if media_id.startswith("mt_"):
+        return
+    _ORIGINAL_IMAGE_CACHE[media_id] = (openid, expires_mono, data)
+    _ORIGINAL_IMAGE_CACHE.move_to_end(media_id)
+    _evict_originals_locked()
+
+
+def store_original_source(
+    media_id: str, data: bytes, *, openid: str, ttl_seconds: float = 600.0, deadline_mono: float | None = None,
+) -> tuple[str, str]:
+    """Issue an owner-bound credential. Only the monotonic deadline controls access."""
+    if (not isinstance(openid, str) or not openid.strip() or not isinstance(media_id, str) or not media_id.strip()
+            or not isinstance(data, bytes)
+            or not 0 < len(data) <= _MAX_ORIGINAL_IMAGE_BYTES or not math.isfinite(ttl_seconds)
+            or (deadline_mono is not None and not math.isfinite(deadline_mono))):
+        raise ValueError("原图凭证参数无效。")
+    token = secrets.token_urlsafe(24)
+    digest = hashlib.sha256(data).hexdigest()
+    with _ORIGINAL_IMAGE_LOCK:
+        _expire_sources_locked()
+        now_mono = time.monotonic()
+        effective_deadline = now_mono + ttl_seconds
+        if deadline_mono is not None:
+            effective_deadline = min(effective_deadline, float(deadline_mono))
+        remaining = effective_deadline - now_mono
+        if remaining <= 0:
+            return "", ""
+        expires_at = datetime.now(timezone.utc) + timedelta(seconds=remaining)
+        _SOURCE_TOKEN_CACHE[token] = (openid, media_id, digest, effective_deadline, data)
+        if not media_id.startswith("mt_"):
+            _remember_original_locked(media_id, openid, data, expires_mono=effective_deadline)
+        else:
+            _evict_originals_locked()
+    return token, expires_at.isoformat()
+
+
+def get_original_by_token_with_deadline(source_token: str, *, openid: str, media_id: str = "") -> tuple[bytes, float] | None:
+    if (not isinstance(openid, str) or not openid.strip() or not isinstance(media_id, str)
+            or not isinstance(source_token, str) or not source_token):
+        return None
+    with _ORIGINAL_IMAGE_LOCK:
+        _expire_sources_locked()
+        entry = _SOURCE_TOKEN_CACHE.get(source_token)
+        if entry is None:
+            return None
+        owner, cached_media_id, _, expires, data = entry
+        if owner != openid or (media_id and cached_media_id != media_id):
+            return None
+        if expires <= time.monotonic():
+            _drop_source_locked(source_token)
+            return None
+        _SOURCE_TOKEN_CACHE.move_to_end(source_token)
+        cached_entry = _ORIGINAL_IMAGE_CACHE.get(cached_media_id)
+        if cached_entry is not None:
+            c_owner, _, c_data = _cache_entry_parts(cached_entry)
+            if c_owner == owner and c_data is data:
+                _ORIGINAL_IMAGE_CACHE.move_to_end(cached_media_id)
+        return data, expires
+
+
+def get_original_by_token_with_ttl(source_token: str, *, openid: str, media_id: str = "") -> tuple[bytes, float] | None:
+    found = get_original_by_token_with_deadline(source_token, openid=openid, media_id=media_id)
+    if found is None:
+        return None
+    remaining = found[1] - time.monotonic()
+    return (found[0], remaining) if remaining > 0 else None
+
+
+def get_original_by_token(source_token: str, *, openid: str, media_id: str = "") -> bytes | None:
+    found = get_original_by_token_with_deadline(source_token, openid=openid, media_id=media_id)
+    return found[0] if found is not None else None
+
+
+def discard_user_originals(openid: str) -> None:
+    if not openid:
+        return
+    with _ORIGINAL_IMAGE_LOCK:
+        for token, entry in list(_SOURCE_TOKEN_CACHE.items()):
+            if entry[0] == openid:
+                del _SOURCE_TOKEN_CACHE[token]
+        for media_id, entry in list(_ORIGINAL_IMAGE_CACHE.items()):
+            owner, _, _ = _cache_entry_parts(entry)
+            if owner == openid:
+                del _ORIGINAL_IMAGE_CACHE[media_id]
+
+
+def cache_original_media(
+    media_id: str, data: bytes, *, openid: str = "", ttl_seconds: float = _LEGACY_ORIGINAL_TTL_SECONDS,
+    deadline_mono: float | None = None,
+) -> None:
+    """Keep compressed originals in memory only, bound to the original uploader and absolute monotonic deadline."""
+    if (not media_id or media_id.startswith("mt_") or not data or len(data) > _MAX_ORIGINAL_IMAGE_BYTES
+            or not math.isfinite(ttl_seconds) or ttl_seconds <= 0
+            or (deadline_mono is not None and not math.isfinite(deadline_mono))):
+        return
+    with _ORIGINAL_IMAGE_LOCK:
+        _expire_sources_locked()
+        now_mono = time.monotonic()
+        effective_deadline = now_mono + min(float(ttl_seconds), _LEGACY_ORIGINAL_TTL_SECONDS)
+        if deadline_mono is not None:
+            effective_deadline = min(effective_deadline, float(deadline_mono))
+        if effective_deadline <= now_mono:
+            return
+        _remember_original_locked(media_id, openid, data, expires_mono=effective_deadline)
+
+
+def get_original_media_with_deadline(media_id: str, *, openid: str | None = None) -> tuple[bytes, float] | None:
+    with _ORIGINAL_IMAGE_LOCK:
+        _expire_sources_locked()
+        entry = _ORIGINAL_IMAGE_CACHE.get(media_id)
+        if entry is None:
+            return None
+        owner, expires, data = _cache_entry_parts(entry)
+        if openid is not None and (not owner or owner != openid):
+            return None
+        now_mono = time.monotonic()
+        if expires is not None:
+            if expires <= now_mono:
+                del _ORIGINAL_IMAGE_CACHE[media_id]
+                return None
+            deadline = expires
+        else:
+            deadline = now_mono + _LEGACY_ORIGINAL_TTL_SECONDS
+        _ORIGINAL_IMAGE_CACHE.move_to_end(media_id)
+        return data, deadline
+
+
+def get_original_media_with_ttl(media_id: str, *, openid: str | None = None) -> tuple[bytes, float] | None:
+    found = get_original_media_with_deadline(media_id, openid=openid)
+    if found is None:
+        return None
+    remaining = found[1] - time.monotonic()
+    return (found[0], remaining) if remaining > 0 else None
+
+
+def get_original_media(media_id: str, *, openid: str | None = None) -> bytes | None:
+    found = get_original_media_with_deadline(media_id, openid=openid)
+    return found[0] if found is not None else None
+
+
+def discard_original_media(media_id: str) -> None:
+    # A shared sticker can have independent source tokens for other uploaders.
+    # Account deletion revokes only the departing user's tokens via discard_user_originals.
+    with _ORIGINAL_IMAGE_LOCK:
+        _ORIGINAL_IMAGE_CACHE.pop(media_id, None)
+
+
 def _read_image(image_bytes: bytes) -> Image.Image:
     # Avoid decoding full-resolution images while an ONNX session is allocating inference buffers.
     with _MODEL_LOCK:
@@ -418,14 +631,17 @@ def _model_mask(rgb: Image.Image, path: Path) -> Image.Image | None:
 
 def _fusion_probability(
     rgb: Image.Image, pred: dish_fast.FastPrediction | None, attempted: set[str], *, parallel: bool, plated: bool,
+    missing_soft_edges: bool = False,
 ) -> np.ndarray | None:
     """Use one additional graph at most, before any full-resolution refinement."""
     if attempted or getattr(pred, "alpha", None) is None:
         return None
     try:
-        if not parallel and not (dish_fast._reliable_mask(pred.alpha, plated=plated)
-                                 and dish_fast.needs_matte_fusion(rgb, pred.alpha, plated=plated)):
-            return None
+        if not parallel:
+            if not dish_fast._reliable_mask(pred.alpha, plated=plated):
+                return None
+            if not missing_soft_edges and not dish_fast.needs_matte_fusion(rgb, pred.alpha, plated=plated):
+                return None
         path = _find_model("u2netp.onnx") if not plated else (
             _find_model("u2netp_recipe_256.onnx") or _find_model("u2netp.onnx")
         )
@@ -562,10 +778,9 @@ def _png_bytes(image: Image.Image, *, strategy: int = -1, compress_level: int = 
 
 def _encode_generated_cutout(subject: Image.Image, side: int, *, fast: bool) -> tuple[bytes, bool, Image.Image]:
     """Keep generated stickers in truecolor, even on high-entropy packages."""
-    # A 640 px sticker contains ~500 px of photo. Keep the compact 220 KiB
-    # path for smaller sources and use the full 360 KiB budget for HD ones.
+    # Use the HD budget for larger sources, including local fallback cutouts.
     if max(subject.size) >= 512:
-        return _encode_hd_cutout(subject, start_side=640)
+        return _encode_hd_cutout(subject, start_side=512)
     while True:
         canvas = _cutout_canvas(subject, side, sticker=True)
         if fast:
@@ -1408,7 +1623,7 @@ def _rank_ingredients(normalized: np.ndarray, *, single_subject: bool, allow_exa
 
 
 def _photo_ingredient_kind(name: str, detected: str | None) -> Literal["生活用品", "食材"]:
-    return "生活用品" if name in _HOUSEHOLD_PRODUCTS or detected == "生活用品" else "食材"
+    return "生活用品" if name in _HOUSEHOLD_PRODUCTS or detected == "生活用品" or openai_agent.is_household_name(name) else "食材"
 
 
 def _merge_ingredients(items: Iterable[PhotoIngredient], *, mode: str) -> list[PhotoIngredient]:
@@ -1430,8 +1645,20 @@ def _merge_ingredients(items: Iterable[PhotoIngredient], *, mode: str) -> list[P
 
 def _text_ingredients(text: str, *, mode: str) -> list[PhotoIngredient]:
     items: list[PhotoIngredient] = []
-    chunks = [chunk.strip() for chunk in re.split(r"[,，;；\r\n、。]+|以及|和", normalize("NFKC", text)) if chunk.strip()]
+    chunks = [chunk.strip() for chunk in re.split(r"[,，;；\r\n、。！？!]+|以及|和", normalize("NFKC", text)) if chunk.strip()]
     for chunk in chunks:
+        if mode == "recipe" and (
+            openai_agent.expand_avoid_terms([], chunk)
+            or openai_agent.requests_all_veg(chunk)
+            or re.search(r"过敏|不耐|忌口|不能吃|不能碰|不吃|不要放|别放|全素", chunk)
+        ):
+            continue
+        if mode == "fridge" and (
+            openai_agent.is_spoiled_text(chunk)
+            or openai_agent.has_unsafe_consume_advice(chunk)
+            or openai_agent.has_calendar_expiry_phrase(chunk)
+        ):
+            continue
         parsed = _parse_ingredient(chunk, allow_unmeasured=True)
         if parsed:
             item, measured = parsed
@@ -1584,7 +1811,8 @@ def _local_analysis(image: Image.Image, recognized: list[PhotoIngredient], *, mo
             except Exception as error:
                 _LOG.warning("Package cross-check failed (%s)", type(error).__name__)
     if recognized:
-        return {"ingredients": _merge_ingredients([*recognized, *typed], mode=mode), "engine": "ocr"}
+        res = {"ingredients": _merge_ingredients([*recognized, *typed], mode=mode), "engine": "ocr"}
+        return openai_agent._sanitize_fridge_vision_result(res, text, today=openai_agent._now_china().date()) if mode == "fridge" else res
     rgb = _on_white(image)
     if ((mode == "recipe" and not _has_detail(rgb))
             or (mode == "fridge" and not single_subject and not _has_fridge_detail(rgb))):
@@ -1921,20 +2149,33 @@ def _fast_fridge_analysis(fast_pred, text: str) -> dict | None:
         return None
 
 
-def _merge_openai_vision_result(raw: dict, *, mode: str, text: str) -> dict:
+def _sanitize_photo_result(result: dict, *, mode: str, text: str) -> dict:
+    av = openai_agent.expand_avoid_terms([], text) if mode == "recipe" and text else []
+    veg = openai_agent.requests_all_veg(text) if mode == "recipe" and text else False
+    return openai_agent._sanitize_vision_toxic_chem(result, mode=mode, avoid_terms=av, all_veg=veg)
+
+
+def _merge_openai_vision_result(raw: dict, *, mode: str, text: str, keep_subject_box: bool = False) -> dict:
     typed = _text_ingredients(text, mode=mode) if text else []
     merged = _merge_ingredients([*(raw.get("ingredients") or []), *typed], mode=mode)
     result: dict = {"engine": "openai_vision", "ingredients": merged}
+    if isinstance(raw.get("items"), list):
+        result["items"] = [dict(it) if isinstance(it, dict) else it for it in raw["items"]]
     if "subject" in raw and isinstance(raw["subject"], dict):
         result["subject"] = raw["subject"]
-    elif raw.get("tip") and len(merged) == 1:
-        # Surface warm Nosh-style AI tip on single-subject fridge cards without duplicating items
+    if raw.get("tip"):
         result["tip"] = raw["tip"]
-    return result
+    if keep_subject_box and raw.get("subject_box") is not None:
+        result["subject_box"] = raw["subject_box"]
+    if mode == "fridge":
+        result = openai_agent._sanitize_fridge_vision_result(result, text, today=openai_agent._now_china().date())
+    return _sanitize_photo_result(result, mode=mode, text=text)
 
 
-def _adaptive_sticker_start_side(subject: Image.Image, default_side: int = 640) -> int:
-    """Pick an initial sticker side that fits <=360 KiB in a single render+encode pass on dense textures."""
+def _adaptive_sticker_start_side(subject: Image.Image, default_side: int = 512) -> int:
+    """Avoid a second render for larger requested sizes on dense textures."""
+    if default_side <= 512:
+        return default_side
     thumb = subject.resize((96, 96), Image.Resampling.BILINEAR)
     arr = np.asarray(thumb, dtype=np.int16)
     alpha = arr[..., 3] > 32
@@ -1945,15 +2186,14 @@ def _adaptive_sticker_start_side(subject: Image.Image, default_side: int = 640) 
     dx = np.abs(np.diff(rgb, axis=1)).mean(axis=2)
     dy = np.abs(np.diff(rgb, axis=0)).mean(axis=2)
     edge_energy = float(dx[alpha[:, 1:]].mean() if alpha[:, 1:].any() else 0.0) + float(dy[alpha[1:, :]].mean() if alpha[1:, :].any() else 0.0)
-    # Dense high-frequency textures (busy dishes / printed bags / netted fruit with large fill)
-    # blow past 360 KiB at 640px and force a second polish+PNG pass (~114ms). Starting at 512px encodes in 1 pass.
+    # Dense high-frequency textures benefit from a smaller first pass.
     if (fill >= 0.72 and edge_energy > 22.0) or (fill >= 0.62 and edge_energy > 30.0):
         return min(default_side, 512)
     return default_side
 
 
 def _encode_hd_cutout(subject: Image.Image, *, start_side: int) -> tuple[bytes, bool, Image.Image]:
-    """Render an HD Nosh Pro sticker (pure-white die-cut rim + 3D warm shadow) within 360 KiB."""
+    """Render an HD Nosh Pro sticker with a white rim and warm shadow within the PNG budget."""
     side = _adaptive_sticker_start_side(subject, start_side)
     while True:
         canvas = _cutout_canvas(subject, side, sticker=True)
@@ -1965,7 +2205,7 @@ def _encode_hd_cutout(subject: Image.Image, *, start_side: int) -> tuple[bytes, 
         side = max(256, round(side * 0.92 * math.sqrt(_MAX_HD_STICKER_PNG_BYTES / len(png))))
 
 
-def _encode_nosh_pro_sticker(subject: Image.Image, *, start_side: int = 640) -> tuple[bytes, bool]:
+def _encode_nosh_pro_sticker(subject: Image.Image, *, start_side: int = 512) -> tuple[bytes, bool]:
     png, applied, _ = _encode_hd_cutout(subject, start_side=start_side)
     return png, applied
 
@@ -1978,10 +2218,15 @@ def _raw_fpn_alpha(
     if pred is None or not dish_fast._valid_mask(pred.alpha):
         return None
     mask = pred.alpha
-    if mask.max() < .65 or np.mean(mask > .45) > .97 or np.mean(mask * (1 - mask)) > .115:
+    uncertainty = np.mean(mask * (1 - mask))
+    if mask.max() < .65 or np.mean(mask > .45) > .97 or uncertainty > .115:
         return None
     if attempted is not None:
-        fused = _fusion_probability(rgb, pred, attempted, parallel=parallel, plated=mode == "recipe")
+        # A strictly binary prediction has lost every soft boundary sample needed
+        # for full-context matting. Keep it as the seed if a second graph is available.
+        fused = _fusion_probability(
+            rgb, pred, attempted, parallel=parallel, plated=mode == "recipe", missing_soft_edges=uncertainty == 0,
+        )
         if fused is not None:
             mask = fused
     guided = cutout_polish.rgb_guided_alpha(rgb, mask)
@@ -2005,7 +2250,7 @@ class _FullContextMatte:
 
 
 def _precompute_matte(
-    rgb: Image.Image, mode: str, *, waiting_for_vision: Callable[[], bool] = lambda: True,
+    rgb: Image.Image, mode: str, *, waiting_for_vision: Callable[[], bool] | None = None,
 ) -> _FullContextMatte:
     """Keep every plausible foreground component until we know the user's subject."""
     fast_pred = None
@@ -2014,7 +2259,8 @@ def _precompute_matte(
         try:
             _evict_for("dish_fast")
             fast_pred = dish_fast.predict(rgb)
-            raw = _raw_fpn_alpha(rgb, fast_pred, mode, attempted=attempted, parallel=waiting_for_vision())
+            # Network latency alone never justifies evicting the FPN graph for U²-Net.
+            raw = _raw_fpn_alpha(rgb, fast_pred, mode, attempted=attempted, parallel=False)
             if raw is not None:
                 return _FullContextMatte(rgb, raw, fast_pred, "fpn", frozenset(attempted))
         except Exception as error:
@@ -2046,7 +2292,7 @@ def _full_context_raw_alpha(
     rgb: Image.Image, mode: str,
 ) -> tuple[np.ndarray | None, dish_fast.FastPrediction | None]:
     """For cutout alone, return the matte and only the prediction that produced it."""
-    matte = _precompute_matte(rgb, mode, waiting_for_vision=lambda: False)
+    matte = _precompute_matte(rgb, mode)
     return matte.alpha, matte.fpn_pred
 
 
@@ -2274,6 +2520,7 @@ def _box_guided_hd_cutout(
     subject_box: list[int] | None,
     *,
     mode: str,
+    start_side: int = 512,
     precomputed: _FullContextMatte | tuple[Image.Image, np.ndarray | None] | None = None,
     fpn_pred: dish_fast.FastPrediction | None = None,
 ) -> tuple[bytes, bool]:
@@ -2282,9 +2529,10 @@ def _box_guided_hd_cutout(
         if precomputed is None:
             image = _read_image(image_bytes)
             if image.mode == "RGBA" and image.getchannel("A").getextrema() != (255, 255):
-                png, cutout, _ = _cutout_png(image, allow_fast=True, plated=(mode == "recipe"))
-                return png, cutout
-            precomputed = _precompute_matte(_on_white(image), mode, waiting_for_vision=lambda: False)
+                # On a cache miss the source can already be a finished sticker.
+                # Reframing existing transparency would not apply the semantic box.
+                return image_bytes, False
+            precomputed = _precompute_matte(_on_white(image), mode)
         if isinstance(precomputed, _FullContextMatte):
             rgb, raw, fpn_pred = precomputed.rgb, precomputed.alpha, precomputed.fpn_pred
             attempted_masks = precomputed.attempted_masks
@@ -2319,7 +2567,7 @@ def _box_guided_hd_cutout(
                     polished, mask = rgb.crop(bbox), mask.crop(bbox)
             if _valid_cutout(mask, bbox, rgb.size, subject_box=_pixel_box(rgb, box) if box else None):
                 polished.putalpha(mask)
-                return _encode_nosh_pro_sticker(polished, start_side=640)
+                return _encode_nosh_pro_sticker(polished, start_side=start_side)
 
         # If both predictions missed, keep any last-resort segmentation
         # inside the semantic crop. Never restore an unrelated central object.
@@ -2336,6 +2584,18 @@ def _box_guided_hd_cutout(
         return png, cutout
 
 
+def refine_cutout_with_box(
+    image_bytes: bytes, subject_box: list[int] | None, *, mode: str = "fridge",
+) -> tuple[bytes, bool]:
+    return _box_guided_hd_cutout(image_bytes, subject_box, mode=mode)
+
+
+def _vision_timeout(mode: str, text: str) -> float:
+    cfg = openai_agent.load_config()
+    policy = openai_agent.resolve_task_policy(cfg, f"vision_{mode}", {"note": text})
+    return openai_agent._call_timeout(cfg, policy.timeout_s)
+
+
 def cutout_and_analyze_photo(
     image_bytes: bytes,
     *,
@@ -2343,6 +2603,8 @@ def cutout_and_analyze_photo(
     text: str = "",
     db_path: str | None = None,
     openid: str = "",
+    allow_cache: bool = True,
+    expected_delete_gen: int | None = None,
 ) -> tuple[bytes, bool, dict]:
     text = text[:2000].strip()
     decoded_image: Image.Image | None = None
@@ -2360,7 +2622,8 @@ def cutout_and_analyze_photo(
                 decoded_image = _read_image(image_bytes)
                 supplied_alpha = decoded_image.mode == "RGBA" and decoded_image.getchannel("A").getextrema() != (255, 255)
                 orig_rgb = _on_white(decoded_image)
-            vision_deadline = time.monotonic() + 8.5
+            vision_timeout = _vision_timeout(mode, text)
+            vision_deadline = time.monotonic() + vision_timeout
 
             def _run_openai_vision(rgb: Image.Image) -> dict | None:
                 try:
@@ -2371,8 +2634,10 @@ def cutout_and_analyze_photo(
                         text=text,
                         db_path=db_path,
                         openid=openid,
-                        timeout_s=8.5,
+                        timeout_s=vision_timeout,
                         deadline=vision_deadline,
+                        allow_cache=allow_cache,
+                        expected_delete_gen=expected_delete_gen,
                     )
                 finally:
                     _OPENAI_VISION_ADMISSION.release()
@@ -2383,13 +2648,15 @@ def cutout_and_analyze_photo(
             if not supplied_alpha:
                 with _MODEL_LOCK:
                     try:
-                        precomputed = _precompute_matte(orig_rgb, mode, waiting_for_vision=lambda: not future.done())
+                        precomputed = _precompute_matte(orig_rgb, mode)
                     except Exception as error:
                         _LOG.warning("Full-context matte unavailable (%s)", type(error).__name__)
                         precomputed = _FullContextMatte(orig_rgb, None, None, None)
             wait_s = max(0., vision_deadline - time.monotonic())
             try:
                 ai_result = future.result(timeout=wait_s)
+            except openai_agent.AccountDeletedError:
+                raise
             except Exception as error:
                 if future.cancel():
                     _OPENAI_VISION_ADMISSION.release()
@@ -2544,6 +2811,8 @@ def cutout_and_analyze_photo(
                                            mode=mode, text=text, single_subject=True)
             if not match and not recognized and fast_pred is not None:
                 _prefer_pet(analysis, fast_pred.clip_emb)
+            if mode == "fridge" and isinstance(analysis, dict):
+                analysis = openai_agent._sanitize_fridge_vision_result(analysis, text, today=openai_agent._now_china().date())
         except Exception as error:
             _LOG.warning("Cutout analysis failed (%s)", type(error).__name__)
             analysis = {}
@@ -2559,6 +2828,9 @@ def analyze_food_photo(
     allow_openai: bool = False,
     db_path: str | None = None,
     openid: str = "",
+    include_subject_box: bool = False,
+    allow_cache: bool = True,
+    expected_delete_gen: int | None = None,
 ) -> dict:
     if mode not in _MODES:
         raise ValueError("识图模式必须为 fridge 或 recipe。")
@@ -2580,6 +2852,7 @@ def analyze_food_photo(
         and _OPENAI_VISION_ADMISSION.acquire(blocking=False)
     ):
         try:
+            vision_timeout = _vision_timeout(mode, text)
             ai_result = openai_agent.analyze_photo_vision(
                 image_bytes,
                 predecoded_rgb=rgb,
@@ -2587,10 +2860,15 @@ def analyze_food_photo(
                 text=text,
                 db_path=db_path,
                 openid=openid,
-                timeout_s=9.0,
+                timeout_s=vision_timeout,
+                deadline=time.monotonic() + vision_timeout,
+                allow_cache=allow_cache,
+                expected_delete_gen=expected_delete_gen,
             )
             if ai_result is not None:
-                return _merge_openai_vision_result(ai_result, mode=mode, text=text)
+                return _merge_openai_vision_result(ai_result, mode=mode, text=text, keep_subject_box=include_subject_box)
+        except openai_agent.AccountDeletedError:
+            raise
         except Exception as error:
             _LOG.warning("OpenAI photo analysis failed, falling back to local pipeline (%s)", type(error).__name__)
         finally:
@@ -2598,19 +2876,27 @@ def analyze_food_photo(
     if mode == "recipe":
         with _MODEL_LOCK:
             if suggestion := _dish_suggestion(image, text):
-                return suggestion
+                return _sanitize_photo_result(suggestion, mode="recipe", text=text)
     try:
         if allow_external and (ingredients := _vision_llm(rgb, mode, text)) is not None:
-            return {"ingredients": ingredients, "engine": "vision_llm"}
+            res = {"ingredients": ingredients, "engine": "vision_llm"}
+            if mode == "fridge":
+                res = openai_agent._sanitize_fridge_vision_result(res, text, today=openai_agent._now_china().date())
+            return _sanitize_photo_result(res, mode=mode, text=text)
     except Exception as error:
         _LOG.warning("Vision LLM photo analysis failed (%s)", type(error).__name__)
     with _MODEL_LOCK:
         if mode == "recipe":
-            return _recipe_analysis(image, text)
+            return _sanitize_photo_result(_recipe_analysis(image, text), mode="recipe", text=text)
         if single_subject:
             match, recognized = _fridge_evidence(image)
             if match and not recognized:
-                return _matched_analysis(match, text)
+                res = _matched_analysis(match, text)
+                res = openai_agent._sanitize_fridge_vision_result(res, text, today=openai_agent._now_china().date())
+                return _sanitize_photo_result(res, mode="fridge", text=text)
         else:
             recognized = _recognize_package(rgb)
-        return _local_analysis(rgb, recognized, mode=mode, text=text, single_subject=single_subject and mode == "fridge")
+        res = _local_analysis(rgb, recognized, mode=mode, text=text, single_subject=single_subject and mode == "fridge")
+        if mode == "fridge":
+            res = openai_agent._sanitize_fridge_vision_result(res, text, today=openai_agent._now_china().date())
+        return _sanitize_photo_result(res, mode=mode, text=text)

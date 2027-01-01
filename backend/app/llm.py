@@ -11,11 +11,12 @@ import re
 import socket
 import threading
 import time
+import urllib.parse
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
 from dataclasses import replace
 from functools import lru_cache
-from typing import Any, Literal, cast
+from typing import Any, Iterable, Literal, cast
 from unicodedata import normalize
 
 import httpx
@@ -62,6 +63,20 @@ _LLM_DISPATCH_SLOTS = threading.BoundedSemaphore(_MAX_CONCURRENT_LLM_DISPATCHES)
 
 
 def build_provider_presets() -> dict[str, LLMProviderPreset]:
+    oa_cfg = openai_agent.load_config()
+    raw_fast = (os.getenv("OPENAI_MODEL_FAST") or "").strip()
+    raw_main = (os.getenv("OPENAI_MODEL_MAIN") or "").strip()
+    raw_vis = (os.getenv("OPENAI_MODEL_VISION") or "").strip()
+    oa_fast = (
+        (openai_agent.public_model_name(oa_cfg, raw_fast) if raw_fast else "")
+        or (openai_agent.public_model_name(oa_cfg, raw_main) if raw_main else "")
+        or ("" if (raw_fast or raw_main) else oa_cfg.model_fast)
+    )
+    oa_vis = (
+        (openai_agent.public_model_name(oa_cfg, raw_vis) if raw_vis else "")
+        or (openai_agent.public_model_name(oa_cfg, raw_main) if raw_main else "")
+        or ("" if (raw_vis or raw_main) else oa_cfg.model_vision)
+    )
     return {
         "agy_pool": LLMProviderPreset(
             provider_id="agy_pool",
@@ -115,10 +130,9 @@ def build_provider_presets() -> dict[str, LLMProviderPreset]:
         "openai": LLMProviderPreset(
             provider_id="openai",
             name="OpenAI Compatible",
-            base_url=openai_agent.load_config().base_url,
-            default_fast_model=(os.getenv("OPENAI_MODEL_FAST", "").strip()
-                                or os.getenv("OPENAI_MODEL_MAIN", "").strip() or "gpt-4o-mini"),
-            default_vision_model=os.getenv("OPENAI_MODEL_VISION", "").strip() or "gpt-4o-mini",
+            base_url=oa_cfg.base_url,
+            default_fast_model=oa_fast,
+            default_vision_model=oa_vis,
         ),
         "ollama": LLMProviderPreset(
             provider_id="ollama",
@@ -154,6 +168,8 @@ def _resolve_llm_base_url(base_url: str, provider_id: str) -> tuple[httpx.URL, s
         raise ValueError(invalid_url)
     if any(char.isspace() or ord(char) < 32 or char in "\\?#" for char in base_url):
         raise ValueError(invalid_url)
+    if openai_agent._url_contains_secret(base_url):
+        raise ValueError("base_url 不允许包含敏感凭据")
     try:
         url = httpx.URL(base_url)
     except (httpx.InvalidURL, ValueError) as exc:
@@ -569,6 +585,12 @@ class LLMOrchestrator:
             self.pool_configs[self.provider_id]["vision_model"] = self.vision_model
 
         self.api_key: str = self.pool_configs[self.provider_id]["api_key"]
+        self._seen_runtime_secrets: set[str] = {
+            str(c.get("api_key") or "").strip()
+            for c in self.pool_configs.values()
+            if str(c.get("api_key") or "").strip()
+        }
+        openai_agent.register_runtime_secret_source(self)
 
         if store is not None:
             overrides = store.get_llm_overrides()
@@ -576,14 +598,20 @@ class LLMOrchestrator:
                 p = self.presets[overrides["provider_id"]]
                 self.provider_id = p.provider_id
                 pool = self.pool_configs[p.provider_id]
-                self.base_url = overrides.get("base_url") or pool["base_url"]
-                self.fast_model = overrides.get("fast_model") or pool["fast_model"]
+                raw_ov_url = str(overrides.get("base_url") or "").strip()
+                if raw_ov_url and not openai_agent._url_contains_secret(raw_ov_url, self._pool_secret_values()):
+                    self.base_url = raw_ov_url
+                else:
+                    self.base_url = pool["base_url"]
+                raw_ov_model = str(overrides.get("fast_model") or "").strip()
+                safe_ov_model = self._safe_public_model(raw_ov_model) if raw_ov_model else ""
+                self.fast_model = safe_ov_model or pool["fast_model"]
                 self.vision_model = pool["vision_model"]
                 if self.base_url.rstrip("/") != pool["base_url"].rstrip("/"):
                     pool["api_key"] = ""
                 pool["base_url"] = self.base_url
                 pool["fast_model"] = self.fast_model
-                if overrides.get("custom_base_url", self.base_url != p.base_url) and overrides.get("base_url"):
+                if overrides.get("custom_base_url", self.base_url != p.base_url) and overrides.get("base_url") and self.base_url == raw_ov_url:
                     pool["custom_base_url"] = "1"
                 self.api_key = pool["api_key"]
 
@@ -630,8 +658,14 @@ class LLMOrchestrator:
             }
             self._pool_metrics.setdefault(provider_id, {"calls": 0, "successes": 0, "failures": 0, "last_error": ""})
         cfg = self.pool_configs[provider_id].copy()
+        prev_key = str(cfg.get("api_key") or "").strip()
+        if prev_key:
+            self._seen_runtime_secrets.add(prev_key)
         if api_key is not None:
-            cfg["api_key"] = api_key.strip()
+            new_key = api_key.strip()
+            cfg["api_key"] = new_key
+            if new_key:
+                self._seen_runtime_secrets.add(new_key)
         if base_url:
             base_url = base_url.strip()
             if api_key is None and base_url.rstrip("/") != cfg["base_url"].rstrip("/"):
@@ -705,8 +739,18 @@ class LLMOrchestrator:
     def _can_dispatch_live(self) -> bool:
         return any(self._provider_allowed_for_live_egress(pid) for pid in self._ordered_chain())
 
+    def _pool_secret_values(self) -> tuple[str, ...]:
+        secrets_out: list[str] = list(getattr(self, "_seen_runtime_secrets", ()))
+        if isinstance(self.api_key, str) and self.api_key.strip():
+            secrets_out.append(self.api_key.strip())
+        for pcfg in self.pool_configs.values():
+            pkey = str(pcfg.get("api_key") or "").strip()
+            if pkey:
+                secrets_out.append(pkey)
+        return tuple(dict.fromkeys(secrets_out))
+
     @staticmethod
-    def _sanitize_display_url(raw_url: str) -> str:
+    def _sanitize_display_url(raw_url: str, extra_secrets: Iterable[str] = ()) -> str:
         clean = (raw_url or "").strip()
         if not clean:
             return ""
@@ -715,25 +759,71 @@ class LLMOrchestrator:
             host = u.raw_host.decode("ascii")
             if not u.scheme or not host:
                 return ""
+            env_keys, env_hdrs = openai_agent._collect_env_secrets()
+            key_secrets = tuple(dict.fromkeys([*env_keys, *(s.strip() for s in extra_secrets if isinstance(s, str) and s.strip())]))
+            host_unq = urllib.parse.unquote(host).lower()
+            host_labels = host_unq.split(".")
+            host_non_tld = ".".join(host_labels[:-1]) if len(host_labels) >= 2 and host_labels[-1] in openai_agent._COMMON_TLDS else host_unq
+            for s in key_secrets:
+                if not s:
+                    continue
+                sl = s.lower()
+                if host_unq == sl or sl in host_labels[:-1] or (openai_agent._secret_substr_allowed(s) and sl in host_non_tld):
+                    return ""
+            for s in env_hdrs:
+                if not s:
+                    continue
+                sl = s.lower()
+                if host_unq == sl or (len(s) >= 6 and sl in host_non_tld):
+                    return ""
             host_out = f"[{host}]" if ":" in host else host
             port = f":{u.port}" if u.port else ""
             path = (u.path or "").rstrip("/")
-            if len(path) > 32:
+            path_unq = urllib.parse.unquote(path)
+            path_segs = [seg for seg in path_unq.split("/") if seg]
+            secret_in_path = (
+                len(path) > 32
+                or any(s and (s in path_segs or (openai_agent._secret_substr_allowed(s) and (s in path or s in path_unq))) for s in key_secrets)
+                or any(s and (s in path_segs or path == s or path_unq == s or (len(s) >= 6 and (s in path or s in path_unq))) for s in env_hdrs)
+                or any(
+                    seg.lower().startswith(("sk-", "bearer"))
+                    or (len(seg) >= 20 and re.fullmatch(r"[A-Za-z0-9._-]+", seg) and any(c.isdigit() for c in seg) and any(c.isalpha() for c in seg))
+                    for seg in path_segs
+                )
+            )
+            if secret_in_path:
                 path = "/v1"
             return f"{u.scheme}://{host_out}{port}{path}"
         except Exception:
             return ""
 
+    def _safe_public_model(self, model: str) -> str:
+        oa_cfg = openai_agent.load_config()
+        cleaned = openai_agent.public_model_name(oa_cfg, model)
+        if not cleaned:
+            return ""
+        for pkey in self._pool_secret_values():
+            if not pkey:
+                continue
+            if cleaned == pkey or (openai_agent._secret_substr_allowed(pkey) and pkey in cleaned):
+                return ""
+        return cleaned
+
     def get_status(self) -> LLMConfigStatus:
+        pool_secrets = self._pool_secret_values()
         safe_presets = [
-            p.model_copy(update={"base_url": self._sanitize_display_url(p.base_url)})
+            p.model_copy(update={
+                "base_url": self._sanitize_display_url(p.base_url, pool_secrets),
+                "default_fast_model": self._safe_public_model(p.default_fast_model),
+                "default_vision_model": self._safe_public_model(p.default_vision_model),
+            })
             for p in self.presets.values()
         ]
         return LLMConfigStatus(
             active_provider=self.provider_id,
-            base_url=self._sanitize_display_url(self.base_url),
-            fast_model=self.fast_model,
-            vision_model=self.vision_model,
+            base_url=self._sanitize_display_url(self.base_url, pool_secrets),
+            fast_model=self._safe_public_model(self.fast_model),
+            vision_model=self._safe_public_model(self.vision_model),
             has_api_key=bool(self.api_key) or any(bool(c.get("api_key")) for c in self.pool_configs.values()),
             dispatch_mode="live_llm" if self._can_dispatch_live() else "smart_fallback",
             available_providers=safe_presets,
@@ -743,18 +833,29 @@ class LLMOrchestrator:
         preset = self.presets.get(cfg.provider_id, self.presets["openai"])
         provider_id = preset.provider_id
         custom_base_url = (cfg.base_url or "").strip()
+        pending_secrets = (
+            *self._pool_secret_values(),
+            *((cfg.api_key.strip(),) if isinstance(cfg.api_key, str) and cfg.api_key.strip() else ()),
+        )
         if custom_base_url:
+            if openai_agent._url_contains_secret(custom_base_url, extra_secrets=pending_secrets):
+                raise ValueError("base_url 不允许包含敏感凭据")
             _resolve_llm_base_url(custom_base_url, provider_id)
         base_url = custom_base_url or preset.base_url
-        fast_model = (cfg.fast_model or "").strip() or preset.default_fast_model
+        raw_fast = (cfg.fast_model or "").strip() or preset.default_fast_model
         self.provider_id = provider_id
         self.configure_pool(
             provider_id,
             api_key=cfg.api_key,
             base_url=base_url,
-            fast_model=fast_model,
+            fast_model=raw_fast,
             custom_base_url=bool(custom_base_url),
         )
+        safe_fast = self._safe_public_model(raw_fast)
+        if safe_fast != raw_fast:
+            self.pool_configs[provider_id]["fast_model"] = safe_fast
+            self.fast_model = safe_fast
+        safe_base_url = "" if openai_agent._url_contains_secret(base_url, self._pool_secret_values()) else base_url
         # Put explicitly chosen provider at the front unless multi-pool chain explicitly set separately
         if not self._explicit_chain:
             self.failover_chain = list(dict.fromkeys([provider_id, *self.failover_chain]))
@@ -763,14 +864,15 @@ class LLMOrchestrator:
             store.save_llm_overrides(
                 {
                     "provider_id": provider_id,
-                    "base_url": base_url,
-                    "custom_base_url": bool(custom_base_url),
-                    "fast_model": fast_model,
+                    "base_url": safe_base_url,
+                    "custom_base_url": bool(custom_base_url and safe_base_url),
+                    "fast_model": safe_fast,
                 }
             )
         return self.get_status()
 
     def get_pools_status(self) -> dict[str, Any]:
+        pool_secrets = self._pool_secret_values()
         pools_out: dict[str, dict[str, Any]] = {}
         for pid, preset in self.presets.items():
             cfg = self.pool_configs[pid]
@@ -779,9 +881,9 @@ class LLMOrchestrator:
             pools_out[pid] = {
                 "provider_id": pid,
                 "name": preset.name,
-                "base_url": self._sanitize_display_url(cfg["base_url"]),
-                "fast_model": cfg["fast_model"],
-                "vision_model": cfg["vision_model"],
+                "base_url": self._sanitize_display_url(cfg["base_url"], pool_secrets),
+                "fast_model": self._safe_public_model(str(cfg["fast_model"] or "")),
+                "vision_model": self._safe_public_model(str(cfg["vision_model"] or "")),
                 "configured": self._is_pool_configured(pid),
                 "in_cooldown": in_cd,
                 "cooldown_remaining_sec": cd_rem,
@@ -1018,6 +1120,10 @@ class LLMOrchestrator:
         if policy:
             model_name = policy.model
             hop_deadline = min(hop_deadline, time.monotonic() + policy.timeout_s)
+        if not model_name or not self._safe_public_model(model_name):
+            raise openai_agent.OpenAIConfigError("LLM 模型名称配置无效或包含敏感凭据。")
+        if openai_agent._url_contains_secret(cfg["base_url"], self._pool_secret_values()):
+            raise openai_agent.OpenAIConfigError("LLM 请求地址包含敏感凭据，已阻止发送。")
         if pid == "openai" and self.http_transport is None:
             # Converge ALL live OpenAI requests (including custom_base_url overrides) onto the single audited
             # openai_agent gateway so OPENAI_ENABLED, atomic $35 monthly budget, daily limits, pooling,
@@ -1954,14 +2060,45 @@ class LLMOrchestrator:
     # ==================== 4. Fridge Natural Text & Multimodal Photo Scan ====================
 
     @staticmethod
-    def parse_fridge_text(raw_text: str, *, strict: bool = False) -> list[FridgeItemCreate]:
+    def parse_fridge_text(raw_text: str, *, strict: bool = False, preserve_clauses: bool = False) -> list[FridgeItemCreate]:
         """将自然语言如 '3天前的嫩豆腐200g，昨天买的番茄3颗，五花肉半斤' 解析为 FridgeItemCreate 列表"""
-        from datetime import timedelta
+        from datetime import date, timedelta
         from app.store import infer_fridge_defaults
 
         today = openai_agent._now_china().date()
-        chunks = [c.strip() for c in re.split(r"[,，;；\n、]+", raw_text) if c.strip()]
+        raw_chunks = [c.strip() for c in re.split(r"[,，;；。！？!\n、]+|(?:但是|不过(?!敏)|可是|然而|却|只是|但)", raw_text) if c.strip()]
+        chunks: list[str] = []
+        for raw_c in raw_chunks:
+            if not strict:
+                # Split conjunctions ("鸡蛋 3 个和杀蟑剂 2 瓶") while preserving 调和油 / 和牛.
+                sub_parts = [p.strip() for p in re.split(r"(?<!调)(?:以及|[和及与])(?!油|牛(?!奶|乳))", raw_c) if p.strip()]
+                for sp_c in sub_parts:
+                    rest_c = sp_c
+                    while rest_c:
+                        if openai_agent._is_pure_calendar_ref_clause(rest_c):
+                            chunks.append(rest_c)
+                            break
+                        m_cal = openai_agent._CALENDAR_ANY_RE.search(rest_c)
+                        if not m_cal:
+                            chunks.append(rest_c)
+                            break
+                        head_c = rest_c[:m_cal.start()].strip()
+                        cal_c = m_cal.group(0).strip()
+                        tail_c = rest_c[m_cal.end():].strip()
+                        if head_c:
+                            if openai_agent._is_pure_calendar_ref_clause(head_c + cal_c):
+                                chunks.append((head_c + cal_c).strip())
+                            else:
+                                chunks.append(head_c)
+                                chunks.append(cal_c)
+                        else:
+                            chunks.append(cal_c)
+                        rest_c = tail_c.lstrip("的，,、 \t")
+                continue
+            chunks.append(raw_c)
         results: list[FridgeItemCreate] = []
+        spoiled_idxs: set[int] = set()
+        past_cal_idxs: set[int] = set()
 
         for chunk in chunks:
             if strict:
@@ -1976,6 +2113,72 @@ class LLMOrchestrator:
                 name = (chunk[:match.start()] + chunk[match.end():]).strip()
                 if ingredient_key(name) not in _NOTE_KNOWN_NAMES and name not in _QUICK_FRIDGE_NAMES:
                     return []
+            if not strict:
+                is_pure_cal = openai_agent._is_pure_calendar_ref_clause(chunk)
+                is_pure_sp = openai_agent.is_spoiled_text(chunk, today=today) and not openai_agent._strip_pure_spoiled_clause(chunk, today=today)
+                is_pure_adv = openai_agent.has_unsafe_consume_advice(chunk) and not _FRIDGE_QUANTITY.search(chunk)
+                if is_pure_cal or is_pure_sp or is_pure_adv:
+                    if preserve_clauses:
+                        results.append(
+                            FridgeItemCreate(
+                                name=chunk[:40],
+                                amount=1.0,
+                                unit="份",
+                                category="蔬果生鲜",
+                                stored_at=today.isoformat(),
+                                shelf_life_days=3,
+                            )
+                        )
+                    elif is_pure_cal and results:
+                        m_c = openai_agent._CALENDAR_ANY_RE.search(chunk)
+                        cal_iso = openai_agent._resolve_cal_match_iso(m_c, today) if m_c else None
+                        if cal_iso:
+                            cal_dt = date.fromisoformat(cal_iso)
+                            m_ord = openai_agent._ORDINAL_SPOILED_REF_RE.search(chunk)
+                            ord_n = openai_agent._parse_cn_ordinal(m_ord.group(2)) if m_ord else None
+                            if ord_n:
+                                tidx = len(results) - ord_n if m_ord.group(1) else ord_n - 1
+                                target_idxs = [tidx] if 0 <= tidx < len(results) else []
+                            elif openai_agent._PLURAL_SPOILED_REF_RE.search(chunk):
+                                target_idxs = list(range(len(results)))
+                            elif openai_agent._FORMER_SPOILED_REF_RE.search(chunk):
+                                target_idxs = [0]
+                            else:
+                                target_idxs = [len(results) - 1]
+                            for idx_t in target_idxs:
+                                prev_it = results[idx_t]
+                                if cal_dt < today:
+                                    past_cal_idxs.add(idx_t)
+                                    results[idx_t] = prev_it.model_copy(
+                                        update={"stored_at": (cal_dt - timedelta(days=1)).isoformat(), "shelf_life_days": 1}
+                                    )
+                                elif idx_t not in spoiled_idxs and idx_t not in past_cal_idxs:
+                                    base_dt = date.fromisoformat(prev_it.stored_at or today.isoformat())
+                                    results[idx_t] = prev_it.model_copy(
+                                        update={"shelf_life_days": max(1, min(180, (cal_dt - base_dt).days))}
+                                    )
+                    elif is_pure_sp and results:
+                        m_ord = openai_agent._ORDINAL_SPOILED_REF_RE.search(chunk)
+                        ord_n = openai_agent._parse_cn_ordinal(m_ord.group(2)) if m_ord else None
+                        if ord_n:
+                            tidx = len(results) - ord_n if m_ord.group(1) else ord_n - 1
+                            target_idxs = [tidx] if 0 <= tidx < len(results) else []
+                        elif openai_agent._PLURAL_SPOILED_REF_RE.search(chunk):
+                            target_idxs = list(range(len(results)))
+                        elif openai_agent._FORMER_SPOILED_REF_RE.search(chunk):
+                            target_idxs = [0]
+                        else:
+                            target_idxs = [len(results) - 1]
+                        expired_stored = (today - timedelta(days=2)).isoformat()
+                        for idx_t in target_idxs:
+                            spoiled_idxs.add(idx_t)
+                            results[idx_t] = results[idx_t].model_copy(
+                                update={"stored_at": expired_stored, "shelf_life_days": 1}
+                            )
+                    continue
+            chunk_spoiled = (not strict) and (not preserve_clauses) and openai_agent.is_spoiled_text(chunk, today=today)
+            if chunk_spoiled:
+                chunk = openai_agent._strip_pure_spoiled_clause(chunk, today=today) or chunk
             days_ago = 0
             if "前天" in chunk:
                 days_ago = 2
@@ -1988,7 +2191,17 @@ class LLMOrchestrator:
                 if m_days:
                     days_ago = min(60, int(m_days.group(1)))
 
-            cleaned = re.sub(r"(今天|昨天|昨日|前天|上周|一周前|\d+\s*天前)(买的|存的|剩的|的)?", "", chunk).strip()
+            cleaned = re.sub(
+                r"(今天|昨天|昨日|前天|上周|一周前|\d+\s*天前)(?!\s*(?:早上|上午|中午|下午|傍晚|晚上|夜里|凌晨)?\s*(?:就|已|已经)?(?:到期|过期|过了期|超期|过了?保质期))(买的|存的|剩的|的)?",
+                "",
+                chunk,
+            ).strip()
+            if not strict:
+                cleaned = re.sub(
+                    r"^(?:再加(?:上|入)?|加上|加入|另外(?:还有?|再加|加)?|还有|以及|外加|顺便(?:再加|加)?|放(?:入|进))\s*",
+                    "",
+                    cleaned,
+                ).strip()
 
             amount = 1.0
             unit = ""
@@ -2008,6 +2221,8 @@ class LLMOrchestrator:
             name = re.sub(r"[的剩买存有:\s]+$", "", cleaned).strip(" -·*:")[:40].strip()
             if not name:
                 continue
+            if not preserve_clauses and openai_agent.is_household_name(name):
+                continue
             cat, def_u, life = infer_fridge_defaults(name)
             if not unit:
                 unit = def_u
@@ -2016,6 +2231,10 @@ class LLMOrchestrator:
             safe_amount = round(max(0.1, min(100000.0, float(amount))), 1)
             safe_unit = (unit or def_u or "份").strip()[:16] or "份"
             stored_str = (today - timedelta(days=days_ago)).isoformat()
+            if chunk_spoiled:
+                stored_str = (today - timedelta(days=2)).isoformat()
+                life = 1
+                spoiled_idxs.add(len(results))
             results.append(
                 FridgeItemCreate(
                     name=name,

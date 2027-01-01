@@ -579,7 +579,8 @@ def test_room_mutations_and_media_queue_after_commit(tmp_path: Path, monkeypatch
     assert first["complete"] is False
     last = collab_rooms.upload_collab_media(db_path, "owner", {**request, "chunk_index": 1, "data_base64": chunked[8:]})
     assert last["media_id"] != media["media_id"]
-    assert media_commits == [(1, 0), (1, 1), (1, 0), (2, 0)]
+    assert media_commits == [(1, 0), (1, 1), (1, 2), (2, 0)]
+    assert query(db_path, "SELECT COUNT(*) FROM collab_media_chunks") == [(0,)]
 
 
 def test_partial_account_deletion_queues_committed_batches(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

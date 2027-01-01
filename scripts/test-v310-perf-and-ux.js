@@ -350,7 +350,7 @@ test('首页和 AI 都只呈现可食用库存，保留完整库存，并以当�
     ...items, { name: '苹果', freshness: 'review' }, { name: '土豆', rawStatus: 'review' }
   ] }).fridgeItems.map(i => i.name), ['番茄'])
   const card = { id: 'edit', type: 'update_fridge', payload: { added: [
-    { name: '青菜', storedDate: old }, { name: '猪肉', storedDate: p.data.todayKey },
+    { name: '青菜', storedDate: old }, { name: '猪肉', amount: 1, unit: '斤', storedDate: p.data.todayKey },
     { name: '鸡蛋', storedDate: p.data.todayKey }
   ] } }
   const a = agentPage(p, card, { ...raw, menuDate: old })
@@ -635,7 +635,7 @@ test('未稳定快门先同步出名称，再异步延迟贴纸与 JPEG，仍保
     return { match: { name: '青椒', source: 'pantry' }, sticker: () => { calls.push('png'); return 'frame.png' } }
   })
   p.frameWatch = { scope: p.fridgeScope, jpegReady: true, tracker: { grabFresh: () => fresh, stop() {} } }
-  Object.assign(p.data, { editor: true, editorTarget: 'fridge', backendConfigured: false })
+  Object.assign(p.data, { editor: true, editorMode: 'camera', editorTarget: 'fridge', backendConfigured: false })
   p.scanLocalPhoto = () => { calls.push('check') }
   const pending = p.captureImage(() => assert.fail('不应拍第二张照片'), { inlineCamera: true })
   assert.equal(p.data.subject.name, '青椒')

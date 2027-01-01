@@ -26,5 +26,5 @@
 
 ## 5. Codex 独立审计改进闭环（每次迭代必留）
 - 每次会话开展代码改进、架构重构或发版前收口，**只保留 Codex 6.3 Astra Ultra 独立只读审计**（移除 Antigravity 独立审计；`FLEET_LEAF=1` 时禁二次派发）：
-  1. **Codex 6.3 Astra Ultra 独立只读审计**：按 `~/.agents/FLEET.md` 调用 `python3 ~/.agents/dispatch.py`（模型 `gpt-6.3-astra`、档位 `ultra`、`tier=fast`，批处理 JSON 中显式写明 `"model":"gpt-6.3-astra","effort":"ultra","tier":"fast"`；只读不加 `--write`、仅传脱敏信息，可按 `review` / `architecture` 并行扇出）独立审计当前项目代码，分析实测存在的问题、优化方向与改进点，汇报末尾附「本次调度」行。
+  1. **Codex 6.3 Astra Ultra 独立只读审计**：按 `~/.agents/FLEET.md` 调用 `python3 ~/.agents/dispatch.py`（模型 `gpt-6.3-astra`、档位 `ultra`、默认继承 `config.toml` 标准速度且不传 `tier=fast`，批处理 JSON 中显式写明 `"model":"gpt-6.3-astra","effort":"ultra"`；只读不加 `--write`、仅传脱敏信息，可按 `review` / `architecture` 并行扇出）独立审计当前项目代码，分析实测存在的问题、优化方向与改进点，汇报末尾附「本次调度」行。
   2. **核验与落地收口**：主控按精确 `file:line` 与实测证据复核 Codex 审计发现，剔除误报、按 P0/P1/P2 整合改进方案；修复落地并跑通必跑验证后，按需再触发 Codex 6.3 Astra Ultra 复核收口。

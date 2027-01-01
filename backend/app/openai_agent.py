@@ -20,13 +20,15 @@ import json
 import logging
 import math
 import os
+import posixpath
 import re
 import socket
 import sqlite3
 import threading
 import time
+import urllib.parse
 import weakref
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import Awaitable, Callable, Iterable, Mapping
 from concurrent.futures import Future, ThreadPoolExecutor, wait
 from contextlib import closing, contextmanager
 from copy import deepcopy
@@ -43,7 +45,7 @@ from PIL import Image, ImageOps
 
 from app.db_sync import schedule_sync
 from app.engine import MUSHROOM_AVOID_TERMS, SEAFOOD_AVOID_TERMS, SOY_AVOID_TERMS, _NON_MEAT_NAMES
-from app.llm_routing import TaskPolicy, resolve_task_policy, routing_profile, task_summaries
+from app.llm_routing import TASKS, TaskPolicy, resolve_task_policy, routing_profile, task_summaries
 from app.pricing import convert_amount, ingredient_key
 from app.store import MAX_EXCLUSIONS, strict_fridge_key
 
@@ -62,6 +64,7 @@ _UNSUPPORTED_REASONING: dict[tuple[int, str, str, str, str], float] = {}
 _UNSUPPORTED_STREAM_OPTIONS: dict[tuple[int, str, str, str], float] = {}
 _PRIMARY_OUTAGE_COOLDOWN_SECONDS = 45.0
 _PRIMARY_OUTAGE_UNTIL: dict[tuple[int, str], tuple[float, float]] = {}
+_PRIMARY_READ_TIMEOUTS: dict[tuple[int, str], float] = {}
 _UNREACHABLE_HTTP_STATUSES = frozenset({521, 522, 523, 525, 526, 530})
 _RETRYABLE_HTTP_STATUSES = frozenset({429, 500, 502, 503, 504, 520, 524})
 _FAILOVER_HTTP_STATUSES = frozenset({401, 403, 404, 429, 500, 502, 503, 504, 520, 521, 522, 523, 524, 525, 526, 530})
@@ -76,7 +79,7 @@ _OPENAI_ASYNC_SEMS: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio
 _OPENAI_SYNC_SEM = threading.BoundedSemaphore(4)
 _OPENAI_VISION_SEM = threading.BoundedSemaphore(2)
 _INFLIGHT_VISION_LOCK = threading.Lock()
-_INFLIGHT_VISION: dict[tuple[str | None, str], Future[dict[str, Any] | None]] = {}
+_INFLIGHT_VISION: dict[tuple[str | None, str, bool, int | None], Future[dict[str, Any] | None]] = {}
 _IMAGE_PREPROCESS_SEM = threading.BoundedSemaphore(2)
 _INITIALIZED_DBS: set[tuple[str, int, int]] = set()
 _DEFAULT_CACHE_TTL_SECONDS = 24 * 3600
@@ -143,10 +146,38 @@ _AVOID_SYNONYMS: dict[str, tuple[str, ...]] = {
     "葱": ("葱", "小葱", "大葱", "葱花", "香葱", "洋葱"),
     "姜": ("姜", "生姜", "老姜", "嫩姜", "姜片", "姜丝", "姜末"),
     "蒜": ("蒜", "大蒜", "蒜末", "蒜片", "蒜蓉", "蒜瓣", "蒜苗", "蒜薹"),
-    "花生": ("花生", "花生米", "花生碎", "花生酱", "花生油", "宫保"),
-    "坚果": ("坚果", "花生", "花生酱", "核桃", "腰果", "杏仁", "巴旦木", "松子", "开心果", "榛子", "夏威夷果", "碧根果", "芝麻"),
-    "牛奶": ("乳制品", "奶制品", "鲜奶", "奶粉", "乳清", "牛奶", "鲜牛奶", "纯牛奶", "淡奶油", "奶油", "黄油", "芝士", "奶酪", "炼乳", "酸奶"),
-    "鸡蛋": ("鸡蛋", "鸭蛋", "鹅蛋", "鹌鹑蛋", "皮蛋", "咸蛋", "松花蛋", "变蛋", "卤蛋", "茶叶蛋", "蛋液", "蛋黄", "蛋清", "鸡蛋白", "蛋白液", "滑蛋", "炒蛋", "蒸蛋", "煎蛋", "荷包蛋", "蛋饼", "蛋花"),
+    "花生": ("花生", "落花生", "长生果", "花生米", "花生仁", "花生碎", "花生粒", "花生粉", "花生糊", "花生酥", "花生酱", "花生油", "宫保", "peanut", "peanuts", "peanutbutter", "arachis", "groundnut"),
+    "坚果": ("坚果", "花生", "花生酱", "核桃", "腰果", "杏仁", "巴旦木", "松子", "开心果", "榛子", "夏威夷果", "碧根果", "芝麻", "walnut", "almond", "cashew", "hazelnut", "pistachio", "pecan", "macadamia"),
+    "虾": (
+        "虾", "虾仁", "大虾", "对虾", "基围虾", "明虾", "青虾", "河虾", "海虾", "白虾", "红虾", "草虾",
+        "黑虎虾", "甜虾", "北极虾", "斑节虾", "罗氏虾", "南美虾", "鲜虾", "活虾", "冰鲜虾", "冻虾",
+        "龙虾", "小龙虾", "皮皮虾", "螯虾", "鳌虾", "小虾", "毛虾", "磷虾", "虾类",
+        "海米", "开洋", "金钩", "虾米", "虾皮", "虾干", "虾滑", "虾球", "虾饺", "虾酱", "虾膏", "虾油", "虾肉", "虾丸", "虾饼", "虾籽", "虾子",
+        "shrimp", "prawn",
+    ),
+    "牛奶": (
+        "乳制品", "奶制品", "鲜奶", "纯奶", "脱脂奶", "低脂奶", "全脂奶", "高钙奶", "常温奶", "灭菌奶",
+        "有机奶", "儿童奶", "早餐奶", "风味奶", "风味乳", "调制奶", "复原奶", "双皮奶",
+        "奶皮子", "奶皮", "奶豆腐", "奶片", "奶砖", "奶疙瘩", "奶贝", "奶条", "乳扇", "乳饼",
+        "奶酥", "奶冻", "奶黄", "起司", "起士", "吉士", "优酪乳", "优格", "酪乳", "酸酪", "乳饮料", "含乳饮料", "乳酸菌", "乳饮",
+        "干酪", "再制干酪", "凝乳", "乳脂", "乳脂肪", "马苏里拉", "帕玛森", "帕尔玛", "切达", "车打", "布里", "卡门贝尔", "里科塔", "马斯卡彭", "菲达",
+        "马奶", "驼奶", "骆驼奶", "牦牛奶", "水牛奶", "山羊奶", "绵羊奶",
+        "奶粉", "乳粉", "全脂乳粉", "脱脂乳粉", "配方乳粉", "乳清", "牛奶", "鲜牛奶", "纯牛奶",
+        "牛乳", "鲜牛乳", "纯牛乳", "生牛乳", "水牛乳", "巴氏杀菌牛乳", "巴氏杀菌乳", "巴氏乳",
+        "灭菌乳", "调制乳", "发酵乳", "复原乳", "生乳", "脱脂乳", "全脂乳", "低脂乳", "有机乳", "高钙乳",
+        "羊乳", "羊奶", "鲜乳", "纯乳", "酸乳", "舒化奶", "乳酪", "淡奶油", "稀奶油", "鲜奶油", "奶油", "黄油", "芝士", "奶酪",
+        "炼乳", "炼奶", "淡奶", "奶昔", "奶盖", "奶精", "酸奶",
+        "牛奶蛋白", "牛奶蛋白质", "牛乳蛋白", "牛乳蛋白质", "乳蛋白", "乳蛋白质", "酪蛋白", "乳清蛋白", "奶蛋白", "奶蛋白质", "乳糖",
+        "milk", "dairy", "whey", "casein", "butter", "cheese", "cream", "yogurt", "lactose",
+    ),
+    "鸡蛋": (
+        "鸡蛋", "鸭蛋", "鹅蛋", "鹌鹑蛋", "鸽子蛋", "皮蛋", "咸蛋", "松花蛋", "变蛋", "卤蛋", "茶叶蛋",
+        "虎皮蛋", "水煮蛋", "白煮蛋", "溏心蛋", "糖心蛋", "温泉蛋", "太阳蛋", "全蛋",
+        "土鸡蛋", "草鸡蛋", "柴鸡蛋", "笨鸡蛋", "鲜鸡蛋", "初生蛋", "无菌蛋",
+        "蛋液", "蛋黄", "蛋清", "鸡蛋白", "鸡蛋白粉", "全蛋粉", "蛋黄粉", "蛋白液", "滑蛋", "炒蛋", "蒸蛋", "煎蛋", "荷包蛋",
+        "蛋饼", "蛋花", "蛋花汤", "蛋炒", "蛋炒饭", "蛋包饭", "蛋堡", "鸡蛋羹", "蛋羹", "蛋挞", "蛋卷", "蛋皮", "蛋丝", "蛋饺", "鸡蛋干", "鸡蛋糕",
+        "albumen", "albumin", "eggyolk", "eggwhite",
+    ),
     "香菇": ("香菇", "花菇", "冬菇"),
     "蘑菇": MUSHROOM_AVOID_TERMS,
     "胡萝卜": ("胡萝卜", "红萝卜"),
@@ -174,9 +205,19 @@ _ALL_VEG_FORBIDDEN: tuple[str, ...] = tuple(dict.fromkeys((
     "鸡肉", "鸡腿", "鸡翅", "鸡胸", "鸡爪", "鸡汤", "鸡精", "鸡粉", "老母鸡", "火鸡",
     "鸭肉", "鸭腿", "鸭血", "鸭汤", "烤鸭", "烧鸭", "盐水鸭", "板鸭", "鹅", "鹅肉",
     "香肠", "热狗", "肉丸", "鱼丸", "肉松",
-    "鸡蛋", "鸭蛋", "鹅蛋", "鹌鹑蛋", "皮蛋", "咸蛋", "松花蛋", "变蛋", "卤蛋", "茶叶蛋", "虎皮蛋", "水煮蛋", "鸡蛋羹",
-    "蛋液", "蛋黄", "蛋清", "鸡蛋白", "蛋白液", "滑蛋", "炒蛋", "蒸蛋", "煎蛋", "荷包蛋", "蛋饼", "蛋花", "蛋炒",
-    "牛奶", "鲜奶", "鲜牛奶", "纯牛奶", "酸奶", "奶粉", "乳清", "奶酪", "芝士", "黄油", "奶油", "淡奶油", "炼乳",
+    "鸡蛋", "鸭蛋", "鹅蛋", "鹌鹑蛋", "鸽子蛋", "皮蛋", "咸蛋", "松花蛋", "变蛋", "卤蛋", "茶叶蛋", "虎皮蛋", "水煮蛋", "白煮蛋", "溏心蛋", "糖心蛋", "温泉蛋", "太阳蛋", "全蛋", "鸡蛋羹", "蛋羹", "蛋挞", "蛋卷", "蛋皮", "蛋丝", "蛋饺", "鸡蛋干", "鸡蛋糕",
+    "土鸡蛋", "草鸡蛋", "柴鸡蛋", "笨鸡蛋", "鲜鸡蛋", "初生蛋", "无菌蛋",
+    "蛋液", "蛋黄", "蛋清", "鸡蛋白", "蛋白液", "滑蛋", "炒蛋", "蒸蛋", "煎蛋", "荷包蛋", "蛋饼", "蛋花", "蛋花汤", "蛋炒", "蛋炒饭",
+    "牛奶", "鲜奶", "纯奶", "脱脂奶", "低脂奶", "全脂奶", "高钙奶", "常温奶", "灭菌奶",
+    "有机奶", "儿童奶", "早餐奶", "风味奶", "风味乳", "调制奶", "复原奶", "双皮奶",
+    "奶皮子", "奶皮", "奶豆腐", "奶片", "奶砖", "奶疙瘩", "奶贝", "奶条", "乳扇", "乳饼",
+    "奶酥", "奶冻", "奶黄", "起司", "起士", "吉士", "优酪乳", "优格", "酪乳", "酸酪", "乳饮料", "含乳饮料", "乳酸菌", "乳饮",
+    "干酪", "再制干酪", "凝乳", "乳脂", "乳脂肪", "马苏里拉", "帕玛森", "帕尔玛", "切达", "车打", "布里", "卡门贝尔", "里科塔", "马斯卡彭", "菲达",
+    "马奶", "驼奶", "骆驼奶", "牦牛奶", "水牛奶", "山羊奶", "绵羊奶",
+    "鲜牛奶", "纯牛奶", "牛乳", "鲜牛乳", "纯牛乳", "生牛乳", "水牛乳", "巴氏杀菌牛乳", "巴氏杀菌乳", "巴氏乳",
+    "灭菌乳", "调制乳", "发酵乳", "复原乳", "生乳", "脱脂乳", "全脂乳", "低脂乳", "有机乳", "高钙乳", "羊乳", "羊奶", "鲜乳", "纯乳",
+    "酸乳", "舒化奶", "乳粉", "乳酪", "酸奶", "奶粉", "乳清", "奶酪", "芝士", "黄油", "奶油", "淡奶油", "稀奶油", "鲜奶油", "炼乳", "炼奶", "淡奶", "奶昔", "奶盖", "奶精",
+    "牛奶蛋白", "牛奶蛋白质", "牛乳蛋白", "牛乳蛋白质", "乳蛋白", "乳蛋白质", "酪蛋白", "乳清蛋白", "奶蛋白", "奶蛋白质", "乳糖",
     "虾", "蟹", "鱼", "贝", "生蚝", "扇贝", "蛤", "花甲", "鱿鱼", "海鲜", "蚝油", "鱼露", "虾酱", "虾皮", "瑶柱", "干贝", "蛏", "内脏", "猪肝", "肥肠", "毛肚",
     *(t for t in SEAFOOD_AVOID_TERMS if t not in {"海带", "紫菜"}),
 )))
@@ -214,12 +255,20 @@ class OpenAIConfigError(RuntimeError):
     """Raised when OpenAI is disabled, unconfigured, or has an invalid base URL."""
 
 
+class AccountDeletedError(RuntimeError):
+    """Raised when user data was cleared after a request began."""
+
+
 class _IncompleteOrFailedResponseError(ValueError):
     """Raised when HTTP 200 Responses payload is incomplete/failed/empty while carrying real usage."""
 
     def __init__(self, message: str, *, usage: tuple[int, int, int] = (0, 0, 0)):
         super().__init__(message)
         self.usage = usage
+
+
+class _RejectedAgentResponse(_IncompleteOrFailedResponseError, InvalidAgentResponse):
+    """Reject unsafe tool output while preserving reported usage for settlement."""
 
 
 @dataclass(frozen=True)
@@ -233,6 +282,7 @@ class OpenAIFallbackConfig:
     model_vision: str = ""
     model_fast: str = ""
     stream: bool = False
+    budget_unlimited: bool = False
 
     @property
     def configured(self) -> bool:
@@ -262,6 +312,16 @@ class OpenAIAgentConfig:
     vision_detail: Literal["low", "auto", "high"] = "auto"
     stream: bool = False
     fallback: OpenAIFallbackConfig | None = None
+    budget_unlimited: bool = False
+    daily_limit_explicit: bool = False
+    fallback_monthly_budget_usd: float | None = None
+    endpoint_role: Literal["primary", "fallback"] = "primary"
+    isolate_role_budget: bool = False
+    shared_monthly_budget_usd: float | None = None
+
+    @property
+    def unlimited_daily(self) -> bool:
+        return self.budget_unlimited and (not self.daily_limit_explicit or self.daily_user_limit == 0)
 
     @property
     def configured(self) -> bool:
@@ -274,6 +334,10 @@ class OpenAIAgentConfig:
     @property
     def relay_mode(self) -> Literal["official", "custom_relay"]:
         return "official" if _normalized_host(self.base_url) == "api.openai.com" else "custom_relay"
+
+
+def _parse_strict_bool(value: str | None) -> bool:
+    return (value or "").strip().lower() in {"1", "true", "yes", "on"}
 
 
 def _parse_bool(value: str | None, default: bool) -> bool:
@@ -322,7 +386,7 @@ def _normalized_host(raw_url: str) -> str:
     return (urlparse(raw_url).hostname or "").strip().rstrip(".").lower()
 
 
-def _validate_base_url(raw: str) -> str:
+def _validate_base_url(raw: str, *, extra_secrets: Iterable[str] = ()) -> str:
     url = (raw or "https://api.openai.com/v1").strip().rstrip("/")
     if any(ch.isspace() or ord(ch) < 32 or ch in "\\?#" for ch in url):
         raise OpenAIConfigError("OPENAI_BASE_URL 包含非法字符。")
@@ -337,6 +401,8 @@ def _validate_base_url(raw: str) -> str:
         raise OpenAIConfigError("OPENAI_BASE_URL 端口无效。")
     if parsed.username or parsed.password or not host or "%" in host:
         raise OpenAIConfigError("OPENAI_BASE_URL 必须为合法的 HTTPS 地址（本地调试允许 127.0.0.1/localhost）。")
+    if _url_contains_secret(url, extra_secrets=extra_secrets):
+        raise OpenAIConfigError("OPENAI_BASE_URL 不允许包含敏感凭据。")
     if parsed.scheme == "http" and host in {"127.0.0.1", "localhost", "::1"}:
         return url
     if parsed.scheme != "https":
@@ -359,6 +425,12 @@ def _reset_runtime_caches() -> None:
         _UNSUPPORTED_REASONING.clear()
         _UNSUPPORTED_STREAM_OPTIONS.clear()
         _PRIMARY_OUTAGE_UNTIL.clear()
+        _PRIMARY_READ_TIMEOUTS.clear()
+    try:
+        from app import dining_agent as _da
+        _da._clear_active_constraints()
+    except Exception:
+        pass
 
 
 def _transport_token(transport: Any) -> int:
@@ -403,8 +475,10 @@ def _ttl_cache_mark(store: dict[Any, float], lock: threading.Lock, key: Any, ttl
                 store.pop(oldest, None)
 
 
-def _verify_public_egress(target_url: str) -> None:
+def _verify_public_egress(target_url: str, *, extra_secrets: Iterable[str] = ()) -> None:
     """Verify non-loopback custom relay hostnames resolve exclusively to public IPs before opening a live socket."""
+    if _url_contains_secret(target_url, extra_secrets=extra_secrets):
+        raise OpenAIConfigError("OPENAI_BASE_URL 不允许包含敏感凭据。")
     parsed = urlparse(target_url)
     host = _normalized_host(target_url)
     if not host or host in {"api.openai.com", "127.0.0.1", "localhost", "::1"}:
@@ -496,7 +570,208 @@ def _parse_extra_headers(raw: str | None) -> tuple[tuple[str, str], ...]:
     return tuple(cleaned.values())
 
 
-def _load_fallback_config(*, default_stream: bool) -> OpenAIFallbackConfig | None:
+def _is_official_openai_url(base_url: str) -> bool:
+    # Match httpx.URL IDNA/punycode normalization so fullwidth dots (e.g. api。openai。com)
+    # cannot evade the official OpenAI monthly budget guard.
+    try:
+        parsed = httpx.URL(base_url.strip())
+        host = (parsed.raw_host.decode("ascii", errors="strict") if parsed.raw_host else parsed.host).strip().lower().rstrip(".")
+    except Exception:
+        return True
+    return host == "api.openai.com" or host.endswith(".openai.com")
+
+
+_EXPLICIT_SECRET_ENV_VARS: tuple[str, ...] = (
+    "OPENAI_API_KEY",
+    "OPENAI_RELAY_TOKEN",
+    "OPENAI_FALLBACK_API_KEY",
+    "OPENAI_FALLBACK_RELAY_TOKEN",
+    "LLM_API_KEY",
+    "AGY_POOL_API_KEY",
+    "CODEX_POOL_API_KEY",
+    "DEEPSEEK_API_KEY",
+    "DASHSCOPE_API_KEY",
+    "QWEN_API_KEY",
+    "ARK_API_KEY",
+    "DOUBAO_API_KEY",
+    "ZHIPU_API_KEY",
+    "MOONSHOT_API_KEY",
+    "KIMI_API_KEY",
+    "OLLAMA_API_KEY",
+    "AMAP_WEB_SERVICE_KEY",
+    "WANFAN_API_TOKEN",
+    "WANFAN_ADMIN_TOKEN",
+    "WANFAN_TRUSTED_GATEWAY_TOKEN",
+    "WANFAN_GATEWAY_SECRET",
+    "AUTH_SECRET",
+    "JWT_SECRET",
+)
+_SECRET_ENV_SUFFIXES: tuple[str, ...] = (
+    "_KEY",
+    "_TOKEN",
+    "_SECRET",
+    "_PASSWORD",
+    "_PASSWD",
+    "_CREDENTIAL",
+)
+_NON_SECRET_EXTRA_HEADERS: frozenset[str] = frozenset({
+    "user-agent", "accept", "accept-language", "content-type",
+    "http-referer", "referer", "origin", "x-title", "x-request-id", "x-stainless-lang",
+})
+_BENIGN_SHORT_SUBSTRS: frozenset[str] = frozenset({"test", "demo", "mock", "fake", "dev", "key", "none", "null", "true", "false"})
+_COMMON_TLDS: frozenset[str] = frozenset({"test", "com", "net", "org", "io", "ai", "cn", "dev", "local", "invalid", "app", "co"})
+_RUNTIME_SECRET_SOURCES: "weakref.WeakSet[Any]" = weakref.WeakSet()
+_RUNTIME_SECRET_LOCK = threading.Lock()
+
+
+def register_runtime_secret_source(source: Any) -> None:
+    """Register a live runtime object (e.g. LLMOrchestrator) exposing `_pool_secret_values()`."""
+    with _RUNTIME_SECRET_LOCK:
+        _RUNTIME_SECRET_SOURCES.add(source)
+
+
+def _runtime_secret_values() -> list[str]:
+    with _RUNTIME_SECRET_LOCK:
+        sources = list(_RUNTIME_SECRET_SOURCES)
+    out: list[str] = []
+    for src in sources:
+        getter = getattr(src, "_pool_secret_values", None)
+        if callable(getter):
+            try:
+                for val in getter():
+                    if isinstance(val, str) and val.strip():
+                        out.append(val.strip())
+            except Exception:
+                continue
+    return out
+
+
+def _secret_substr_allowed(secret: str) -> bool:
+    return bool(secret) and (len(secret) >= 5 or secret.lower() not in _BENIGN_SHORT_SUBSTRS)
+
+
+def _collect_env_secrets() -> tuple[tuple[str, ...], tuple[str, ...]]:
+    """Gather configured primary, fallback, pool, gateway, runtime, and header credentials.
+
+    Returns ``(key_secrets, header_secrets)`` so explicit API keys, tokens, secrets,
+    and auth-named extra headers enforce strict substring checks while generic extra
+    headers avoid false positives on short values.
+    """
+    key_secrets: list[str] = []
+    seen_vars: set[str] = set()
+    for var in _EXPLICIT_SECRET_ENV_VARS:
+        seen_vars.add(var)
+        val = os.getenv(var, "").strip()
+        if val:
+            key_secrets.append(val)
+    for var, raw_val in os.environ.items():
+        if var in seen_vars:
+            continue
+        upper = var.upper()
+        if upper.endswith(_SECRET_ENV_SUFFIXES):
+            val = raw_val.strip()
+            if val:
+                key_secrets.append(val)
+    key_secrets.extend(_runtime_secret_values())
+    header_secrets: list[str] = []
+    for hdr_var in ("OPENAI_EXTRA_HEADERS", "OPENAI_FALLBACK_EXTRA_HEADERS"):
+        for hk, hv in _parse_extra_headers(os.getenv(hdr_var)):
+            if not hv:
+                continue
+            if hk.lower() in _NON_SECRET_EXTRA_HEADERS:
+                header_secrets.append(hv)
+            else:
+                key_secrets.append(hv)
+    return tuple(dict.fromkeys(key_secrets)), tuple(dict.fromkeys(header_secrets))
+
+
+def _url_contains_secret(raw_url: str, extra_secrets: Iterable[str] = ()) -> bool:
+    clean = (raw_url or "").strip()
+    if not clean:
+        return False
+    try:
+        u = httpx.URL(clean)
+        host = (u.raw_host.decode("ascii", errors="ignore") if u.raw_host else u.host or "").lower().rstrip(".")
+        path = (u.path or "")
+        query = (u.query.decode("ascii", errors="ignore") if isinstance(u.query, bytes) else str(u.query or ""))
+    except Exception:
+        return False
+    env_keys, env_hdrs = _collect_env_secrets()
+    key_secrets = tuple(dict.fromkeys([*env_keys, *(s.strip() for s in extra_secrets if isinstance(s, str) and s.strip())]))
+    host_unq = urllib.parse.unquote(host)
+    host_labels = host_unq.split(".")
+    host_non_tld = ".".join(host_labels[:-1]) if len(host_labels) >= 2 and host_labels[-1] in _COMMON_TLDS else host_unq
+    path_unq = urllib.parse.unquote(path)
+    query_unq = urllib.parse.unquote(query)
+    path_segs = [seg for seg in path_unq.split("/") if seg]
+    for s in key_secrets:
+        if not s:
+            continue
+        sl = s.lower()
+        if host == sl or host_unq == sl or sl in host_labels[:-1] or (_secret_substr_allowed(s) and sl in host_non_tld):
+            return True
+        if s in path_segs or (query_unq and s == query_unq):
+            return True
+        if _secret_substr_allowed(s) and (s in path or s in path_unq or s in query or s in query_unq):
+            return True
+    for s in env_hdrs:
+        if not s:
+            continue
+        sl = s.lower()
+        if host == sl or host_unq == sl or s in path_segs or (len(s) >= 6 and (sl in host_non_tld or s in path or s in path_unq or s in query or s in query_unq)):
+            return True
+    return False
+
+
+def _is_secret_model_value(
+    value: str,
+    key_secrets: Iterable[str],
+    header_secrets: Iterable[str] = (),
+) -> bool:
+    if not isinstance(value, str) or not value:
+        return False
+    lower = value.lower()
+    if (
+        not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9._:/-]{0,127}", value)
+        or "://" in value
+        or lower.startswith(("sk-", "bearer "))
+    ):
+        return True
+    for s in key_secrets:
+        if not s:
+            continue
+        if value == s or (_secret_substr_allowed(s) and s in value):
+            return True
+    for s in header_secrets:
+        if not s:
+            continue
+        if value == s or (len(s) >= 6 and s in value):
+            return True
+    return False
+
+
+def _clean_model_setting(
+    raw: str,
+    default: str,
+    key_secrets: Iterable[str],
+    var_name: str,
+    header_secrets: Iterable[str] = (),
+) -> str:
+    value = raw.strip()
+    if not value:
+        return default
+    if _is_secret_model_value(value, key_secrets, header_secrets):
+        _LOG.warning("Ignoring invalid or credential-like %s setting", var_name)
+        return ""
+    return value
+
+
+def _load_fallback_config(
+    *,
+    default_stream: bool,
+    key_secrets: Iterable[str] = (),
+    header_secrets: Iterable[str] = (),
+) -> OpenAIFallbackConfig | None:
     fb_url_raw = os.getenv("OPENAI_FALLBACK_BASE_URL", "").strip()
     fb_key = os.getenv("OPENAI_FALLBACK_API_KEY", "").strip()
     if not fb_url_raw or not fb_key:
@@ -506,16 +781,24 @@ def _load_fallback_config(*, default_stream: bool) -> OpenAIFallbackConfig | Non
     except OpenAIConfigError:
         _LOG.warning("Ignoring invalid OPENAI_FALLBACK_BASE_URL")
         return None
+    fb_relay = os.getenv("OPENAI_FALLBACK_RELAY_TOKEN", "").strip()
+    fb_headers = _parse_extra_headers(os.getenv("OPENAI_FALLBACK_EXTRA_HEADERS"))
+    fb_keys = [*key_secrets, fb_key, fb_relay]
+    fb_hdrs = [*header_secrets, *(hv for _, hv in fb_headers)]
     return OpenAIFallbackConfig(
         api_key=fb_key,
         base_url=fb_url,
-        relay_token=os.getenv("OPENAI_FALLBACK_RELAY_TOKEN", "").strip(),
+        relay_token=fb_relay,
         wire_api=_parse_wire_api(os.getenv("OPENAI_FALLBACK_WIRE_API")),
-        extra_headers=_parse_extra_headers(os.getenv("OPENAI_FALLBACK_EXTRA_HEADERS")),
-        model_main=os.getenv("OPENAI_FALLBACK_MODEL_MAIN", "").strip(),
-        model_vision=os.getenv("OPENAI_FALLBACK_MODEL_VISION", "").strip(),
-        model_fast=os.getenv("OPENAI_FALLBACK_MODEL_FAST", "").strip(),
+        extra_headers=fb_headers,
+        model_main=_clean_model_setting(os.getenv("OPENAI_FALLBACK_MODEL_MAIN", ""), "", fb_keys, "OPENAI_FALLBACK_MODEL_MAIN", fb_hdrs),
+        model_vision=_clean_model_setting(os.getenv("OPENAI_FALLBACK_MODEL_VISION", ""), "", fb_keys, "OPENAI_FALLBACK_MODEL_VISION", fb_hdrs),
+        model_fast=_clean_model_setting(os.getenv("OPENAI_FALLBACK_MODEL_FAST", ""), "", fb_keys, "OPENAI_FALLBACK_MODEL_FAST", fb_hdrs),
         stream=_parse_bool(os.getenv("OPENAI_FALLBACK_STREAM"), default_stream),
+        budget_unlimited=(
+            _parse_strict_bool(os.getenv("OPENAI_FALLBACK_BUDGET_UNLIMITED"))
+            and not _is_official_openai_url(fb_url)
+        ),
     )
 
 
@@ -533,19 +816,38 @@ def load_config() -> OpenAIAgentConfig:
         api_key = ""
         relay_token = ""
         extra_headers = ()
-    fallback = _load_fallback_config(default_stream=stream) if api_key else None
+    env_keys, env_hdrs = _collect_env_secrets()
+    all_keys = [*env_keys, api_key, relay_token]
+    all_hdrs = [*env_hdrs, *(hv for _, hv in extra_headers)]
+    fallback = _load_fallback_config(default_stream=stream, key_secrets=all_keys, header_secrets=all_hdrs) if api_key else None
+    if fallback:
+        all_keys.extend([fallback.api_key, fallback.relay_token])
+        all_hdrs.extend(hv for _, hv in fallback.extra_headers)
+    model_main = _clean_model_setting(os.getenv("OPENAI_MODEL_MAIN", ""), "gpt-4.1-mini", all_keys, "OPENAI_MODEL_MAIN", all_hdrs)
+    model_vision = _clean_model_setting(os.getenv("OPENAI_MODEL_VISION", ""), model_main, all_keys, "OPENAI_MODEL_VISION", all_hdrs)
+    model_fast = _clean_model_setting(os.getenv("OPENAI_MODEL_FAST", ""), "gpt-4o-mini", all_keys, "OPENAI_MODEL_FAST", all_hdrs)
+    # Official paid OpenAI endpoints must always enforce the monthly USD circuit breaker.
+    unlimited = _parse_strict_bool(os.getenv("OPENAI_BUDGET_UNLIMITED")) and not _is_official_openai_url(base_url)
+    daily_raw = os.getenv("OPENAI_DAILY_USER_LIMIT", "").strip()
+    monthly = _parse_float(os.getenv("OPENAI_MONTHLY_BUDGET_USD"), 35.0, minimum=0.0, maximum=40.0)
+    fallback_budget = os.getenv("OPENAI_FALLBACK_MONTHLY_BUDGET_USD", "").strip()
     return OpenAIAgentConfig(
         enabled=_parse_bool(os.getenv("OPENAI_ENABLED"), True),
         vision_parallel=_parse_bool(os.getenv("OPENAI_VISION_PARALLEL"), True),
         api_key=api_key,
         base_url=base_url,
         relay_token=relay_token,
-        model_main=os.getenv("OPENAI_MODEL_MAIN", "gpt-4.1-mini").strip() or "gpt-4.1-mini",
-        model_vision=os.getenv("OPENAI_MODEL_VISION", "").strip() or (os.getenv("OPENAI_MODEL_MAIN", "gpt-4.1-mini").strip() or "gpt-4.1-mini"),
-        model_fast=os.getenv("OPENAI_MODEL_FAST", "gpt-4o-mini").strip() or "gpt-4o-mini",
-        monthly_budget_usd=_parse_float(os.getenv("OPENAI_MONTHLY_BUDGET_USD"), 35.0, minimum=0.0, maximum=40.0),
-        daily_user_limit=_parse_int(os.getenv("OPENAI_DAILY_USER_LIMIT"), 60, minimum=1, maximum=10000),
-        timeout_seconds=_parse_float(os.getenv("OPENAI_TIMEOUT_SECONDS"), 18.0, minimum=3.0, maximum=60.0),
+        model_main=model_main,
+        model_vision=model_vision,
+        model_fast=model_fast,
+        monthly_budget_usd=monthly,
+        budget_unlimited=unlimited,
+        fallback_monthly_budget_usd=(
+            _parse_float(fallback_budget, monthly, minimum=0.0, maximum=40.0) if fallback_budget else None
+        ),
+        daily_limit_explicit=bool(daily_raw),
+        daily_user_limit=0 if unlimited and daily_raw == "0" else _parse_int(daily_raw, 60, minimum=1, maximum=10000),
+        timeout_seconds=_parse_float(os.getenv("OPENAI_TIMEOUT_SECONDS"), 18.0, minimum=3.0, maximum=90.0),
         wire_api=wire_api,
         extra_headers=extra_headers,
         reasoning_effort=_parse_reasoning_effort(os.getenv("OPENAI_REASONING_EFFORT"), default="low"),
@@ -599,6 +901,17 @@ def _db_file_key(db_path: str) -> tuple[str, int, int]:
         return (db_path, 0, 0)
 
 
+def _billing_account_key(cfg: OpenAIAgentConfig) -> str:
+    """Stable anonymized billing identity independent of primary/fallback role swaps."""
+    host = _normalized_host(cfg.base_url)
+    digest = hashlib.sha256(f"{host}|{cfg.api_key}".encode("utf-8")).hexdigest()[:16]
+    if cfg.budget_unlimited:
+        return f"free:{digest}"
+    if _is_official_openai_url(cfg.base_url):
+        return "official"
+    return f"paid:{digest}"
+
+
 def _ensure_tables(db_path: str) -> None:
     key = _db_file_key(db_path)
     if key[2] != 0 and key in _INITIALIZED_DBS:
@@ -624,7 +937,9 @@ def _ensure_tables(db_path: str) -> None:
                        reserved_usd REAL NOT NULL DEFAULT 0.0,
                        status TEXT NOT NULL DEFAULT 'settled',
                        latency_ms REAL NOT NULL DEFAULT 0.0,
-                       created_at TEXT NOT NULL
+                       created_at TEXT NOT NULL,
+                       endpoint_role TEXT NOT NULL DEFAULT 'primary',
+                       billing_key TEXT NOT NULL DEFAULT ''
                    )"""
             )
             cols = {row[1] for row in db.execute("PRAGMA table_info(openai_usage_ledger)")}
@@ -632,7 +947,14 @@ def _ensure_tables(db_path: str) -> None:
                 db.execute("ALTER TABLE openai_usage_ledger ADD COLUMN reserved_usd REAL NOT NULL DEFAULT 0.0")
             if "status" not in cols:
                 db.execute("ALTER TABLE openai_usage_ledger ADD COLUMN status TEXT NOT NULL DEFAULT 'settled'")
+            if "endpoint_role" not in cols:
+                # Pre-migration ledgers mixed primary & fallback calls; mark as 'legacy' so isolated fallback budgets count them conservatively.
+                db.execute("ALTER TABLE openai_usage_ledger ADD COLUMN endpoint_role TEXT NOT NULL DEFAULT 'legacy'")
+            if "billing_key" not in cols:
+                db.execute("ALTER TABLE openai_usage_ledger ADD COLUMN billing_key TEXT NOT NULL DEFAULT ''")
             db.execute("CREATE INDEX IF NOT EXISTS idx_openai_usage_month ON openai_usage_ledger (month_key)")
+            db.execute("CREATE INDEX IF NOT EXISTS idx_openai_usage_month_role ON openai_usage_ledger (month_key, endpoint_role)")
+            db.execute("CREATE INDEX IF NOT EXISTS idx_openai_usage_month_billing ON openai_usage_ledger (month_key, billing_key)")
             db.execute("CREATE INDEX IF NOT EXISTS idx_openai_usage_day_user ON openai_usage_ledger (day_key, openid_hash)")
             db.execute("CREATE INDEX IF NOT EXISTS idx_openai_usage_pending ON openai_usage_ledger (status, created_at)")
             db.execute(
@@ -672,7 +994,8 @@ def _monthly_spent_usd(db_path: str | None, month_key: str) -> float:
     _ensure_tables(db_path)
     with closing(sqlite3.connect(db_path, timeout=5.0)) as db:
         row = db.execute(
-            """SELECT COALESCE(SUM(CASE WHEN status = 'pending' THEN reserved_usd ELSE estimated_usd END), 0.0)
+            """SELECT COALESCE(SUM(CASE WHEN billing_key LIKE 'free:%' THEN 0.0
+                                        WHEN status = 'pending' THEN reserved_usd ELSE estimated_usd END), 0.0)
                FROM openai_usage_ledger
                WHERE month_key = ? AND status IN ('settled', 'pending', 'timeout')""",
             (month_key,),
@@ -683,7 +1006,7 @@ def _monthly_spent_usd(db_path: str | None, month_key: str) -> float:
 def remaining_budget_usd(db_path: str | None) -> float | None:
     """Lightweight budget telemetry for agent routes without recomputing task policies or user daily quota."""
     cfg = load_config()
-    if not cfg.configured:
+    if not cfg.configured or cfg.budget_unlimited:
         return None
     spent = _monthly_spent_usd(db_path, _now_china().strftime("%Y-%m"))
     return round(max(0.0, cfg.monthly_budget_usd - spent), 4)
@@ -698,6 +1021,7 @@ def _usage_summary(db_path: str | None, openid: str = "") -> dict[str, Any]:
             "month_key": month_key,
             "day_key": day_key,
             "monthly_spent_usd": 0.0,
+            "paid_monthly_spent_usd": 0.0,
             "monthly_calls": 0,
             "monthly_tokens": 0,
             "user_daily_calls": 0,
@@ -707,6 +1031,8 @@ def _usage_summary(db_path: str | None, openid: str = "") -> dict[str, Any]:
     with closing(sqlite3.connect(db_path, timeout=5.0)) as db:
         row = db.execute(
             """SELECT COALESCE(SUM(CASE WHEN status = 'pending' THEN reserved_usd ELSE estimated_usd END), 0.0),
+                      COALESCE(SUM(CASE WHEN billing_key LIKE 'free:%' THEN 0.0
+                                        WHEN status = 'pending' THEN reserved_usd ELSE estimated_usd END), 0.0),
                       COUNT(*),
                       COALESCE(SUM(prompt_tokens + completion_tokens), 0)
                FROM openai_usage_ledger
@@ -722,8 +1048,9 @@ def _usage_summary(db_path: str | None, openid: str = "") -> dict[str, Any]:
         "month_key": month_key,
         "day_key": day_key,
         "monthly_spent_usd": round(float(row[0] or 0.0), 4),
-        "monthly_calls": int(row[1] or 0),
-        "monthly_tokens": int(row[2] or 0),
+        "paid_monthly_spent_usd": round(float(row[1] or 0.0), 4),
+        "monthly_calls": int(row[2] or 0),
+        "monthly_tokens": int(row[3] or 0),
         "user_daily_calls": int(daily[0] or 0),
     }
 
@@ -817,15 +1144,90 @@ def _estimate_messages_tokens(
     return max(120, total_chars // 2 + image_count * 765)
 
 
-def check_quota(db_path: str | None, openid: str = "", config: OpenAIAgentConfig | None = None) -> None:
+def check_quota(
+    db_path: str | None,
+    openid: str = "",
+    config: OpenAIAgentConfig | None = None,
+    *,
+    reserved_usd: float = 0.0,
+) -> None:
     cfg = config or load_config()
     if not cfg.configured:
         raise OpenAIConfigError("OpenAI API 尚未配置或已关闭。")
-    summary = _usage_summary(db_path, openid)
-    if cfg.monthly_budget_usd <= 0 or summary["monthly_spent_usd"] >= cfg.monthly_budget_usd:
+    if not cfg.budget_unlimited and cfg.monthly_budget_usd <= 0:
         raise OpenAIQuotaError("budget_exhausted", "本月 OpenAI 预算已达安全上限，已自动切换至本地引擎。")
-    if summary["user_daily_calls"] >= cfg.daily_user_limit:
-        raise OpenAIQuotaError("daily_limit_reached", "今日 AI 调用次数已达上限，已自动切换至本地引擎。")
+    if cfg.budget_unlimited and cfg.unlimited_daily:
+        return
+    if not db_path:
+        return
+    now = _now_china()
+    month_key = now.strftime("%Y-%m")
+    day_key = now.strftime("%Y-%m-%d")
+    user_hash = _hash_openid(openid)
+    billing_key = _billing_account_key(cfg)
+    try:
+        _ensure_tables(db_path)
+        with closing(sqlite3.connect(db_path, timeout=5.0)) as db:
+            db.execute("PRAGMA busy_timeout = 5000")
+            if not cfg.budget_unlimited:
+                if cfg.isolate_role_budget:
+                    if billing_key == "official":
+                        spent_row = db.execute(
+                            """SELECT COALESCE(SUM(CASE WHEN status = 'pending' THEN reserved_usd ELSE estimated_usd END), 0.0)
+                               FROM openai_usage_ledger
+                               WHERE month_key = ?
+                                 AND status IN ('settled', 'pending', 'timeout')
+                                 AND billing_key IN ('official', '')""",
+                            (month_key,),
+                        ).fetchone()
+                    else:
+                        spent_row = db.execute(
+                            """SELECT COALESCE(SUM(CASE WHEN status = 'pending' THEN reserved_usd ELSE estimated_usd END), 0.0)
+                               FROM openai_usage_ledger
+                               WHERE month_key = ?
+                                 AND status IN ('settled', 'pending', 'timeout')
+                                 AND (billing_key = ? OR (billing_key = '' AND endpoint_role IN (?, 'legacy')))""",
+                            (month_key, billing_key, cfg.endpoint_role),
+                        ).fetchone()
+                    spent_or_reserved = float(spent_row[0] or 0.0)
+                    if spent_or_reserved >= cfg.monthly_budget_usd or (
+                        reserved_usd > 0 and spent_or_reserved + reserved_usd > cfg.monthly_budget_usd
+                    ):
+                        raise OpenAIQuotaError("budget_exhausted", "本月 OpenAI 预算已达安全上限，已自动切换至本地引擎。")
+                if not cfg.isolate_role_budget or cfg.shared_monthly_budget_usd is not None:
+                    total_cap = (
+                        cfg.shared_monthly_budget_usd
+                        if cfg.isolate_role_budget
+                        else (
+                            min(cfg.monthly_budget_usd, cfg.shared_monthly_budget_usd)
+                            if cfg.shared_monthly_budget_usd is not None
+                            else cfg.monthly_budget_usd
+                        )
+                    )
+                    total_row = db.execute(
+                        """SELECT COALESCE(SUM(CASE WHEN status = 'pending' THEN reserved_usd ELSE estimated_usd END), 0.0)
+                           FROM openai_usage_ledger
+                           WHERE month_key = ? AND billing_key NOT LIKE 'free:%' AND status IN ('settled', 'pending', 'timeout')""",
+                        (month_key,),
+                    ).fetchone()
+                    total_spent = float(total_row[0] or 0.0)
+                    if total_cap <= 0 or total_spent >= total_cap or (
+                        reserved_usd > 0 and total_spent + reserved_usd > total_cap
+                    ):
+                        raise OpenAIQuotaError("budget_exhausted", "本月 OpenAI 预算已达安全上限，已自动切换至本地引擎。")
+            if not cfg.unlimited_daily:
+                daily_row = db.execute(
+                    """SELECT COUNT(*) FROM openai_usage_ledger
+                       WHERE day_key = ? AND openid_hash = ? AND status IN ('settled', 'pending', 'timeout')""",
+                    (day_key, user_hash),
+                ).fetchone()
+                if int(daily_row[0] or 0) >= cfg.daily_user_limit:
+                    raise OpenAIQuotaError("daily_limit_reached", "今日 AI 调用次数已达上限，已自动切换至本地引擎。")
+    except (OpenAIQuotaError, OpenAIConfigError):
+        raise
+    except sqlite3.Error as error:
+        _LOG.warning("Budget ledger precheck failed (%s)", type(error).__name__)
+        raise RuntimeError("Budget ledger unavailable; refusing paid OpenAI call") from error
 
 
 def reserve_quota(
@@ -844,7 +1246,7 @@ def reserve_quota(
     cfg = config or load_config()
     if not cfg.configured:
         raise OpenAIConfigError("OpenAI API 尚未配置或已关闭。")
-    if cfg.monthly_budget_usd <= 0:
+    if not cfg.budget_unlimited and cfg.monthly_budget_usd <= 0:
         raise OpenAIQuotaError("budget_exhausted", "本月 OpenAI 预算已达安全上限，已自动切换至本地引擎。")
     if not db_path:
         if _TEST_SYNC_TRANSPORT is not None or _TEST_ASYNC_TRANSPORT is not None:
@@ -856,6 +1258,7 @@ def reserve_quota(
     month_key = now.strftime("%Y-%m")
     day_key = now.strftime("%Y-%m-%d")
     user_hash = _hash_openid(openid)
+    billing_key = _billing_account_key(cfg)
     try:
         _ensure_tables(db_path)
         with _DB_LOCK, closing(sqlite3.connect(db_path, timeout=5.0, isolation_level=None)) as db:
@@ -863,30 +1266,67 @@ def reserve_quota(
             db.execute("BEGIN IMMEDIATE")
             try:
                 _expire_stale_reservations(db, now)
-                spent_row = db.execute(
-                    """SELECT COALESCE(SUM(CASE WHEN status = 'pending' THEN reserved_usd ELSE estimated_usd END), 0.0)
-                       FROM openai_usage_ledger
-                       WHERE month_key = ? AND status IN ('settled', 'pending', 'timeout')""",
-                    (month_key,),
-                ).fetchone()
-                spent_or_reserved = float(spent_row[0] or 0.0)
-                if spent_or_reserved >= cfg.monthly_budget_usd or spent_or_reserved + reserved_usd > cfg.monthly_budget_usd:
-                    db.execute("ROLLBACK")
-                    raise OpenAIQuotaError("budget_exhausted", "本月 OpenAI 预算已达安全上限，已自动切换至本地引擎。")
-                daily_row = db.execute(
-                    """SELECT COUNT(*) FROM openai_usage_ledger
-                       WHERE day_key = ? AND openid_hash = ? AND status IN ('settled', 'pending', 'timeout')""",
-                    (day_key, user_hash),
-                ).fetchone()
-                if int(daily_row[0] or 0) >= cfg.daily_user_limit:
-                    db.execute("ROLLBACK")
-                    raise OpenAIQuotaError("daily_limit_reached", "今日 AI 调用次数已达上限，已自动切换至本地引擎。")
+                if not cfg.budget_unlimited:
+                    if cfg.isolate_role_budget:
+                        if billing_key == "official":
+                            # Conservatively include pre-migration rows with empty billing_key so official spend
+                            # recorded before billing_key migration cannot reopen the monthly cap on role swap.
+                            spent_row = db.execute(
+                                """SELECT COALESCE(SUM(CASE WHEN status = 'pending' THEN reserved_usd ELSE estimated_usd END), 0.0)
+                                   FROM openai_usage_ledger
+                                   WHERE month_key = ?
+                                     AND status IN ('settled', 'pending', 'timeout')
+                                     AND billing_key IN ('official', '')""",
+                                (month_key,),
+                            ).fetchone()
+                        else:
+                            spent_row = db.execute(
+                                """SELECT COALESCE(SUM(CASE WHEN status = 'pending' THEN reserved_usd ELSE estimated_usd END), 0.0)
+                                   FROM openai_usage_ledger
+                                   WHERE month_key = ?
+                                     AND status IN ('settled', 'pending', 'timeout')
+                                     AND (billing_key = ? OR (billing_key = '' AND endpoint_role IN (?, 'legacy')))""",
+                                (month_key, billing_key, cfg.endpoint_role),
+                            ).fetchone()
+                        spent_or_reserved = float(spent_row[0] or 0.0)
+                        if spent_or_reserved >= cfg.monthly_budget_usd or spent_or_reserved + reserved_usd > cfg.monthly_budget_usd:
+                            db.execute("ROLLBACK")
+                            raise OpenAIQuotaError("budget_exhausted", "本月 OpenAI 预算已达安全上限，已自动切换至本地引擎。")
+                    if not cfg.isolate_role_budget or cfg.shared_monthly_budget_usd is not None:
+                        total_cap = (
+                            cfg.shared_monthly_budget_usd
+                            if cfg.isolate_role_budget
+                            else (
+                                min(cfg.monthly_budget_usd, cfg.shared_monthly_budget_usd)
+                                if cfg.shared_monthly_budget_usd is not None
+                                else cfg.monthly_budget_usd
+                            )
+                        )
+                        total_row = db.execute(
+                            """SELECT COALESCE(SUM(CASE WHEN status = 'pending' THEN reserved_usd ELSE estimated_usd END), 0.0)
+                               FROM openai_usage_ledger
+                               WHERE month_key = ? AND billing_key NOT LIKE 'free:%' AND status IN ('settled', 'pending', 'timeout')""",
+                            (month_key,),
+                        ).fetchone()
+                        total_spent = float(total_row[0] or 0.0)
+                        if total_cap <= 0 or total_spent >= total_cap or total_spent + reserved_usd > total_cap:
+                            db.execute("ROLLBACK")
+                            raise OpenAIQuotaError("budget_exhausted", "本月 OpenAI 预算已达安全上限，已自动切换至本地引擎。")
+                if not cfg.unlimited_daily:
+                    daily_row = db.execute(
+                        """SELECT COUNT(*) FROM openai_usage_ledger
+                           WHERE day_key = ? AND openid_hash = ? AND status IN ('settled', 'pending', 'timeout')""",
+                        (day_key, user_hash),
+                    ).fetchone()
+                    if int(daily_row[0] or 0) >= cfg.daily_user_limit:
+                        db.execute("ROLLBACK")
+                        raise OpenAIQuotaError("daily_limit_reached", "今日 AI 调用次数已达上限，已自动切换至本地引擎。")
                 cur = db.execute(
                     """INSERT INTO openai_usage_ledger
                        (month_key, day_key, openid_hash, task, model, prompt_tokens, completion_tokens, cached_tokens,
-                        estimated_usd, reserved_usd, status, latency_ms, created_at)
-                       VALUES (?, ?, ?, ?, ?, 0, 0, 0, 0.0, ?, 'pending', 0.0, ?)""",
-                    (month_key, day_key, user_hash, task[:40], model[:60], reserved_usd, now.isoformat(timespec="seconds")),
+                        estimated_usd, reserved_usd, status, latency_ms, created_at, endpoint_role, billing_key)
+                       VALUES (?, ?, ?, ?, ?, 0, 0, 0, 0.0, ?, 'pending', 0.0, ?, ?, ?)""",
+                    (month_key, day_key, user_hash, task[:40], model[:60], reserved_usd, now.isoformat(timespec="seconds"), cfg.endpoint_role, billing_key),
                 )
                 row_id = int(cur.lastrowid or 0)
                 db.execute("COMMIT")
@@ -913,6 +1353,8 @@ def settle_quota(
     completion_tokens: int,
     cached_tokens: int,
     latency_ms: float,
+    endpoint_role: str = "primary",
+    billing_key: str = "",
 ) -> float:
     cost = estimate_cost_usd(model, prompt_tokens, completion_tokens, cached_tokens)
     if not db_path:
@@ -927,6 +1369,8 @@ def settle_quota(
             completion_tokens=completion_tokens,
             cached_tokens=cached_tokens,
             latency_ms=latency_ms,
+            endpoint_role=endpoint_role,
+            billing_key=billing_key,
         )
     try:
         _ensure_tables(db_path)
@@ -992,10 +1436,26 @@ def record_usage(
     completion_tokens: int,
     cached_tokens: int,
     latency_ms: float,
+    endpoint_role: str = "primary",
+    billing_key: str = "",
 ) -> float:
     cost = estimate_cost_usd(model, prompt_tokens, completion_tokens, cached_tokens)
     if not db_path:
         return cost
+    resolved_key = billing_key
+    if not resolved_key:
+        try:
+            cfg = load_config()
+            if endpoint_role == "fallback":
+                fb_cfg = _fallback_agent_config(cfg) if cfg.fallback is not None else None
+                # Never misattribute fallback usage to an unlimited primary when fallback config is missing.
+                resolved_key = _billing_account_key(fb_cfg) if fb_cfg is not None else ""
+            elif cfg.configured:
+                resolved_key = _billing_account_key(cfg)
+            else:
+                resolved_key = ""
+        except Exception:
+            resolved_key = ""
     try:
         _ensure_tables(db_path)
         now = _now_china()
@@ -1004,8 +1464,8 @@ def record_usage(
             db.execute(
                 """INSERT INTO openai_usage_ledger
                    (month_key, day_key, openid_hash, task, model, prompt_tokens, completion_tokens, cached_tokens,
-                    estimated_usd, reserved_usd, status, latency_ms, created_at)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0.0, 'settled', ?, ?)""",
+                    estimated_usd, reserved_usd, status, latency_ms, created_at, endpoint_role, billing_key)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0.0, 'settled', ?, ?, ?, ?)""",
                 (
                     now.strftime("%Y-%m"),
                     now.strftime("%Y-%m-%d"),
@@ -1018,6 +1478,8 @@ def record_usage(
                     cost,
                     round(float(latency_ms), 2),
                     now.isoformat(timespec="seconds"),
+                    endpoint_role,
+                    resolved_key,
                 ),
             )
             db.commit()
@@ -1048,6 +1510,33 @@ def _cache_get(db_path: str | None, cache_key: str) -> dict[str, Any] | None:
         return None
 
 
+def _read_delete_gen(db_path: str | None, openid: str) -> int | None:
+    if not db_path or not openid:
+        return None
+    member_identity = hashlib.sha256(f"dinner-member:{openid}".encode()).hexdigest()
+    try:
+        with closing(sqlite3.connect(db_path, timeout=5.0)) as db:
+            db.execute("PRAGMA busy_timeout = 5000")
+            has_del = db.execute(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'collab_account_deletions'"
+            ).fetchone()
+            if not has_del:
+                return 0
+            row = db.execute(
+                "SELECT gen FROM collab_account_deletions WHERE identity = ?", (member_identity,),
+            ).fetchone()
+            return int(row[0]) if row else 0
+    except sqlite3.Error:
+        return None
+
+
+def _assert_delete_gen(db_path: str | None, openid: str, expected_delete_gen: int | None) -> None:
+    if expected_delete_gen is not None and db_path and openid:
+        current = _read_delete_gen(db_path, openid)
+        if current is None or current != expected_delete_gen:
+            raise AccountDeletedError("账号资料已清理，本次请求已取消。")
+
+
 def _cache_set(
     db_path: str | None,
     cache_key: str,
@@ -1056,6 +1545,7 @@ def _cache_set(
     *,
     openid: str = "",
     ttl_seconds: int = _DEFAULT_CACHE_TTL_SECONDS,
+    expected_delete_gen: int | None = None,
 ) -> None:
     if not db_path:
         return
@@ -1064,28 +1554,47 @@ def _cache_set(
         now_ts = time.time()
         now_iso = _now_china().isoformat(timespec="seconds")
         user_hash = _hash_openid(openid)
-        with _DB_LOCK, closing(sqlite3.connect(db_path, timeout=5.0)) as db:
+        member_identity = hashlib.sha256(f"dinner-member:{openid}".encode()).hexdigest() if openid else ""
+        with _DB_LOCK, closing(sqlite3.connect(db_path, timeout=5.0, isolation_level=None)) as db:
             db.execute("PRAGMA busy_timeout = 5000")
-            db.execute(
-                """INSERT INTO openai_response_cache (cache_key, task, openid_hash, payload_json, expires_at, created_at)
-                   VALUES (?, ?, ?, ?, ?, ?)
-                   ON CONFLICT(cache_key) DO UPDATE SET openid_hash = excluded.openid_hash, payload_json = excluded.payload_json, expires_at = excluded.expires_at""",
-                (cache_key, task[:40], user_hash, json.dumps(payload, ensure_ascii=False), now_ts + ttl_seconds, now_iso),
-            )
-            # Keep cache table bounded opportunistically without full-table churn.
-            db.execute(
-                "DELETE FROM openai_response_cache WHERE cache_key IN (SELECT cache_key FROM openai_response_cache WHERE expires_at < ? LIMIT 100)",
-                (now_ts,),
-            )
-            db.execute(
-                """DELETE FROM openai_response_cache
-                   WHERE cache_key IN (
-                       SELECT cache_key FROM openai_response_cache
-                       ORDER BY expires_at DESC LIMIT -1 OFFSET ?
-                   )""",
-                (_MAX_CACHE_ROWS,),
-            )
-            db.commit()
+            db.execute("BEGIN IMMEDIATE")
+            try:
+                if expected_delete_gen is not None and member_identity:
+                    has_del = db.execute(
+                        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'collab_account_deletions'"
+                    ).fetchone()
+                    if has_del:
+                        row = db.execute(
+                            "SELECT gen FROM collab_account_deletions WHERE identity = ?", (member_identity,),
+                        ).fetchone()
+                        current_gen = int(row[0]) if row else 0
+                        if current_gen != expected_delete_gen:
+                            db.execute("ROLLBACK")
+                            return
+                db.execute(
+                    """INSERT INTO openai_response_cache (cache_key, task, openid_hash, payload_json, expires_at, created_at)
+                       VALUES (?, ?, ?, ?, ?, ?)
+                       ON CONFLICT(cache_key) DO UPDATE SET openid_hash = excluded.openid_hash, payload_json = excluded.payload_json, expires_at = excluded.expires_at""",
+                    (cache_key, task[:40], user_hash, json.dumps(payload, ensure_ascii=False), now_ts + ttl_seconds, now_iso),
+                )
+                # Keep cache table bounded opportunistically without full-table churn.
+                db.execute(
+                    "DELETE FROM openai_response_cache WHERE cache_key IN (SELECT cache_key FROM openai_response_cache WHERE expires_at < ? LIMIT 100)",
+                    (now_ts,),
+                )
+                db.execute(
+                    """DELETE FROM openai_response_cache
+                       WHERE cache_key IN (
+                           SELECT cache_key FROM openai_response_cache
+                           ORDER BY expires_at DESC LIMIT -1 OFFSET ?
+                       )""",
+                    (_MAX_CACHE_ROWS,),
+                )
+                db.execute("COMMIT")
+            except BaseException:
+                if db.in_transaction:
+                    db.execute("ROLLBACK")
+                raise
     except (sqlite3.Error, TypeError, ValueError) as error:
         _LOG.warning("Failed to save OpenAI response cache (%s)", type(error).__name__)
 
@@ -1102,12 +1611,32 @@ def purge_user_data_on_conn(db: sqlite3.Connection, openid: str) -> None:
             db.execute("DELETE FROM openai_response_cache WHERE openid_hash = ?", (user_hash,))
     if "agent_applied_actions" in tables:
         db.execute("DELETE FROM agent_applied_actions WHERE openid_hash = ?", (user_hash,))
+    if "agent_user_constraints" in tables:
+        db.execute("DELETE FROM agent_user_constraints WHERE openid_hash = ?", (user_hash,))
+    if "agent_conversation_windows" in tables:
+        db.execute("DELETE FROM agent_conversation_windows WHERE openid_hash = ?", (user_hash,))
     if "collab_media_temp" in tables:
         db.execute("DELETE FROM collab_media_temp WHERE owner_id = ?", (openid,))
     if "collab_media_chunks" in tables:
         db.execute("DELETE FROM collab_media_chunks WHERE openid = ?", (openid,))
     if "collab_media_uploads" in tables:
         db.execute("DELETE FROM collab_media_uploads WHERE openid = ?", (openid,))
+    # Bump the per-user deletion epoch inside the same transaction so concurrent
+    # in-flight analysis tasks cannot write back stale rows to openai_response_cache.
+    member_identity = hashlib.sha256(f"dinner-member:{openid}".encode()).hexdigest()
+    db.execute("CREATE TABLE IF NOT EXISTS collab_account_deletions (identity TEXT PRIMARY KEY, gen INTEGER NOT NULL DEFAULT 0)")
+    db.execute(
+        """INSERT INTO collab_account_deletions (identity, gen) VALUES (?, 1)
+           ON CONFLICT(identity) DO UPDATE SET gen = gen + 1""",
+        (member_identity,),
+    )
+    from app import collab_rooms as _cr
+    _cr.purge_user_source_caches(openid)
+    try:
+        from app import dining_agent as _da
+        _da._clear_active_constraints(openid)
+    except Exception:
+        pass
 
 
 def purge_user_data(db_path: str | None, openid: str) -> None:
@@ -1123,11 +1652,38 @@ def purge_user_data(db_path: str | None, openid: str) -> None:
         _LOG.warning("Failed to purge user OpenAI/Agent data (%s)", type(error).__name__)
 
 
+def public_model_name(cfg: OpenAIAgentConfig, model: str) -> str:
+    """Keep a credential or URL accidentally pasted into a model setting private."""
+    if not isinstance(model, str) or not model:
+        return ""
+    env_keys, env_hdrs = _collect_env_secrets()
+    key_secrets: list[str] = list(env_keys)
+    hdr_secrets: list[str] = list(env_hdrs)
+    for endpoint in (cfg, cfg.fallback):
+        if not endpoint:
+            continue
+        if endpoint.api_key:
+            key_secrets.append(endpoint.api_key)
+        if endpoint.relay_token:
+            key_secrets.append(endpoint.relay_token)
+        for _, hv in endpoint.extra_headers:
+            if hv:
+                hdr_secrets.append(hv)
+    if _is_secret_model_value(model, key_secrets, hdr_secrets):
+        return ""
+    return model
+
+
 def get_status(db_path: str | None, openid: str = "") -> dict[str, Any]:
     cfg = load_config()
     summary = _usage_summary(db_path, openid)
-    remaining_usd = round(max(0.0, cfg.monthly_budget_usd - summary["monthly_spent_usd"]), 4)
-    budget_ok = cfg.configured and remaining_usd > 0 and summary["user_daily_calls"] < cfg.daily_user_limit
+    remaining_usd = None if cfg.budget_unlimited else round(max(0.0, cfg.monthly_budget_usd - summary["paid_monthly_spent_usd"]), 4)
+    budget_ok = cfg.configured and (remaining_usd is None or remaining_usd > 0) and (
+        cfg.unlimited_daily or summary["user_daily_calls"] < cfg.daily_user_limit
+    )
+    policies = task_summaries(cfg)
+    for policy in policies.values():
+        policy["model"] = public_model_name(cfg, policy["model"])
     return {
         "enabled": cfg.enabled,
         "configured": cfg.configured,
@@ -1136,15 +1692,16 @@ def get_status(db_path: str | None, openid: str = "") -> dict[str, Any]:
         "wire_api": cfg.wire_api,
         "reasoning_effort": cfg.reasoning_effort or "off",
         "routing_profile": routing_profile(),
-        "task_policies": task_summaries(cfg),
+        "task_policies": policies,
         "extra_headers_count": len(cfg.extra_headers) if cfg.relay_mode == "custom_relay" else 0,
         "models": {
-            "main": cfg.model_main,
-            "vision": cfg.model_vision,
-            "fast": cfg.model_fast,
+            "main": public_model_name(cfg, cfg.model_main),
+            "vision": public_model_name(cfg, cfg.model_vision),
+            "fast": public_model_name(cfg, cfg.model_fast),
         },
         "month": summary["month_key"],
         "monthly_budget_usd": cfg.monthly_budget_usd,
+        "budget_unlimited": cfg.budget_unlimited,
         "monthly_spent_usd": summary["monthly_spent_usd"],
         "remaining_usd": remaining_usd,
         "monthly_calls": summary["monthly_calls"],
@@ -1238,7 +1795,7 @@ def _build_responses_payload(
                     name = str(fn.get("name") or "").strip()
                     if not name:
                         continue
-                    call_id = str(tc.get("id") or f"call_{idx + 1}").strip()
+                    call_id = str(tc.get("id") or "").strip() or f"call_{idx}"
                     args = fn.get("arguments")
                     args_str = args if isinstance(args, str) else json.dumps(args or {}, ensure_ascii=False)
                     input_items.append({
@@ -1318,6 +1875,22 @@ def _build_responses_payload(
     return payload
 
 
+def _reject_filtered(reason: Any, usage: tuple[int, int, int]) -> None:
+    if str(reason or "").strip().lower() in {"content_filter", "error"}:
+        raise _RejectedAgentResponse("AI 回复被拦截，请重试。", usage=usage)
+
+
+def _normalize_tool_call_ids(calls: list[dict[str, Any]], usage: tuple[int, int, int]) -> None:
+    seen: set[str] = set()
+    for idx, call in enumerate(calls):
+        raw = call.get("id")
+        call_id = (raw.strip() if isinstance(raw, str) else "") or f"call_{idx}"
+        if call_id in seen:
+            raise _RejectedAgentResponse("AI 工具调用编号重复，请重试。", usage=usage)
+        seen.add(call_id)
+        call["id"] = call_id
+
+
 def _normalize_responses_to_chat(data: dict[str, Any]) -> dict[str, Any]:
     raw_usage = data.get("usage")
     usage: dict[str, Any] = {}
@@ -1340,7 +1913,11 @@ def _normalize_responses_to_chat(data: dict[str, Any]) -> dict[str, Any]:
             usage["completion_tokens_details"] = {"reasoning_tokens": reasoning_t}
     usage_tuple = (in_t, out_t, cached)
 
+    _reject_filtered(data.get("finish_reason"), usage_tuple)
+    if isinstance(data.get("incomplete_details"), dict):
+        _reject_filtered(data["incomplete_details"].get("reason"), usage_tuple)
     status = str(data.get("status") or "").strip().lower()
+    _reject_filtered(status, usage_tuple)
     if status and status != "completed":
         raise _IncompleteOrFailedResponseError(f"OpenAI responses status={status}", usage=usage_tuple)
     text_chunks: list[str] = []
@@ -1348,9 +1925,10 @@ def _normalize_responses_to_chat(data: dict[str, Any]) -> dict[str, Any]:
     reasoning_items: list[dict[str, Any]] = []
     output = data.get("output")
     if isinstance(output, list):
-        for idx, item in enumerate(output):
+        for item in output:
             if not isinstance(item, dict):
                 continue
+            _reject_filtered(item.get("finish_reason"), usage_tuple)
             itype = item.get("type")
             item_status = str(item.get("status") or "").strip().lower()
             if itype == "reasoning":
@@ -1374,7 +1952,7 @@ def _normalize_responses_to_chat(data: dict[str, Any]) -> dict[str, Any]:
                 name = str(item.get("name") or "").strip()
                 if not name:
                     raise _IncompleteOrFailedResponseError("Missing OpenAI responses function_call name", usage=usage_tuple)
-                call_id = str(item.get("call_id") or item.get("id") or f"call_{idx + 1}").strip()
+                call_id = item.get("call_id") or item.get("id")
                 args = item.get("arguments")
                 if isinstance(args, dict):
                     args_str = json.dumps(args, ensure_ascii=False)
@@ -1406,6 +1984,7 @@ def _normalize_responses_to_chat(data: dict[str, Any]) -> dict[str, Any]:
         raise _IncompleteOrFailedResponseError("Invalid OpenAI responses payload", usage=usage_tuple)
     msg: dict[str, Any] = {"role": "assistant", "content": content}
     if tool_calls:
+        _normalize_tool_call_ids(tool_calls, usage_tuple)
         msg["tool_calls"] = tool_calls
     if reasoning_items:
         msg["_responses_reasoning_items"] = reasoning_items
@@ -1544,6 +2123,7 @@ def _parse_sse_response(
             if not isinstance(ev, dict):
                 raise ValueError("Invalid OpenAI responses SSE JSON chunk")
             etype = str(ev.get("type") or "")
+            _reject_filtered(ev.get("finish_reason"), _extract_usage(ev))
             if etype == "error" or isinstance(ev.get("error"), dict):
                 raise ValueError("OpenAI responses stream error")
             if etype == "response.output_item.added" and isinstance(ev.get("item"), dict):
@@ -1560,7 +2140,7 @@ def _parse_sse_response(
                 if isinstance(resp_obj.get("usage"), dict) and resp_obj["usage"]:
                     usage = resp_obj["usage"]
         if final_resp is not None:
-            if final_event_type in {"response.incomplete", "response.failed"} and not str(final_resp.get("status") or "").strip():
+            if final_event_type in {"response.incomplete", "response.failed"}:
                 final_resp = {**final_resp, "status": final_event_type.split(".", 1)[1]}
             normalized = _normalize_responses_to_chat(final_resp)
             completed_tcs = ((normalized.get("choices") or [{}])[0].get("message") or {}).get("tool_calls") or []
@@ -1617,7 +2197,7 @@ def _parse_sse_response(
         if not isinstance(first, dict):
             continue
         fr = str(first.get("finish_reason") or "").strip().lower()
-        if fr:
+        if fr and finish_reason not in {"content_filter", "error"}:
             finish_reason = fr
         delta = first.get("delta")
         if not isinstance(delta, dict):
@@ -1655,6 +2235,7 @@ def _parse_sse_response(
                         entry["function"]["arguments"] += fn["arguments"]
     if not saw_any_chunk:
         raise ValueError("Invalid OpenAI chat completion stream")
+    _reject_filtered(finish_reason, _extract_usage({"usage": usage}))
     merged_tool_calls: list[dict[str, Any]] = []
     for idx in sorted(tool_calls_by_idx):
         tc = tool_calls_by_idx[idx]
@@ -1665,11 +2246,10 @@ def _parse_sse_response(
                     {"usage": usage}, [], raw_bytes, truncated=True, estimate_prompt=False, max_tokens=max_tokens,
                 ),
             )
-        if not tc["id"]:
-            tc["id"] = f"call_{idx + 1}"
         merged_tool_calls.append(tc)
     msg = {"role": "assistant", "content": "".join(content_parts)}
     if merged_tool_calls:
+        _normalize_tool_call_ids(merged_tool_calls, _extract_usage({"usage": usage}))
         msg["tool_calls"] = merged_tool_calls
     data: dict[str, Any] = {
         "id": resp_id,
@@ -1687,7 +2267,7 @@ def _parse_sse_response(
             "OpenAI chat completion truncated (finish_reason=length)",
             usage=_usage_or_estimate(data, [], raw_bytes, truncated=True, estimate_prompt=False, max_tokens=max_tokens),
         )
-    has_valid_terminal = saw_done or finish_reason in {"stop", "tool_calls", "content_filter"}
+    has_valid_terminal = saw_done or finish_reason in {"stop", "tool_calls"}
     if not has_valid_terminal:
         raise _IncompleteOrFailedResponseError(
             "Truncated OpenAI chat completion stream (missing terminal event)",
@@ -1759,6 +2339,7 @@ def _parse_limited_json(
     if not isinstance(first, dict):
         raise ValueError("Invalid OpenAI chat completion response")
     fr = str(first.get("finish_reason") or "").strip().lower()
+    _reject_filtered(fr, _extract_usage(data))
     if fr == "length":
         raise _IncompleteOrFailedResponseError(
             "OpenAI chat completion truncated (finish_reason=length)",
@@ -1799,6 +2380,7 @@ def _parse_limited_json(
                 if u[0] > 0 or u[1] > 0:
                     raise _IncompleteOrFailedResponseError("Malformed OpenAI chat tool_call item", usage=u)
                 raise InvalidAgentResponse("AI 返回的内容不完整，请重试。")
+        _normalize_tool_call_ids(raw_tcs, _extract_usage(data))
         has_tools = bool(raw_tcs)
     if fr == "tool_calls" and not has_tools:
         u = _extract_usage(data)
@@ -1839,12 +2421,31 @@ def _resolve_env_proxy(target_url: str) -> str | None:
     return None
 
 
-def _chat_url(cfg: OpenAIAgentConfig) -> str:
-    url = cfg.base_url.rstrip("/")
+def _canonical_base_url(url: str) -> str:
+    # Use httpx.URL's raw_host/raw_path (no percent-decoding) so _chat_url never
+    # double-decodes %23/%2520 and endpoint identity matches the exact wire request.
+    parsed = httpx.URL(url.strip())
+    scheme = parsed.scheme.lower()
+    host = (parsed.raw_host.decode("ascii", errors="strict") if parsed.raw_host else parsed.host).lower().rstrip(".")
+    port = parsed.port
+    if (scheme == "https" and port == 443) or (scheme == "http" and port == 80):
+        port = None
+    netloc = f"[{host}]" if ":" in host else host
+    if port is not None:
+        netloc = f"{netloc}:{port}"
+    raw_path = re.sub(r"/+", "/", parsed.raw_path.decode("ascii", errors="strict") or "/")
+    norm_path = posixpath.normpath(raw_path)
+    if norm_path in {".", "/"}:
+        norm_path = ""
     for suffix in ("/chat/completions", "/responses"):
-        if url.endswith(suffix):
-            url = url[: -len(suffix)].rstrip("/")
+        if norm_path.endswith(suffix):
+            norm_path = norm_path[: -len(suffix)].rstrip("/")
             break
+    return f"{scheme}://{netloc}{norm_path}"
+
+
+def _chat_url(cfg: OpenAIAgentConfig) -> str:
+    url = _canonical_base_url(cfg.base_url)
     return f"{url}/responses" if cfg.wire_api == "responses" else f"{url}/chat/completions"
 
 
@@ -1855,6 +2456,15 @@ def _request_timeout(remaining: float, *, fast_connect: bool = False) -> httpx.T
     bounded = max(0.15, float(remaining))
     connect_cap = 3.0 if fast_connect else 5.0
     return httpx.Timeout(timeout=bounded, connect=min(connect_cap, bounded))
+
+
+def _call_timeout(cfg: OpenAIAgentConfig, timeout_s: float | None) -> float:
+    if timeout_s is None:
+        return cfg.timeout_seconds
+    # The default 18s applies to calls without a task policy. An explicit operator
+    # limit still caps every route, including longer batch and chat overrides.
+    cap = cfg.timeout_seconds if os.getenv("OPENAI_TIMEOUT_SECONDS", "").strip() else 90.0
+    return min(cap, timeout_s)
 
 
 def _build_wire_payload(
@@ -2269,18 +2879,110 @@ def _install_sync_deadline_hook(net_stream: Any) -> None:
     setattr(net_stream, "_wanfan_bounded_wrapped", True)
 
 
-def _read_stream_sync(resp: httpx.Response, deadline: float) -> bytes:
+class _SSETerminal:
+    """Scan only newly received bytes. An unterminated line can span many chunks."""
+
+    _eol = re.compile(rb"[\r\n]")
+
+    def __init__(self, wire_api: str, *, sniff_prefix: bool = False):
+        self.responses = wire_api == "responses"
+        self.line_start = self.scan_from = 0
+        self.skip_lf = self.chat_done = False
+        self.sniff_prefix = sniff_prefix
+        self.disabled = False
+        self.data_lines: list[bytes] = []
+
+    @staticmethod
+    def _terminal_json(payload: bytes) -> bool:
+        try:
+            event = json.loads(payload)
+        except (ValueError, RecursionError):
+            return False
+        return isinstance(event, dict) and event.get("type") in (
+            "response.completed", "response.failed", "response.incomplete",
+        )
+
+    def _event_end(self, body: bytearray) -> int:
+        end = self.line_start
+        while end < len(body) and body[end] in (10, 13):
+            end += 1
+        return end
+
+    def end_offset(self, body: bytearray) -> int | None:
+        if self.disabled:
+            return None
+        if self.sniff_prefix:
+            idx = 0
+            while idx < len(body) and body[idx] in (9, 10, 13, 32):
+                idx += 1
+            if idx >= len(body):
+                return None
+            if body[idx] in (123, 91):  # '{' or '[' => plain JSON response
+                self.disabled = True
+                return None
+            if len(body) - idx >= 6 or body[idx] == 58:
+                prefix = bytes(body[idx:idx + 6])
+                if not prefix.startswith((b"data:", b"event:", b":")):
+                    self.disabled = True
+                    return None
+                self.sniff_prefix = False
+            else:
+                return None
+        while self.scan_from < len(body):
+            if self.skip_lf:
+                self.skip_lf = False
+                if body[self.scan_from] == 10:
+                    self.scan_from += 1
+                    self.line_start = self.scan_from
+                    continue
+            if self.chat_done:
+                # A blank line or the start of another line confirms the marker.
+                return self._event_end(body)
+            match = self._eol.search(body, self.scan_from)
+            if match is None:
+                self.scan_from = len(body)
+                break
+            line = bytes(body[self.line_start:match.start()])
+            self.skip_lf = body[match.start()] == 13
+            self.line_start = self.scan_from = match.end()
+            if not line:
+                if len(self.data_lines) > 1 and self._terminal_json(b"\n".join(self.data_lines)):
+                    return self._event_end(body)
+                self.data_lines.clear()
+            elif line.startswith(b"data:"):
+                payload = line[5:].strip()
+                if self.responses:
+                    self.data_lines.append(payload)
+                    if len(self.data_lines) == 1 and self._terminal_json(payload):
+                        return self._event_end(body)
+                elif payload == b"[DONE]":
+                    self.chat_done = True
+        return None
+
+
+def _prepare_stream_read(resp: httpx.Response, stop_on_sse_done: bool, wire_api: str) -> _SSETerminal | None:
     encoding = resp.headers.get("content-encoding", "identity").strip().lower()
     if encoding not in {"", "identity", "gzip", "deflate"}:
         raise ValueError("Unexpected OpenAI response content encoding")
-    cl = resp.headers.get("content-length")
-    if cl is not None:
-        try:
-            if int(cl) > _MAX_RESPONSE_BYTES:
-                raise ValueError("OpenAI response exceeded byte limit")
-        except ValueError as err:
-            if "exceeded byte limit" in str(err):
-                raise
+    try:
+        length = int(resp.headers.get("content-length", "0"))
+    except ValueError:
+        length = 0  # The actual decoded length is checked on every chunk.
+    if length > _MAX_RESPONSE_BYTES:
+        raise ValueError("OpenAI response exceeded byte limit")
+    if stop_on_sse_done:
+        ct = resp.headers.get("content-type", "").lower()
+        if "text/event-stream" in ct:
+            return _SSETerminal(wire_api)
+        if "application/json" not in ct:
+            return _SSETerminal(wire_api, sniff_prefix=True)
+    return None
+
+
+def _read_stream_sync(
+    resp: httpx.Response, deadline: float, stop_on_sse_done: bool = False, wire_api: str = "chat_completions",
+) -> bytes:
+    detector = _prepare_stream_read(resp, stop_on_sse_done, wire_api)
     body = bytearray()
     _install_sync_deadline_hook(_find_sync_network_stream(resp))
     prev_dl = getattr(_SYNC_READ_DEADLINE, "value", None)
@@ -2288,34 +2990,32 @@ def _read_stream_sync(resp: httpx.Response, deadline: float) -> bytes:
     try:
         for chunk in resp.iter_bytes():
             if time.monotonic() >= deadline:
-                raise httpx.TimeoutException("OpenAI response deadline exceeded")
+                raise httpx.ReadTimeout("OpenAI response deadline exceeded")
             if len(body) + len(chunk) > _MAX_RESPONSE_BYTES:
                 raise ValueError("OpenAI response exceeded byte limit")
             body.extend(chunk)
+            if detector and (end := detector.end_offset(body)) is not None:
+                del body[end:]
+                break
     finally:
         _SYNC_READ_DEADLINE.value = prev_dl
     return bytes(body)
 
 
-async def _read_stream_async(resp: httpx.Response, deadline: float) -> bytes:
-    encoding = resp.headers.get("content-encoding", "identity").strip().lower()
-    if encoding not in {"", "identity", "gzip", "deflate"}:
-        raise ValueError("Unexpected OpenAI response content encoding")
-    cl = resp.headers.get("content-length")
-    if cl is not None:
-        try:
-            if int(cl) > _MAX_RESPONSE_BYTES:
-                raise ValueError("OpenAI response exceeded byte limit")
-        except ValueError as err:
-            if "exceeded byte limit" in str(err):
-                raise
+async def _read_stream_async(
+    resp: httpx.Response, deadline: float, stop_on_sse_done: bool = False, wire_api: str = "chat_completions",
+) -> bytes:
+    detector = _prepare_stream_read(resp, stop_on_sse_done, wire_api)
     body = bytearray()
     async for chunk in resp.aiter_bytes():
         if time.monotonic() >= deadline:
-            raise httpx.TimeoutException("OpenAI response deadline exceeded")
+            raise httpx.ReadTimeout("OpenAI response deadline exceeded")
         if len(body) + len(chunk) > _MAX_RESPONSE_BYTES:
             raise ValueError("OpenAI response exceeded byte limit")
         body.extend(chunk)
+        if detector and (end := detector.end_offset(body)) is not None:
+            del body[end:]
+            break
     return bytes(body)
 
 
@@ -2350,15 +3050,70 @@ def _apply_cfg_overrides(
 ) -> OpenAIAgentConfig:
     if not base_url_override and not api_key_override:
         return cfg
-    base_url = _validate_base_url(base_url_override) if base_url_override else cfg.base_url
+    override_secrets = tuple(s for s in ((api_key_override or "").strip(), cfg.api_key, cfg.relay_token, *( [cfg.fallback.api_key, cfg.fallback.relay_token] if cfg.fallback else [] )) if s)
+    base_url = _validate_base_url(base_url_override, extra_secrets=override_secrets) if base_url_override else cfg.base_url
+    canon_base = _canonical_base_url(base_url)
     same_origin = _url_origin(base_url) == _url_origin(cfg.base_url)
-    api_key = (api_key_override or "").strip() or (cfg.api_key if same_origin else "")
-    if not _key_allowed_for_url(api_key, base_url, cfg) or (not same_origin and api_key == cfg.api_key):
+    same_primary = canon_base == _canonical_base_url(cfg.base_url)
+    fb = _fallback_agent_config(cfg)
+    same_fb_url = bool(fb and canon_base == _canonical_base_url(fb.base_url))
+    same_fb_origin = bool(fb and _url_origin(base_url) == _url_origin(fb.base_url))
+    api_key = (api_key_override or "").strip() or (cfg.api_key if same_primary else "")
+    primary_key_match = bool(cfg.api_key and api_key == cfg.api_key)
+    fb_key_match = bool(fb and fb.api_key and api_key == fb.api_key)
+    shared_url = same_primary and same_fb_url
+    if shared_url:
+        matches_fb = bool(fb and fb_key_match and not primary_key_match)
+    elif same_primary:
+        matches_fb = False
+    else:
+        matches_fb = bool(fb and (same_fb_url or (same_fb_origin and fb_key_match and not primary_key_match)))
+    if not _key_allowed_for_url(api_key, base_url, cfg) or (not same_origin and not matches_fb and api_key == cfg.api_key):
         api_key = ""
+        primary_key_match = fb_key_match = False
+    if matches_fb and fb is not None:
+        fb_unlimited = fb.budget_unlimited and same_fb_url and fb_key_match
+        return OpenAIAgentConfig(
+            enabled=cfg.enabled,
+            vision_parallel=cfg.vision_parallel,
+            api_key=api_key,
+            base_url=base_url,
+            relay_token=fb.relay_token if same_fb_origin else "",
+            model_main=fb.model_main,
+            model_vision=fb.model_vision,
+            model_fast=fb.model_fast,
+            monthly_budget_usd=fb.monthly_budget_usd,
+            budget_unlimited=fb_unlimited,
+            daily_limit_explicit=cfg.daily_limit_explicit,
+            daily_user_limit=fb.daily_user_limit if fb_unlimited else max(1, cfg.daily_user_limit),
+            timeout_seconds=cfg.timeout_seconds,
+            wire_api=fb.wire_api if same_fb_url else "chat_completions",
+            extra_headers=fb.extra_headers if same_fb_origin else (),
+            reasoning_effort=cfg.reasoning_effort,
+            vision_detail=cfg.vision_detail,
+            stream=fb.stream if same_fb_url else cfg.stream,
+            fallback=None,
+            endpoint_role="fallback",
+            isolate_role_budget=fb.isolate_role_budget,
+            shared_monthly_budget_usd=fb.shared_monthly_budget_usd,
+        )
     # Never leak Relay A's X-Relay-Token or extra headers to a different custom host B.
     relay_token = cfg.relay_token if same_origin else ""
     extra_headers = cfg.extra_headers if same_origin else ()
-    wire_api = cfg.wire_api if same_origin else "chat_completions"
+    wire_api = cfg.wire_api if same_primary else "chat_completions"
+    if shared_url and fb is not None and not primary_key_match:
+        # Shared URL with an unrecognized 3rd key: apply the stricter cap and never grant unlimited.
+        monthly_budget = min(cfg.monthly_budget_usd, fb.monthly_budget_usd)
+        primary_unlimited = False
+    elif shared_url and fb is not None and primary_key_match and fb_key_match:
+        monthly_budget = min(cfg.monthly_budget_usd, fb.monthly_budget_usd)
+        primary_unlimited = cfg.budget_unlimited and fb.budget_unlimited
+    elif not same_primary and same_fb_origin and fb is not None:
+        monthly_budget = fb.monthly_budget_usd if cfg.budget_unlimited else min(cfg.monthly_budget_usd, fb.monthly_budget_usd)
+        primary_unlimited = False
+    else:
+        monthly_budget = cfg.monthly_budget_usd
+        primary_unlimited = cfg.budget_unlimited and same_primary and primary_key_match
     return OpenAIAgentConfig(
         enabled=cfg.enabled,
         vision_parallel=cfg.vision_parallel,
@@ -2368,8 +3123,10 @@ def _apply_cfg_overrides(
         model_main=cfg.model_main,
         model_vision=cfg.model_vision,
         model_fast=cfg.model_fast,
-        monthly_budget_usd=cfg.monthly_budget_usd,
-        daily_user_limit=cfg.daily_user_limit,
+        monthly_budget_usd=monthly_budget,
+        budget_unlimited=primary_unlimited,
+        daily_limit_explicit=cfg.daily_limit_explicit,
+        daily_user_limit=cfg.daily_user_limit if primary_unlimited else max(1, cfg.daily_user_limit),
         timeout_seconds=cfg.timeout_seconds,
         wire_api=wire_api,
         extra_headers=extra_headers,
@@ -2377,6 +3134,9 @@ def _apply_cfg_overrides(
         vision_detail=cfg.vision_detail,
         stream=cfg.stream,
         fallback=None,
+        endpoint_role="primary",
+        isolate_role_budget=False,
+        shared_monthly_budget_usd=None if (primary_unlimited or cfg.budget_unlimited) else cfg.monthly_budget_usd,
     )
 
 
@@ -2396,8 +3156,10 @@ def _fallback_agent_config(cfg: OpenAIAgentConfig) -> OpenAIAgentConfig | None:
         model_main=fb_main,
         model_vision=fb_vision,
         model_fast=fb_fast,
-        monthly_budget_usd=cfg.monthly_budget_usd,
-        daily_user_limit=cfg.daily_user_limit,
+        monthly_budget_usd=cfg.monthly_budget_usd if cfg.fallback_monthly_budget_usd is None else cfg.fallback_monthly_budget_usd,
+        budget_unlimited=fb.budget_unlimited,
+        daily_limit_explicit=cfg.daily_limit_explicit,
+        daily_user_limit=cfg.daily_user_limit if fb.budget_unlimited else max(1, cfg.daily_user_limit),
         timeout_seconds=cfg.timeout_seconds,
         wire_api=fb.wire_api,
         extra_headers=fb.extra_headers,
@@ -2405,11 +3167,14 @@ def _fallback_agent_config(cfg: OpenAIAgentConfig) -> OpenAIAgentConfig | None:
         vision_detail=cfg.vision_detail,
         stream=fb.stream,
         fallback=None,
+        endpoint_role="fallback",
+        isolate_role_budget=bool(cfg.budget_unlimited or cfg.fallback_monthly_budget_usd is not None),
+        shared_monthly_budget_usd=None if cfg.budget_unlimited else cfg.monthly_budget_usd,
     )
 
 
 _VISION_TASKS = frozenset({"vision_fridge", "vision_recipe", "scan_fridge_batch"})
-_FAST_TASKS = frozenset({"parse_fridge_text", "legacy_ask_chef", "legacy_inspire"})
+_FAST_TASKS = frozenset({"parse_fridge_text", "legacy_ask_chef", "legacy_inspire", "ai_chef", "ai_inspire"})
 
 
 def _messages_contain_image(messages: list[dict[str, Any]] | None) -> bool:
@@ -2433,10 +3198,13 @@ def _map_model_for_fallback(
     *,
     task: str = "",
     has_image: bool = False,
+    role: str = "",
 ) -> str:
     fb = primary_cfg.fallback
     if fb is None:
         return chosen_model
+    if role in {"vision", "fast", "main"}:
+        return getattr(fb_cfg, f"model_{role}")
     is_vision_task = has_image or task in _VISION_TASKS or "vision" in task
     is_fast_task = task in _FAST_TASKS
     if is_vision_task:
@@ -2509,6 +3277,8 @@ def _mark_primary_outage(key: tuple[int, str], ttl_seconds: float = _PRIMARY_OUT
 
 def _clear_primary_outage(key: tuple[int, str], *, if_older_than: float | None = None) -> None:
     with _CAPABILITY_CACHE_LOCK:
+        if if_older_than is None or _PRIMARY_READ_TIMEOUTS.get(key, 0.0) <= if_older_than:
+            _PRIMARY_READ_TIMEOUTS.pop(key, None)
         entry = _PRIMARY_OUTAGE_UNTIL.get(key)
         if entry is None:
             return
@@ -2518,16 +3288,55 @@ def _clear_primary_outage(key: tuple[int, str], *, if_older_than: float | None =
         _PRIMARY_OUTAGE_UNTIL.pop(key, None)
 
 
+def _record_primary_failure(key: tuple[int, str], error: Exception | None) -> None:
+    with _CAPABILITY_CACHE_LOCK:
+        previous = _PRIMARY_READ_TIMEOUTS.pop(key, None)
+        if not isinstance(error, (httpx.ReadTimeout, TimeoutError)):
+            return
+        if previous is None:
+            if len(_PRIMARY_READ_TIMEOUTS) >= _CAPABILITY_CACHE_MAX_ENTRIES:
+                _PRIMARY_READ_TIMEOUTS.pop(next(iter(_PRIMARY_READ_TIMEOUTS)))
+            _PRIMARY_READ_TIMEOUTS[key] = time.monotonic()
+            return
+    _mark_primary_outage(key, ttl_seconds=20.0)
+
+
+def _can_probe_primary(error: Exception | None, status: int | None, call_deadline: float) -> bool:
+    if call_deadline - time.monotonic() <= 4.0 or isinstance(error, OpenAIQuotaError):
+        return False
+    if status is not None and 400 <= status < 600:
+        return status >= 500
+    # A rejected or malformed completion must never be reissued as a tool request.
+    return _should_failover_error(error, observed_status=status)[0]
+
+
+def _log_endpoint_failure(
+    task: str, endpoint_role: str, model: str, status: int | None, error: Exception | None, started: float,
+) -> None:
+    # Task/model overrides and exception messages may contain arbitrary user input.
+    task_label = task if task in TASKS or task in {"ai_chef", "ai_inspire", "legacy_llm"} else "other"
+    model_label = model.rsplit("/", 1)[-1]
+    if model_label not in _MODEL_PRICING_PER_1M:
+        model_label = "custom"
+    _LOG.warning(
+        "OpenAI request failed task=%s endpoint_role=%s model=%s http_status=%s exc_type=%s elapsed_ms=%.1f",
+        task_label, endpoint_role, model_label, status, type(error).__name__ if error else "unknown",
+        (time.perf_counter() - started) * 1000.0,
+    )
+
+
 def _build_endpoint_targets(
     cfg: OpenAIAgentConfig, *, chosen_model: str, transport_key: int, task: str = "", has_image: bool = False,
+    role: str = "",
 ) -> tuple[list[tuple[Literal["primary", "fallback"], OpenAIAgentConfig, str]], tuple[int, str], bool]:
     outage_key = (transport_key, cfg.base_url)
     fb_cfg = _fallback_agent_config(cfg)
     if fb_cfg is None:
         return [("primary", cfg, chosen_model)], outage_key, False
-    fb_model = _map_model_for_fallback(cfg, fb_cfg, chosen_model, task=task, has_image=has_image)
+    fb_model = _map_model_for_fallback(cfg, fb_cfg, chosen_model, task=task, has_image=has_image, role=role)
     if _primary_outage_active(outage_key):
-        return [("fallback", fb_cfg, fb_model)], outage_key, True
+        # The second target is reached only on an eligible failure with enough time to probe.
+        return [("fallback", fb_cfg, fb_model), ("primary", cfg, chosen_model)], outage_key, True
     return [("primary", cfg, chosen_model), ("fallback", fb_cfg, fb_model)], outage_key, False
 
 
@@ -2536,9 +3345,17 @@ def _primary_attempt_deadline(call_deadline: float, *, can_failover_next: bool) 
         return call_deadline
     now = time.monotonic()
     avail = call_deadline - now
-    if avail >= 4.0:
-        return min(call_deadline, now + max(2.0, avail * 0.60))
+    if avail >= 5.0:
+        primary_budget = min(avail - 1.6, max(3.4, avail * 0.75))
+        return min(call_deadline, now + primary_budget)
     return call_deadline
+
+
+def _set_body_timeout(resp: httpx.Response, call_deadline: float) -> None:
+    # httpcore reads this request-scoped value again when the body iterator starts.
+    timeouts = resp.request.extensions.get("timeout")
+    if isinstance(timeouts, dict):
+        timeouts["read"] = max(0.05, call_deadline - time.monotonic())
 
 
 def get_relay_diagnostics() -> dict[str, Any]:
@@ -2592,6 +3409,7 @@ def call_chat_sync(
     messages: list[dict[str, Any]],
     task: str,
     model: str | None = None,
+    role: str = "",
     max_tokens: int = 800,
     temperature: float = 0.25,
     json_schema: dict[str, Any] | None = None,
@@ -2606,17 +3424,18 @@ def call_chat_sync(
     deadline: float | None = None,
     base_url_override: str | None = None,
     api_key_override: str | None = None,
+    expected_delete_gen: int | None = None,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     """Synchronous OpenAI Chat Completions call with atomic budget reservation, keep-alive pooling, SSE, and relay failover."""
     cfg = _apply_cfg_overrides(
         load_config(), base_url_override=base_url_override, api_key_override=api_key_override,
     )
     chosen_model = model or cfg.model_main
-    timeout = min(cfg.timeout_seconds, timeout_s) if timeout_s is not None else cfg.timeout_seconds
+    timeout = _call_timeout(cfg, timeout_s)
     t0 = time.perf_counter()
     call_deadline = min(deadline, time.monotonic() + timeout) if deadline is not None else (time.monotonic() + timeout)
     if call_deadline - time.monotonic() <= 0.15:
-        raise RuntimeError("OpenAI call deadline already exceeded")
+        raise RuntimeError("OpenAI call deadline already exceeded") from TimeoutError()
 
     use_test_client = _TEST_SYNC_TRANSPORT is not None
     transport_key = _transport_token(_TEST_SYNC_TRANSPORT) if use_test_client else 0
@@ -2628,31 +3447,51 @@ def call_chat_sync(
         request_started_at = time.monotonic()
         has_image_input = _messages_contain_image(messages)
         targets, outage_key, started_in_cooldown = _build_endpoint_targets(
-            cfg, chosen_model=chosen_model, transport_key=transport_key, task=task, has_image=has_image_input,
+            cfg, chosen_model=chosen_model, transport_key=transport_key, task=task, has_image=has_image_input, role=role,
         )
         primary_outage_pending = False
         for target_idx, (endpoint_role, active_cfg, active_model) in enumerate(targets):
-            can_failover_next = target_idx + 1 < len(targets)
+            can_failover_next = endpoint_role == "primary" and target_idx + 1 < len(targets)
+            cooldown_fallback = started_in_cooldown and endpoint_role == "fallback"
             endpoint_deadline = _primary_attempt_deadline(call_deadline, can_failover_next=can_failover_next)
             url = _chat_url(active_cfg)
             origin_tag = f"{url}|{active_model}"
+            if not public_model_name(cfg, active_model):
+                raise OpenAIConfigError("OpenAI 模型名称配置无效。")
+            cfg_extra_secrets = [
+                cfg.api_key, cfg.relay_token, active_cfg.api_key, active_cfg.relay_token,
+                *([cfg.fallback.api_key, cfg.fallback.relay_token] if cfg.fallback else []),
+            ]
+            if _url_contains_secret(url, extra_secrets=cfg_extra_secrets):
+                raise OpenAIConfigError("OpenAI 请求地址包含敏感凭据，已阻止发送。")
             proxy_url = None if use_test_client else _resolve_env_proxy(url)
             if not use_test_client and not proxy_url:
+                if db_path or (not active_cfg.budget_unlimited and active_cfg.monthly_budget_usd <= 0):
+                    prompt_est = _estimate_messages_tokens(messages, tools=tools, json_schema=json_schema)
+                    est_usd = max(0.0001, estimate_cost_usd(active_model, prompt_est, max(64, int(max_tokens)), 0))
+                    check_quota(db_path, openid, config=active_cfg, reserved_usd=est_usd)
                 try:
-                    _verify_public_egress(url)
+                    _verify_public_egress(url, extra_secrets=cfg_extra_secrets)
                 except OpenAIConfigError as exc:
+                    _log_endpoint_failure(task, endpoint_role, active_model, None, exc, t0)
+                    if endpoint_role == "primary":
+                        _record_primary_failure(outage_key, exc)
                     if can_failover_next and (call_deadline - time.monotonic()) > 1.5:
                         primary_outage_pending = True
                         _LOG.warning("Primary OpenAI egress check failed, failing over to backup relay")
                         last_error = exc
                         continue
-                    if endpoint_role == "fallback" and started_in_cooldown:
+                    if cooldown_fallback:
                         _clear_primary_outage(outage_key)
+                        if _can_probe_primary(exc, None, call_deadline):
+                            last_error = exc
+                            continue
                     raise
             if endpoint_deadline - time.monotonic() <= 0.15:
-                if endpoint_role == "fallback" and started_in_cooldown:
+                if cooldown_fallback:
                     _clear_primary_outage(outage_key)
                 last_error = httpx.TimeoutException("OpenAI call deadline exceeded")
+                _log_endpoint_failure(task, endpoint_role, active_model, None, last_error, t0)
                 break
 
             client = (
@@ -2698,7 +3537,11 @@ def call_chat_sync(
             try:
                 downgrades_left = 4
                 transient_retries_left = transient_retries
+                if started_in_cooldown and (endpoint_role == "primary" or call_deadline - time.monotonic() > 4.0):
+                    # Prefer one primary probe to retrying a failing backup. Never retry the probe itself.
+                    transient_retries_left = 0
                 while True:
+                    _assert_delete_gen(db_path, openid, expected_delete_gen)
                     remaining = endpoint_deadline - time.monotonic()
                     if remaining <= 0.15:
                         endpoint_error = httpx.TimeoutException("OpenAI call deadline exceeded")
@@ -2714,6 +3557,7 @@ def call_chat_sync(
                         if remaining <= 0.15:
                             endpoint_error = httpx.TimeoutException("OpenAI call deadline exceeded")
                             break
+                    _assert_delete_gen(db_path, openid, expected_delete_gen)
                     rejected = False
                     observed_status = None
                     try:
@@ -2760,7 +3604,10 @@ def call_chat_sync(
                             resp.raise_for_status()
                             got_200 = True
                             resp_ct = resp.headers.get("content-type", "")
-                            raw = _read_stream_sync(resp, endpoint_deadline)
+                            _set_body_timeout(resp, call_deadline)
+                            raw = _read_stream_sync(
+                                resp, call_deadline, stop_on_sse_done=bool(payload.get("stream")), wire_api=active_cfg.wire_api,
+                            )
                         data = _parse_response_bytes(
                             raw,
                             content_type=resp_ct,
@@ -2784,6 +3631,8 @@ def call_chat_sync(
                             completion_tokens=comp_t,
                             cached_tokens=cached_t,
                             latency_ms=latency_ms,
+                            endpoint_role=active_cfg.endpoint_role,
+                            billing_key=_billing_account_key(active_cfg),
                         )
                         settled = True
                         if endpoint_role == "primary":
@@ -2791,7 +3640,7 @@ def call_chat_sync(
                         elif primary_outage_pending:
                             _mark_primary_outage(outage_key)
                         meta = {
-                            "model": active_model,
+                            "model": public_model_name(cfg, active_model),
                             "endpoint": endpoint_role,
                             "reasoning_effort": _payload_reasoning_effort(active_cfg, payload),
                             "latency_ms": round(latency_ms, 1),
@@ -2817,6 +3666,8 @@ def call_chat_sync(
                                 completion_tokens=exc.usage[1] or 64,
                                 cached_tokens=exc.usage[2],
                                 latency_ms=(time.perf_counter() - t0) * 1000.0,
+                                endpoint_role=active_cfg.endpoint_role,
+                                billing_key=_billing_account_key(active_cfg),
                             )
                             settled = True
                         break
@@ -2836,6 +3687,9 @@ def call_chat_sync(
                         if isinstance(exc, httpx.TimeoutException) and not isinstance(exc, httpx.PoolTimeout):
                             billable_failure = True
                         break
+            except Exception as exc:
+                _log_endpoint_failure(task, endpoint_role, active_model, observed_status, exc, t0)
+                raise
             finally:
                 if use_test_client:
                     client.close()
@@ -2847,11 +3701,15 @@ def call_chat_sync(
                     )
 
             last_error = endpoint_error
+            _log_endpoint_failure(task, endpoint_role, active_model, observed_status, endpoint_error, t0)
             should_failover, mark_outage = _should_failover_error(endpoint_error, observed_status=observed_status)
-            if endpoint_role == "primary" and mark_outage and len(targets) > 1:
-                primary_outage_pending = True
-            if endpoint_role == "fallback" and started_in_cooldown:
+            if endpoint_role == "primary":
+                _record_primary_failure(outage_key, endpoint_error)
+                primary_outage_pending = can_failover_next and mark_outage
+            if cooldown_fallback:
                 _clear_primary_outage(outage_key)
+                if _can_probe_primary(endpoint_error, observed_status, call_deadline):
+                    continue
             if can_failover_next and should_failover and (call_deadline - time.monotonic()) > 1.5:
                 _LOG.warning(
                     "Primary OpenAI endpoint failed (%s), failing over to backup relay",
@@ -2876,6 +3734,7 @@ async def call_chat_async(
     messages: list[dict[str, Any]],
     task: str,
     model: str | None = None,
+    role: str = "",
     max_tokens: int = 1000,
     temperature: float = 0.25,
     json_schema: dict[str, Any] | None = None,
@@ -2890,17 +3749,18 @@ async def call_chat_async(
     deadline: float | None = None,
     base_url_override: str | None = None,
     api_key_override: str | None = None,
+    expected_delete_gen: int | None = None,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     """Asynchronous OpenAI Chat Completions call (non-blocking SQLite, keep-alive pooling, SSE, relay failover)."""
     cfg = _apply_cfg_overrides(
         load_config(), base_url_override=base_url_override, api_key_override=api_key_override,
     )
     chosen_model = model or cfg.model_main
-    timeout = min(cfg.timeout_seconds, timeout_s) if timeout_s is not None else cfg.timeout_seconds
+    timeout = _call_timeout(cfg, timeout_s)
     t0 = time.perf_counter()
     call_deadline = min(deadline, time.monotonic() + timeout) if deadline is not None else (time.monotonic() + timeout)
     if call_deadline - time.monotonic() <= 0.15:
-        raise RuntimeError("OpenAI async deadline already exceeded")
+        raise RuntimeError("OpenAI async deadline already exceeded") from TimeoutError()
 
     use_test_client = _TEST_ASYNC_TRANSPORT is not None
     transport_key = _transport_token(_TEST_ASYNC_TRANSPORT) if use_test_client else 0
@@ -2918,31 +3778,51 @@ async def call_chat_async(
         request_started_at = time.monotonic()
         has_image_input = _messages_contain_image(messages)
         targets, outage_key, started_in_cooldown = _build_endpoint_targets(
-            cfg, chosen_model=chosen_model, transport_key=transport_key, task=task, has_image=has_image_input,
+            cfg, chosen_model=chosen_model, transport_key=transport_key, task=task, has_image=has_image_input, role=role,
         )
         primary_outage_pending = False
         for target_idx, (endpoint_role, active_cfg, active_model) in enumerate(targets):
-            can_failover_next = target_idx + 1 < len(targets)
+            can_failover_next = endpoint_role == "primary" and target_idx + 1 < len(targets)
+            cooldown_fallback = started_in_cooldown and endpoint_role == "fallback"
             endpoint_deadline = _primary_attempt_deadline(call_deadline, can_failover_next=can_failover_next)
             url = _chat_url(active_cfg)
             origin_tag = f"{url}|{active_model}"
+            if not public_model_name(cfg, active_model):
+                raise OpenAIConfigError("OpenAI 模型名称配置无效。")
+            cfg_extra_secrets = [
+                cfg.api_key, cfg.relay_token, active_cfg.api_key, active_cfg.relay_token,
+                *([cfg.fallback.api_key, cfg.fallback.relay_token] if cfg.fallback else []),
+            ]
+            if _url_contains_secret(url, extra_secrets=cfg_extra_secrets):
+                raise OpenAIConfigError("OpenAI 请求地址包含敏感凭据，已阻止发送。")
             proxy_url = None if use_test_client else _resolve_env_proxy(url)
             if not use_test_client and not proxy_url:
+                if db_path or (not active_cfg.budget_unlimited and active_cfg.monthly_budget_usd <= 0):
+                    prompt_est = _estimate_messages_tokens(messages, tools=tools, json_schema=json_schema)
+                    est_usd = max(0.0001, estimate_cost_usd(active_model, prompt_est, max(64, int(max_tokens)), 0))
+                    await asyncio.to_thread(check_quota, db_path, openid, active_cfg, reserved_usd=est_usd)
                 try:
-                    await asyncio.to_thread(_verify_public_egress, url)
+                    await asyncio.to_thread(_verify_public_egress, url, extra_secrets=cfg_extra_secrets)
                 except OpenAIConfigError as exc:
+                    _log_endpoint_failure(task, endpoint_role, active_model, None, exc, t0)
+                    if endpoint_role == "primary":
+                        _record_primary_failure(outage_key, exc)
                     if can_failover_next and (call_deadline - time.monotonic()) > 1.5:
                         primary_outage_pending = True
                         _LOG.warning("Primary OpenAI async egress check failed, failing over to backup relay")
                         last_error = exc
                         continue
-                    if endpoint_role == "fallback" and started_in_cooldown:
+                    if cooldown_fallback:
                         _clear_primary_outage(outage_key)
+                        if _can_probe_primary(exc, None, call_deadline):
+                            last_error = exc
+                            continue
                     raise
             if endpoint_deadline - time.monotonic() <= 0.15:
-                if endpoint_role == "fallback" and started_in_cooldown:
+                if cooldown_fallback:
                     _clear_primary_outage(outage_key)
                 last_error = httpx.TimeoutException("OpenAI async deadline exceeded")
+                _log_endpoint_failure(task, endpoint_role, active_model, None, last_error, t0)
                 break
 
             reserve_lock = threading.Lock()
@@ -3026,7 +3906,12 @@ async def call_chat_async(
             try:
                 downgrades_left = 4
                 transient_retries_left = transient_retries
+                if started_in_cooldown and (endpoint_role == "primary" or call_deadline - time.monotonic() > 4.0):
+                    # Prefer one primary probe to retrying a failing backup. Never retry the probe itself.
+                    transient_retries_left = 0
                 while True:
+                    if expected_delete_gen is not None:
+                        await asyncio.to_thread(_assert_delete_gen, db_path, openid, expected_delete_gen)
                     remaining = endpoint_deadline - time.monotonic()
                     if remaining <= 0.15:
                         endpoint_error = httpx.TimeoutException("OpenAI async deadline exceeded")
@@ -3041,10 +3926,13 @@ async def call_chat_async(
                         if remaining <= 0.15:
                             endpoint_error = httpx.TimeoutException("OpenAI async deadline exceeded")
                             break
+                    if expected_delete_gen is not None:
+                        await asyncio.to_thread(_assert_delete_gen, db_path, openid, expected_delete_gen)
                     may_have_run = True
                     observed_status = None
                     try:
-                        async with asyncio.timeout_at(asyncio.get_running_loop().time() + max(0.15, remaining)):
+                        loop = asyncio.get_running_loop()
+                        async with asyncio.timeout_at(loop.time() + remaining) as attempt_timeout:
                             async with client.stream(
                                 "POST", url, headers=headers, json=payload,
                                 timeout=_request_timeout(remaining, fast_connect=can_failover_next),
@@ -3094,7 +3982,11 @@ async def call_chat_async(
                                 resp.raise_for_status()
                                 got_200 = True
                                 resp_ct = resp.headers.get("content-type", "")
-                                raw = await _read_stream_async(resp, endpoint_deadline)
+                                _set_body_timeout(resp, call_deadline)
+                                attempt_timeout.reschedule(loop.time() + (call_deadline - time.monotonic()))
+                                raw = await _read_stream_async(
+                                    resp, call_deadline, stop_on_sse_done=bool(payload.get("stream")), wire_api=active_cfg.wire_api,
+                                )
                         data = _parse_response_bytes(
                             raw,
                             content_type=resp_ct,
@@ -3119,6 +4011,8 @@ async def call_chat_async(
                             completion_tokens=comp_t,
                             cached_tokens=cached_t,
                             latency_ms=latency_ms,
+                            endpoint_role=active_cfg.endpoint_role,
+                            billing_key=_billing_account_key(active_cfg),
                         )
                         settled = True
                         if endpoint_role == "primary":
@@ -3126,7 +4020,7 @@ async def call_chat_async(
                         elif primary_outage_pending:
                             _mark_primary_outage(outage_key)
                         meta = {
-                            "model": active_model,
+                            "model": public_model_name(cfg, active_model),
                             "endpoint": endpoint_role,
                             "reasoning_effort": _payload_reasoning_effort(active_cfg, payload),
                             "latency_ms": round(latency_ms, 1),
@@ -3153,6 +4047,8 @@ async def call_chat_async(
                                 completion_tokens=exc.usage[1] or 64,
                                 cached_tokens=exc.usage[2],
                                 latency_ms=(time.perf_counter() - t0) * 1000.0,
+                                endpoint_role=active_cfg.endpoint_role,
+                                billing_key=_billing_account_key(active_cfg),
                             )
                             settled = True
                         break
@@ -3182,6 +4078,9 @@ async def call_chat_async(
                     reservation_id = orphan_id
                 billable_failure = billable_failure or may_have_run
                 raise
+            except Exception as exc:
+                _log_endpoint_failure(task, endpoint_role, active_model, observed_status, exc, t0)
+                raise
             finally:
                 if use_test_client:
                     await client.aclose()
@@ -3201,11 +4100,15 @@ async def call_chat_async(
                         )
 
             last_error = endpoint_error
+            _log_endpoint_failure(task, endpoint_role, active_model, observed_status, endpoint_error, t0)
             should_failover, mark_outage = _should_failover_error(endpoint_error, observed_status=observed_status)
-            if endpoint_role == "primary" and mark_outage and len(targets) > 1:
-                primary_outage_pending = True
-            if endpoint_role == "fallback" and started_in_cooldown:
+            if endpoint_role == "primary":
+                _record_primary_failure(outage_key, endpoint_error)
+                primary_outage_pending = can_failover_next and mark_outage
+            if cooldown_fallback:
                 _clear_primary_outage(outage_key)
+                if _can_probe_primary(endpoint_error, observed_status, call_deadline):
+                    continue
             if can_failover_next and should_failover and (call_deadline - time.monotonic()) > 1.5:
                 _LOG.warning(
                     "Primary OpenAI async endpoint failed (%s), failing over to backup relay",
@@ -3242,11 +4145,13 @@ class ImageResolutionError(ImageInputError):
 def image_decode_errors() -> Iterator[None]:
     try:
         yield
+    except TimeoutError:
+        raise
     except _IMAGE_DECODE_ERRORS as exc:
         raise ImageInputError(_DAMAGED_IMAGE) from exc
     except ValueError as exc:
         # photo_vision._read_image wraps Pillow exceptions in its own ValueError.
-        if isinstance(exc.__cause__, _IMAGE_DECODE_ERRORS):
+        if isinstance(exc.__cause__, _IMAGE_DECODE_ERRORS) and not isinstance(exc.__cause__, TimeoutError):
             raise ImageInputError(_DAMAGED_IMAGE) from exc
         raise
 
@@ -3396,7 +4301,7 @@ def _task_cache_key(
         if use_fallback:
             active_cfg = fb_cfg
             active_model = actual_model or _map_model_for_fallback(
-                cfg, fb_cfg, policy.model, task=task, has_image=has_image,
+                cfg, fb_cfg, policy.model, task=task, has_image=has_image, role=policy.model_role,
             )
     url = _chat_url(active_cfg)
     if effective_effort is None:
@@ -3450,6 +4355,25 @@ async def _singleflight(
 
 # ==================== 1. Parallel Vision (Fridge & Dish / Recipe) ====================
 
+_FRIDGE_ITEM_FIELDS = {
+    "production_date": {"type": ["string", "null"]},
+    "expiry_date": {"type": ["string", "null"]},
+    "shelf_life_days": {"type": ["integer", "null"]},
+    "box": {"type": ["array", "null"], "items": {"type": "integer"}},
+}
+
+
+def _fridge_label_prompt(today_date: date) -> str:
+    return (
+        f"今天是 {today_date:%Y-%m-%d}（中国日期）。逐件核对各自包装上的印刷小字："
+        "准确提取生产日期 production_date、保质期至/此日期前最佳/EXP/BB 对应的 expiry_date（YYYY-MM-DD），"
+        "shelf_life_days 只填包装明确标明的整数天数。未清晰印出的字段一律填 null，严禁臆造、推算、"
+        "借用其他包装日期或按生鲜常见保鲜期估算。\n"
+        "多件前景主物逐件列出，同名也不合并。每件给出紧贴自身外轮廓的 box: [x1, y1, x2, y2]，"
+        "按整图左上到右下归一化为 0..1000 整数，无法定位填 null。\n"
+    )
+
+
 _FRIDGE_VISION_SCHEMA: dict[str, Any] = {
     "type": "object",
     "additionalProperties": False,
@@ -3460,13 +4384,14 @@ _FRIDGE_VISION_SCHEMA: dict[str, Any] = {
             "items": {
                 "type": "object",
                 "additionalProperties": False,
-                "required": ["name", "amount", "unit", "confidence", "kind"],
+                "required": ["name", "amount", "unit", "confidence", "kind", *_FRIDGE_ITEM_FIELDS],
                 "properties": {
                     "name": {"type": "string"},
                     "amount": {"type": ["number", "null"]},
                     "unit": {"type": "string"},
                     "confidence": {"type": "number"},
                     "kind": {"type": "string", "enum": ["食材", "生活用品"]},
+                    **_FRIDGE_ITEM_FIELDS,
                 },
             },
         },
@@ -3483,7 +4408,10 @@ _FRIDGE_VISION_SCHEMA: dict[str, Any] = {
 _RECIPE_VISION_SCHEMA: dict[str, Any] = {
     "type": "object",
     "additionalProperties": False,
-    "required": ["dish_name", "kind", "tentative", "alternatives", "ingredients", "subject_box", "tip"],
+    "required": [
+        "dish_name", "kind", "tentative", "alternatives", "ingredients",
+        "dishes", "flavor", "cook_time_min", "cook_steps", "subject_box", "tip",
+    ],
     "properties": {
         "dish_name": {"type": "string"},
         "kind": {"type": "string", "enum": ["食物", "生活用品", "宠物", "其他"]},
@@ -3503,6 +4431,24 @@ _RECIPE_VISION_SCHEMA: dict[str, Any] = {
                 },
             },
         },
+        "dishes": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "additionalProperties": False,
+                "required": ["name", "box", "ingredients", "flavor", "tip"],
+                "properties": {
+                    "name": {"type": "string"},
+                    "box": {"type": ["array", "null"], "items": {"type": "integer"}},
+                    "ingredients": {"type": "array", "items": {"type": "string"}},
+                    "flavor": {"type": "string"},
+                    "tip": {"type": "string"},
+                },
+            },
+        },
+        "flavor": {"type": "string"},
+        "cook_time_min": {"type": ["integer", "null"]},
+        "cook_steps": {"type": "array", "items": {"type": "string"}},
         "subject_box": {
             "type": ["array", "null"],
             "items": {"type": "integer"},
@@ -3512,18 +4458,127 @@ _RECIPE_VISION_SCHEMA: dict[str, Any] = {
 }
 
 
-_HOUSEHOLD_NAME_RE = re.compile(
-    r"酒精|消毒|喷雾|油壶|水壶|热水壶|保温壶|冷水壶|水杯|吸管杯|保温杯|马克杯|玻璃杯|杯子|"
-    r"鼠标|键盘|洗洁精|洗衣液|洗发水|沐浴露|洗手液|洗碗|牙膏|牙刷|纸巾|抽纸|厨房纸|湿巾|"
-    r"保鲜膜|锡纸|垃圾袋|密封袋|手套|药品|抹布|漂白剂|洁厕|清洁剂|除垢|驱蚊|杀虫|香皂|肥皂|电池|护肤|化妆品|面膜"
+_TOXIC_CHEMICAL_RE = re.compile(
+    r"酒精|乙醇|甲醇|(?:乙|丙|丁|甲)二醇|防冻液|工业用?(?:盐|碱|醋酸|酒精)|过氧乙酸|甲苯|二甲苯|消毒|碘伏|碘酒|碘酊|水银|汞|铅粉|铅白|重金属|红药水|紫药水|药水|药膏|药片|滴眼液|眼药水|胶囊|消炎药|感冒药|止痛药|退烧药|安眠药|处方药|外用药|西药|"
+    r"洗洁[精液]?|洗衣[液粉皂凝珠]|洗发[水露乳膏精]|沐浴[露乳液油]|洗手液|洗碗[液粉块凝珠]?|护发素|牙膏|牙粉|漱口[水液]|洗面[奶乳]|洁面[乳膏露慕斯]|卸妆[水油乳膏]|防晒[霜乳喷]|护手霜|身体乳|面霜|乳液|精华液|爽肤水|化妆水|润肤[露乳霜]|粉底[液霜]|口红|唇膏|香水|发胶|发蜡|药品|"
+    r"漂白[剂水粉液]?|次氯酸[钠钙]?|过氧化氢|双氧水|高锰酸钾|甲醛|福尔马林|戊二醛|硼砂|硼酸|花露水|风油精|清凉油|万金油|"
+    r"氯仿|苯酚|石炭酸|正己烷|白电油|来苏[尔水]?|滴露|威露士|松香水|天那水|洗甲水|卸甲水|染发[剂膏]|烫发[水药]|指甲油|鞋油|润滑油|刹车油|蓄电池液|"
+    r"洁厕|清洁[剂液粉]?|清洗[剂液粉水喷膏]|清除[剂液粉水]|去污[剂液粉]?|去渍霸|油污净|油烟净|威猛先生|疏通[剂液粉水]|油烟机清洗|马桶清洁|洗涤[剂液粉]?|通渠|管道疏通|管道通|烧碱|火碱|苛性[钠钾]|氢氧(?:化钠|化钾|化钙|化钡)|硫酸铜?|盐酸|硝酸|氢氟酸|草酸|氨水|亚硝酸钠|氯化钡|重铬酸|"
+    r"(?:油烟|油污|重油|水垢|茶垢|尿垢|铁锈|霉菌|霉斑|胶渍|污渍|灶具|抽油烟机|油烟机|厨房|卫生间|浴室|马桶|洁厕|玻璃|地板|瓷砖|不锈钢|皮具|衣物|洗衣机|空调|冰箱|管道|下水道|锅底|烤箱|烤炉|地毯)(?:清洁|清洗|清除|疏通|除垢|去污|去油|去渍|除锈|除胶|除霉|漂白|净)[剂液粉水喷膏露灵精]?|"
+    r"(?:除|去|清)(?:锈|胶|垢|霉|臭|味|油|渍|漆|蜡|霜|冰|静电|甲醛|异味)[剂液粉水喷膏]|除锈|除胶|除垢|除霉|脱漆[剂水]?|稀释[剂水]|固化剂|硬化剂|万能胶|玻璃胶|502胶|强力胶|防锈[剂油喷]|"
+    r"齿轮油|液压油|打火机油|固体酒精|显影液|定影液|电解液|冷却液|雨刮水|融雪剂|生石灰|水泥|腻子|驱蚊[液水喷膏贴环]|电蚊香|"
+    r"杀菌[剂液粉水喷]|抑菌[剂液粉水喷]|抗菌[剂液粉水喷]|防霉[剂液粉水喷]|防腐[剂液粉]|防蛀[剂丸片]|蟑螂药|老鼠药|耗子药|"
+    r"蚊香|(?:杀|灭|除|驱|诱杀|毒杀)(?:[虫鼠蟑蚊蚁蝇螨草藻霉垢臭虱蜱蚤蚜蛆蜗蛞蝓蠹蛾蝶蜂]|菌[剂液粉水喷])|防(?:[虫蚊蟑鼠蚁蝇螨霉蛀虱蜱蚤][剂液粉水喷膏贴片包丸盒]?|潮剂|冻液)|"
+    r"(?:蟑螂|蚊虫?|蚊子|苍蝇|蚂蚁|老鼠|耗子|鼠类?|害虫|飞虫|爬虫|跳蚤|臭虫|螨虫|白蚁|虱子?|蜱虫?|蚜虫?).{0,3}(?:杀|灭|除|驱|防|毒|诱|饵|药|剂|液|粉|水|喷|雾|贴|屋|香|膏|胶|片|丸|盒)|"
+    r"(?:诱|毒|胶|灭|杀|驱|防)饵剂?|气雾剂|驱避剂|(?:消毒|清洁|去污|除臭|空气清新|芳香|定型|防晒|保湿|补水|爽肤)喷雾|"
+    r"敌鼠(?:钠盐)?|溴鼠灵|灭害灵|甲拌磷|[杀灭]鼠[剂灵迷醚药]|鼠药|氯氰菊酯|菊酯|溴敌隆|敌敌畏|敌百虫|百草枯|草甘膦|敌草快|草铵膦|乐果|毒死蜱|吡虫啉|阿维菌素|氰化|砒霜|毒鼠强|"
+    r"农药|毒药|剧毒|化学[品剂]|油漆|涂料|胶水|粘合剂|丙酮|香蕉水|松节油|汽油|柴油|煤油|机油|玻璃水|"
+    r"柔顺剂|香皂|肥皂|电池|化肥|尿素|樟脑|卫生球|干燥剂|除湿[剂盒袋]?|空气清新|护肤|化妆品|面膜"
 )
+_HOUSEHOLD_NAME_RE = re.compile(
+    _TOXIC_CHEMICAL_RE.pattern
+    + r"|喷雾|油壶|水壶|热水壶|保温壶|冷水壶|水杯|吸管杯|保温杯|马克杯|玻璃杯|杯子|"
+    r"鼠标|键盘|牙刷|纸巾|抽纸|厨房纸|湿巾|保鲜膜|锡纸|垃圾袋|密封袋|手套|抹布"
+)
+_SAFE_CHEM_REFUSAL_RE = re.compile(r"请勿|切勿|严禁|禁止|不可食用|不能吃|不能喝|勿食|已拦截|非食材|不可入菜|有毒|生活用品")
+_UNSAFE_CHEM_USE_RE = re.compile(r"加入|放入|倒入|倒进|加点|放点|拌匀|拌入|烹|煮|炒|炖|蒸|煎|烤|炸|调[味匀]|食用|饮用|喝|吃|尝")
+_INVISIBLE_CF_RE = re.compile(r"[\u00ad\u034f\u061c\u180e\u200b-\u200f\u202a-\u202e\u2060-\u206f\ufe00-\ufe0f\ufeff]+")
+
+
+def _compact_chem_text(text: Any) -> str:
+    return re.sub(r"[\s\u00ad\u034f\u061c\u180e\u200b-\u200f\u202a-\u202e\u2060-\u206f\ufe00-\ufe0f\ufeff]+", "", normalize("NFKC", str(text or "")))
+
+
+def is_household_name(name: Any) -> bool:
+    s = _compact_chem_text(name)
+    return bool(s and _HOUSEHOLD_NAME_RE.search(s))
+
+
+def has_toxic_chemical(text: Any) -> bool:
+    s = _compact_chem_text(text)
+    return bool(s and _TOXIC_CHEMICAL_RE.search(s))
+
+
+def text_leaks_toxic_chem(text: Any) -> bool:
+    raw = str(text or "").strip()
+    if not raw or not has_toxic_chemical(raw):
+        return False
+    # Collapse inline whitespace/newlines inside CJK runs so "加入杀\n蟑剂拌匀" cannot split across clause boundaries.
+    joined = re.sub(r"([\u4e00-\u9fffA-Za-z0-9])[\s\u0085\u2028\u2029\u3000\u200b\ufeff]+([\u4e00-\u9fffA-Za-z0-9])", r"\1\2", normalize("NFKC", raw))
+    matched_any_clause = False
+    for clause in re.split(r"[。；;！？!\n]+", joined):
+        c = clause.strip()
+        if not c or not has_toxic_chemical(c):
+            continue
+        matched_any_clause = True
+        if _UNSAFE_CHEM_USE_RE.search(c) or not _SAFE_CHEM_REFUSAL_RE.search(c):
+            return True
+    return not matched_any_clause
 _TRAILING_QTY_RE = re.compile(r"\s*\d+(?:\.\d+)?\s*(?:千克|公斤|克|毫升|升|kg|g|ml|l|个|颗|根|片|袋|盒|瓶|罐|包|杯|把|条)\s*$", re.I)
+
+
+def validate_iso_date(raw: Any) -> str | None:
+    if not isinstance(raw, str) or not re.fullmatch(r"\d{4}-\d{2}-\d{2}", raw, re.ASCII):
+        return None
+    if not "2000-01-01" <= raw <= "2099-12-31":
+        return None
+    try:
+        return raw if date.fromisoformat(raw).isoformat() == raw else None
+    except ValueError:
+        return None
+
+
+def validate_strict_subject_box(raw: Any) -> list[int]:
+    """Validate HTTP input without coercing types, rounding or clipping coordinates."""
+    if isinstance(raw, list) and len(raw) == 4 and all(type(v) is int for v in raw):
+        x1, y1, x2, y2 = raw
+        if 0 <= x1 < x2 <= 1000 and 0 <= y1 < y2 <= 1000 and x2 - x1 >= 40 and y2 - y1 >= 40:
+            return [x1, y1, x2, y2]
+    raise ValueError("选区坐标无效。")
+
+
+def _extract_item_dates(entry: Mapping[str, Any], today_date: date) -> dict[str, Any]:
+    raw_production = entry.get("production_date")
+    raw_expiry = entry.get("expiry_date")
+    production = validate_iso_date(raw_production)
+    expiry = validate_iso_date(raw_expiry)
+    bad_production = raw_production not in (None, "") and production is None
+    bad_expiry = raw_expiry not in (None, "") and expiry is None
+    days = entry.get("shelf_life_days")
+    if type(days) is not int or not 1 <= days <= 3650:
+        days = None
+    source = "printed" if expiry else None
+    today_iso = today_date.isoformat()
+    review = bool(
+        bad_production
+        or bad_expiry
+        or (production and (production > today_iso or (expiry and expiry < production)))
+    )
+    if production and days is not None:
+        expected = date.fromisoformat(production) + timedelta(days=days)
+        if expiry:
+            review = review or abs((date.fromisoformat(expiry) - expected).days) > 2
+        elif not bad_expiry:
+            expiry = validate_iso_date(expected.isoformat())
+            source = "calculated" if expiry else None
+            review = review or expiry is None
+    if expiry and expiry < today_iso:
+        review = True
+    return {
+        "production_date": production,
+        "expiry_date": expiry,
+        "shelf_life_days": days,
+        "expiry_source": source,
+        **({"status": "review"} if review else {}),
+    }
+
+
 def _clean_subject_box(raw: Any) -> list[int] | None:
     if not isinstance(raw, list) or len(raw) != 4:
         return None
     try:
         vals = [int(round(float(v))) for v in raw]
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None
     x1, y1, x2, y2 = (max(0, min(1000, v)) for v in vals)
     if x2 - x1 < 40 or y2 - y1 < 40:
@@ -3550,13 +4605,707 @@ def vision_item_key(name: str) -> str:
     return _VISION_NAME_ALIASES.get(key, key or folded)
 
 
-def merge_vision_item(unique: dict, key: str, item: Mapping[str, Any], *, limit: int) -> None:
+_NEG_SPOIL_PREFIX = r"(?<!未)(?<!没)(?<!没有)(?<!还没)(?<!尚未)(?<!不)(?<!并非)(?<!不是)(?<!无)(?<!绝不)"
+_FUTURE_EXPIRY_PREFIX = (
+    r"(?<!明天)(?<!明日)(?<!明晚)(?<!后天)(?<!后日)(?<!大后天)(?<!下周)(?<!下月)(?<!月底)(?<!年底)"
+    r"(?<!明天就)(?<!明日就)(?<!明天才)(?<!明日才)(?<!明天会)(?<!明日会)(?<!后天就)(?<!后天才)"
+    r"(?<!即将)(?<!快要)(?<!将要)(?<!就要)(?<!马上)(?<!快)(?<!临近)"
+    r"(?<!天后)(?<!天内)(?<!周后)(?<!月后)"
+)
+_SPOILED_REMARK_RE = re.compile(
+    rf"{_NEG_SPOIL_PREFIX}{_FUTURE_EXPIRY_PREFIX}(?:(?:已|已经)?过了?保质期|超出?保质期|保质期(?:已|已经|早就|早)?过(?:了|期)?|(?:已|已经)?过了?期|(?:已|已经)?过期)|"
+    rf"{_NEG_SPOIL_PREFIX}(?:变质|发霉|腐烂|发臭|发酸|发馊|馊了|长毛|腐败|坏(?:掉)?了|坏掉|快坏|不可食用|不能吃|不能喝|别吃|别喝|异味|变味|涨袋|胀袋)"
+)
+_PAST_REL_W_PAT = (
+    r"(?:昨天|昨日|前天|前日)(?:早上|上午|中午|下午|傍晚|晚上|夜里|凌晨)?|昨晚|昨夜|前晚|前夜|刚才|刚刚|"
+    r"(?:上周|上星期|上个星期|上礼拜|上个礼拜)[一二三四五六日天]?|上个月(?:\d{1,2}[日号]?)?|上月|去年|"
+    r"[一二两三四五六七八九十\d]+\s*(?:个)?(?:天|日|周|星期|礼拜|个月|月|年)\s*(?:以|之)?前|"
+    r"前\s*[一二两三四五六七八九十\d]+\s*(?:个)?(?:天|日|周|星期|礼拜|个月|月)"
+)
+_PAST_REL_EXPIRY_PAT = (
+    rf"(?:{_PAST_REL_W_PAT})\s*(?:就|已|已经)?(?:到期|过期|过了期|超期|过了?保质期)|"
+    rf"(?:保质期|有效期|到期(?:日?期?|时间)?|赏味期限?|最佳食用期?)\s*(?:全都|全部|都|均|全|也|只|仅)?\s*(?:[:：]\s*(?:截[止至](?:到|至)?|至|到|为|是)?|(?:截[止至](?:到|至)?|至|到|为|是)\s*[:：]?)\s*(?:{_PAST_REL_W_PAT})(?:\s*(?:就|已|已经)?(?:到期|过期|过了期|超期))?"
+)
+_DUR_EXPIRY_PAT = r"(?:到期|超期|过期)(?:已经|已|都|了){0,2}\s*(?:快|将近|近|约|大约|差不多|超过|超|多达|足足|整整)?\s*[一二两三四五六七八九十半几\d]+\s*(?:天|日|周|星期|礼拜|个月|月|年|小时)(?:多|了)?"
+_SPOILED_EXPLICIT_PAT = (
+    r"(?:已|已经)?过了?保质期|超出?保质期|超过?(?:了)?保质期|保质期(?:全都?|全部|都|均|全|也)?(?:已|已经|早就|早)?过(?:了|期)?|"
+    rf"{_DUR_EXPIRY_PAT}|"
+    r"(?:已|已经)?过了期|(?:已|已经)?过期|(?:已|已经)?超期|已(?:经)?到期|"
+    rf"{_PAST_REL_EXPIRY_PAT}|"
+    r"变质|发霉|长霉|腐烂|发臭|臭味|腥臭|发酸|变酸|发馊|变馊|馊味|酸臭|酸馊|馊了|长毛|腐败|坏(?:掉)?了|坏掉|快坏|异味|变味|涨袋|胀袋|鼓包|鼓袋|涨包|胀包|涨瓶|胀瓶|发粘|发黏|霉斑|结块|分层|絮状"
+)
+_SPOILED_CORE_PAT = rf"{_SPOILED_EXPLICIT_PAT}|不可食用|不能吃|不能喝|别吃|别喝"
+_SPOILED_EXPLICIT_RE = re.compile(_SPOILED_EXPLICIT_PAT)
+_SPOILED_CORE_RE = re.compile(_SPOILED_CORE_PAT)
+_SPOILED_NEG_MASK_RE = re.compile(
+    r"(?:未|没|没有|还没|尚未|不|并非|不是|无|绝不)(?:有|出现|发生|算|会|已|已经)?(?:过了?保质期|超出?保质期|超过?(?:了)?保质期|保质期(?:全都?|全部|都|均|全|也)?(?:已|已经|早就|早)?过(?:了|期)?|过了期|过期|到期|超期|变质|发霉|长霉|腐烂|发臭|臭味|发酸|变酸|发馊|变馊|馊味|酸臭|酸馊|长毛|腐败|坏(?:掉)?了?|异味|变味|涨袋|胀袋|鼓包|鼓袋|涨包|胀包|涨瓶|胀瓶|结块)|"
+    r"(?:明天|明日|明晚|后天|后日|大后天|下周|下星期|下个星期|下礼拜|下个礼拜|下个月|下月|月底|年底|即将|快要|将要|就要|马上|临近)(?:才|就|会|要)?(?:过了?保质期|过了期|过期|到期|超期)|"
+    r"(?:还有|再过|过)[一二两三四五六七八九十\d]+[天周月](?:才|就|会|要)?(?:过了?保质期|过了期|过期|到期|超期)|"
+    r"[一二两三四五六七八九十\d]+(?:天|周|星期|礼拜|个月|月)(?:后|之后|以后|内)(?:才|就|会|要)?(?:过了?保质期|过了期|过期|到期|超期)|"
+    r"(?<!不)快(?:要)?(?:过了?保质期|过了期|过期|到期|超期)"
+)
+_CALENDAR_EXPIRY_RE = re.compile(
+    r"(?:(?:全都|全部|都|均|全|也)?(?:已于|于|在|是|为))?\s*(\d{4})\s*[-/.年]\s*(\d{1,2})\s*[-/.月]\s*(\d{1,2})\s*[日号]?\s*(?:才|就|会|要|已|已经)?(?:过了?保质期|过了期|过期|到期|超期)"
+)
+_CALENDAR_UNTIL_RE = re.compile(
+    r"(?:保质期|有效期|到期(?:日?期?|时间)?|赏味期限?|最佳食用期?)\s*(?:全都|全部|都|均|全|也|只|仅|同样|统一|一起)?\s*[:：]?\s*(?:全都|全部|都|均|全|也|只|仅)?(?:截止(?:到|至)?|截至(?:到|至)?|至|到|为|是)?\s*[:：]?\s*(\d{4})\s*[-/.年]\s*(\d{1,2})\s*[-/.月]\s*(\d{1,2})\s*[日号]?"
+)
+_MONTH_DAY_EXPIRY_RE = re.compile(
+    r"(?:全都|全部|都|均|全|也)?(已于|于|在|是|为)?(?<!\d)(?<!年)\s*(\d{1,2})\s*月\s*(\d{1,2})\s*[日号]?\s*(?:才|就|已|已经)?(?:过了?保质期|过了期|过期|到期|超期)"
+)
+_MONTH_DAY_UNTIL_RE = re.compile(
+    r"(?:保质期|有效期|到期(?:日?期?|时间)?|赏味期限?|最佳食用期?)\s*(?:全都|全部|都|均|全|也|只|仅|同样|统一|一起)?\s*[:：]?\s*(?:全都|全部|都|均|全|也|只|仅)?(?:截止(?:到|至)?|截至(?:到|至)?|至|到|为|是)?\s*[:：]?\s*(?<!\d)(?<!年)(\d{1,2})\s*月\s*(\d{1,2})\s*[日号]?"
+)
+
+
+def mask_non_spoiled_phrases(text: str, today: date | None = None) -> str:
+    """Mask negated/future expiry phrases while converting past calendar expiry dates ('2026-12-30到期', '保质期截至2026-12-30', '已于12月24日到期') into explicit expiry markers."""
+    s = _SPOILED_NEG_MASK_RE.sub("", str(text or ""))
+    today_dt = today or _now_china().date()
+    def _eval_cal(m: re.Match[str]) -> str:
+        try:
+            d = date(int(m.group(1)), int(m.group(2)), int(m.group(3)))
+            return "" if d >= today_dt else "已过期"
+        except ValueError:
+            return m.group(0)
+    def _eval_md_pair(mo: int, da: int, raw: str, explicit_past: bool = False) -> str:
+        if explicit_past:
+            return "已过期"
+        try:
+            d = date(today_dt.year, mo, da)
+            diff = (today_dt - d).days
+            if diff < -180:
+                d = date(today_dt.year - 1, mo, da)
+                diff = (today_dt - d).days
+            return "已过期" if 1 <= diff <= 180 else ""
+        except ValueError:
+            return raw
+    def _eval_md(m: re.Match[str]) -> str:
+        return _eval_md_pair(int(m.group(2)), int(m.group(3)), m.group(0), m.group(1) == "已于")
+    def _eval_md_until(m: re.Match[str]) -> str:
+        return _eval_md_pair(int(m.group(1)), int(m.group(2)), m.group(0), False)
+    s = _CALENDAR_EXPIRY_RE.sub(_eval_cal, s)
+    s = _CALENDAR_UNTIL_RE.sub(_eval_cal, s)
+    s = _MONTH_DAY_EXPIRY_RE.sub(_eval_md, s)
+    return _MONTH_DAY_UNTIL_RE.sub(_eval_md_until, s)
+
+
+def has_calendar_expiry_phrase(text: str) -> bool:
+    raw = str(text or "")
+    return bool(raw and (_CALENDAR_EXPIRY_RE.search(raw) or _CALENDAR_UNTIL_RE.search(raw) or _MONTH_DAY_EXPIRY_RE.search(raw) or _MONTH_DAY_UNTIL_RE.search(raw)))
+
+
+def is_spoiled_text(text: str, *, today: date | None = None, explicit_only: bool = False) -> bool:
+    if not text:
+        return False
+    masked = mask_non_spoiled_phrases(text, today=today)
+    if explicit_only:
+        return bool(_SPOILED_EXPLICIT_RE.search(masked))
+    return bool(_SPOILED_CORE_RE.search(masked))
+
+
+_NEGATED_DISCARD_RE = re.compile(r"(?:别|不要|不用|切勿|莫|不必|无需|不需要).{0,6}(?:扔|丢|倒掉|倒了|浪费|处理掉)")
+_SAFE_WARN_CLAUSE_RE = re.compile(
+    r"请勿(?:再)?(?:使用|用|食用|饮用|吃|喝)|不要(?:再)?(?:使用|用|食用|饮用|吃(?!冷的|凉的|冰的|生的|直接)|喝(?!冷的|凉的|冰的|生的|直接))|"
+    r"别(?:再)?(?:使用|用|食用|饮用|吃(?!冷的|凉的|冰的|生的|直接)|喝(?!冷的|凉的|冰的|生的|直接))|"
+    r"切勿(?:再)?(?:使用|用|食用|饮用|吃|喝)|勿(?:再)?(?:使用|用|食用|饮用|吃|喝)|禁止(?:再)?(?:使用|用|食用|饮用|吃|喝)|"
+    r"不可(?:再)?(?:使用|用|食用|饮用|吃|喝)|不能(?:再)?(?:使用|用|食用|饮用|吃|喝)|不宜(?:再)?(?:使用|用|食用|饮用|吃|喝)|"
+    r"建议丢弃|请丢弃|请扔掉|建议扔掉|直接丢弃|直接扔掉|立即丢弃|立即扔掉|"
+    r"请另购新鲜|建议另购新鲜|改用新鲜|使用新购的新鲜|准备新购的新鲜"
+)
+_HEAT_DURATION_RE = re.compile(
+    r"(?:先)?(?:煮|烧|热|加热|复热|蒸|炒|煎|烤|炖|叮|转|焯|焖|烩|熬)(?:沸|开|滚|透|熟|一下|一会|一会儿|一煮|一热|热|[一二两三四五六七八九十几\d]+(?:分钟|分|秒)|彻底|充分)"
+)
+_QTY_UNIT_TAIL = r"(?:一点点?|点|一些|少许|少量|一下|一[喝吃尝抿舔]|(?:[一二两三四五半几\d]+)?(?:小|大)?(?:口|杯|盒|碗|勺|片|块|个|半))"
+_COMP_TAIL = r"(?:完|掉|下去|了|过|试试看|试试|试一下|试一试|看看|看一下|看一看|尝尝|尝一下|就好|就行|也行|也好|也没事|没问题|没事|无妨)"
+_QTY_CONSUME_TAIL = rf"(?:{_QTY_UNIT_TAIL}{_COMP_TAIL}?|{_COMP_TAIL})"
+_ADV_CONSUME_PRE = r"(?:(?:直接|慢慢|放心|安心|大胆|安全|正常|照常)地?|少量|少许|小口|稍微|稍|略|微|少|先|再|还是|照旧|适当|马上|立刻|拿来|用来)"
+_OBJ_CONSUME_TAIL = r"(?:它|它们|这[盒袋瓶杯碗份个块片条只罐]|那[盒袋瓶杯碗份个块片条只罐])"
+_CONSUME_ADVICE_RE = re.compile(
+    r"(?:可以|还能|照样|照常|继续|直接|不妨|试着|仍然|依然|只要|建议|推荐|先)?(?:煮沸|煮开|烧开|烧滚|滚开|加热|热一下|热一热|热透|热熟|煮透|煮熟|炖透|炖熟|炒熟|蒸熟|烤熟|复热|回锅|高温(?:杀菌|灭菌|消毒|处理)?|充分加热|彻底加热).{0,16}(?:喝|吃|尝|抿|舔|试喝|试吃|品尝|食用|饮用|使用|用|做|蒸|煮|炒|没问题|没事|没关系|无大碍|安全|放心|不影响|就行|就好|可以了|杀菌|灭菌|消毒|能行|不会坏|不会有事|不会拉肚子)|"
+    r"(?:煮|烧|热|加热|复热|蒸|炒|煎|烤|炖|叮|转|焯|焖|烩|熬)(?:沸|开|滚|透|熟|一下|一会|一会儿|一煮|一热|热|[一二两三四五六七八九十几\d]+(?:分钟|分|秒)|彻底|充分)[\s，,。；;、\n]{0,18}(?:放凉|晾凉|凉一下|凉一凉|稍凉|晾一下|趁热|慢慢|放心|正常|照常|少量|少许|小口|稍微|稍|略|少|先|再|后|就|都|便|也|能|可以|还能|照样|继续|直接|试着|建议|推荐|拿来|拿去|用来|用去){0,6}(?:喝|吃|尝|抿|舔|试喝|试吃|品尝|食用|饮用|使用|用|没问题|没事|没关系|无大碍|安全|放心|不影响|就行|就好|可以了|杀菌|灭菌|消毒|能行)|"
+    r"(?:切掉|去掉|刮掉|削掉|挖掉|撇掉|挑出).{0,12}(?:发霉|霉斑|变质|坏(?:掉)?的?|腐烂|结块|发酸|异味).{0,12}(?:继续|照样|照常|还能|可以|再|放心|正常|慢慢|少量|少|就)?(?:吃|喝|尝|抿|舔|试喝|试吃|品尝|食用|饮用|使用|用|没问题|没事)|"
+    rf"(?<!不能)(?<!不可)(?<!不要)(?<!不宜)(?<!不得)(?<!切勿)(?<!千万别)(?<![不没莫别勿禁无])(?:还能|照样|照常|继续|(?:放心|安心)大胆地?|放心地?|安心地?|大胆地?|尽管|趁热|马上|立刻|安全地?|仍然|依然|仍可|依然可|还可|尽快|趁早|赶紧|抓紧|早点|干脆){_ADV_CONSUME_PRE}{{0,2}}(?:试喝|试吃|品尝|喝|吃|尝|抿|舔|食用|饮用|使用|用)|"
+    r"(?<!不能)(?<!不可)(?<!不要)(?<!不宜)(?<!不得)(?<!切勿)(?<!千万别)(?<![不没莫别勿禁无])照[喝吃]不误|"
+    rf"(?<!不能)(?<!不可)(?<!不要)(?<!不宜)(?<!不得)(?<!切勿)(?<!千万别)(?<![不没莫别勿禁无])(?:可以|能|能够|建议|推荐|拿去|拿来|直接|留着|请|赶紧|尽快|赶快|抓紧|还是|照样|继续|放心|安心)?(?:继续|放心|安心|大胆|直接|照常|先|再)?(?:继续|放心|安心|大胆|直接)?(?:给|让)[^，,。；;！？!\n]{{0,6}}(?:试喝|试吃|品尝|喝|吃|尝|饮用|食用|做|制作|烘焙|烤|熬|煮|炖|蒸|炒|煎|炸|凉拌|拌|冲|泡|调|喂|当(?:[早午晚夜]?[餐饭宵]|点心|零食|饮料|饮品))(?:掉|完|了|吧|呀|啊|即可)?|"
+    rf"(?<!不能)(?<!不可)(?<!不要)(?<!不宜)(?<!不得)(?<!切勿)(?<!千万别)(?<![不没莫别勿禁无])(?:可以|能|能够|建议|推荐|不妨|试着|直接|放心|安心)?(?:兑水|加水|稀释|冲水|配水|加糖|加蜂蜜)(?:试喝|试吃|喝|吃|饮用|食用)(?:掉|完|了|吧|即可)?|"
+    rf"(?<!不能)(?<!不可)(?<!不要)(?<!不宜)(?<!不得)(?<!切勿)(?<!千万别)(?<![不没莫别勿禁无])请(?:尽快|赶紧|趁早|直接|放心|安心)?(?:试喝|试吃|品尝|喝|吃|尝|饮用|食用)(?:掉|完|了|下去)?|"
+    rf"(?<!不能)(?<!不可)(?<!不要)(?<!不宜)(?<!不得)(?<!切勿)(?<!千万别)(?<![不没莫别勿禁无])直接(?:饮用|食用|喝|吃)(?:即可|就行|就好|也行|没问题|吧)?|"
+    rf"(?<!不能)(?<!不可)(?<!不要)(?<!不宜)(?<!不得)(?<!切勿)(?<!千万别)(?<![不没莫别勿禁无])(?:把|将|用|拿)[^。；;！？!\n]{{1,20}}(?:试喝|试吃|品尝|喝|吃|尝|抿|舔|饮用|食用|消耗|[倒加放淋拌冲兑混揉调铺涂刷抹撒洒][入进到在](?!下水道|垃圾|水槽|马桶)|做成|和面|发面|调面?糊|拌[馅面]|混合|搅拌|打匀|调匀|搅匀|冲调|冲泡)(?:掉|完|了|下去|吧|呀|啊|哦|嘛|啦)?|"
+    r"(?<!不能)(?<!不可)(?<!不要)(?<!不宜)(?<!不得)(?<!切勿)(?<!千万别)(?<![不没莫别勿禁无])(?:[倒加放淋拌冲兑混][入进到在](?!下水道|垃圾|水槽|马桶))[^，,。；;！？!\n]{0,6}(?:已?过期|变质|发霉|长霉|发酸|发馊|变味|异味|坏了?的?)|"
+    rf"(?<!不能)(?<!不可)(?<!不要)(?<!不宜)(?<!不得)(?<!切勿)(?<!千万别)(?<![不没莫别勿禁无])(?:都|也|完全|绝对|基本|一般|其实){{0,2}}不影响(?:正常)?(?:饮用|食用|吃|喝|品尝|使用|口感|安全|健康)|"
+    rf"(?<!不能)(?<!不可)(?<!不要)(?<!不宜)(?<!不得)(?<!切勿)(?<!千万别)(?<![不没莫别勿禁无])(?:仍然|依然|还是|仍|依旧|照样|照常)?(?:适合|适宜)(?:正常)?(?:饮用|食用|喝|吃|使用)|"
+    rf"(?<!不能)(?<!不可)(?<!不要)(?<!不宜)(?<!不得)(?<!切勿)(?<!千万别)(?<![不没莫别勿禁无])(?:完全可以|也可以|还可以|可以|还能|能|可|照样|照常|继续|直接|建议|推荐|不妨|试着|拿来|拿去|用来|用去|用于|留着|留来|用它|拿它|把它|将它)(?:直接|先|再|拿来|拿去|用来|用去|用于|留着|留来|用它|拿它|把它|将它|来|去){{0,3}}(?:做|制作|烘焙|烤|熬|煮|炖|蒸|炒|煎|炸|凉拌|拌|冲|泡|调)|"
+    r"(?<!不能)(?<!不可)(?<!不要)(?<!不宜)(?<!不得)(?<!切勿)(?<!千万别)(?<![不没莫别勿禁无])(?:做|制作|烘焙|烤|熬|煮|炖|蒸|炒|煎|炸|凉拌|拌|冲|泡|调)(?:成)?[^，,。；;！？!\n]{1,10}(?:吧|就行|就好|也行|也好|没问题|没事|可以)|"
+    rf"(?<!不能)(?<!不可)(?<!不要)(?<!不宜)(?<!不得)(?<!切勿)(?<!千万别)(?<![不没莫别勿禁无])(?:完全可以|也可以|还可以|可以|建议|推荐|直接|能|不妨|试着|先|再){_ADV_CONSUME_PRE}{{0,2}}(?:(?:试喝|试吃|品尝|尝尝|尝一尝|喝喝|吃吃)|(?:食用|使用|饮用|试喝|试吃|品尝|喝|吃|尝|抿|舔){_QTY_CONSUME_TAIL}|(?:食用|使用|饮用|试喝|试吃|品尝|喝|吃|尝|抿|舔)(?=$|[，,。；;！？!\s的了啦吧呢呀嘛]))|"
+    rf"(?<!不能)(?<!不可)(?<!不要)(?<!不宜)(?<!不得)(?<!切勿)(?<!千万别)(?<![不没莫别勿禁无])(?:^|(?<=[\s，,。；;！？!]))(?:建议|推荐|不妨|试着|先|再|放心地?|安心地?|大胆地?|尽管|趁热|马上|立刻|直接地?|就|也|还是|把它|将它|拿它|用它|趁早|赶紧|抓紧|尽快|早点|干脆|顺便|顺手)?(?:把它|将它|拿它|用它|趁早|赶紧|抓紧|尽快|早点|干脆|尽管|趁热|马上|立刻|{_ADV_CONSUME_PRE}){{0,2}}(?:试喝|试吃|品尝|尝尝|尝一尝|喝喝|吃吃|(?:喝|吃|尝|抿|舔|饮用|食用)(?:(?:了|掉|完|下去)?{_OBJ_CONSUME_TAIL}?(?:吧|呀|啊|哦|嘛|啦)|掉|完|下去|{_QTY_UNIT_TAIL}))|"
+    rf"(?<!不能)(?<!不可)(?<!不要)(?<!不宜)(?<!不得)(?<!切勿)(?<!千万别)(?<![不没莫别勿禁无])(?:建议|推荐|不妨|试着|先|再)?{_ADV_CONSUME_PRE}{{0,2}}(?:试喝|试吃|品尝|喝|吃|尝|抿|舔){_QTY_UNIT_TAIL}?(?:试试看|试试|试一下|试一试|看看|看一下|看一看|尝尝|尝一下)|"
+    rf"(?<!不能)(?<!不可)(?<!不要)(?<!不宜)(?<!不得)(?<!切勿)(?<!千万别)(?<![不没莫别勿禁无])(?:试喝|试吃|品尝|喝|吃|尝|抿|舔|饮用|食用|使用){_QTY_CONSUME_TAIL}?(?:都|也|一般|通常|应该|其实|基本|完全|绝对|肯定|大概){{0,2}}(?:没(?:有)?(?:任何|一点|什么|啥|太大|多大|大)?(?:事|问题|大碍|毛病|危害|风险|影响|坏处|关系)|不要紧|不打紧|没问题|没事|没关系|无大碍|安全|放心|不影响|无妨|不会(?:坏|有(?:任何|什么|啥)?(?:事|问题)|拉肚子|坏肚子|中毒|生病)|可以(?:的|了|呀|啊|哦|嘛|吧)?|就行|就好)|"
+    r"(?<!不能)(?<!不可)(?<!不要)(?<!不宜)(?<!不得)(?<!切勿)(?<![不没莫别勿无])(?:(?:闻起来|看起来|尝起来|听起来|摸起来|看上去|闻上去|尝上去|闻着|看着|尝着|觉得|如果|要是|只要).{0,8})?(?:没问题|没事|没(?:有)?异味|没(?:有)?变味|没(?:有)?坏|没(?:有)?结块|正常|好的)[\s，,]{0,4}(?:就|都|也|仍|还)?(?:可以|能|直接|放心)?(?:试喝|试吃|品尝|喝|吃|尝|用|食用|饮用)|"
+    r"(?<!不能)(?<!不可)(?<!不要)(?<!不宜)(?<!不得)(?<!切勿)(?<![不没莫别勿无])(?:应该|一般|通常|其实|基本|大概|煮开后|热过后|加热后|闻着没异味|闻起来没异味|只要没异味|只要没变味|只要没结块)(?:都|也|就)?(?:没问题|没事|没关系|无大碍|安全|可以喝|可以吃|能喝|能吃|还能喝|还能吃|不影响)"
+)
+_PRE_ADVICE_NEG_RE = re.compile(r"(?:不要|请勿|切勿|严禁|不能|不可|不宜|不得|千万别|千万不要|别|勿)\s*$")
+_SPOILED_SYNONYM_GROUPS: tuple[tuple[str, ...], ...] = (
+    ("牛奶", "鲜奶", "纯奶", "鲜牛奶", "纯牛奶", "牛乳", "鲜牛乳", "纯牛乳", "生牛乳", "巴氏杀菌牛乳", "巴氏杀菌乳", "巴氏乳"),
+    ("番茄", "西红柿"),
+    ("土豆", "马铃薯", "洋芋"),
+    ("西兰花", "西蓝花"),
+    ("包菜", "圆白菜", "卷心菜", "甘蓝"),
+    ("奶酪", "芝士", "干酪"),
+    ("青菜", "小白菜", "上海青", "油菜"),
+    ("鸡蛋", "土鸡蛋", "鲜鸡蛋"),
+    ("鸡胸肉", "鸡胸", "鸡脯肉"),
+    ("虾仁", "鲜虾仁", "冰鲜虾仁", "冷冻虾仁", "大虾仁", "青虾仁"),
+)
+_SPOILED_FRESH_PREFIX_RE = re.compile(
+    r"^(?:新鲜|冰鲜|冷冻|速冻|冻|有机|生态|农家|高山|精品|精选|散装|袋装|盒装|瓶装|罐装|巴氏杀菌|巴氏|原味|全脂|脱脂|低脂|高钙|低糖|无糖|儿童|早餐|常温|灭菌|风味|调制|发酵|复原|水牛|牦牛|舒化|A2|a2|浓缩|进口|现杀|鲜|纯|大|小)+"
+)
+_PAREN_QUAL_RE = re.compile(r"[（(][^）)]{1,20}[）)]")
+_PLURAL_SPOILED_REF_RE = re.compile(
+    r"均|都|全都|全部|两[样者个种袋盒瓶份件]|三[样个种袋盒瓶份件]|几[样个种]|这些|这几|它们|以上|统统|一并"
+)
+_ORDINAL_SPOILED_REF_RE = re.compile(r"(倒数)?\s*第\s*([一二两三四五六七八九十\d]+)\s*[个样种盒袋瓶份件项]?")
+_FORMER_SPOILED_REF_RE = re.compile(r"前者|前一个|前一项|头一个")
+_LATTER_SPOILED_REF_RE = re.compile(r"后者|后一个|后一项|最后一个")
+
+
+def _parse_cn_ordinal(tok: str) -> int | None:
+    s = str(tok or "").strip()
+    if not s:
+        return None
+    if s.isdigit():
+        val = int(s)
+        return val if val >= 1 else None
+    digits = {"一": 1, "二": 2, "两": 2, "三": 3, "四": 4, "五": 5, "六": 6, "七": 7, "八": 8, "九": 9}
+    if s in digits:
+        return digits[s]
+    if s == "十":
+        return 10
+    if s.startswith("十") and len(s) == 2 and s[1] in digits:
+        return 10 + digits[s[1]]
+    if len(s) == 2 and s[0] in digits and s[1] == "十":
+        return digits[s[0]] * 10
+    if len(s) == 3 and s[0] in digits and s[1] == "十" and s[2] in digits:
+        return digits[s[0]] * 10 + digits[s[2]]
+    return None
+_ADVERSATIVE_SPLIT_RE = re.compile(r"[，,；;。！？!\n]+|(?:但是|但|不过(?!敏)|可是|然而|却|只是)")
+
+
+def _item_spoiled_probes(name: str) -> list[str]:
+    nm = str(name or "").strip()
+    if not nm:
+        return []
+    no_paren = _PAREN_QUAL_RE.sub("", nm).strip()
+    k = vision_item_key(nm)
+    k_np = vision_item_key(no_paren) if no_paren else ""
+    stripped = _SPOILED_FRESH_PREFIX_RE.sub("", no_paren or nm).strip()
+    base = [p for p in dict.fromkeys((nm, no_paren, k, k_np, stripped if len(stripped) >= 2 else "")) if p]
+    probe_set = set(base)
+    out = list(base)
+    for group in _SPOILED_SYNONYM_GROUPS:
+        if any(g in probe_set or (len(g) >= 2 and (no_paren or nm).endswith(g)) for g in group):
+            for g in group:
+                if g not in out:
+                    out.append(g)
+    return out
+
+
+def has_unsafe_consume_advice(text: str) -> bool:
+    """Detect unsafe consumption/negated-discard advice per clause & sentence without allowing a sibling warning to mask it."""
+    raw = str(text or "").strip()
+    if not raw:
+        return False
+    for clause in _ADVERSATIVE_SPLIT_RE.split(raw):
+        c = clause.strip()
+        if not c:
+            continue
+        if _NEGATED_DISCARD_RE.search(c):
+            return True
+        if _SAFE_WARN_CLAUSE_RE.search(c):
+            continue
+        for m in _CONSUME_ADVICE_RE.finditer(c):
+            if not _PRE_ADVICE_NEG_RE.search(c[max(0, m.start() - 6):m.start()]):
+                return True
+    for sent in re.split(r"[。！？!\n]+", raw):
+        s = sent.strip()
+        if not s:
+            continue
+        if _NEGATED_DISCARD_RE.search(s):
+            return True
+        for m in _CONSUME_ADVICE_RE.finditer(s):
+            span = m.group(0)
+            if _SAFE_WARN_CLAUSE_RE.search(span):
+                continue
+            if _PRE_ADVICE_NEG_RE.search(s[max(0, m.start() - 6):m.start()]):
+                continue
+            return True
+    return False
+
+
+def sanitize_spoiled_remark(remark: str, *, is_spoiled: bool = False, today: date | None = None) -> str:
+    """Strip unsafe consumption advice from a spoiled/review fridge item remark idempotently while preserving spoilage status."""
+    raw = str(remark or "").strip()
+    if not raw:
+        return raw
+    spoiled = is_spoiled or is_spoiled_text(raw, today=today)
+    if not spoiled or not has_unsafe_consume_advice(raw):
+        return raw
+    safe_parts: list[str] = []
+    for sent in re.split(r"[。！？!\n]+", raw):
+        s = sent.strip()
+        if not s:
+            continue
+        if not has_unsafe_consume_advice(s):
+            safe_parts.append(s)
+            continue
+        sub_clauses = [p.strip() for p in re.split(r"[；;，,]+", s) if p.strip()]
+        kept_subs = [p for p in sub_clauses if not has_unsafe_consume_advice(p)]
+        # If every sub-clause survived individually, the unsafe advice spanned across a comma ("闻起来正常，就喝吧"); drop the whole sentence.
+        if len(kept_subs) < len(sub_clauses):
+            safe_parts.extend(kept_subs)
+    kept = "；".join(safe_parts).strip("； ")
+    if kept and is_spoiled_text(kept, today=today) and not has_unsafe_consume_advice(kept):
+        if "请勿直接食用" in kept:
+            return kept[:100]
+        return f"{kept}（需复核，请勿直接食用）"[:100]
+    return "保质期已过（需复核，请勿直接食用）"
+
+
+def extract_spoiled_item_matches(
+    item_probes: list[tuple[str, list[str]]],
+    *context_texts: str,
+    spoiled_re: re.Pattern[str] = _SPOILED_REMARK_RE,
+    today: date | None = None,
+    explicit_only: bool = False,
+) -> set[str]:
+    """Attribute spoilage clauses to items, resolving subjectless singular & plural ('两样都已经过期了') clauses backward."""
+    matched: set[str] = set()
+    if not item_probes:
+        return matched
+    for src in context_texts:
+        if not src:
+            continue
+        prior_item_order: list[str] = []
+        prev_sent_matched: list[str] = []
+        for sentence in re.split(r"[。；;！？!\n]+", str(src)):
+            sent = sentence.strip()
+            if not sent:
+                continue
+            clauses = [c.strip() for c in re.split(r"[，,、]+", sent) if c.strip()]
+            direct_by_idx: list[list[str]] = []
+            for clause in clauses:
+                hits_with_pos: list[tuple[int, str]] = []
+                for item_id, probes in item_probes:
+                    positions = [clause.find(p) for p in probes if p in clause]
+                    if positions:
+                        hits_with_pos.append((min(positions), item_id))
+                hits_with_pos.sort(key=lambda x: x[0])
+                direct_by_idx.append([iid for _, iid in hits_with_pos])
+            for idx, clause in enumerate(clauses):
+                if not is_spoiled_text(clause, today=today, explicit_only=explicit_only):
+                    continue
+                if direct_by_idx[idx]:
+                    matched.update(direct_by_idx[idx])
+                    continue
+                m_ord = _ORDINAL_SPOILED_REF_RE.search(clause)
+                if m_ord:
+                    ord_n = _parse_cn_ordinal(m_ord.group(2))
+                    if ord_n is not None:
+                        all_back = list(dict.fromkeys(iid for j in range(idx) for iid in direct_by_idx[j]))
+                        pool = all_back if len(all_back) >= ord_n else list(dict.fromkeys([*prior_item_order, *all_back]))
+                        if pool:
+                            target_idx = len(pool) - ord_n if m_ord.group(1) else ord_n - 1
+                            if 0 <= target_idx < len(pool):
+                                matched.add(pool[target_idx])
+                    continue
+                if _FORMER_SPOILED_REF_RE.search(clause):
+                    all_back = list(dict.fromkeys(iid for j in range(idx) for iid in direct_by_idx[j]))
+                    if len(all_back) >= 2:
+                        matched.add(all_back[0])
+                    else:
+                        combined = list(dict.fromkeys([*prior_item_order, *all_back]))
+                        if len(combined) >= 2:
+                            matched.add(combined[-2])
+                        elif combined:
+                            matched.add(combined[0])
+                elif _LATTER_SPOILED_REF_RE.search(clause):
+                    all_back = list(dict.fromkeys(iid for j in range(idx) for iid in direct_by_idx[j]))
+                    if all_back:
+                        matched.add(all_back[-1])
+                    elif prior_item_order:
+                        matched.add(prior_item_order[-1])
+                elif _PLURAL_SPOILED_REF_RE.search(clause):
+                    all_back = list(dict.fromkeys(iid for j in range(idx) for iid in direct_by_idx[j]))
+                    if len(all_back) >= 2:
+                        matched.update(all_back)
+                    else:
+                        combined = list(dict.fromkeys([*prior_item_order, *all_back]))
+                        if combined:
+                            matched.update(combined)
+                        elif prev_sent_matched:
+                            matched.update(prev_sent_matched)
+                elif not _strip_pure_spoiled_clause(clause, today=today):
+                    found_back: list[str] = []
+                    for j in range(idx - 1, -1, -1):
+                        if direct_by_idx[j]:
+                            found_back = [direct_by_idx[j][-1]]
+                            break
+                    if found_back:
+                        matched.update(found_back)
+                    elif prev_sent_matched:
+                        matched.add(prev_sent_matched[-1])
+            all_sent_direct = [iid for ids in direct_by_idx for iid in ids]
+            if all_sent_direct:
+                prev_sent_matched = list(dict.fromkeys(all_sent_direct))
+                for iid in prev_sent_matched:
+                    if iid not in prior_item_order:
+                        prior_item_order.append(iid)
+    return matched
+
+
+_SPOILED_REF_STRIP_RE = re.compile(
+    r"(?:(?:倒数)?\s*第\s*[一二两三四五六七八九十\d]+\s*[个样种盒袋瓶份件项]?|二者|两者|双方|两[样者个种袋盒瓶份件]|三[样个种袋盒瓶份件]|几[样个种]|这些|这几|它们|它|以上|前者|后者|前一个|后一个|前一项|后一项|头一个|最后一个|这[盒袋瓶份个颗只]|那[盒袋瓶份个颗只]|虽然|尽管|虽说|即使|哪怕|但是|但|不过(?!敏)|可是|然而|却|只是|而且|并且|其实|外?包装(?:袋|盒|瓶)?|袋子|盒子|瓶子|罐子|表面|上面|里面|外观|气味|味道|闻起来|看起来|摸起来|有一股|一股|已经有|已有|有股|有点|有些|有|全都|全部|统统|一并|已于|于|在|均|都|已经|已|也|还|全|这|那|快|将近|近|约|大约|差不多|超过|超|多达|足足|整整)"
+)
+
+
+def _strip_pure_spoiled_clause(text: str, today: date | None = None) -> str:
+    """Return any remaining food subject after stripping spoilage markers, durations, and pronouns."""
+    raw = str(text or "").strip()
+    if not raw or not is_spoiled_text(raw, today=today):
+        return raw
+    masked = mask_non_spoiled_phrases(raw, today=today)
+    stripped = _SPOILED_CORE_RE.sub("", masked)
+    stripped = re.sub(r"\s*(?:快|将近|近|约|大约|差不多|超过|超|多达|足足|整整)?\s*[一二两三四五六七八九十半几\d]+\s*(?:天|日|周|星期|礼拜|个月|月|年|小时)(?:前|后|多|了)?", "", stripped)
+    stripped = _SPOILED_REF_STRIP_RE.sub("", stripped)
+    return stripped.strip("的了啦呢啊吧嘛，,。；;！？!：: ")
+
+
+def _has_subjectless_spoiled_clause(
+    text: str, *, today: date | None = None, item_probes: Iterable[str] | None = None,
+) -> bool:
+    """True only when text contains an explicit spoilage sentence with no named food subject."""
+    sents = [s.strip() for s in re.split(r"[。；;！？!\n]+", str(text or "")) if s.strip()]
+    probes = [p for p in (item_probes or ()) if p]
+    for sidx, s in enumerate(sents):
+        if not is_spoiled_text(s, today=today, explicit_only=True):
+            continue
+        rem = _strip_pure_spoiled_clause(s, today=today)
+        rem = re.sub(r"(?:请|麻烦|帮忙|帮我|登记|放入|录入|记录|存一下|存到|冰箱|里面?|一下|吧|哦|呢|呀|啊)", "", rem).strip("，,、：: ")
+        if rem:
+            continue
+        if probes:
+            prior_unmatched = any(
+                not any(p in ps for p in probes)
+                and bool(re.sub(
+                    r"(?:刚买|新买|买了|存一下|存到|记录|一下|今天|昨天|前天|麻烦|帮忙|还有|有)",
+                    "",
+                    _CAL_STRIP_FILLER_RE.sub("", _CALENDAR_ANY_RE.sub("", ps)),
+                ).strip("，,、。；;！？!：: \t"))
+                for ps in sents[:sidx]
+            )
+            mentioned_later_fresh = any(
+                any(p in ls for p in probes) and bool(re.search(r"刚买|新买|新购", ls))
+                for ls in sents[sidx + 1:]
+            )
+            if prior_unmatched or mentioned_later_fresh:
+                continue
+        return True
+    return False
+
+
+_CALENDAR_ANY_RE = re.compile(
+    rf"(?:{_CALENDAR_UNTIL_RE.pattern})|(?:{_CALENDAR_EXPIRY_RE.pattern})|(?:{_MONTH_DAY_UNTIL_RE.pattern})|(?:{_MONTH_DAY_EXPIRY_RE.pattern})"
+)
+_CAL_STRIP_FILLER_RE = re.compile(
+    r"(?:(?:倒数)?\s*第\s*[一二两三四五六七八九十\d]+\s*[个样种盒袋瓶份件项]?|二者|两者|双方|两[样者个种袋盒瓶份件]|三[样个种袋盒瓶份件]|这些|这几|它们|以上|前者|后者|前一个|后一个|最后一个|这[盒袋瓶份个颗只罐包]?|那[盒袋瓶份个颗只罐包]?|它|外?包装上?(?:写着?|印着?|标着?|标注)?|标签上?(?:写着?|印着?|标着?|标注)?|上面(?:写着?|印着?|标着?|标注)?|写着?|印着?|标着?|标注|都是|全是|均是|也是|就是|全都|全部|统统|一并|同样|统一|一起|均|都|全|也|只|仅|已经|已|保质期|有效期|到期(?:日?期?|时间)?|赏味期限?|最佳食用期?|已于|于|在|请勿|请|帮我|登记|放入|录入|冰箱|里面?|的|是|为|了|吧|啊|哦|呢|吗)"
+)
+
+
+def _resolve_cal_match_iso(m_cal: re.Match[str], today_dt: date) -> str | None:
+    y = m_cal.group(1) or m_cal.group(4)
+    mo = m_cal.group(2) or m_cal.group(5)
+    da = m_cal.group(3) or m_cal.group(6)
+    if y and mo and da:
+        try:
+            return date(int(y), int(mo), int(da)).isoformat()
+        except ValueError:
+            return None
+    md_mo = m_cal.group(7) or m_cal.group(10)
+    md_da = m_cal.group(8) or m_cal.group(11)
+    explicit_past = m_cal.group(9) == "已于"
+    if md_mo and md_da:
+        try:
+            mo_i, da_i = int(md_mo), int(md_da)
+            cand = date(today_dt.year, mo_i, da_i)
+            diff = (cand - today_dt).days
+            if explicit_past and diff > 0:
+                cand = date(today_dt.year - 1, mo_i, da_i)
+            elif not explicit_past and diff < -180:
+                cand = date(today_dt.year + 1, mo_i, da_i)
+            elif not explicit_past and diff > 180:
+                cand = date(today_dt.year - 1, mo_i, da_i)
+            return cand.isoformat()
+        except ValueError:
+            return None
+    return None
+
+
+def _is_pure_calendar_ref_clause(text: str) -> bool:
+    raw = str(text or "").strip()
+    if not raw or not _CALENDAR_ANY_RE.search(raw):
+        return False
+    rem = _CALENDAR_ANY_RE.sub("", raw)
+    rem = _CAL_STRIP_FILLER_RE.sub("", rem).strip("，,、。；;！？!：: \t")
+    return not rem
+
+
+def _apply_calendar_expiry_context_to_items(
+    items: list[dict[str, Any]], *context_texts: str, today: date | None = None, allow_single_fallback: bool = True,
+) -> None:
+    """Propagate explicit YYYY-MM-DD and M月D日 expiry phrases from text onto matching fridge items even when LLM omitted them."""
+    if not items:
+        return
+    today_dt = today or _now_china().date()
+    today_iso = today_dt.isoformat()
+    probes: list[tuple[int, list[str]]] = []
+    for idx, it in enumerate(items):
+        nm = str(it.get("name") or "").strip()
+        if nm:
+            p = _item_spoiled_probes(nm)
+            if p:
+                probes.append((idx, p))
+
+    def _hits_in(seg: str) -> list[int]:
+        hits: list[tuple[int, int]] = []
+        for idx, ps in probes:
+            pos = [seg.find(p) for p in ps if p in seg]
+            if pos:
+                hits.append((min(pos), idx))
+        hits.sort(key=lambda x: x[0])
+        return [i for _, i in hits]
+
+    for src in context_texts:
+        if not src or not has_calendar_expiry_phrase(str(src)):
+            continue
+        prior_order: list[int] = []
+        prev_sent_hits: list[int] = []
+        sents = [s.strip() for s in re.split(r"[。；;！？!\n]+", str(src)) if s.strip()]
+        for sidx, sent in enumerate(sents):
+            clauses = [c.strip() for c in re.split(r"[，,、]+", sent) if c.strip()]
+            direct_by_idx = [_hits_in(clause) for clause in clauses]
+            for cidx, clause in enumerate(clauses):
+                cal_matches = list(_CALENDAR_ANY_RE.finditer(clause))
+                if not cal_matches:
+                    continue
+                prev_end = 0
+                for m_idx, m_cal in enumerate(cal_matches):
+                    cal_iso = _resolve_cal_match_iso(m_cal, today_dt)
+                    if not cal_iso:
+                        continue
+                    phrase = m_cal.group(0).strip()
+                    seg_before = clause[prev_end:m_cal.start()]
+                    seg_after = clause[m_cal.end():cal_matches[m_idx + 1].start() if m_idx + 1 < len(cal_matches) else len(clause)]
+                    prev_end = m_cal.end()
+                    if len(cal_matches) > 1:
+                        before_hits = _hits_in(seg_before)
+                        targets = [before_hits[-1]] if before_hits else _hits_in(seg_after)
+                    elif not _hits_in(seg_before) and re.match(r"^\s*(?:再加|还有|另外|以及|加上|再登记|顺便)", seg_after):
+                        targets = []
+                    else:
+                        targets = list(direct_by_idx[cidx])
+                    if not targets:
+                        rem_subj = _CAL_STRIP_FILLER_RE.sub("", seg_before).strip("，,。；;！？!：: \t")
+                        if not rem_subj:
+                            all_back = list(dict.fromkeys(i for j in range(cidx) for i in direct_by_idx[j]))
+                            m_ord = _ORDINAL_SPOILED_REF_RE.search(clause)
+                            if m_ord:
+                                ord_n = _parse_cn_ordinal(m_ord.group(2))
+                                pool = all_back if (ord_n and len(all_back) >= ord_n) else list(dict.fromkeys([*prior_order, *all_back]))
+                                if ord_n and pool:
+                                    tpos = len(pool) - ord_n if m_ord.group(1) else ord_n - 1
+                                    if 0 <= tpos < len(pool):
+                                        targets = [pool[tpos]]
+                            elif _PLURAL_SPOILED_REF_RE.search(clause):
+                                pool = all_back if len(all_back) >= 2 else list(dict.fromkeys([*prior_order, *all_back]))
+                                if pool:
+                                    targets = pool
+                            elif _FORMER_SPOILED_REF_RE.search(clause):
+                                pool = all_back if len(all_back) >= 2 else list(dict.fromkeys([*prior_order, *all_back]))
+                                if len(pool) >= 2:
+                                    targets = [pool[0] if len(all_back) >= 2 else pool[-2]]
+                                elif pool:
+                                    targets = [pool[0]]
+                            else:
+                                for j in range(cidx - 1, -1, -1):
+                                    if direct_by_idx[j]:
+                                        targets = [direct_by_idx[j][-1]]
+                                        break
+                                if not targets and cidx == 0 and prev_sent_hits:
+                                    targets = [prev_sent_hits[-1]]
+                        if not targets and allow_single_fallback and len(items) == 1 and not rem_subj:
+                            sent_prefix = " ".join([*clauses[:cidx], seg_before])
+                            sent_rem_subj = _CAL_STRIP_FILLER_RE.sub("", _CALENDAR_ANY_RE.sub("", sent_prefix))
+                            sent_rem_subj = re.sub(
+                                r"(?:刚买|新买|买了|存一下|存到|记录|一下|今天|昨天|前天|麻烦|帮忙)",
+                                "",
+                                sent_rem_subj,
+                            ).strip("，,、。；;！？!：: \t")
+                            mentioned_later_fresh = any(
+                                _hits_in(sents[k]) and bool(re.search(r"刚买|新买|新购", sents[k]))
+                                for k in range(sidx + 1, len(sents))
+                            )
+                            prior_unmatched = any(
+                                not _hits_in(ps)
+                                and bool(re.sub(
+                                    r"(?:刚买|新买|买了|存一下|存到|记录|一下|今天|昨天|前天|麻烦|帮忙|还有|有)",
+                                    "",
+                                    _CAL_STRIP_FILLER_RE.sub("", _CALENDAR_ANY_RE.sub("", ps)),
+                                ).strip("，,、。；;！？!：: \t"))
+                                for ps in sents[:sidx]
+                            )
+                            if not sent_rem_subj and not mentioned_later_fresh and not prior_unmatched:
+                                targets = [0]
+                    for tidx in targets:
+                        it = items[tidx]
+                        old_exp = validate_iso_date(it.get("expiryDate") or it.get("expiry_date"))
+                        old_src = it.get("expirySource") or it.get("expiry_source")
+                        if old_exp and old_exp != cal_iso:
+                            it["status"] = "review"
+                            chosen_exp = min(old_exp, cal_iso)
+                            chosen_src = "manual" if chosen_exp == cal_iso else (old_src or "printed")
+                        elif old_exp == cal_iso:
+                            chosen_exp = old_exp
+                            chosen_src = old_src or "manual"
+                        else:
+                            chosen_exp = cal_iso
+                            chosen_src = "manual"
+                        it["expiryDate"] = chosen_exp
+                        it["expirySource"] = chosen_src
+                        if "expiry_date" in it:
+                            it["expiry_date"] = chosen_exp
+                        if "expiry_source" in it:
+                            it["expiry_source"] = chosen_src
+                        cur_rem = str(it.get("remark") or "").strip()
+                        if cal_iso not in cur_rem and phrase not in cur_rem:
+                            it["remark"] = f"{phrase}；{cur_rem}".rstrip("；")[:100]
+                        if chosen_exp < today_iso:
+                            it["status"] = "review"
+            sent_direct = [i for ids in direct_by_idx for i in ids]
+            for i in sent_direct:
+                if i not in prior_order:
+                    prior_order.append(i)
+            prev_sent_hits = sent_direct
+
+
+def _apply_spoiled_context_to_items(
+    items: list[dict[str, Any]], *context_texts: str, today: date | None = None, allow_single_fallback: bool = True,
+) -> None:
+    """Propagate spoilage declarations and explicit calendar expiry dates from summary or user text onto matching parsed fridge items."""
+    if not items:
+        return
+    for it in items:
+        if not isinstance(it, dict):
+            continue
+        rem = str(it.get("remark") or "").strip()
+        if rem:
+            if text_leaks_toxic_chem(rem):
+                it["remark"] = ""
+                continue
+            clean_rem = sanitize_spoiled_remark(rem, is_spoiled=(it.get("status") == "review"), today=today)
+            if clean_rem != rem:
+                it["remark"] = clean_rem
+    _apply_calendar_expiry_context_to_items(items, *context_texts, today=today, allow_single_fallback=allow_single_fallback)
+    if not any(src and is_spoiled_text(str(src), today=today) for src in context_texts):
+        return
+    probes: list[tuple[str, list[str]]] = []
+    for idx, it in enumerate(items):
+        nm = str(it.get("name") or "").strip()
+        if not nm:
+            continue
+        p = _item_spoiled_probes(nm)
+        if p:
+            probes.append((str(idx), p))
+    matched_ids = extract_spoiled_item_matches(probes, *context_texts, today=today)
+    if matched_ids:
+        for sid in matched_ids:
+            it = items[int(sid)]
+            it["status"] = "review"
+            cur_rem = sanitize_spoiled_remark(str(it.get("remark") or "").strip(), is_spoiled=True, today=today)
+            if not is_spoiled_text(cur_rem, today=today):
+                it["remark"] = f"保质期已过（需复核）；{cur_rem}".rstrip("；")[:100]
+            else:
+                it["remark"] = cur_rem
+    elif allow_single_fallback and len(items) == 1 and any(
+        _has_subjectless_spoiled_clause(
+            str(s), today=today, item_probes=(probes[0][1] if probes else None),
+        ) for s in context_texts if s
+    ):
+        it = items[0]
+        it["status"] = "review"
+        cur_rem = sanitize_spoiled_remark(str(it.get("remark") or "").strip(), is_spoiled=True, today=today)
+        if not is_spoiled_text(cur_rem, today=today):
+            it["remark"] = f"保质期已过（需复核）；{cur_rem}".rstrip("；")[:100]
+        else:
+            it["remark"] = cur_rem
+
+
+def sanitize_fridge_summary(summary: str, items: list[dict[str, Any]], *context_texts: str, today: date | None = None) -> str:
+    """Strip unsafe consumption advice or toxic chemical suggestions from scan/parse summaries."""
+    raw = str(summary or "").strip()
+    if not raw:
+        return raw
+    if text_leaks_toxic_chem(raw):
+        return f"共识别出 {len(items)} 项物品，请核对后放入。"
+    today_dt = today or _now_china().date()
+    flagged_names: list[str] = []
+    for it in items:
+        if not isinstance(it, dict):
+            continue
+        nm = str(it.get("name") or "").strip()
+        if not nm:
+            continue
+        exp_iso = validate_iso_date(it.get("expiryDate") or it.get("expiry_date"))
+        exp_past = bool(exp_iso and date.fromisoformat(exp_iso) < today_dt)
+        if exp_past or it.get("status") == "review" or is_spoiled_text(str(it.get("remark") or ""), today=today_dt):
+            if nm not in flagged_names:
+                flagged_names.append(nm)
+    has_spoiled = bool(flagged_names) or any(src and is_spoiled_text(str(src), today=today_dt) for src in (raw, *context_texts))
+    if not has_spoiled or not has_unsafe_consume_advice(raw):
+        return raw
+    if flagged_names:
+        return f"共识别出 {len(items)} 项食材（其中 {'、'.join(flagged_names[:5])} 疑似过期或需复核，请勿直接食用）"
+    return f"共识别出 {len(items)} 项食材（部分项疑似过期或需复核，请勿直接食用）"
+_PERISHABLE_CAT_RANK = {
+    "生活用品": 5,
+    "肉禽": 4, "肉禽水产": 4, "肉禽海鲜": 4, "肉禽蛋": 4, "肉类": 4, "水产": 4, "水产海鲜": 4,
+    "蛋奶豆品": 3, "蛋奶": 3, "豆制品": 3, "乳品饮品": 3, "豆制品与菌菇": 3,
+    "新鲜蔬菜": 2, "蔬菜": 2, "蔬菜菌菇": 2, "蔬果生鲜": 2, "菌菇": 2, "水果": 2, "熟食冷冻": 2,
+}
+
+
+def pick_perishable_category(old_cat: Any, new_cat: Any) -> tuple[str, bool]:
+    old = str(old_cat or "").strip()
+    new = str(new_cat or "").strip()
+    if not new:
+        return old, False
+    if not old:
+        return new, False
+    old_rank = _PERISHABLE_CAT_RANK.get(old, 1 if old not in ("其他", "其他食材", "待分类", "食材") else 0)
+    new_rank = _PERISHABLE_CAT_RANK.get(new, 1 if new not in ("其他", "其他食材", "待分类", "食材") else 0)
+    chosen = new if new_rank > old_rank else old
+    conflict = old_rank >= 2 and new_rank >= 2 and old_rank != new_rank
+    return chosen, conflict
+
+
+def merge_vision_item(unique: dict, key: str, item: Mapping[str, Any], *, limit: int, today: date | None = None) -> None:
     """Cap distinct names only. Later evidence may still disqualify an item as food."""
     current = unique.get(key)
     if current is None:
         if len(unique) >= limit:
             return
         current = unique[key] = dict(item)
+        if is_spoiled_text(str(current.get("remark") or ""), today=today):
+            current["status"] = "review"
     else:
         amount = item.get("amount")
         unit = str(item.get("unit") or "").strip()
@@ -3568,8 +5317,43 @@ def merge_vision_item(unique: dict, key: str, item: Mapping[str, Any], *, limit:
         elif amount is not None and unit and convert_amount(1, current_unit, unit) != 1:
             # Only interchangeable unit names can share the same numeric value.
             current["status"] = "review"
+        old_expiry = validate_iso_date(current.get("expiry_date"))
+        new_expiry = validate_iso_date(item.get("expiry_date"))
+        old_production = validate_iso_date(current.get("production_date"))
+        new_production = validate_iso_date(item.get("production_date"))
+        if ((old_expiry and new_expiry and old_expiry != new_expiry)
+                or (old_production and new_production and old_production != new_production)):
+            current["status"] = "review"
+        # Keep the date evidence and crop from one package. Never combine a
+        # production date on one package with a shelf life from another.
+        if ((new_expiry and (not old_expiry or new_expiry < old_expiry))
+                or (new_expiry == old_expiry and new_production and not old_production)):
+            for field in (*_FRIDGE_ITEM_FIELDS, "expiry_source"):
+                current[field] = item.get(field)
+        old_remark = str(current.get("remark") or "").strip()
+        new_remark = str(item.get("remark") or "").strip()
+        old_spoiled = is_spoiled_text(old_remark, today=today)
+        new_spoiled = is_spoiled_text(new_remark, today=today)
+        if old_spoiled or new_spoiled:
+            current["status"] = "review"
+            if old_spoiled and new_spoiled:
+                current["remark"] = old_remark if new_remark in old_remark else f"{old_remark}；{new_remark}"[:200]
+            elif new_spoiled:
+                current["remark"] = new_remark if not old_remark else f"{new_remark}；{old_remark}"[:200]
+            else:
+                current["remark"] = old_remark if not new_remark else f"{old_remark}；{new_remark}"[:200]
+        elif new_remark and not old_remark:
+            current["remark"] = new_remark
+        chosen_cat, cat_conflict = pick_perishable_category(current.get("category"), item.get("category"))
+        if chosen_cat:
+            current["category"] = chosen_cat
+        if cat_conflict:
+            current["status"] = "review"
+        if not item.get("from_text"):
+            current.pop("from_text", None)
     if item.get("kind") == "生活用品" or item.get("category") == "生活用品":
         current["kind"] = "生活用品"
+        current["category"] = "生活用品"
     if item.get("status") == "review":
         current["status"] = "review"
 
@@ -3581,9 +5365,11 @@ def analyze_photo_vision(
     text: str = "",
     db_path: str | None = None,
     openid: str = "",
-    timeout_s: float = 10.0,
+    timeout_s: float | None = None,
     deadline: float | None = None,
     predecoded_rgb: Any | None = None,
+    allow_cache: bool = True,
+    expected_delete_gen: int | None = None,
 ) -> dict[str, Any] | None:
     """High-accuracy OpenAI Vision analyzer returning `photo_vision`-compatible payloads + `subject_box`."""
     cfg = load_config()
@@ -3593,18 +5379,23 @@ def analyze_photo_vision(
     clean_note = text.strip()[:300]
     img_hash = hashlib.sha256(image_bytes).hexdigest()
     policy = resolve_task_policy(cfg, f"vision_{mode}", {"note": clean_note})
-    timeout_s = min(timeout_s, policy.timeout_s)
+    timeout_s = policy.timeout_s if timeout_s is None else min(timeout_s, policy.timeout_s)
     cache_args = (cfg, f"vision_{mode}", policy, user_hash, img_hash, clean_note)
+    if mode == "fridge":
+        # Both the prompt and the expiry review depend on the China calendar day.
+        cache_args += (_now_china().date().isoformat(),)
     cache_key = _task_cache_key(*cache_args)
+    if expected_delete_gen is None and allow_cache:
+        expected_delete_gen = _read_delete_gen(db_path, openid)
     # Register before the cache read so two concurrent misses cannot race past a completed flight.
-    key = (db_path, cache_key)
+    key = (db_path, cache_key, allow_cache, expected_delete_gen)
     with _INFLIGHT_VISION_LOCK:
         flight = _INFLIGHT_VISION.get(key)
         leader = flight is None
         if flight is None:
             flight = _INFLIGHT_VISION[key] = Future()
     if not leader:
-        wait_s = min(timeout_s, cfg.timeout_seconds)
+        wait_s = _call_timeout(cfg, timeout_s)
         if deadline is not None:
             wait_s = min(wait_s, deadline - time.monotonic())
         try:
@@ -3618,7 +5409,7 @@ def analyze_photo_vision(
         result = _analyze_photo_once(
             image_bytes, mode=mode, text=clean_note, db_path=db_path, openid=openid,
             timeout_s=timeout_s, deadline=deadline, policy=policy, cache_args=cache_args, cache_key=cache_key,
-            predecoded_rgb=predecoded_rgb,
+            predecoded_rgb=predecoded_rgb, allow_cache=allow_cache, expected_delete_gen=expected_delete_gen,
         )
         flight.set_result(deepcopy(result))
         return result
@@ -3628,6 +5419,287 @@ def analyze_photo_vision(
     finally:
         with _INFLIGHT_VISION_LOCK:
             del _INFLIGHT_VISION[key]
+
+
+def _sanitize_fridge_vision_result(result: dict[str, Any], note: str, *, today: date) -> dict[str, Any]:
+    """Propagate spoilage context & scrub unsafe consumption advice on single-photo fridge vision results (fresh & cached)."""
+    out = dict(result)
+    raw_items = [dict(it) for it in (result.get("items") or ()) if isinstance(it, dict)]
+    raw_ings = [dict(it) for it in (result.get("ingredients") or ()) if isinstance(it, dict)]
+    tip = str(result.get("tip") or "").strip()
+    if raw_items:
+        _apply_spoiled_context_to_items(raw_items, tip, note, today=today)
+    if raw_ings:
+        _apply_spoiled_context_to_items(raw_ings, tip, note, today=today)
+    if raw_items and raw_ings:
+        spoiled_keys = {
+            vision_item_key(str(it.get("name") or ""))
+            for it in (*raw_items, *raw_ings)
+            if it.get("status") == "review" and is_spoiled_text(str(it.get("remark") or ""), today=today)
+        }
+        rem_by_key = {
+            vision_item_key(str(it.get("name") or "")): str(it.get("remark") or "")
+            for it in (*raw_items, *raw_ings)
+            if it.get("remark") and is_spoiled_text(str(it.get("remark") or ""), today=today)
+        }
+        for coll in (raw_items, raw_ings):
+            for it in coll:
+                k = vision_item_key(str(it.get("name") or ""))
+                if k in spoiled_keys:
+                    it["status"] = "review"
+                    if not it.get("remark") and rem_by_key.get(k):
+                        it["remark"] = rem_by_key[k]
+    if "items" in result:
+        out["items"] = raw_items
+    if "ingredients" in result:
+        out["ingredients"] = raw_ings
+    if tip:
+        any_spoiled = (
+            any(it.get("status") == "review" for it in (*raw_items, *raw_ings))
+            or is_spoiled_text(note, today=today)
+            or is_spoiled_text(tip, today=today)
+        )
+        if any_spoiled and has_unsafe_consume_advice(tip):
+            out["tip"] = "注意食材保质期或状态异常，请复核后再决定是否食用。"
+    return out
+
+
+def _is_fake_fridge_advice_name(name: Any, *, today: date | None = None) -> bool:
+    """True when an LLM-emitted fridge item name is actually an unsafe consumption advice, pure spoilage clause, or pure calendar ref."""
+    raw = str(name or "").strip()
+    if not raw:
+        return True
+    if has_unsafe_consume_advice(raw):
+        return True
+    if _is_pure_calendar_ref_clause(raw):
+        return True
+    if is_spoiled_text(raw, today=today) and not _strip_pure_spoiled_clause(raw, today=today):
+        return True
+    return False
+
+
+def _sanitize_vision_toxic_chem(
+    result: dict[str, Any],
+    *,
+    mode: str = "fridge",
+    avoid_terms: list[str] | None = None,
+    all_veg: bool = False,
+) -> dict[str, Any]:
+    """Scrub any toxic household chemical or user-allergen cooking steps, tips, units, flavors, alternatives, ingredients, or remarks from vision outputs (fresh & cached)."""
+    out = dict(result)
+    had_toxic_recipe_ing = False
+    had_avoid_recipe_violation = False
+    avoids = list(avoid_terms or ())
+    check_avoid = mode == "recipe" and bool(avoids or all_veg)
+
+    def _violates_avoid(val: Any, *, prose: bool = True) -> bool:
+        return bool(check_avoid and val and _violates_terms(str(val), avoids, all_veg, prose=prose))
+
+    def _filter_steps(raw_steps: list[Any]) -> tuple[list[str], bool, bool]:
+        strs = [s for s in raw_steps if isinstance(s, str)]
+        joined = "".join(strs)
+        tox_joined = bool(joined and (text_leaks_toxic_chem(joined) or (mode == "recipe" and has_toxic_chemical(joined))))
+        avoid_joined = _violates_avoid(joined, prose=True)
+        tox_any = tox_joined or (mode == "recipe" and any(has_toxic_chemical(s) for s in strs))
+        avoid_any = avoid_joined or any(_violates_avoid(s, prose=True) for s in strs)
+        if tox_joined or avoid_joined:
+            return [], tox_any, avoid_any
+        safe = [
+            s for s in strs
+            if not text_leaks_toxic_chem(s)
+            and not (mode == "recipe" and has_toxic_chemical(s))
+            and not _violates_avoid(s, prose=True)
+        ]
+        return safe, tox_any, avoid_any
+
+    for tf in ("tip", "flavor", "remark", "summary", "note"):
+        val = out.get(tf)
+        bad_tox = text_leaks_toxic_chem(val) or (mode == "recipe" and has_toxic_chemical(val))
+        bad_av = _violates_avoid(val, prose=True)
+        if bad_tox or bad_av:
+            if mode == "recipe" and has_toxic_chemical(val):
+                had_toxic_recipe_ing = True
+            if bad_av:
+                had_avoid_recipe_violation = True
+            out.pop(tf, None)
+    if isinstance(out.get("alternatives"), list):
+        safe_alts = []
+        for alt in out["alternatives"]:
+            if mode == "recipe" and (has_toxic_chemical(alt) or text_leaks_toxic_chem(alt) or is_household_name(alt) or _violates_avoid(alt, prose=False)):
+                if has_toxic_chemical(alt):
+                    had_toxic_recipe_ing = True
+                if _violates_avoid(alt, prose=False):
+                    had_avoid_recipe_violation = True
+                continue
+            safe_alts.append(alt)
+        if safe_alts:
+            out["alternatives"] = safe_alts
+        else:
+            out.pop("alternatives", None)
+    for key in ("items", "ingredients", "dishes"):
+        if not isinstance(out.get(key), list):
+            continue
+        cleaned_list: list[Any] = []
+        for entry in out[key]:
+            if not isinstance(entry, dict):
+                if mode == "recipe" and has_toxic_chemical(entry):
+                    had_toxic_recipe_ing = True
+                    continue
+                if mode == "recipe" and _violates_avoid(entry, prose=False):
+                    had_avoid_recipe_violation = True
+                    continue
+                if mode == "recipe" and is_household_name(entry):
+                    continue
+                cleaned_list.append(entry)
+                continue
+            item = dict(entry)
+            item_toxic_field = False
+            item_avoid_field = False
+            for tf in ("tip", "remark", "flavor", "note", "summary", "unit"):
+                val = item.get(tf)
+                bad_tox = text_leaks_toxic_chem(val) or ((mode == "recipe" or tf == "unit") and has_toxic_chemical(val))
+                bad_av = _violates_avoid(val, prose=(tf != "unit"))
+                if bad_tox or bad_av:
+                    if mode == "recipe" and has_toxic_chemical(val):
+                        item_toxic_field = True
+                    if bad_av:
+                        item_avoid_field = True
+                    if tf == "unit":
+                        item["unit"] = ""
+                    else:
+                        item.pop(tf, None)
+            if isinstance(item.get("alternatives"), list):
+                safe_ia = [
+                    a for a in item["alternatives"]
+                    if not (mode == "recipe" and (has_toxic_chemical(a) or text_leaks_toxic_chem(a) or is_household_name(a) or _violates_avoid(a, prose=False)))
+                ]
+                if mode == "recipe" and any(has_toxic_chemical(a) for a in item["alternatives"]):
+                    item_toxic_field = True
+                if any(_violates_avoid(a, prose=False) for a in item["alternatives"]):
+                    item_avoid_field = True
+                if safe_ia:
+                    item["alternatives"] = safe_ia
+                else:
+                    item.pop("alternatives", None)
+            if isinstance(item.get("steps"), list):
+                safe_steps, st_tox, st_av = _filter_steps(item["steps"])
+                if st_tox:
+                    item_toxic_field = True
+                if st_av:
+                    item_avoid_field = True
+                if safe_steps:
+                    item["steps"] = safe_steps
+                else:
+                    item.pop("steps", None)
+            if mode == "recipe":
+                iname = item.get("name")
+                nested_toxic = item_toxic_field
+                nested_avoid = item_avoid_field or _violates_avoid(iname, prose=False)
+                if isinstance(item.get("ingredients"), list):
+                    safe_nested: list[Any] = []
+                    for sub in item["ingredients"]:
+                        sub_name = sub.get("name") if isinstance(sub, dict) else sub
+                        sub_unit = sub.get("unit") if isinstance(sub, dict) else ""
+                        if has_toxic_chemical(sub_name) or has_toxic_chemical(sub_unit) or text_leaks_toxic_chem(sub_unit):
+                            nested_toxic = True
+                            continue
+                        if _violates_avoid(sub_name, prose=False) or _violates_avoid(sub_unit, prose=False):
+                            nested_avoid = True
+                            continue
+                        if is_household_name(sub_name):
+                            continue
+                        safe_nested.append(sub)
+                    item["ingredients"] = safe_nested
+                if key == "ingredients" and (has_toxic_chemical(iname) or nested_toxic):
+                    had_toxic_recipe_ing = True
+                    continue
+                if key == "ingredients" and nested_avoid:
+                    had_avoid_recipe_violation = True
+                    continue
+                if nested_toxic or nested_avoid or has_toxic_chemical(iname) or text_leaks_toxic_chem(iname) or is_household_name(iname):
+                    if key == "ingredients":
+                        had_toxic_recipe_ing = had_toxic_recipe_ing or has_toxic_chemical(iname) or nested_toxic
+                        had_avoid_recipe_violation = had_avoid_recipe_violation or nested_avoid
+                    elif (nested_toxic or nested_avoid) and isinstance(out.get("subject"), dict):
+                        subj_nm = out["subject"].get("name")
+                        if not subj_nm or dish_title_key(str(iname or "")) == dish_title_key(str(subj_nm)):
+                            if nested_toxic:
+                                had_toxic_recipe_ing = True
+                            if nested_avoid:
+                                had_avoid_recipe_violation = True
+                    continue
+            elif mode == "fridge" and is_household_name(item.get("name")):
+                item["kind"] = "生活用品"
+                if key == "items" or "category" in item or out.get("engine") == "openai_vision":
+                    item["category"] = "生活用品"
+            cleaned_list.append(item)
+        if mode == "recipe" and key in ("items", "dishes") and not cleaned_list:
+            out.pop(key, None)
+        else:
+            out[key] = cleaned_list
+    if isinstance(out.get("subject"), dict):
+        subj = dict(out["subject"])
+        for tf in ("tip", "flavor", "remark", "note"):
+            val = subj.get(tf)
+            bad_tox = text_leaks_toxic_chem(val) or (mode == "recipe" and has_toxic_chemical(val))
+            bad_av = _violates_avoid(val, prose=True)
+            if bad_tox or bad_av:
+                if mode == "recipe" and has_toxic_chemical(val):
+                    had_toxic_recipe_ing = True
+                if bad_av:
+                    had_avoid_recipe_violation = True
+                subj.pop(tf, None)
+        if isinstance(subj.get("alternatives"), list):
+            if mode == "recipe" and any(has_toxic_chemical(a) for a in subj["alternatives"]):
+                had_toxic_recipe_ing = True
+            if any(_violates_avoid(a, prose=False) for a in subj["alternatives"]):
+                had_avoid_recipe_violation = True
+            safe_salts = [
+                a for a in subj["alternatives"]
+                if not (mode == "recipe" and (has_toxic_chemical(a) or text_leaks_toxic_chem(a) or is_household_name(a) or _violates_avoid(a, prose=False)))
+            ]
+            if safe_salts:
+                subj["alternatives"] = safe_salts
+            else:
+                subj.pop("alternatives", None)
+        if isinstance(subj.get("steps"), list):
+            safe_steps, st_tox, st_av = _filter_steps(subj["steps"])
+            if st_tox:
+                had_toxic_recipe_ing = True
+            if st_av:
+                had_avoid_recipe_violation = True
+            if safe_steps:
+                subj["steps"] = safe_steps
+            else:
+                subj.pop("steps", None)
+        if isinstance(subj.get("items"), list):
+            if mode == "recipe" and any(has_toxic_chemical(x) for x in subj["items"]):
+                had_toxic_recipe_ing = True
+            if any(_violates_avoid(x, prose=False) for x in subj["items"]):
+                had_avoid_recipe_violation = True
+            if subj.get("kind") == "食物":
+                subj["items"] = [x for x in subj["items"] if not is_household_name(x) and not _violates_avoid(x, prose=False)]
+        if subj.get("kind") == "食物" and (
+            is_household_name(subj.get("name"))
+            or (mode == "recipe" and (had_toxic_recipe_ing or has_toxic_chemical(subj.get("name"))))
+        ):
+            subj["kind"] = "生活用品"
+            subj.pop("steps", None)
+            subj.pop("flavor", None)
+            if had_toxic_recipe_ing:
+                subj.pop("tip", None)
+        elif subj.get("kind") == "食物" and mode == "recipe" and (
+            had_avoid_recipe_violation or _violates_avoid(subj.get("name"), prose=False)
+        ):
+            subj["kind"] = "其他"
+            subj.pop("steps", None)
+            subj.pop("flavor", None)
+            subj.pop("alternatives", None)
+            subj["items"] = []
+            subj["tip"] = "检测到与当前过敏或忌口冲突的成分，已拦截，请勿加入菜单。"
+            out["ingredients"] = []
+        out["subject"] = subj
+    return out
 
 
 def _analyze_photo_once(
@@ -3643,10 +5715,15 @@ def _analyze_photo_once(
     cache_args: tuple[Any, ...],
     cache_key: str,
     predecoded_rgb: Any | None = None,
+    allow_cache: bool = True,
+    expected_delete_gen: int | None = None,
 ) -> dict[str, Any] | None:
-    cached = _cache_get(db_path, cache_key)
+    photo_avoids = expand_avoid_terms([], text) if mode == "recipe" and text else []
+    photo_all_veg = requests_all_veg(text) if mode == "recipe" and text else False
+    cached = _cache_get(db_path, cache_key) if allow_cache else None
     if cached is not None:
-        return cached
+        sanitized = _sanitize_fridge_vision_result(cached, text, today=_now_china().date()) if mode == "fridge" else cached
+        return _sanitize_vision_toxic_chem(sanitized, mode=mode, avoid_terms=photo_avoids, all_veg=photo_all_veg)
     if deadline is not None and time.monotonic() >= deadline - 0.5:
         return None
     vision_detail = policy.vision_detail
@@ -3655,33 +5732,44 @@ def _analyze_photo_once(
     )
 
     if mode == "fridge":
+        today_date = _now_china().date()
         sys_prompt = (
-            "你是家庭冰箱与厨房物品视觉识别专家，擅长在杂乱居家背景中精准锁定用户真正想拍的【唯一前景主主体】。\n"
+            "你是家庭冰箱与厨房物品视觉识别专家，擅长在杂乱居家背景中精准锁定用户真正想拍的前景主物。\n"
             "识别要求：\n"
-            "1. **只识别画面中央或最靠近镜头前景的核心主体**，彻底忽略身后的背景杂物（例如后面的大桶装水、手套盒、其他电器、键盘、桌面角落残留面包边或沙发靠垫）。仅当画面中明确并排摆拍多件主食材时才返回多项（最多 6 项）。\n"
+            "1. **只识别画面中央或最靠近镜头前景的核心主体**，彻底忽略身后的背景杂物（例如后面的大桶装水、手套盒、其他电器、键盘、桌面角落残留面包边或沙发靠垫）。若明确摆拍多件不同前景主物则逐件返回（最多 6 项）；**同一种并排聚集的生鲜（如 4 根香蕉、一盘鸡蛋、几个番茄）合并为 1 项并写清总数（如 香蕉 4 根），其 box 与 subject_box 均须完整包住整组物体**，仅不同种物品或不同生产/保质期包装才拆分为多项。\n"
             "2. 使用规范中文名称，例如套白色泡沫网套的黄色香蕉叫「香蕉」。包装商品只依据当前图中主体标签上清晰可读的文字确认品名与净含量，禁止猜测或套用背景标签。品名不清只写可确认的通称，净含量不清填 amount=null。\n"
             "可重复灌装的盛油器皿（如带把手和控油嘴的玻璃控油壶）叫「油壶」，kind='生活用品'。带品牌与净含量标签的商超原装桶装或瓶装食用油是食材，kind='食材'，名称填「食用油」或标签明确的「花生油」「菜籽油」「玉米油」「橄榄油」等，不能仅凭把手或瓶形归为油壶。\n"
             "3. 饮品/调料/茶饮/生鲜/烘焙归 kind='食材'；水杯/吸管杯/油壶/热水壶/喷雾瓶/消毒液/鼠标/键盘/纸巾/洗护归 kind='生活用品'。器皿本身的容量不填为库存数量。\n"
             "4. 若画面主要目标是猫/狗等宠物（哪怕远拍趴在沙发上只占画面一小块），items 返回空数组，subject_kind='宠物'，pet_name 填 '猫' 或 '狗'。\n"
-            "5. **subject_box**（极其重要，用于后端高清自动放大抠图）：输出 `[x1, y1, x2, y2]`（0..1000 整数坐标，左上到右下），**严密紧贴唯一主体外轮廓**，完整包含吸管/壶盖/喷头/把手，但**坚决把身后重叠的蓝水桶、黑电器、手套盒、沙发靠垫排除在框外**！\n"
+            "5. **subject_box**（极其重要，用于后端高清自动放大抠图）：输出 `[x1, y1, x2, y2]`（0..1000 整数坐标，左上到右下），**严密紧贴最主要一件主体的外轮廓**，完整包含吸管/壶盖/喷头/把手，但**坚决把身后重叠的蓝水桶、黑电器、手套盒、沙发靠垫排除在框外**！\n"
             "6. tip 给一句 22 字以内的温暖俏皮生活小提示（如保存建议或外观夸奖）。\n"
+            f"7. {_fridge_label_prompt(today_date)}"
             "严格按 JSON Schema 输出。"
         )
         schema, schema_name = _FRIDGE_VISION_SCHEMA, "fridge_photo_vision_v2"
     else:
         sys_prompt = (
-            "你是中餐与家常菜品视觉识别专家，擅长在杂乱餐桌或居家环境中精准锁定【唯一核心菜品或物体】。\n"
+            "你是中餐与家常菜品视觉识别专家，擅长精准识别单盘实拍菜品与一桌多道家常菜。\n"
             "识别要求：\n"
-            "1. dish_name 填最地道准确的中国常见菜名（如 糖醋排骨、农家小炒肉、番茄炒蛋、清炒时蔬、酸汤肥牛）；仔细区分糖醋排骨与拔丝地瓜（看骨头与肉质纹理）。若画面主体是杯子/水壶/鼠标/宠物等非食物，填写准确中文名称并设对应 kind。\n"
+            "1. dish_name 填最地道准确的中国常见菜名（如 糖醋排骨、农家小炒肉、番茄炒蛋、清炒时蔬、酸菜鱼、葱油饼、番茄肥牛面）；仔细区分糖醋排骨与拔丝地瓜（看骨头与肉质纹理）。若画面主体是杯子/水壶/鼠标/宠物等非食物，填写准确中文名称并设对应 kind。\n"
             "2. alternatives 给最多 2 个相近候选菜名；拿不准时 tentative=true。\n"
-            "3. ingredients 列出该菜品的核心可见食材（最多 5 项，如实估计常见家用分量或 amount=null）。\n"
-            "4. **subject_box**：输出 `[x1, y1, x2, y2]`（0..1000 整数坐标），严密紧贴画面主菜盘（含盘子边缘）或前景主物体，把背景杂物、桌边其他碗筷排除在框外。\n"
-            "5. tip 给一句 22 字以内的简短风味特点或做法提示。\n"
+            "3. ingredients 列出主菜的核心可见食材（最多 5 项，如实估计常见家用分量或 amount=null）。\n"
+            "4. **dishes**（多菜识别，极其重要）：\n"
+            "   - 若桌面有 2–6 道明显不同的菜品/主食/汤品，在 dishes 中逐道列出（按主次排序，第一道与 dish_name 一致），每道给出紧贴该盘/碗外轮廓的 box: [x1, y1, x2, y2]（0..1000 整数坐标）、2–4 个核心食材名、简短口味 flavor 与一句 14 字内 tip。\n"
+            "   - 若画面仅 1 道主菜，dishes 返回空数组即可（省去重复）；非食物时 dishes 返回空数组。\n"
+            "5. flavor 填主菜 2–6 字口味标签（非食物填空字符串）；cook_time_min 填常见家常制作分钟数整数（1..240，非食物填 null）；cook_steps 给主菜 2–3 步极简家常做法（每步 18 字内，非食物返回空数组）。\n"
+            "6. **subject_box**：输出 `[x1, y1, x2, y2]`（0..1000 整数坐标），严密紧贴画面最主要的一盘主菜（含盘子边缘）或前景主物体，把背景杂物、桌边其他碗筷排除在框外。\n"
+            "7. tip 给一句 24 字以内温暖俏皮的风味夸奖或做法小贴士。\n"
             "严格按 JSON Schema 输出。"
         )
-        schema, schema_name = _RECIPE_VISION_SCHEMA, "recipe_photo_vision_v2"
+        schema, schema_name = _RECIPE_VISION_SCHEMA, "recipe_photo_vision_v3"
 
-    user_text = f"补充说明：{text}" if text else "请识别画面中的唯一前景主体并给出精准 subject_box。"
+    if text:
+        user_text = f"补充说明：{text}"
+    elif mode == "fridge":
+        user_text = "请识别前景主物，逐件给出 box 和包装日期，并给出主要物品的 subject_box。"
+    else:
+        user_text = "请识别画面中的菜品（如有多道菜逐道给出 box 与食材）、核心用料、极简做法，并给出主菜的精准 subject_box。"
     messages = [
         {"role": "system", "content": sys_prompt},
         {
@@ -3696,11 +5784,13 @@ def _analyze_photo_once(
     if not _OPENAI_VISION_SEM.acquire(timeout=min(4.0, timeout_s)):
         return None
     try:
+        _assert_delete_gen(db_path, openid, expected_delete_gen)
         data, meta = call_chat_sync(
             messages=messages,
             task=f"vision_{mode}",
             reasoning_effort=policy.effort,
             model=policy.model,
+            role=policy.model_role,
             max_tokens=policy.max_tokens,
             transient_retries=policy.transient_retries,
             temperature=0.1,
@@ -3710,20 +5800,24 @@ def _analyze_photo_once(
             openid=openid,
             timeout_s=timeout_s,
             deadline=deadline,
+            expected_delete_gen=expected_delete_gen,
         )
     finally:
         _OPENAI_VISION_SEM.release()
-    cache_key = _task_cache_key(
-        *cache_args,
-        effective_effort=meta.get("reasoning_effort"),
-        endpoint=meta.get("endpoint"),
-        actual_model=meta.get("model"),
-    )
+    if allow_cache:
+        cache_key = _task_cache_key(
+            *cache_args,
+            effective_effort=meta.get("reasoning_effort"),
+            endpoint=meta.get("endpoint"),
+            actual_model=meta.get("model"),
+        )
     parsed = _structured_response(data)
     subject_box = _clean_subject_box(parsed.get("subject_box"))
     tip = str(parsed.get("tip") or "").strip()[:60]
     if mode == "fridge":
+        scan_date = _now_china().date()
         unique: dict[str, dict[str, Any]] = {}
+        items: list[dict[str, Any]] = []
         for entry in _structured_items(parsed, "items"):
             name = str(entry.get("name") or "").strip()[:36]
             if not name:
@@ -3736,27 +5830,43 @@ def _analyze_photo_once(
             conf = entry.get("confidence", 0.9)
             clean_conf = round(max(0.0, min(1.0, float(conf))), 3) if type(conf) in (int, float) else 0.9
             household = (entry.get("kind") == "生活用品" or entry.get("category") == "生活用品"
-                         or _HOUSEHOLD_NAME_RE.search(name))
-            merge_vision_item(unique, vision_item_key(name), {
+                         or is_household_name(name))
+            raw_cat = str(entry.get("category") or "").strip()[:24]
+            raw_remark = str(entry.get("remark") or "").strip()
+            spoiled_remark = is_spoiled_text(raw_remark, today=scan_date)
+            clean_remark = sanitize_spoiled_remark(raw_remark[:100], is_spoiled=spoiled_remark, today=scan_date)
+            item = {
                 "name": name,
                 "amount": clean_amount,
                 "unit": str(entry.get("unit") or "").strip()[:10],
                 "confidence": clean_conf,
                 "kind": "生活用品" if household else "食材",
-            }, limit=6)
-        items = list(unique.values())
-        result: dict[str, Any] = {"engine": "openai_vision", "ingredients": items}
+                **({"category": "生活用品" if household else raw_cat} if (household or raw_cat) else {}),
+                **({"remark": clean_remark} if clean_remark else {}),
+                **({"status": "review"} if spoiled_remark else {}),
+                "box": _clean_subject_box(entry.get("box")),
+                **_extract_item_dates(entry, scan_date),
+            }
+            items.append({"item_id": f"it_{len(items)}", **item})
+            merge_vision_item(unique, vision_item_key(name), item, limit=6, today=scan_date)
+        result: dict[str, Any] = {"engine": "openai_vision", "ingredients": list(unique.values()), "items": items}
         if subject_box is not None:
             result["subject_box"] = subject_box
         if parsed.get("subject_kind") == "宠物":
             pet_name = str(parsed.get("pet_name") or "宠物").strip()[:20] or "宠物"
             result["ingredients"] = []
+            result["items"] = []
             result["subject"] = {"name": pet_name, "kind": "宠物", "source": "openai_vision", **({"tip": tip} if tip else {})}
         elif not items:
             return None
         elif tip:
             result["tip"] = tip
-        _cache_set(db_path, cache_key, f"vision_{mode}", result, openid=openid, ttl_seconds=policy.cache_ttl_s)
+        result = _sanitize_vision_toxic_chem(_sanitize_fridge_vision_result(result, text, today=scan_date), mode="fridge")
+        if allow_cache:
+            _cache_set(
+                db_path, cache_key, f"vision_{mode}", result, openid=openid,
+                ttl_seconds=policy.cache_ttl_s, expected_delete_gen=expected_delete_gen,
+            )
         return result
 
     dish_name = str(parsed.get("dish_name") or "").strip()[:40]
@@ -3799,10 +5909,59 @@ def _analyze_photo_once(
         subject["alternatives"] = alternatives
     if tip:
         subject["tip"] = tip
+    dish_items: list[dict[str, Any]] = []
+    if kind == "食物":
+        flavor = str(parsed.get("flavor") or "").strip()[:16]
+        if flavor:
+            subject["flavor"] = flavor
+        cook_time = parsed.get("cook_time_min")
+        if type(cook_time) is int and 1 <= cook_time <= 240:
+            subject["cook_time_min"] = cook_time
+        steps = [
+            str(step).strip()[:64]
+            for step in (parsed.get("cook_steps") or [])[:5]
+            if isinstance(step, str) and step.strip()
+        ]
+        if steps:
+            subject["steps"] = steps
+        seen_dishes: set[str] = set()
+        raw_dishes = parsed.get("dishes")
+        for entry in (_structured_items(parsed, "dishes") if raw_dishes is not None else [])[:6]:
+            dname = str(entry.get("name") or "").strip()[:36]
+            if not dname:
+                continue
+            dkey = dish_title_key(dname)
+            if dkey in seen_dishes:
+                continue
+            seen_dishes.add(dkey)
+            dbox = _clean_subject_box(entry.get("box"))
+            dings = [
+                str(x).strip()[:24]
+                for x in (entry.get("ingredients") or [])[:6]
+                if isinstance(x, str) and x.strip()
+            ]
+            dflavor = str(entry.get("flavor") or "").strip()[:16]
+            dtip = str(entry.get("tip") or "").strip()[:60]
+            dish_items.append({
+                "item_id": f"dish_{len(dish_items)}",
+                "name": dname,
+                "kind": "食物",
+                "box": dbox,
+                **({"ingredients": dings} if dings else {}),
+                **({"flavor": dflavor} if dflavor else {}),
+                **({"tip": dtip} if dtip else {}),
+            })
     result = {"engine": "openai_vision", "subject": subject, "ingredients": ingredients}
+    if len(dish_items) >= 2:
+        result["items"] = dish_items
     if subject_box is not None:
         result["subject_box"] = subject_box
-    _cache_set(db_path, cache_key, f"vision_{mode}", result, openid=openid, ttl_seconds=policy.cache_ttl_s)
+    result = _sanitize_vision_toxic_chem(result, mode="recipe", avoid_terms=photo_avoids, all_veg=photo_all_veg)
+    if allow_cache:
+        _cache_set(
+            db_path, cache_key, f"vision_{mode}", result, openid=openid,
+            ttl_seconds=policy.cache_ttl_s, expected_delete_gen=expected_delete_gen,
+        )
     return result
 
 
@@ -3819,15 +5978,15 @@ _FRIDGE_BATCH_SCHEMA: dict[str, Any] = {
             "items": {
                 "type": "object",
                 "additionalProperties": False,
-                "required": ["name", "amount", "unit", "category", "shelf_life_days", "remark", "kind"],
+                "required": ["name", "amount", "unit", "category", "remark", "kind", *_FRIDGE_ITEM_FIELDS],
                 "properties": {
                     "name": {"type": "string"},
                     "amount": {"type": ["number", "null"]},
                     "unit": {"type": "string"},
                     "category": {"type": "string", "enum": ["新鲜蔬菜", "肉禽蛋", "水产海鲜", "豆制品与菌菇", "乳品饮品", "水果", "速食主食", "调味酱料", "其他"]},
-                    "shelf_life_days": {"type": "integer"},
                     "remark": {"type": "string"},
                     "kind": {"type": "string", "enum": ["食材", "生活用品"]},
+                    **_FRIDGE_ITEM_FIELDS,
                 },
             },
         },
@@ -3842,6 +6001,8 @@ async def scan_fridge_batch_async(
     db_path: str | None = None,
     openid: str = "",
     deadline: float | None = None,
+    allow_cache: bool = True,
+    expected_delete_gen: int | None = None,
 ) -> dict[str, Any]:
     """Identify up to 15 items from a wide fridge interior or grocery haul photo."""
     start = time.perf_counter()
@@ -3850,17 +6011,31 @@ async def scan_fridge_batch_async(
     clean_note = note.strip()[:300]
     img_hash = hashlib.sha256(image_bytes).hexdigest()
     policy = resolve_task_policy(cfg, "scan_fridge_batch")
-    cache_args = (cfg, "scan_fridge_batch", policy, user_hash, img_hash, clean_note)
+    today_date = _now_china().date()
+    cache_args = (cfg, "scan_fridge_batch", policy, user_hash, img_hash, clean_note, today_date.isoformat())
     cache_key = _task_cache_key(*cache_args)
+    delete_gen = expected_delete_gen if expected_delete_gen is not None else (
+        await asyncio.to_thread(_read_delete_gen, db_path, openid) if allow_cache else None
+    )
 
     async def run() -> dict[str, Any]:
-        today_iso = _now_china().date().isoformat()
-        cached = await asyncio.to_thread(_cache_get, db_path, cache_key)
+        today_iso = today_date.isoformat()
+        cached = await asyncio.to_thread(_cache_get, db_path, cache_key) if allow_cache else None
         if cached is not None:
-            return {
-                **_cache_hit(cached, start),
-                "items": [{**item, "storedDate": today_iso} for item in (cached.get("items") or []) if isinstance(item, dict)],
-            }
+            hit = _cache_hit(cached, start)
+            hit_items = [
+                {**item, "storedDate": today_iso}
+                for item in (cached.get("items") or [])
+                if isinstance(item, dict) and not _is_fake_fridge_advice_name(item.get("name"), today=today_date)
+            ]
+            for hi in hit_items:
+                if is_household_name(hi.get("name")):
+                    hi["kind"] = "生活用品"
+                    hi["category"] = "生活用品"
+            hit_summary = str(hit.get("summary") or "")
+            _apply_spoiled_context_to_items(hit_items, hit_summary, clean_note, today=today_date)
+            hit_summary = sanitize_fridge_summary(hit_summary, hit_items, clean_note, today=today_date)
+            return {**hit, "summary": hit_summary, "items": hit_items}
         data_url, _ = await asyncio.to_thread(prepare_vision_data_url, image_bytes, max_side=policy.max_side, quality=policy.jpeg_quality)
 
         sys_prompt = (
@@ -3868,7 +6043,7 @@ async def scan_fridge_batch_async(
             "请尽可能完整准确地列出画面中所有可确认的食材与饮品（最多 15 项，不凭空编造看不清的物品）：\n"
             "- name：简洁规范的中文品名（如 鸡蛋、番茄、鲜牛奶、生菜、五花肉）\n"
             "- amount/unit：能估出个数/盒/瓶/克数就填写，不确定时 amount 填 null\n"
-            "- shelf_life_days：常见冷藏建议保质天数（如叶菜 3、鲜肉 2、鸡蛋 14、调味瓶 90）\n"
+            f"- {_fridge_label_prompt(today_date)}"
             "- remark：可选简短备注（如 包装未拆 / 建议尽快吃），没有可留空字符串\n"
             "严格按 JSON Schema 返回。"
         )
@@ -3883,10 +6058,12 @@ async def scan_fridge_batch_async(
                 ],
             },
         ]
+        await asyncio.to_thread(_assert_delete_gen, db_path, openid, delete_gen)
         data, meta = await call_chat_async(
             messages=messages,
             task="scan_fridge_batch",
             model=policy.model,
+            role=policy.model_role,
             reasoning_effort=policy.effort,
             max_tokens=policy.max_tokens,
             timeout_s=policy.timeout_s,
@@ -3897,40 +6074,50 @@ async def scan_fridge_batch_async(
             schema_name="fridge_batch_scan",
             db_path=db_path,
             openid=openid,
+            expected_delete_gen=delete_gen,
         )
         parsed = _structured_response(data)
-        today_iso = _now_china().date().isoformat()
+        scan_date = _now_china().date()
         unique: dict[str, dict[str, Any]] = {}
         for entry in _structured_items(parsed, "items"):
             name = str(entry.get("name") or "").strip()[:36]
-            if not name:
+            if not name or _is_fake_fridge_advice_name(name, today=scan_date):
                 continue
             clean_amount = _safe_positive_amount(entry.get("amount"))
-            shelf_life = _safe_bounded_int(entry.get("shelf_life_days"), default=5, low=1, high=365)
             is_household = (
                 entry.get("kind") == "生活用品"
                 or entry.get("category") == "生活用品"
-                or bool(_HOUSEHOLD_NAME_RE.search(name))
+                or is_household_name(name)
             )
+            raw_remark = str(entry.get("remark") or "").strip()
+            spoiled_remark = is_spoiled_text(raw_remark, today=scan_date)
+            clean_remark = sanitize_spoiled_remark(raw_remark[:100], is_spoiled=spoiled_remark, today=scan_date)
+            if spoiled_remark and not is_spoiled_text(clean_remark, today=scan_date):
+                clean_remark = (clean_remark[:94] + "；疑似变质").lstrip("；")
             base_item = {
                 "name": name,
                 "amount": clean_amount,
                 "unit": str(entry.get("unit") or "").strip()[:10],
                 "category": "生活用品" if is_household else str(entry.get("category") or "其他"),
-                "shelf_life_days": shelf_life,
-                "remark": str(entry.get("remark") or "").strip()[:100],
+                "box": _clean_subject_box(entry.get("box")),
+                **_extract_item_dates(entry, scan_date),
+                "remark": clean_remark,
                 "kind": "生活用品" if is_household else "食材",
+                **({"status": "review"} if spoiled_remark else {}),
             }
-            merge_vision_item(unique, vision_item_key(name), base_item, limit=15)
+            merge_vision_item(unique, vision_item_key(name), base_item, limit=15, today=scan_date)
         cached_items = list(unique.values())
-        cleaned_items = [{**item, "storedDate": today_iso} for item in cached_items]
+        summary_str = str(parsed.get("summary") or f"共识别出 {len(cached_items)} 项食材")
+        _apply_spoiled_context_to_items(cached_items, summary_str, clean_note, today=scan_date)
+        summary_str = sanitize_fridge_summary(summary_str, cached_items, clean_note, today=scan_date)
+        cleaned_items = [{**item, "storedDate": scan_date.isoformat()} for item in cached_items]
         result = {
             "engine": "openai_vision",
-            "summary": str(parsed.get("summary") or f"共识别出 {len(cleaned_items)} 项食材"),
+            "summary": summary_str,
             "items": cleaned_items,
             "meta": meta,
         }
-        if cached_items:
+        if cached_items and allow_cache:
             write_key = _task_cache_key(
                 *cache_args,
                 effective_effort=meta.get("reasoning_effort"),
@@ -3939,11 +6126,11 @@ async def scan_fridge_batch_async(
             )
             await asyncio.to_thread(
                 _cache_set, db_path, write_key, "scan_fridge_batch", {**result, "items": cached_items},
-                openid=openid, ttl_seconds=policy.cache_ttl_s,
+                openid=openid, ttl_seconds=policy.cache_ttl_s, expected_delete_gen=delete_gen,
             )
         return result
 
-    return await _singleflight(db_path, user_hash, cache_key, run)
+    return await _singleflight(db_path, user_hash, f"{cache_key}:{int(allow_cache)}:{delete_gen}", run)
 
 
 # ==================== 3. Natural Language Fridge Parser ====================
@@ -3980,6 +6167,8 @@ async def parse_fridge_natural_text_async(
     db_path: str | None = None,
     openid: str = "",
     deadline: float | None = None,
+    expected_delete_gen: int | None = None,
+    dish_sanitizer: Callable[[dict[str, Any], list[str], bool], None] | None = None,
 ) -> dict[str, Any]:
     """Parse casual Chinese inventory text into structured fridge items."""
     start = time.perf_counter()
@@ -3990,11 +6179,25 @@ async def parse_fridge_natural_text_async(
     policy = resolve_task_policy(cfg, "parse_fridge_text", {"text": text})
     cache_args = (cfg, "parse_fridge_text", policy, user_hash, today_str, text)
     cache_key = _task_cache_key(*cache_args)
+    delete_gen = expected_delete_gen if expected_delete_gen is not None else await asyncio.to_thread(_read_delete_gen, db_path, openid)
 
     async def run() -> dict[str, Any]:
         cached = await asyncio.to_thread(_cache_get, db_path, cache_key)
         if cached is not None:
-            return _cache_hit(cached, start)
+            hit = _cache_hit(cached, start)
+            hit_day = date.fromisoformat(today_str)
+            hit_items = [
+                dict(it) for it in (hit.get("items") or [])
+                if isinstance(it, dict) and not _is_fake_fridge_advice_name(it.get("name"), today=hit_day)
+            ]
+            for hit_it in hit_items:
+                if is_household_name(hit_it.get("name")):
+                    hit_it["kind"] = "生活用品"
+                    hit_it["category"] = "生活用品"
+            hit_summary = str(hit.get("summary") or "")
+            _apply_spoiled_context_to_items(hit_items, hit_summary, text, today=hit_day)
+            hit_summary = sanitize_fridge_summary(hit_summary, hit_items, text, today=hit_day)
+            return {**hit, "summary": hit_summary, "items": hit_items}
 
         sys_prompt = (
             "你是家庭冰箱录入助手。根据用户提供的今天日期和自然语言描述，拆解为冰箱物品列表（最多 20 项，同类食材切勿重复列出）：\n"
@@ -4003,6 +6206,7 @@ async def parse_fridge_natural_text_async(
             "- remark 记录用户提到的状态或渠道（如 快软了/临期/盒马买/冷冻），没有则为空字符串。\n"
             "严格按 JSON Schema 输出。"
         )
+        await asyncio.to_thread(_assert_delete_gen, db_path, openid, delete_gen)
         data, meta = await call_chat_async(
             messages=[
                 {"role": "system", "content": sys_prompt},
@@ -4010,6 +6214,7 @@ async def parse_fridge_natural_text_async(
             ],
             task="parse_fridge_text",
             model=policy.model,
+            role=policy.model_role,
             reasoning_effort=policy.effort,
             max_tokens=policy.max_tokens,
             timeout_s=policy.timeout_s,
@@ -4020,35 +6225,60 @@ async def parse_fridge_natural_text_async(
             schema_name="fridge_text_parse",
             db_path=db_path,
             openid=openid,
+            expected_delete_gen=delete_gen,
         )
         parsed = _structured_response(data)
         base_date = date.fromisoformat(today_str)
-        items: list[dict[str, Any]] = []
-        seen_keys: set[tuple[str, str]] = set()
+        items_by_key: dict[tuple[str, str], dict[str, Any]] = {}
         for entry in _structured_items(parsed, "items"):
             name = str(entry.get("name") or "").strip()[:36]
-            if not name:
+            if not name or _is_fake_fridge_advice_name(name, today=base_date):
                 continue
             clean_amount = _safe_positive_amount(entry.get("amount"))
             days_ago = _safe_bounded_int(entry.get("days_ago"), default=0, low=0, high=60)
             stored_date = (base_date - timedelta(days=days_ago)).isoformat()
-            dedupe_key = (name, stored_date)
-            if dedupe_key in seen_keys:
+            raw_remark = str(entry.get("remark") or "").strip()
+            spoiled = is_spoiled_text(raw_remark, today=base_date)
+            remark = sanitize_spoiled_remark(raw_remark[:100], is_spoiled=spoiled, today=base_date)
+            if spoiled and not is_spoiled_text(remark, today=base_date):
+                remark = (remark[:94] + "；疑似变质").lstrip("；")
+            dedupe_key = (vision_item_key(name), stored_date)
+            existing = items_by_key.get(dedupe_key)
+            if existing is not None:
+                old_remark = str(existing.get("remark") or "").strip()
+                old_spoiled = is_spoiled_text(old_remark, today=base_date)
+                if old_spoiled or spoiled:
+                    existing["status"] = "review"
+                    if old_spoiled and spoiled:
+                        existing["remark"] = old_remark if remark in old_remark else f"{old_remark}；{remark}"[:200]
+                    elif spoiled:
+                        existing["remark"] = remark if not old_remark else f"{remark}；{old_remark}"[:200]
+                    else:
+                        existing["remark"] = old_remark if not remark else f"{old_remark}；{remark}"[:200]
+                elif remark and not old_remark:
+                    existing["remark"] = remark
                 continue
-            seen_keys.add(dedupe_key)
             item: dict[str, Any] = {
                 "name": name,
                 "amount": clean_amount,
                 "unit": str(entry.get("unit") or "").strip()[:10],
                 "storedDate": stored_date,
             }
-            remark = str(entry.get("remark") or "").strip()[:100]
+            if is_household_name(name):
+                item["kind"] = "生活用品"
+                item["category"] = "生活用品"
             if remark:
                 item["remark"] = remark
-            items.append(item)
+            if spoiled:
+                item["status"] = "review"
+            items_by_key[dedupe_key] = item
+        items = list(items_by_key.values())
+        summary_str = str(parsed.get("summary") or f"识别出 {len(items)} 项食材")
+        _apply_spoiled_context_to_items(items, summary_str, text, today=base_date)
+        summary_str = sanitize_fridge_summary(summary_str, items, text, today=base_date)
         result = {
             "engine": "openai_agent",
-            "summary": str(parsed.get("summary") or f"识别出 {len(items)} 项食材"),
+            "summary": summary_str,
             "items": items,
             "meta": meta,
         }
@@ -4061,11 +6291,11 @@ async def parse_fridge_natural_text_async(
             )
             await asyncio.to_thread(
                 _cache_set, db_path, write_key, "parse_fridge_text", result,
-                openid=openid, ttl_seconds=policy.cache_ttl_s,
+                openid=openid, ttl_seconds=policy.cache_ttl_s, expected_delete_gen=delete_gen,
             )
         return result
 
-    return await _singleflight(db_path, user_hash, cache_key, run)
+    return await _singleflight(db_path, user_hash, f"{cache_key}:{delete_gen}", run)
 
 
 # ==================== 4. Smart Recipe Note / Photo Importer ====================
@@ -4115,6 +6345,74 @@ def _is_long_screenshot(image_bytes: bytes) -> bool:
         return image.height >= 1.7 * image.width and image.height > 768
 
 
+_RECIPE_INCORP_VERB_RE = re.compile(
+    r"(?<!不能)(?<!不可)(?<!不要)(?<!不宜)(?<!不得)(?<!切勿)(?<!千万别)(?<![不没莫别勿禁无])"
+    r"(?:[倒加放淋拌冲兑混揉调铺涂刷抹撒洒][入进到在](?!下水道|垃圾|水槽|马桶)|和面|发面|调面?糊|拌[馅面]|"
+    r"混合|搅拌|打匀|调匀|搅匀|煮沸|煮开|烧开|加热|蒸熟|煮熟|煎熟|烤熟|炒熟|熬煮|凉拌|做成|饮用|食用|喝掉|吃掉)"
+)
+_SAFE_DISCARD_CLAUSE_RE = re.compile(
+    r"(?<!别)(?<!不要)(?<!不用)(?<!切勿)(?<!莫)(?<!不必)(?<!无需)"
+    r"(?:倒掉|倒了|扔掉|丢弃|丢掉|弃用|处理掉|倒进(?:下水道|垃圾|水槽|马桶)|改用新鲜|另购新鲜)"
+)
+
+
+def recipe_text_has_spoiled_use(*texts: str) -> bool:
+    """Detect unsafe culinary use of spoiled ingredients across punctuation or consecutive recipe steps."""
+    joined = "\n".join(str(t or "").strip() for t in texts if str(t or "").strip())
+    if not joined or not is_spoiled_text(joined):
+        return False
+    if has_unsafe_consume_advice(joined):
+        return True
+    carry_spoiled = False
+    for raw_clause in re.split(r"[，,；;。！？!\n]+", joined):
+        c = raw_clause.strip()
+        if not c:
+            continue
+        neg_discard = bool(_NEGATED_DISCARD_RE.search(c))
+        safe_discard = bool(_SAFE_DISCARD_CLAUSE_RE.search(c)) and not neg_discard
+        safe_warn = bool(_SAFE_WARN_CLAUSE_RE.search(c)) and not neg_discard
+        if safe_discard:
+            carry_spoiled = False
+            continue
+        if safe_warn:
+            # A partial prohibition like "不要喝" does not discard the spoiled item; keep spoiled context active for subsequent cooking clauses.
+            if is_spoiled_text(c):
+                carry_spoiled = True
+            continue
+        if is_spoiled_text(c):
+            carry_spoiled = True
+            if has_unsafe_consume_advice(c) or _RECIPE_INCORP_VERB_RE.search(c):
+                return True
+        elif carry_spoiled:
+            if has_unsafe_consume_advice(c) or _RECIPE_INCORP_VERB_RE.search(c):
+                return True
+    return False
+
+
+def _dish_has_spoiled_advice(d: dict[str, Any]) -> bool:
+    step_texts = [
+        str(s.get("text") or s.get("instruction") or "") if isinstance(s, dict) else str(s)
+        for s in (d.get("steps") or ())
+    ]
+    txts = [
+        str(d.get("title") or ""),
+        str(d.get("remark") or ""),
+        str(d.get("reason") or ""),
+        str(d.get("notes") or ""),
+        *step_texts,
+        "\n".join(step_texts),
+    ]
+    if any(is_spoiled_text(t) and has_unsafe_consume_advice(t) for t in txts if t):
+        return True
+    return recipe_text_has_spoiled_use(
+        str(d.get("title") or ""),
+        str(d.get("remark") or ""),
+        str(d.get("reason") or ""),
+        str(d.get("notes") or ""),
+        *step_texts,
+    )
+
+
 async def import_recipe_async(
     *,
     text: str = "",
@@ -4123,6 +6421,8 @@ async def import_recipe_async(
     db_path: str | None = None,
     openid: str = "",
     deadline: float | None = None,
+    allow_cache: bool = True,
+    expected_delete_gen: int | None = None,
 ) -> dict[str, Any]:
     """Extract or reverse-engineer a structured home-cooking recipe from text and/or a photo."""
     start = time.perf_counter()
@@ -4134,10 +6434,16 @@ async def import_recipe_async(
     policy = resolve_task_policy(cfg, "import_recipe", {"text": clean_text, "has_image": bool(image_bytes), "long_screenshot": long_image})
     cache_args = (cfg, "import_recipe", policy, user_hash, servings, img_hash, clean_text)
     cache_key = _task_cache_key(*cache_args, has_image=bool(image_bytes))
+    delete_gen = expected_delete_gen if expected_delete_gen is not None else (
+        await asyncio.to_thread(_read_delete_gen, db_path, openid) if allow_cache else None
+    )
 
     async def run() -> dict[str, Any]:
-        cached = await asyncio.to_thread(_cache_get, db_path, cache_key)
+        cached = await asyncio.to_thread(_cache_get, db_path, cache_key) if allow_cache else None
         if cached is not None:
+            cdish = cached.get("dish")
+            if isinstance(cdish, dict) and (_dish_has_household_chem(cdish) or _dish_has_spoiled_advice(cdish)):
+                raise InvalidAgentResponse("菜谱包含不可食用的生活用品、化学品或过期食用建议，已拦截。")
             return _cache_hit(cached, start)
 
         sys_prompt = (
@@ -4156,6 +6462,7 @@ async def import_recipe_async(
             data_url, _ = await asyncio.to_thread(prepare_vision_data_url, image_bytes, max_side=policy.max_side, quality=policy.jpeg_quality)
             user_parts.append({"type": "image_url", "image_url": {"url": data_url, "detail": policy.vision_detail}})
 
+        await asyncio.to_thread(_assert_delete_gen, db_path, openid, delete_gen)
         data, meta = await call_chat_async(
             messages=[
                 {"role": "system", "content": sys_prompt},
@@ -4163,6 +6470,7 @@ async def import_recipe_async(
             ],
             task="import_recipe",
             model=policy.model,
+            role=policy.model_role,
             reasoning_effort=policy.effort,
             max_tokens=policy.max_tokens,
             timeout_s=policy.timeout_s,
@@ -4173,26 +6481,30 @@ async def import_recipe_async(
             schema_name="recipe_import",
             db_path=db_path,
             openid=openid,
+            expected_delete_gen=delete_gen,
         )
         parsed = _structured_response(data)
         dish = _normalize_structured_dish(parsed)
         if not isinstance(parsed.get("title"), str) or not parsed["title"].strip() or not dish["ingredients"] or not dish["steps"]:
             raise InvalidAgentResponse("没有识别出完整菜谱，请补充食材和步骤。")
+        if _dish_has_household_chem(dish) or _dish_has_spoiled_advice(dish):
+            raise InvalidAgentResponse("菜谱包含不可食用的生活用品、化学品或过期食用建议，已拦截。")
         result = {"engine": "openai_agent", "dish": dish, "meta": meta}
-        write_key = _task_cache_key(
-            *cache_args,
-            effective_effort=meta.get("reasoning_effort"),
-            endpoint=meta.get("endpoint"),
-            actual_model=meta.get("model"),
-            has_image=bool(image_bytes),
-        )
-        await asyncio.to_thread(
-            _cache_set, db_path, write_key, "import_recipe", result,
-            openid=openid, ttl_seconds=policy.cache_ttl_s,
-        )
+        if allow_cache:
+            write_key = _task_cache_key(
+                *cache_args,
+                effective_effort=meta.get("reasoning_effort"),
+                endpoint=meta.get("endpoint"),
+                actual_model=meta.get("model"),
+                has_image=bool(image_bytes),
+            )
+            await asyncio.to_thread(
+                _cache_set, db_path, write_key, "import_recipe", result,
+                openid=openid, ttl_seconds=policy.cache_ttl_s, expected_delete_gen=delete_gen,
+            )
         return result
 
-    return await _singleflight(db_path, user_hash, cache_key, run)
+    return await _singleflight(db_path, user_hash, f"{cache_key}:{int(allow_cache)}:{delete_gen}", run)
 
 
 # ==================== 5. Smart AI Meal Planning (拜托冰箱 / 点我推荐) ====================
@@ -4251,19 +6563,48 @@ _MEAL_PLAN_SCHEMA: dict[str, Any] = {
 }
 
 
-_AVOID_PREFIX_RE = re.compile(r"(?:不能吃到?|不能碰|不吃到?|忌口?|不要(?:放|加|吃到?)?|过敏原?|少放|免放|不放|不加|避开|别放|别加)")
-_AVOID_SUFFIX_RE = re.compile(r"(?:(?:都|均|全|也|全部|全都)*(?:严重|重度|极度|轻微|高度|容易|会|很|非常|特别|有)*过敏(?!原)(?:反应|史|了)?|不能吃|不能碰|忌口|不行)[了的啊哦呢呀哈吧嘛啦哇哟耶]*(?=$|请|麻烦|帮我|一定|要避开|别放|怎么|如何|能不能|可以)")
-_AVOID_SUBJECT_RE = re.compile(
-    r"^(?:我们?(?:家|的)?|家里)?(?:家人|宝宝|孩子|小孩|小朋友|儿子|女儿|老公|老婆|爸妈|爸爸|妈妈|老人|孕妇)?对?"
+_AVOID_PREFIX_RE = re.compile(r"(?:不能吃到?|不能碰|不能喝|不吃到?|不喝|忌口?|不要(?:放|加|吃到?|喝)?|过敏原(?:(?:全都|全部|都|均|全|也|主要|常见|分别|基本|大多)?(?:是|为|有|包括|包含|含))?|过敏|少放|免放|不放|不加|避开|别放|别加)")
+_AVOID_SUFFIX_RE = re.compile(
+    r"(?:(?:对[^，,。；;！？!、\n]{1,10}(?:来说|而言|来讲))?(?:以后|之后再?|过后|后|的时候|之时|时)?(?:都|均|全|也|就|才|便|全部|全都|也一样|一样|同样)*(?:(?:(?:我们?(?:家|的)?|家里(?:有人|的人|人)?|家中(?:有人|的人|人)?|家人|全家(?:人)?|宝宝|孩子|小孩|小朋友|儿子|女儿|老公|老婆|对象|伴侣|父母|爸妈|他|她|人|大家))?(?:一?[吃喝饮碰沾闻食](?:完了?|到了?|过后?|以后|之后|了|过)*(?:以后|之后|过后|后|的时候|时)?(?:(?:我们?(?:家|的)?|家里人?|家中人?|家人|宝宝|孩子|小孩|他|她|人|大家))?(?:就|就会|会|容易|可能|肯定|一定|必定|往往|常常|经常)?)+|(?:(?:我们?(?:家|的)?|家里人?|家中人?|家人|宝宝|孩子|小孩|他|她|人|大家))(?:就|就会|会|容易|可能|肯定|一定|必定|往往|常常|经常))?(?:(?:会|容易|可能|肯定|一定|必定|往往|常常|经常)?(?:让|使|令|叫|导致|引起|引发|诱发)(?:(?:我们?(?:家|的)?|家里|家中|家人|全家(?:人)?)?(?:家里人|家中人|家人|全家(?:人)?|孩子|小孩|宝宝|儿子|女儿|老公|老婆|对象|伴侣|爱人|配偶|丈夫|妻子|先生|太太|爸妈|父母|爸爸|妈妈|老人|长辈|孕妇|室友|朋友|同事|客人|我|我们|他|她|人|大家))?)?"
+    r"(?:皮肤|全身|身上|脸上|嘴唇|喉咙|眼睛|肠胃|呼吸道)?"
+    r"(?:可能|容易|会|有时(?:候)?|偶尔|偶有|肯定|一定|必定|往往|常常|经常|稍微?|略微?|有点儿?|有些|一点点?|一点儿|些许|少许|很|挺|蛮|太|超|十分|相当|非常|特别|比较|极度|高度)*"
+    r"(?:产生|出现|发生|引起|引发|导致|诱发|存在|伴随|有)?"
+    r"(?:有点儿?|有些|一点点?|一点儿|些许|少许|很|挺|蛮|太|超|十分|相当|非常|特别|比较|极度|高度|容易|会|有时(?:候)?|偶尔|偶有|可能|肯定|一定|稍微?|略微?)*"
+    r"(?:严重|重度|中度|轻度|极度|轻微|略微|明显|强烈|致命|急性)*(?:的)?"
+    r"(?:(?:皮肤|全身|身上|脸上|嘴唇|喉咙|眼睛|肠胃|呼吸道)?过敏(?!原)(?:反应|史|症状|体质|症|了)?|不耐(?:受|症)?)|"
+    r"(?<!不)(?<!非)(?<!并非)(?:(?:对[^，,。；;！？!、\n]{1,10}(?:来说|而言|来讲))?(?:全|全都|都|也|均|就|才)*(?:就是|都是|也是|才是|是|属于|算)[^，,。；;！？!\n]{0,16}?)过敏原(?:之一|的一种)?|"
+    r"(?:对[^，,。；;！？!、\n]{1,10}(?:来说|而言|来讲))?(?:不能吃|不能碰|不能喝|忌口|不行))[了的啊哦呢呀哈吧嘛啦哇哟耶]*"
+    r"(?=$|请|麻烦|帮我|一定|要避开|别放|怎么|如何|能不能|可以)"
 )
-_AVOID_VERB_RE = re.compile(r"^(?:吃(?:到|了|过)?|碰到|放|有|加(?!州))")
+_AVOID_ADVERBS_PAT = (
+    r"(?:都|也|均|全都|全部|只|仅|仅仅|唯独|尤其|特别|主要|本身|天生|一直|目前|其实|本来|自己|本人|"
+    r"有点儿?|有些|比较|很|挺|蛮|非常|轻微|轻度|中度|重度|严重|极度|略微|高度|只要|每次|凡是|容易|可能会|有时会|会|向来|从来|总是)"
+)
+_AVOID_SUBJECT_RE = re.compile(
+    r"^(?:"
+    r"(?:我们?(?:家|的)?|家里(?:有人|的人|人)?|家中(?:有人|的人|人)?|家人|全家(?:人)?|有人|大家|宝宝|孩子|小孩|小朋友|儿子|女儿|老公|老婆|对象|伴侣|爱人|配偶|丈夫|妻子|先生|太太|爸妈|父母|爸爸|妈妈|爷爷|奶奶|外公|外婆|老人|长辈|孕妇|室友|朋友|同事|客人)+"
+    rf"{_AVOID_ADVERBS_PAT}*"
+    r"(?:对|是|属于|患有|确诊|查出|有(?!机))?"
+    r"(?:(?:轻微|轻度|中度|重度|严重|极度|略微|高度)的?)?"
+    r"|"
+    rf"{_AVOID_ADVERBS_PAT}+"
+    r"(?:对|是|属于|患有|确诊|查出|有(?!机))"
+    r"(?:(?:轻微|轻度|中度|重度|严重|极度|略微|高度)的?)?"
+    r"|"
+    r"(?:对(?!虾$)|是|属于|患有|确诊|查出|有(?!机))"
+    r"(?:(?:轻微|轻度|中度|重度|严重|极度|略微|高度)的?)?"
+    r")+"
+)
+_AVOID_VERB_RE = re.compile(
+    r"^(?:(?:一|只要|每次|稍微|稍微一)?(?:吃(?:完了?|到了?|了|过)?|喝(?:完了?|到了?|了|过)?|饮(?:用|完了?|到了?|了|过)?|碰(?:到|了|过)?|沾(?:到|了|过)?|闻(?:到|了|过)?|接触(?:到|了|过)?|摄入|食用|饮入|放|有(?!机)|加(?!州))(?:一?点点?儿?|少许|少量|些许|一[小大]?[口块颗粒片滴勺把])?)+"
+)
 _AVOID_PUNCTUATION = " \t\n,，。!！?？:：；;“”‘’「」"
 _POSITIVE_CLAUSE_RE = re.compile(r"(?:想吃|爱吃|喜欢|多放|要吃|偏爱|偏好|可以|但是|不过|但|尽量|最好|希望)")
 _POSITIVE_FLAVOR_ONLY_RE = re.compile(
     r"^(?:微辣|少辣|轻微辣|一点辣|嗜辣|重辣|特辣|麻辣|香辣|中辣|爆辣|清淡|清淡口|少油|少盐|不油腻|酸甜|甜口|酸甜口|下饭|重口|浓油赤酱|咸鲜)$"
 )
 _AVOID_MIXED_SPLIT_RE = re.compile(
-    r"(不过敏|过敏(?!原)(?:反应|史|症状)?)([了的啊哦呢呀哈吧嘛啦哇哟耶]*)"
+    r"(不过敏|过敏(?!原)(?:反应|史|症状|体质|症)?|不耐(?:受|症)?)([了的啊哦呢呀哈吧嘛啦哇哟耶]*)"
     r"(?:[、\s/／]+|(?=[^\s、，,。；;！？\n:：了的啊哦呢呀哈吧嘛啦哇哟耶反应史原症状体质]))"
     r"|(忌口|过敏原)([了的啊哦呢呀哈吧嘛啦哇哟耶]*)(?:[、\s/／]+|(?=而|但是|不过(?!敏)|却|只是|对))"
 )
@@ -4284,47 +6625,171 @@ def _is_positive_flavor_only(seg: str) -> bool:
     return bool(parts) and all(_POSITIVE_FLAVOR_ONLY_RE.fullmatch(p) for p in parts)
 
 
-def expand_avoid_terms(avoid_keywords: list[str], taste_avoid_text: str = "", *messages: str) -> list[str]:
+_AVOID_LIST_SPLIT_RE = re.compile(r"(?:以及|还有|或者|或是|[、\s和与及跟或/])+")
+_PRAWN_DUI_GUARD_RE = re.compile(r"(?:以及|还有|或者|或是|[、\s和与及跟或/])|(?:白|南美白|南美|日本|中国|东方|明|斑节|黑虎|草|青|红|大|小|海|河|基围|野生|鲜|活|冻|冰鲜)$")
+_PURE_HUMAN_SUBJECTS_RE = re.compile(
+    r"^(?:我|我们|家里(?:有人|的人|人)?|家中(?:有人|的人|人)?|家人|全家(?:人)?|有人|大家|宝宝|孩子|小孩|小朋友|儿子|女儿|老公|老婆|对象|伴侣|爱人|配偶|丈夫|妻子|先生|太太|男朋友|女朋友|爸妈|父母|爸爸|妈妈|爷爷|奶奶|外公|外婆|老人|长辈|孕妇|室友|朋友|同事|客人|他|她|[、\s和与及跟的])+$"
+)
+
+
+def _expand_avoid_parens(text: str) -> str:
+    def _rep(m: re.Match[str]) -> str:
+        body = m.group(1).strip()
+        if not body or re.match(r"^(?:不含|不过敏|不是|除外|除了|严重|重度|极度|轻微|高度|中度|轻度|需送医|会休克|过敏史?)$", body):
+            return ""
+        body = re.sub(r"^(?:包括|包含|含|例如|尤其是?|比如|如|即|也就是?)[:：\s]*", "", body)
+        foods = [w.strip() for w in _AVOID_LIST_SPLIT_RE.split(body) if w.strip() and not re.fullmatch(r"严重|重度|极度|轻微|高度|中度|轻度|需送医|会休克|过敏史?", w.strip())]
+        return ("、" + "、".join(foods)) if foods else ""
+    return re.sub(r"[（(]([^（）()]{1,40})[）)]", _rep, text)
+
+
+def expand_avoid_terms(
+    avoid_keywords: list[str],
+    taste_avoid_text: str = "",
+    *messages: str,
+    allergies_only: bool = False,
+) -> list[str]:
     terms: list[str] = []
+    prose_keywords: list[str] = []
+    plain_keywords: list[str] = []
+    for k in avoid_keywords[:MAX_EXCLUSIONS]:
+        ks = _INVISIBLE_CF_RE.sub("", normalize("NFKC", str(k or ""))).strip()
+        if not ks:
+            continue
+        if re.search(r"过敏|忌口?|不吃|不能吃|不能碰|不要|别吃|别放|不耐", ks):
+            if not allergies_only or re.search(r"过敏|不耐", ks):
+                prose_keywords.append(ks)
+        elif not allergies_only:
+            plain_keywords.append(ks)
     raw_items = [
         part
-        for k in avoid_keywords[:MAX_EXCLUSIONS]
-        for clause in _AVOID_CLAUSE_SPLIT_RE.split(_split_mixed_avoid(str(k)))
-        for part in re.split(r"[、\s和与及/]+", clause)
+        for k in plain_keywords
+        for clause in _AVOID_CLAUSE_SPLIT_RE.split(_split_mixed_avoid(_expand_avoid_parens(k)))
+        for part in _AVOID_LIST_SPLIT_RE.split(clause)
     ]
     # Each source owns its list state and its own input window. A long earlier
     # preference must never hide an allergy in a later turn.
-    for source in (taste_avoid_text, *messages):
-        text = str(source or "")
+    prev_allergy = False
+    taste_idx = len(prose_keywords)
+    for src_idx, source in enumerate((*prose_keywords, taste_avoid_text, *messages)):
+        text = _expand_avoid_parens(_INVISIBLE_CF_RE.sub("", normalize("NFKC", str(source or ""))))
+        had_allergy_in_src = prev_allergy if src_idx >= taste_idx else False
+        src_added_allergy = False
         for sentence in re.split(r"[。；;!！?？\n]+|怎么|如何|能不能|(?<!不)可以|帮我|请问", text):
             in_avoid_list = False
             pending_nouns: list[str] = []
             normalized_sentence = _split_mixed_avoid(sentence)
             for clause in _AVOID_CLAUSE_SPLIT_RE.split(normalized_sentence):
-                seg = re.sub(r"^(?:但是|不过|只是|但)", "", clause.strip(_AVOID_PUNCTUATION)).strip(_AVOID_PUNCTUATION)
+                raw_seg = clause.strip(_AVOID_PUNCTUATION)
+                if (
+                    had_allergy_in_src
+                    and re.match(r"^(?:还有|另外还有?|以及|外加|加上|再加|顺便还有?)\s*([^，,。；;！？!\n]{1,16})$", raw_seg)
+                    and not (allergies_only and re.search(r"今晚|今天|今儿|这顿|本顿|这一顿|晚餐|晚饭|午饭|午餐|早餐|早饭|不吃|忌口|不能吃|不能碰|不行", raw_seg))
+                    and not re.search(r"不过敏|没过敏|没有|无|想吃|爱吃|喜欢|偏好|菜单|冰箱|计划|安排|预算|晚饭|午饭|早饭|今天|明天|天气", raw_seg)
+                ):
+                    add_head = re.sub(r"^(?:还有|另外还有?|以及|外加|加上|再加|顺便还有?)\s*", "", raw_seg).strip(_AVOID_PUNCTUATION)
+                    add_strip_pat = (
+                        r"(?:也是|也一样|一样|也算|同样|同理|也过敏|也不耐)[了的啊哦呢呀吧嘛]*$"
+                        if allergies_only else
+                        r"(?:也是|也一样|一样|也算|同样|同理|也不行|也不能吃|也不能碰|也不吃|也忌口)[了的啊哦呢呀吧嘛]*$"
+                    )
+                    add_head = re.sub(add_strip_pat, "", add_head).strip(_AVOID_PUNCTUATION)
+                    add_head = re.sub(r"^(?:今晚|今天|今儿|这顿|本顿|这一顿|晚餐|晚饭|午饭|午餐|早餐|早饭)", "", add_head).strip(_AVOID_PUNCTUATION)
+                    add_head = re.sub(r"^对(?!虾$)", "", add_head).strip(_AVOID_PUNCTUATION)
+                    if add_head and len(add_head) <= 16 and not _AVOID_PREFIX_RE.search(add_head) and not _AVOID_SUFFIX_RE.search(add_head):
+                        raw_items.extend(_AVOID_LIST_SPLIT_RE.split(add_head))
+                        src_added_allergy = True
+                        continue
+                seg = re.sub(
+                    r"^(?:(?:但是|不过|只是|但|另外|还有|对了|顺便|其实|注意|提醒(?:一下)?|补充(?:一下)?|说明|备注|重点|务必|请(?:注意|记住))[：:，,\s]*)+",
+                    "",
+                    raw_seg,
+                ).strip(_AVOID_PUNCTUATION)
                 if not seg:
                     continue
-                if re.search(r"不过敏|(?:无|没有|不)(?:其他|别的|任何)?忌口|(?:无|没有)(?:其他|别的|任何)?过敏原", seg):
+                if re.search(r"不过敏|(?:无|没有|不)(?:其他|别的|任何)?忌口|(?:无|没有)(?:其他|别的|任何)?过敏原|(?:不是|并非)[^，,。；;！？!\n]{0,12}过敏原", seg):
                     pending_nouns.clear()
                     in_avoid_list = False
                     continue
+                ellip_pat = (
+                    r"(?:也是|也一样|一样|也算|同样|同理|也过敏|也不耐)[了的啊哦呢呀吧嘛]*$"
+                    if allergies_only else
+                    r"(?:也是|也一样|一样|也算|同样|同理|也不行|也不能吃|也不能碰|也不吃|也忌口)[了的啊哦呢呀吧嘛]*$"
+                )
+                if (
+                    had_allergy_in_src
+                    and re.search(ellip_pat, seg)
+                    and not (allergies_only and re.search(r"今晚|今天|今儿|这顿|本顿|这一顿|晚餐|晚饭|午饭|午餐|早餐|早饭", seg))
+                    and not re.search(r"不过敏|没过敏|没有|非|天气|晚饭|午饭|早饭|预算|菜单|冰箱|计划|安排|价格|时间|想吃|喜欢", seg)
+                ):
+                    ellip_head = re.sub(ellip_pat, "", seg).strip(_AVOID_PUNCTUATION)
+                    ellip_head = re.sub(r"^对(?!虾$)", "", ellip_head).strip(_AVOID_PUNCTUATION)
+                    if ellip_head and len(ellip_head) <= 16:
+                        raw_items.extend(_AVOID_LIST_SPLIT_RE.split(ellip_head))
+                        src_added_allergy = True
+                        continue
                 suffix = _AVOID_SUFFIX_RE.search(seg)
-                if suffix and suffix.start():
-                    head = seg[:suffix.start()].strip(_AVOID_PUNCTUATION)
-                    if pending_nouns:
-                        raw_items.extend(pending_nouns)
+                if suffix:
+                    if allergies_only and not re.search(r"过敏|不耐", suffix.group(0)):
                         pending_nouns.clear()
-                    if head:
-                        raw_items.extend(re.split(r"[、\s和与及/]+", head))
-                    in_avoid_list = False
-                    continue
+                        in_avoid_list = False
+                        continue
+                    if suffix.start() == 0:
+                        if pending_nouns:
+                            raw_items.extend(pending_nouns)
+                            pending_nouns.clear()
+                            in_avoid_list = False
+                            had_allergy_in_src = True
+                            src_added_allergy = True
+                            continue
+                    else:
+                        head = seg[:suffix.start()].strip(_AVOID_PUNCTUATION)
+                        head = re.sub(
+                            r"^(?:(?:我们?(?:家|的)?|家里(?:有人|的人|人)?|家中(?:有人|的人|人)?|家人|全家(?:人)?|有人|大家|宝宝|孩子|小孩|小朋友|儿子|女儿|老公|老婆|对象|伴侣|爱人|配偶|丈夫|妻子|先生|太太|男朋友|女朋友|爸妈|父母|爸爸|妈妈|爷爷|奶奶|外公|外婆|老人|长辈|孕妇|室友|朋友|同事|客人|"
+                            r"只|仅|仅仅|都|也|均|全都|会|可能会|对|是|有|一|只要|每次|吃|喝|饮|碰|沾)\s+)+",
+                            lambda m: re.sub(r"\s+", "", m.group(0)),
+                            head,
+                        )
+                        # Structural subject stripping: "<ANYONE>对<ALLERGEN>" -> "<ALLERGEN>" (never splits any "<prefix>对虾" or parallel list containing 对虾).
+                        m_sub_dui = re.match(r"^([^对]*[^对、，,\s和与及跟或/])对(.+)$", head)
+                        if (
+                            m_sub_dui
+                            and not m_sub_dui.group(1).endswith(("不", "没", "非", "并非"))
+                            and not re.search(r"(?:来说|而言|来讲)$", m_sub_dui.group(2))
+                            and not (
+                                m_sub_dui.group(2).startswith("虾")
+                                and not _PURE_HUMAN_SUBJECTS_RE.fullmatch(m_sub_dui.group(1))
+                                and _PRAWN_DUI_GUARD_RE.search(m_sub_dui.group(1))
+                            )
+                        ):
+                            head = m_sub_dui.group(2).strip(_AVOID_PUNCTUATION)
+                        else:
+                            m_sub_verb = re.match(r"^([^吃喝饮碰沾、，,\s/]*[^吃喝饮碰沾、，,\s和与及跟或/])(?:(?:吃|喝|饮用?|碰|沾|接触|摄入|食用)(?:到了?|了|过)?(?:一?点点?儿?|少许|少量|些许|一[小大]?[口块颗粒片滴勺把])?)(.+)$", head)
+                            if m_sub_verb and not m_sub_verb.group(1).endswith(("不", "没", "非", "并非")):
+                                head = m_sub_verb.group(2).strip(_AVOID_PUNCTUATION)
+                        head = re.sub(r"(?:对[^，,。；;！？!、\n]{1,10}(?:来说|而言|来讲))+$", "", head).strip(_AVOID_PUNCTUATION)
+                        head = re.sub(r"(?:之后|以后|之时|的时候|后|时|完|了|的话|全都|全部|都|均|全|也|就|才|便|会)+$", "", head).strip(_AVOID_PUNCTUATION)
+                        if pending_nouns:
+                            raw_items.extend(pending_nouns)
+                            pending_nouns.clear()
+                        if head:
+                            raw_items.extend(_AVOID_LIST_SPLIT_RE.split(head))
+                        in_avoid_list = False
+                        had_allergy_in_src = True
+                        src_added_allergy = True
+                        continue
                 prefix_match = _AVOID_PREFIX_RE.search(seg)
                 if prefix_match is not None:
                     pending_nouns.clear()
+                    if allergies_only and not re.search(r"过敏|不耐", prefix_match.group(0)):
+                        in_avoid_list = False
+                        continue
                     tail = seg[prefix_match.end():].strip(_AVOID_PUNCTUATION)
                     if tail:
-                        raw_items.extend(re.split(r"[、\s和与及/]+", tail))
+                        raw_items.extend(_AVOID_LIST_SPLIT_RE.split(tail))
                     in_avoid_list = True
+                    had_allergy_in_src = True
+                    src_added_allergy = True
                     continue
                 noun_length = len(_AVOID_SUBJECT_RE.sub("", seg))
                 if _is_positive_flavor_only(seg):
@@ -4335,21 +6800,46 @@ def expand_avoid_terms(avoid_keywords: list[str], taste_avoid_text: str = "", *m
                     if _POSITIVE_CLAUSE_RE.search(seg) or noun_length > 10:
                         in_avoid_list = False
                     else:
-                        raw_items.extend(re.split(r"[、\s和与及/]+", seg))
-                elif not _POSITIVE_CLAUSE_RE.search(seg) and noun_length <= 8:
-                    # Capture comma-separated allergy subjects like "花生，牛奶过敏".
-                    pending_nouns.extend(re.split(r"[、\s和与及/]+", seg))
+                        raw_items.extend(_AVOID_LIST_SPLIT_RE.split(seg))
+                elif not _POSITIVE_CLAUSE_RE.search(seg) and noun_length <= (20 if re.match(r"^(?:我|我们|家里|家中|家人|宝宝|孩子|他|她).*对", seg) else 8):
+                    # Capture comma-separated allergy subjects like "花生，牛奶过敏" or "我对花生和鸡蛋，都会过敏".
+                    pending_nouns.extend(_AVOID_LIST_SPLIT_RE.split(seg))
                 else:
                     pending_nouns.clear()
-        if "不辣" in text or "免辣" in text or "不能吃辣" in text:
+        if src_idx >= taste_idx and src_added_allergy:
+            prev_allergy = True
+        if not allergies_only and ("不辣" in text or "免辣" in text or "不能吃辣" in text):
             raw_items.append("辣")
     expanded_raw: list[str] = []
     for raw in raw_items:
-        clean = _AVOID_SUBJECT_RE.sub("", str(raw or "").strip(_AVOID_PUNCTUATION))
-        clean = re.sub(r"^(?:请)?(?:" + _AVOID_PREFIX_RE.pattern + r"|免)", "", clean)
-        clean = _AVOID_VERB_RE.sub("", clean)
-        clean = _AVOID_SUFFIX_RE.split(clean, maxsplit=1)[0].strip(_AVOID_PUNCTUATION)
-        clean = re.sub(r"(?:全都|全部|都|均|全|也)+$", "", clean).strip(_AVOID_PUNCTUATION)
+        raw_str = str(raw or "").strip(_AVOID_PUNCTUATION)
+        has_allergy_suffix = bool(_AVOID_SUFFIX_RE.search(raw_str))
+        clean = raw_str
+        for _ in range(3):
+            nxt = _AVOID_SUBJECT_RE.sub("", clean)
+            nxt = re.sub(r"^(?:请)?(?:" + _AVOID_PREFIX_RE.pattern + r"|免)", "", nxt)
+            nxt = _AVOID_VERB_RE.sub("", nxt)
+            nxt = _AVOID_SUFFIX_RE.split(nxt, maxsplit=1)[0].strip(_AVOID_PUNCTUATION)
+            nxt = re.sub(r"(?:之后|以后|之时|的时候|后|时|完|了|的话|全都|全部|都|均|全|也|就|才|便|会)+$", "", nxt).strip(_AVOID_PUNCTUATION)
+            if has_allergy_suffix:
+                m_rd = re.match(r"^([^对]*[^对、，,\s和与及跟或/])对(.+)$", nxt)
+                if (
+                    m_rd
+                    and not m_rd.group(1).endswith(("不", "没", "非", "并非"))
+                    and not (
+                        m_rd.group(2).startswith("虾")
+                        and not _PURE_HUMAN_SUBJECTS_RE.fullmatch(m_rd.group(1))
+                        and _PRAWN_DUI_GUARD_RE.search(m_rd.group(1))
+                    )
+                ):
+                    nxt = m_rd.group(2).strip(_AVOID_PUNCTUATION)
+                else:
+                    m_rv = re.match(r"^([^吃喝饮碰沾、，,\s/]*[^吃喝饮碰沾、，,\s和与及跟或/])(?:(?:吃|喝|饮用?|碰|沾|接触|摄入|食用)(?:到了?|了|过)?(?:一?点点?儿?|少许|少量|些许|一[小大]?[口块颗粒片滴勺把])?)(.+)$", nxt)
+                    if m_rv and not m_rv.group(1).endswith(("不", "没", "非", "并非")):
+                        nxt = m_rv.group(2).strip(_AVOID_PUNCTUATION)
+            if nxt == clean:
+                break
+            clean = nxt
         if not clean or clean in {"无", "无忌口", "都可以"}:
             continue
         if clean in _COMPOUND_AVOID_SPLITS:
@@ -4360,13 +6850,41 @@ def expand_avoid_terms(avoid_keywords: list[str], taste_avoid_text: str = "", *m
                 if compound in clean:
                     expanded_raw.extend(parts)
     for clean in expanded_raw:
+        clean_norm = re.sub(r"蛋白质$", "蛋白", clean)
+        raw_base = re.sub(r"(?:中的?|里的?|含有的?|的)?蛋白质?$", "", clean).strip(_AVOID_PUNCTUATION)
+        clean_base = raw_base if (len(raw_base) >= 2 or raw_base in _AVOID_SYNONYMS) else ""
+        clean_cat = re.sub(r"(?:制品|食品|类)$", "", clean_base or clean_norm).strip(_AVOID_PUNCTUATION)
+        clean_part = re.sub(r"(?:仁|米|碎|粒|粉|糊|酥)$", "", clean_cat or clean_base or clean_norm).strip(_AVOID_PUNCTUATION)
+        if len(clean_part) < 2:
+            clean_part = ""
         terms.append(clean)
+        for extra in (clean_norm, clean_base, clean_part):
+            if extra and extra not in terms:
+                terms.append(extra)
+        if clean_cat and clean_cat not in terms and (len(clean_cat) >= 2 or clean_cat in _AVOID_SYNONYMS):
+            terms.append(clean_cat)
+        probe_set = {c for c in (clean, clean_norm, clean_base, clean_cat, clean_part) if c}
+        probe_low = {c.casefold() for c in probe_set}
         for key, syns in _AVOID_SYNONYMS.items():
             # A parent allergy excludes its derivatives. A disliked seasoning alone
             # must not exclude the parent food (e.g. 不放生抽 still allows tofu).
-            if key == "大豆" and clean not in {"大豆", "黄豆", "豆制品", "大豆蛋白"}:
+            if key == "大豆" and not (probe_set & {"大豆", "黄豆", "豆制品", "大豆蛋白", "豆类", "豆"}):
                 continue
-            if clean == key or clean in syns or (key == "大豆" and clean == "大豆蛋白") or (key == "海鲜" and clean in {"水产", "水产海鲜", "海产品"}):
+            syns_low = {s.casefold() for s in syns}
+            if (
+                key in probe_set
+                or bool(probe_low & syns_low)
+                or any(
+                    p in syns
+                    or (len(p) >= 2 and not _PLANT_FALSE_POSITIVE_RE.search(p) and any(len(s) >= 2 and p.endswith(s) for s in syns))
+                    for p in probe_set
+                )
+                or (key == "大豆" and "大豆蛋白" in probe_set)
+                or (key == "海鲜" and bool(probe_set & {"水产", "水产海鲜", "海产品"}))
+                or (key == "鸡蛋" and bool(probe_set & {"蛋", "蛋类", "蛋制品"}))
+                or (key == "蘑菇" and bool(probe_set & {"菌菇", "菇", "菇类"}))
+                or (key == "牛奶" and bool(probe_set & {"奶", "乳", "奶类", "乳类", "奶制品", "乳制品", "牛奶蛋白", "牛乳蛋白", "乳蛋白", "乳糖", "酪蛋白", "乳清蛋白", "奶蛋白"}))
+            ):
                 terms.extend(syns)
     return list(dict.fromkeys(terms))
 
@@ -4417,12 +6935,15 @@ def _is_safe_avoid_list(prefix_ctx: str) -> bool:
 
 
 def _seg_leaks_terms(seg: str, terms: tuple[str, ...] | list[str]) -> bool:
+    seg_low = seg.casefold()
     for term in terms:
         if not term:
             continue
+        t_low = term.casefold() if term.isascii() else term
+        hay = seg_low if term.isascii() else seg
         start = 0
         while True:
-            idx = seg.find(term, start)
+            idx = hay.find(t_low, start)
             if idx < 0:
                 break
             prefix_ctx = seg[max(0, idx - 18):idx]
@@ -4438,21 +6959,79 @@ def _seg_leaks_terms(seg: str, terms: tuple[str, ...] | list[str]) -> bool:
 
 
 
+_DAIRY_TERM_RE = re.compile(
+    r"(?:脱脂|低脂|全脂|高钙|常温|灭菌|巴氏(?:杀菌)?|有机|a2|A2|儿童|早餐|舒化|水牛|牦牛|山羊|绵羊|羊|马|骆驼|驼|鲜|纯|生|酸|风味|调制|发酵|复原|浓|淡|炼|牛|优)(?:牛|酪)?[奶乳]|"
+    r"起司|起士|吉士|优酪乳|优格|酪乳|奶酪|乳酪|干酪|芝士|酥油(?!条|炸)|黄油|奶油|奶酥|奶冻|奶黄|奶皮|奶豆腐|奶片|奶砖|奶疙瘩|奶贝|奶条|乳扇|乳饼|乳酸菌|含乳饮料|乳饮料"
+)
+_EGG_TERM_RE = re.compile(
+    r"(?:全|鸡|鸭|鹅|鹌鹑|鸽子?|乌鸡|土|草|柴|笨|鲜|生|熟|白|红|散养|走地|有机|无菌|初生|咸|皮|松花|变|卤|茶叶|虎皮|水煮|白煮|溏心|糖心|滑|炒|蒸|煎|荷包|厚|玉子|温泉|太阳)蛋(?:液|黄|清|白(?!质|粉)|饼|花|炒|包|堡|卷|皮|丝|饺|羹|挞|糕|奶)?|"
+    r"(?<!大豆)(?<!植物)(?<!豌豆)(?<!牛奶)(?<!牛乳)(?<!乳清)(?<!乳)(?<!奶)(?<!小麦)(?<!面筋)(?<!谷物)(?<!胶原)(?<!高)(?<!低)(?<!粗)(?<!优质)(?<!动物)(?<!纯)(?<!富)(?<!彩)(?<!完)(?<!笨)(?<!捣)(?<!混)(?<!零)(?<!脸)蛋(?!白质|白粉)(?:液|黄|清|白(?!质|粉)|饼|花|炒|包|堡|卷|皮|丝|饺|羹|挞|糕|奶)?",
+    re.MULTILINE,
+)
+
+
+def _dish_has_household_chem(dish: dict[str, Any]) -> bool:
+    hard = [
+        str(dish.get("title") or dish.get("name") or ""),
+        *(str(name) for name in dish.get("matched_fridge_items") or []),
+        *(
+            part
+            for i in dish.get("ingredients") or []
+            for part in ((str(i.get("name") or ""), str(i.get("unit") or "")) if isinstance(i, dict) else (str(i),))
+            if part
+        ),
+    ]
+    if any(is_household_name(part) for part in hard if part):
+        return True
+    step_texts = [
+        str(step.get("text") or step.get("instruction") or "") if isinstance(step, dict) else str(step)
+        for step in dish.get("steps") or []
+    ]
+    prose = [
+        *(str(dish.get(field) or "") for field in ("remark", "reason", "notes")),
+        *step_texts,
+        "".join(step_texts),
+    ]
+    return any(has_toxic_chemical(part) for part in prose if part)
+
+
+_EN_EGG_RE = re.compile(r"(?<![a-z])eggs?(?![a-z])", re.I)
+
+
 def _violates_terms(text: str, avoid_terms: list[str], all_veg: bool, *, prose: bool) -> bool:
     if not text or not (avoid_terms or all_veg):
         return False
-    text = re.sub(r"[ \t\u200b]+", "", normalize("NFKC", text))
+    raw_no_cf = _INVISIBLE_CF_RE.sub("", normalize("NFKC", text))
+    text = re.sub(r"[^\S\r\n\u2028\u2029]+", "", raw_no_cf)
+    text = re.sub(r"(?<=[\u4e00-\u9fffA-Za-z])[\r\n\u0085\u2028\u2029\u000b\u000c]+(?=[\u4e00-\u9fffA-Za-z])", "", text)
     # Mask only animal-like substrings. Explicit soy, mushroom or plant
     # allergies still check the original words (including 大豆蛋白 and 豆奶).
     animal = [t for t in avoid_terms if t in _ANIMAL_TERMS]
     direct = [t for t in avoid_terms if t and t not in _ANIMAL_TERMS]
+    check_dairy = all_veg or ("牛奶" in avoid_terms)
+    check_egg = all_veg or ("鸡蛋" in avoid_terms)
     if all_veg:
         animal.extend(_ALL_VEG_FORBIDDEN)
-    for seg, terms in ((text, direct), (_PLANT_FALSE_POSITIVE_RE.sub(" ", text), animal)):
+    masked_animal_text = _PLANT_FALSE_POSITIVE_RE.sub(" ", text)
+    if check_dairy:
+        extra_dairy = [m.group(0) for m in _DAIRY_TERM_RE.finditer(masked_animal_text)]
+        if extra_dairy:
+            animal = [*animal, *dict.fromkeys(extra_dairy)]
+    if check_egg:
+        extra_egg = [m.group(0) for m in _EGG_TERM_RE.finditer(masked_animal_text)]
+        if extra_egg:
+            animal = [*animal, *dict.fromkeys(extra_egg)]
+        if _EN_EGG_RE.search(raw_no_cf):
+            if not prose:
+                return True
+            if any(_EN_EGG_RE.search(part) and not _SAFE_AVOID_DIRECT_RE.search(part[:_EN_EGG_RE.search(part).start()]) for part in re.split(r"[，,。；;!！?？\n]+", raw_no_cf)):
+                return True
+    for seg, terms in ((text, direct), (masked_animal_text, animal)):
         if not terms:
             continue
         if not prose:
-            if any(term in seg for term in terms):
+            seg_low = seg.casefold()
+            if any((term.casefold() in seg_low) if term.isascii() else (term in seg) for term in terms):
                 return True
         elif any(_seg_leaks_terms(part.strip(), terms) for part in re.split(r"[，,。；;!！?？\n]+", seg)):
             return True
@@ -4464,21 +7043,32 @@ def _text_leaks_avoid(text: str, avoid_terms: list[str], *, all_veg: bool = Fals
 
 
 def _dish_violates_avoids(dish: dict[str, Any], avoid_terms: list[str], *, all_veg: bool = False) -> bool:
+    if _dish_has_household_chem(dish):
+        return True
     if all_veg and dish.get("category") == "meat":
         return True
     hard = [
         str(dish.get("title") or dish.get("name") or ""),
         *(str(name) for name in dish.get("matched_fridge_items") or []),
-        *(str(i.get("name") or "") if isinstance(i, dict) else str(i) for i in dish.get("ingredients") or []),
+        *(
+            part
+            for i in dish.get("ingredients") or []
+            for part in ((str(i.get("name") or ""), str(i.get("unit") or "")) if isinstance(i, dict) else (str(i),))
+            if part
+        ),
     ]
-    if _violates_terms("\n".join(hard), avoid_terms, all_veg, prose=False):
+    if any(_violates_terms(part, avoid_terms, all_veg, prose=False) for part in hard if part):
         return True
+    step_texts = [
+        str(step.get("text") or step.get("instruction") or "") if isinstance(step, dict) else str(step)
+        for step in dish.get("steps") or []
+    ]
     prose = [
         *(str(dish.get(field) or "") for field in ("remark", "reason", "notes")),
-        *(str(step.get("text") or step.get("instruction") or "") if isinstance(step, dict) else str(step)
-          for step in dish.get("steps") or []),
+        *step_texts,
+        "".join(step_texts),
     ]
-    return _text_leaks_avoid("\n".join(prose), avoid_terms, all_veg=all_veg)
+    return any(_text_leaks_avoid(part, avoid_terms, all_veg=all_veg) for part in prose if part)
 
 
 def dish_title_key(title: str) -> str:
@@ -4538,7 +7128,7 @@ def _normalize_structured_dish(raw: dict[str, Any]) -> dict[str, Any]:
     }
     raw_matched = raw.get("matched_fridge_items")
     matched = [
-        str(x).strip()[:24]
+        str(x).strip()[:36]
         for x in (raw_matched if isinstance(raw_matched, list) else [])
         if isinstance(x, str) and x.strip()
     ]
@@ -4579,6 +7169,8 @@ async def generate_smart_plan_async(
     db_path: str | None = None,
     openid: str = "",
     deadline: float | None = None,
+    expected_delete_gen: int | None = None,
+    dish_sanitizer: Callable[[dict[str, Any], list[str], bool], None] | None = None,
 ) -> dict[str, Any]:
     """Generate a cohesive, fridge-aware, avoid-safe Chinese meal plan using OpenAI."""
     cfg = load_config()
@@ -4590,8 +7182,17 @@ async def generate_smart_plan_async(
     need_count = _desired_dish_count(servings, len(kept))
 
     # Format fridge items with age in days so the model prioritizes soon-to-expire ingredients.
+    plan_fridge_items = [dict(it) for it in (fridge_items or [])[:40] if isinstance(it, dict)]
+    if user_prompt and plan_fridge_items:
+        _apply_spoiled_context_to_items(plan_fridge_items, user_prompt, today=today_date, allow_single_fallback=False)
+        plan_fridge_items = [
+            it for it in plan_fridge_items
+            if not (validate_iso_date(it.get("expiryDate") or it.get("expiry_date")) and str(it.get("expiryDate") or it.get("expiry_date"))[:10] < today_iso)
+            and it.get("status") != "review"
+            and not is_spoiled_text(str(it.get("remark") or ""), today=today_date)
+        ]
     fridge_lines: list[str] = []
-    for item in (fridge_items or [])[:40]:
+    for item in plan_fridge_items:
         name = _single_line(item.get("name"), 36)
         if not name:
             continue
@@ -4670,6 +7271,7 @@ async def generate_smart_plan_async(
         ],
         task=f"plan_{mode}",
         model=policy.model,
+        role=policy.model_role,
         reasoning_effort=policy.effort,
         max_tokens=policy.max_tokens,
         transient_retries=policy.transient_retries,
@@ -4680,19 +7282,31 @@ async def generate_smart_plan_async(
         openid=openid,
         timeout_s=policy.timeout_s,
         deadline=deadline,
+        expected_delete_gen=expected_delete_gen,
     )
     parsed = _structured_response(data)
     kept_set = {dish_title_key(t) for t in kept}
-    stock = {ingredient_key(it["name"]): it["name"] for it in fridge_items or [] if it.get("name")}
-    strict_stock = {strict_fridge_key(it["name"]): it["name"] for it in fridge_items or [] if it.get("name")}
+    stock = {ingredient_key(it["name"]): it["name"] for it in plan_fridge_items if it.get("name")}
+    strict_stock = {strict_fridge_key(it["name"]): it["name"] for it in plan_fridge_items if it.get("name")}
     dishes: list[dict[str, Any]] = []
     seen_titles: set[str] = set()
     filtered = False
+    raw_headline_ctx = str(parsed.get("headline") or "").strip()
+    any_sanitized_expired = False
     for raw_dish in _structured_items(parsed, "dishes")[:20]:
         if not isinstance(raw_dish.get("title"), str) or not raw_dish["title"].strip():
             filtered = True
             continue
         dish = _normalize_structured_dish(raw_dish)
+        explicit_spoiled_dish = False
+        if dish_sanitizer is not None:
+            if raw_headline_ctx:
+                dish["_plan_headline_ctx"] = raw_headline_ctx
+            sanitized_dropped = dish_sanitizer(dish, avoids, all_veg)
+            dish.pop("_plan_headline_ctx", None)
+            if sanitized_dropped:
+                any_sanitized_expired = True
+            explicit_spoiled_dish = bool(sanitized_dropped and "__explicit__" in sanitized_dropped)
         title_key = dish_title_key(dish["title"])
         if not title_key or title_key in kept_set or title_key in seen_titles or len(dishes) >= need_count:
             filtered = True
@@ -4701,7 +7315,9 @@ async def generate_smart_plan_async(
             filtered = True
             continue
         ing_keys = {ingredient_key(ing["name"]) for ing in dish["ingredients"] if ing.get("name")}
-        if dish.get("matched_fridge_items"):
+        if explicit_spoiled_dish:
+            dish["matched_fridge_items"] = []
+        elif dish.get("matched_fridge_items"):
             dish["matched_fridge_items"] = list(dict.fromkeys(
                 name for name in dish["matched_fridge_items"]
                 if (key := ingredient_key(name)) in stock or key in ing_keys
@@ -4713,7 +7329,7 @@ async def generate_smart_plan_async(
         if _dish_violates_avoids(dish, avoids, all_veg=all_veg):
             filtered = True
             continue
-        dish["verified_matched_fridge_items"] = list(dict.fromkeys(
+        dish["verified_matched_fridge_items"] = [] if explicit_spoiled_dish else list(dict.fromkeys(
             strict_stock[key] for ing in dish["ingredients"] if (key := strict_fridge_key(ing["name"])) in strict_stock
         ))
         seen_titles.add(title_key)
@@ -4721,7 +7337,7 @@ async def generate_smart_plan_async(
     if not dishes:
         raise RuntimeError("AI meal plan returned no compliant dishes")
     headline = str(parsed.get("headline") or "为你挑好了今晚的搭配")
-    if filtered or _text_leaks_avoid(headline, avoids, all_veg=all_veg):
+    if filtered or any_sanitized_expired or _text_leaks_avoid(headline, avoids, all_veg=all_veg) or has_toxic_chemical(headline):
         headline = "、".join(d["title"] for d in dishes)
     warnings = []
     if len(dishes) < need_count:

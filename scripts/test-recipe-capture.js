@@ -74,7 +74,9 @@ test('a single recipe upload supplements a local match without repeating a scan 
   assert.equal(p.data.draft.title, '')
   assert.equal(scan.mock.callCount(), 1)
   assert.equal(upload.mock.callCount(), 1)
-  assert.equal(upload.mock.calls[0].arguments[0].analyze_mode, 'recipe')
+  assert.deepEqual(upload.mock.calls[0].arguments[0], {
+    mime: 'image/jpeg', remove_bg: true, photo_flow: 2, data_base64: '/9j/AAAA'
+  })
   assert.equal(analyze.mock.callCount(), 0)
 })
 
